@@ -82,15 +82,22 @@
         }
       );
 
-      # CI's groups (the SDK's nix/ci-layout.nix): one shard each (stepW2-X-plan §7: its heaviest
-      # suite weighs 32 minutes), with weights from tools/ci_weights.py; the counts match
-      # .github/workflows/ci.yml's.
+      # CI's groups (the SDK's nix/ci-layout.nix): asan (2 shards) and msan (3 shards) split across
+      # runners so ubuntu-latest finishes comfortably inside the 150-minute sanitizer budget; all
+      # other groups stay at one shard. The counts match .github/workflows/ci.yml's.
       legacyPackages = sdk.lib.forAllSystems (
         system:
         sdk.lib.ciLayout {
           inherit (sdk.lib.forSystem system) pkgs;
           checks = self.checks.${system};
-          shardCount = _: 1;
+          shardCount =
+            group:
+            if group == "msan" then
+              3
+            else if group == "asan" then
+              2
+            else
+              1;
           headMinutes = null;
           weights =
             if builtins.pathExists ./nix/ci-weights.json then lib.importJSON ./nix/ci-weights.json else { };

@@ -20,13 +20,14 @@ concurrency:
 jobs:
   nix:
     if: ${{ !inputs.nimble_only }}
-    name: nix (${{ matrix.os }}, ${{ matrix.group }})
+    name: nix (${{ matrix.os }}, ${{ matrix.group }} ${{ matrix.shard }}/${{ matrix.group == 'msan' && 3 || (matrix.group == 'asan' && 2 || 1) }})
     environment: ${{ github.ref == 'refs/heads/master' && 'public-cache' || '' }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
         group: [orc-spec, refc, orc-release, asan, tsan, msan]
+        shard: [1]
         exclude:
           - os: macos-latest
             group: asan
@@ -34,11 +35,31 @@ jobs:
             group: tsan
           - os: macos-latest
             group: msan
+        include:
+          - os: ubuntu-latest
+            group: asan
+            shard: 2
+          - os: ubuntu-24.04-arm
+            group: asan
+            shard: 2
+          - os: ubuntu-latest
+            group: msan
+            shard: 2
+          - os: ubuntu-24.04-arm
+            group: msan
+            shard: 2
+          - os: ubuntu-latest
+            group: msan
+            shard: 3
+          - os: ubuntu-24.04-arm
+            group: msan
+            shard: 3
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ contains(fromJSON('["asan", "tsan", "msan"]'), matrix.group) && 150 || 90 }}
     continue-on-error: ${{ contains(fromJSON('["asan", "tsan", "msan"]'), matrix.group) && vars.SANITIZERS_BLOCKING != 'true' }}
     env:
       GROUP: ${{ matrix.group }}
+      SHARD: ${{ matrix.shard }}
     steps:
       - uses: actions/checkout@v4
 
@@ -59,11 +80,11 @@ jobs:
           fi
 
       - name: Evaluate every flake output
-        if: matrix.group == 'orc-spec'
+        if: matrix.group == 'orc-spec' && matrix.shard == 1
         run: nix flake check --no-build
 
       - name: Checks in group ${{ matrix.group }}
-        run: nix build -L --keep-going --no-link ".#ciShards.$GROUP-1"
+        run: nix build -L --keep-going --no-link ".#ciShards.$GROUP-$SHARD"
 
   nimble:
     name: nimble (${{ matrix.os }}, ${{ matrix.task }})
