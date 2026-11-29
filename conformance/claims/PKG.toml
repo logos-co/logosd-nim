@@ -1,0 +1,19 @@
+# Claim status of each section of the spec, for the daemon (logosd, logosctl, lcn_call; stepW2-X-plan
+# §3.3, §4.2, X0.4; DECISIONS G461). The spec's ledger and its main claims file are core's
+# (conformance/claims/PKG.toml). This file holds the units the daemon implements, `claimed`, and a
+# default that points to core, the ledger's owner, and nothing else (DECISIONS G674): who answers any
+# other unit is read from core's file, which marks each unit claimed here out-of-scope:daemon.
+default = "out-of-scope:core"
+
+[units]
+
+# The daemon's units (stepW2-X-plan §4.2 and the X0.4 table).
+"PKG-0419" = "claimed"
+"PKG-0420" = "claimed"
+"PKG-0421" = "claimed"
+"PKG-0422" = "claimed"
+"PKG-0435" = "claimed"
+"PKG-0493" = "claimed"
+"PKG-0554" = "claimed"
+"PKG-0555" = "claimed"
+"PKG-0573" = "claimed"

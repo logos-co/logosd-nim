@@ -1,0 +1,42 @@
+{
+  "bearssl": {
+    "hash": "sha256-1RFWgFNGfwS03GVwZzpG2St7l/LYjuL9wyfNG6h4ZDM=",
+    "rev": "b6c9a38964a574f6bc51f69efaf8fb2fedea905e",
+    "url": "https://github.com/status-im/nim-bearssl"
+  },
+  "boringssl": {
+    "hash": "sha256-xOYYylADOd5qRjkX9nuV0hTVzOKMP+oKqQXXBDMchJA=",
+    "rev": "c3161dc2bda0bb6ca63a8b3b63a22889fd4b58e6",
+    "url": "https://github.com/iftech/nim-boringssl"
+  },
+  "chronos": {
+    "hash": "sha256-N+5LFmxaOctBPNwy+JIuJy217hntJxbHouY6oyCgNm8=",
+    "rev": "40f8087c815403d64e3dd4044411022cc4bedd5b",
+    "url": "https://github.com/status-im/nim-chronos"
+  },
+  "httputils": {
+    "hash": "sha256-XMmeqfMUWLafXM67bQElYgAOaPz9hhIM/bZOUB5Ql2g=",
+    "rev": "7d771ca337bd3bf563f6834569d2a06085ac21f1",
+    "url": "https://github.com/status-im/nim-http-utils"
+  },
+  "results": {
+    "hash": "sha256-KbNqt0FMuzDF4X+XM6JEaZJBypLDnvVPpnBpE7Sq6sA=",
+    "rev": "df8113dda4c2d74d460a8fa98252b0b771bf1f27",
+    "url": "https://github.com/arnetheduck/nim-results"
+  },
+  "stew": {
+    "hash": "sha256-ZHZTLxTkjAhcEWK68kuchZgAbo+yfqz4hZdD1uDTe4M=",
+    "rev": "c75502ceedb5ed2a37b7b5e4744fc71313682859",
+    "url": "https://github.com/status-im/nim-stew"
+  },
+  "unittest2": {
+    "hash": "sha256-LnG+BTHvT+eDIUQUKB9/wywMygp0KkuWde0UPuogYcw=",
+    "rev": "19701632b4f287b3012a5e435a9d829b0f66c605",
+    "url": "https://github.com/status-im/nim-unittest2"
+  },
+  "zlib": {
+    "hash": "sha256-vk2qpnOjYwBQrJjUQPtr8ftrtOV4QLGe/uV91UgfvRA=",
+    "rev": "7b1d6ed291df9fddcbb5cf16c1968c2b8c6e5a90",
+    "url": "https://github.com/status-im/nim-zlib"
+  }
+}

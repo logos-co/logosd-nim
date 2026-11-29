@@ -1,0 +1,10 @@
+# RUN requirement units the daemon claims, checked by inspection rather than by a test
+# (stepW2-X-plan §4.2, X0.4): the items moved from conformance/inspection/RUN.toml with their units.
+
+[[item]]
+ids = ["RUN-0496"]
+reason = "A rule for a remote identity profile that obtains enrollment records from a transparency log, consensus system, catalog or other external source. Neither baseline profile does (l.2670-2671), and logosd has no such source: enrollment records reach it only in the protected remote trust input, <session>/remote/trust.cbor, written offline by logosctl remote trust under the session lock (logos_daemon/remotetrust.nim; DECISIONS G408; docs/DAEMON.md §6a; test [RUN-0869] in tests/test_remote_trust.nim)."
+
+[[item]]
+ids = ["RUN-0928", "RUN-0929"]
+reason = "Conditional on a provisioning interface that reports failures through the shared Logos error registry (l.2646-2649). logosd's one provisioning interface is offline: logosctl remote trust prints each refusal locally and exits 1, and reports nothing through the registry (DECISIONS G408; docs/DAEMON.md §6a); no Runtime Control method provisions enrollments (l.2636, l.2645)."

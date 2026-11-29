@@ -1,0 +1,697 @@
+## `logos-core-nim.daemon-config.v1`: logosd's protected deployment input
+## (Tier 4b step 4b-6; DECISIONS G293; U1). Its schema is `daemon_config.cddl`
+## (generated codecs in `daemon_config_types.nim`); `docs/DAEMON.md` §3
+## documents it (BCP l.364).
+##
+## The checks here are the first four of DAEMON.md §3, in order; each failure
+## names the field. The fifth, the derived host configuration passing the
+## library's own checks, is `compose.prepareDaemon`. Nothing here starts a
+## thread or runs module code; check 4 reads the evidence key file.
+
+{.push raises: [].}
+
+import std/[os, sets, strutils, tables]
+import results
+import logos_sdk/cbor
+import logos_core/loader/contract
+from logos_core/pm/input import
+  decodePmInput, PmInputFormat, PmInput, ResolverLimits, names, depth, candidates,
+  attempts
+from logos_core/runtime/authscopes import AuthorityModule
+from logos_core/orchestration/settings import OrchestratorModule
+from logos_core/orchestration/prepare import
+  DefaultPrepareGraceMs, Preparation, PreparationUndo, entryName, validatePreparations,
+  validatePrepareGrace
+from logos_core/runtime/host_config import checkProgramFile, PackageManagerModule
+from ./cli/callsettings import LcnCallArtifactId
+import ./[daemon_config_types, evkey, session, trustfile]
+# [IMPL-DECISION G399, G443] logosd's preset of the resolver limits: core's constants, beside the
+# maxima, since core's suites measure it (stepW2-X-plan §4 X0.3).
+from logos_core/package/resolver import
+  PresetAssignmentAttempts, PresetCandidatesPerName, PresetDependencyDepth,
+  PresetPartialClosureNames
+
+export
+  PresetAssignmentAttempts, PresetCandidatesPerName, PresetDependencyDepth,
+  PresetPartialClosureNames
+
+export results, daemon_config_types
+
+const
+  DaemonConfigFormat* = "logos-core-nim.daemon-config.v1"
+  HooksBuild* = defined(lcnTestHooks)
+    ## [G300] This build holds test hooks; a packaged logosd never does.
+  TestSigningBuild* = defined(logosTestSigning)
+    ## [G410] This build accepts `remote.signing` "process-copy"; a packaged
+    ## logosd never does.
+  OrchestratorInstance* = "orchestrator" ## [G294] the system instances' fixed ids
+  AuthorityInstance* = "authority"
+  CtlInstance* = "logosctl"
+  CtlModule* = "logosctl" ## [G53] the logosctl module's name and binding
+  CtlBinding* = "logosctl"
+  CliInstance* = "lcn_call" ## [G343] the CLI module's instance id and name
+  CliModule* = "lcn_call"
+  PmInstance* = "package_manager"
+    ## [G491] the Package Manager's reserved instance id, which logosd composes
+  PmModule* = PackageManagerModule ## [SPEC RUNTIME l.293; PM App A]
+  ReservedInstances* = [
+    OrchestratorInstance, AuthorityInstance, CtlInstance, CliInstance, LoaderInstanceId,
+    PmInstance,
+  ]
+  ReservedModules* = [
+    LoaderModuleName, AuthorityModule, CtlModule, CliModule, OrchestratorModule,
+    PmModule,
+  ]
+  SystemPrefix* = "logos_"
+    ## [G490] the reserved module-name prefix: only logosd composes such a module
+  CtlMethods* = [
+    "get_self", "list_modules", "list_routes", "get_readiness", "get_execution_summary",
+    "get_permission_settings", "get_configuration_schema", "get_configuration_summary",
+    "get_configuration", "update_configuration", "apply_configuration", "create_module",
+    "start_module", "stop_module", "recover_module", "retire_module", "shutdown_runtime",
+  ] ## [D13(a); decision 9; G296] what the logosctl instance may call
+  DefaultWorkers* = 4
+  MaxWorkers* = 32
+  DefaultIdleTimeoutMs* = 30_000
+  MinIdleTimeoutMs* = 100
+  MaxIdleTimeoutMs* = 600_000
+  DefaultCliWorkers* = 8 ## [G344] `cli`
+  MaxCliStreams* = 64
+  DefaultCliStreams* = 8
+  DefaultRouteIdleMs* = 600_000 ## [G348] ten minutes
+  MinRouteIdleMs* = 1_000
+  MaxRouteIdleMs* = 86_400_000
+  DefaultStoreRecords* = 1_000_000 ## [G143; G301]
+  MaxStoreRecords* = 100_000_000
+  DefaultStoreAgeDays* = 30
+  MaxStoreAgeDays* = 3650
+  DefaultStoreQueue* = 4096 ## [U6]
+  MinStoreQueue* = 16
+  MaxStoreQueue* = 1_048_576
+
+type
+  CtlSettings* = object ## [G296] the logosctl instance's socket
+    socketDir*: string ## empty: `run/`
+    workers*: int
+    idleTimeoutMs*: int
+
+  CliSettings* = object ## [G343, G344] the lcn_call instance
+    artifact*: Opt[LcnAppArtifact] ## none: the library installed with logosd
+    socketDir*: string ## empty: `run/`
+    workers*, streams*, idleTimeoutMs*, routeIdleMs*: int
+
+  StoreSettings* = object ## [G301] the call-evidence store
+    maxRecords*: int
+    maxAgeDays*: int
+    queue*: int
+
+  RemoteSigning* = enum ## [G410] what signs the remote TLS handshakes
+    rsLogosd = "logosd" ## logosd itself (the default)
+    rsKeyHolder = "key-holder" ## `logos_keyholder`, relayed through logosd
+    rsProcessCopy = "process-copy"
+      ## each TLS process with its own copy: test builds only
+
+  RemoteSettings* = object ## [G407, G410] `remote`
+    enabled*: bool
+    signing*: RemoteSigning
+    keyHolder*: string ## `rsKeyHolder`: the program's absolute path
+
+  HookSelection* = object ## [G300] what `test_hooks` selects, in a hook build
+    ctlCommandDelayMs*: Opt[uint32]
+    loaderFailureAfterMs*: Opt[uint32]
+    loaderFailureOnFile*: Opt[string] ## once this file exists
+    diagnostics*: Opt[LcnDcTestDiagnostics] ## [I95 amended 2026-11-16]
+    prepareUnavailable*: bool
+      ## [IMPL-DECISION G568] the preparation requests name no registered
+      ## orchestrator (RUN-1079's unavailable case)
+
+  LimitsOrigin* = enum
+    ## [G399; ruling C3] Where the resolver limits a start composed came from.
+    loOperator = "package_manager.resolver_limits"
+    loPreset = "logosd's preset"
+
+  PmSettings* = object
+    ## [IMPL-DECISION G399, G491] The checked `package_manager` section: the
+    ## reserved instance, its state assignment and artifact, its `lcn.pm_input`
+    ## exactly as compose hands it over (the trust bytes are the v2 encoding of
+    ## the trust state the start checked), and what the system rules and the
+    ## start's log line need.
+    instance*: string ## always `PmInstance`
+    state*: string ## `package_manager.state`, the instance's state assignment
+    artifact*: Opt[LcnAppArtifact]
+      ## `package_manager.artifact`; none: the companion library installed with
+      ## logosd (`compose.pmArtifact`)
+    input*: seq[byte] ## deterministic CBOR, passed by the Package Manager's own decoder
+    providers*: seq[string] ## each binding's provider instance, in binding order
+    resolverLimits*: ResolverLimits
+    limitsOrigin*: LimitsOrigin
+
+  PrepSettings* = object
+    ## [IMPL-DECISION G568] The checked preparations (DECISIONS G562): P7's
+    ## entries, the protected input logosd passes with each preparation request
+    ## it makes, and the bound of a shutdown's preparation phase (G563).
+    entries*: seq[Preparation]
+    graceMs*: int64
+
+  DaemonConfig* = object ## A decoded daemon-config that passed checks 1 to 4.
+    value*: LcnDaemonConfig
+    prep*: PrepSettings ## [G568] `orchestration.preparations`, `prepare_grace_ms`
+    ctl*: CtlSettings
+    cli*: CliSettings
+    pm*: Opt[PmSettings] ## [G399] the `package_manager` section, checked
+    production*: bool ## the trust file's development switch is off
+    store*: Opt[StoreSettings]
+    hooks*: HookSelection
+    remote*: RemoteSettings
+
+func isReservedInstance*(id: string): bool =
+  id in ReservedInstances
+
+func isReservedModule*(name: string): bool =
+  name in ReservedModules
+
+proc decodeDaemonConfig*(bytes: openArray[byte]): Result[LcnDaemonConfig, string] =
+  ## Check 1: one deterministic-CBOR value, nothing after it, matching the
+  ## schema, within 64 MiB.
+  if bytes.len > MaxConfigBytes:
+    return err("the daemon configuration is larger than 64 MiB")
+  let v = decodeCbor(bytes).valueOr:
+    return err("the daemon configuration is not deterministic CBOR: " & $error)
+  # [G491] Name the replaced field before the schema's generic answer.
+  let pm = v.lookup("package_manager")
+  if pm.isSome and pm.get.lookup("instance").isSome:
+    return err(
+      "package_manager.instance is no longer a field: logosd composes the Package " &
+        "Manager itself as the instance " & PmInstance &
+        "; give package_manager.state (its state assignment) and, to override the " &
+        "companion library, package_manager.artifact"
+    )
+  let dc = LcnDaemonConfig.fromCbor(v).valueOr:
+    return err("the daemon configuration does not match lcn.daemon_config: " & error)
+  ok(dc)
+
+proc readDaemonConfig*(s: Session): Result[(LcnDaemonConfig, seq[byte]), string] =
+  ## `daemon-config.cbor`, decoded (check 1), with its bytes.
+  let bytes = ?readSessionFile(s.configPath)
+  if bytes.isNone:
+    return err(s.dir & " has no " & DaemonConfigName & ": run logosctl init")
+  let dc = ?decodeDaemonConfig(bytes.get)
+  ok((dc, bytes.get))
+
+func isStatic(i: LcnAppImplementation): bool =
+  i.kind == LcnAppImplementationKind.Direct_static
+
+proc checkNames(dc: LcnDaemonConfig): Result[void, string] =
+  ## Check 2: reserved names and strategies.
+  var operator = initHashSet[string]()
+  for m in dc.modules.get(@[]):
+    let what = "modules: instance " & m.instance
+    if m.instance.isReservedInstance:
+      return err(what & " uses a reserved instance id")
+    if m.module.isReservedModule:
+      return err(what & " uses the reserved module name " & m.module)
+    if m.module.startsWith(SystemPrefix):
+      # [G490] Only logosd's own composition writes a `logos_` module.
+      return err(what & " uses the reserved module-name prefix " & SystemPrefix)
+    if m.implementation.isStatic:
+      # [G293] logosd registers no operator binding.
+      return err(
+        what &
+          " is direct_static; logosd hosts operator modules as direct_dynamic or hosted_dynamic"
+      )
+    operator.incl(m.instance)
+  for d in dc.declarations.get(@[]):
+    let what = "declarations: module " & d.module
+    if d.module.isReservedModule:
+      return err(what & " uses a reserved module name")
+    if d.module.startsWith(SystemPrefix):
+      # [G490]
+      return err(what & " uses the reserved module-name prefix " & SystemPrefix)
+    if d.implementation.isStatic:
+      return err(
+        what &
+          " is direct_static; logosd hosts operator modules as direct_dynamic or hosted_dynamic"
+      )
+  # [G491] The composed Package Manager may be ordered against: an operator
+  # module can then be started after it.
+  let pm = dc.package_manager.isSome
+  for o in dc.ordering.get(@[]):
+    for id in [o.prerequisite, o.dependent]:
+      if id notin operator and not (pm and id == PmInstance):
+        return err("ordering: " & id & " is not an operator instance in modules")
+  var sources = initHashSet[string]()
+  for t in dc.state_transfers.get(@[]):
+    # [I96; G306] A transfer is between operator instances: logosd's own
+    # (and the Loader) keep their state where they are.
+    for id in [t.`from`, t.to]:
+      if id.isReservedInstance:
+        return err(
+          "state_transfers: " & t.`from` & " to " & t.to & " names the system instance " &
+            id
+        )
+    sources.incl(t.`from`)
+  if dc.orchestration.isSome:
+    let o = dc.orchestration.get
+    var seen = initHashSet[string]()
+    for id in o.start.get(@[]):
+      if id in sources:
+        # [I96] The transfer retires its source at this start.
+        return err(
+          "orchestration.start: " & id & " is a state_transfers source, retired at start"
+        )
+      if pm and id == PmInstance:
+        # [G491] logosd starts it itself, after the operator's list.
+        return err(
+          "orchestration.start: " & PmInstance &
+            " is started by logosd itself; it is not listed here"
+        )
+      if id notin operator:
+        return
+          err("orchestration.start: " & id & " is not an operator instance in modules")
+      if seen.containsOrIncl(id):
+        return err("orchestration.start lists " & id & " twice")
+    for v in o.overrides.get(@[]):
+      if v.instance notin operator and v.instance notin [CtlInstance, AuthorityInstance] and
+          not (pm and v.instance == PmInstance):
+        return err(
+          "orchestration.overrides: " & v.instance &
+            " is neither an operator instance nor logosctl, authority or package_manager"
+        )
+  if dc.permissions.isSome and dc.permissions.get.initial.isSome:
+    for e in dc.permissions.get.initial.get:
+      if e.module.isReservedModule or e.instance.get("").isReservedInstance:
+        return err(
+          "permissions.initial: an entry names a system instance or module " &
+            "(logosd provisions those itself)"
+        )
+  ok()
+
+func toPreparation*(p: LcnDcPreparation): Preparation =
+  ## [IMPL-DECISION G568] The daemon's rule as P7's type (DECISIONS G562): an
+  ## absent field is the empty value core reads as "none".
+  result = Preparation(
+    module: p.module.get(""),
+    instance: p.instance.get(""),
+    methodName: p.`method`,
+    request: p.request.get(@[]),
+    deadlineMs: int64(p.deadline_ms),
+  )
+  if p.contract.isSome:
+    result.contract = p.contract.get.schema_root
+  if p.undo.isSome:
+    let u = p.undo.get
+    result.undo = Opt.some(
+      PreparationUndo(
+        methodName: u.`method`,
+        request: u.request.get(@[]),
+        deadlineMs: int64(u.deadline_ms),
+      )
+    )
+
+proc preparationContract*(dc: LcnDaemonConfig, e: Preparation): Opt[seq[byte]] =
+  ## [IMPL-DECISION G568] The contract root the orchestrator's grant names for
+  ## an entry (`compose.systemRules`): the entry's own; else, for an instance,
+  ## its `primary_contract` in `modules`; else the first `primary_contract` its
+  ## module has in `modules` or `declarations`. None: the module's primary
+  ## contract is not known before it runs.
+  if e.contract.len > 0:
+    return Opt.some(e.contract)
+  var module = e.module
+  for m in dc.modules.get(@[]):
+    if e.instance.len > 0 and m.instance == e.instance:
+      if m.primary_contract.isSome:
+        return Opt.some(m.primary_contract.get.schema_root)
+      module = m.module
+  if module.len == 0:
+    return Opt.none(seq[byte])
+  for m in dc.modules.get(@[]):
+    if m.module == module and m.primary_contract.isSome:
+      return Opt.some(m.primary_contract.get.schema_root)
+  for d in dc.declarations.get(@[]):
+    if d.module == module and d.primary_contract.isSome:
+      return Opt.some(d.primary_contract.get.schema_root)
+  Opt.none(seq[byte])
+
+proc checkPreparations(dc: LcnDaemonConfig): Result[PrepSettings, string] =
+  ## [IMPL-DECISION G568] `stop_deadlines`' system names (the host checks the
+  ## rest when the composed configuration is parsed), and
+  ## `orchestration.preparations` and `prepare_grace_ms`: core's
+  ## `validatePreparations`, the one check P7 applies again (DECISIONS G562), so
+  ## a bad entry shows at `daemon config check`, then logosd's own rules.
+  for d in dc.stop_deadlines.get(@[]):
+    let module = d.module.get("")
+    if d.instance.get("").isReservedInstance or module.isReservedModule or
+        module.startsWith(SystemPrefix):
+      return err(
+        "stop_deadlines: an entry names a system instance or module " &
+          "(logosd's own take runtime.stop_deadline_ms)"
+      )
+  var s = PrepSettings(graceMs: DefaultPrepareGraceMs)
+  if dc.orchestration.isNone:
+    return ok(s)
+  let o = dc.orchestration.get
+  if o.prepare_grace_ms.isSome:
+    s.graceMs = int64(o.prepare_grace_ms.get)
+    validatePrepareGrace(s.graceMs).isOkOr:
+      return err("orchestration.prepare_grace_ms: " & error)
+  for p in o.preparations.get(@[]):
+    s.entries.add(toPreparation(p))
+  validatePreparations(s.entries).isOkOr:
+    return err("orchestration.preparations: " & error)
+  var operator = initHashSet[string]()
+  for m in dc.modules.get(@[]):
+    operator.incl(m.instance)
+  let authority = dc.policy.kind == LcnDcPolicyKind.Capability_authority
+  for e in s.entries:
+    if e.instance.isReservedInstance or e.module.isReservedModule or
+        e.module.startsWith(SystemPrefix):
+      return err(
+        "orchestration.preparations: " & e.entryName &
+          " is logosd's own; only operator modules are prepared"
+      )
+    if e.instance.len > 0 and e.instance notin operator:
+      return err(
+        "orchestration.preparations: " & e.instance &
+          " is not an operator instance in modules"
+      )
+    if authority and preparationContract(dc, e).isNone:
+      return err(
+        "orchestration.preparations: the preparation of " & e.entryName &
+          " names no contract, and its module has no primary_contract in modules " &
+          "or declarations: logosd's grant to the orchestrator names the contract"
+      )
+  ok(s)
+
+func presetResolverLimits*(): LcnPmResolverLimits =
+  ## [G399] logosd's preset, as `lcn.pm_resolver_limits`.
+  LcnPmResolverLimits(
+    partial_closure_names: PresetPartialClosureNames,
+    dependency_depth: PresetDependencyDepth,
+    candidates_per_name: PresetCandidatesPerName,
+    assignment_attempts: PresetAssignmentAttempts,
+  )
+
+func isHosted(m: LcnAppModule): bool =
+  m.implementation.kind == LcnAppImplementationKind.Process_hosted_dynamic
+
+proc pmInputBytes(
+    p: LcnDcPackageManager, trust: TrustFileState, limits: LcnPmResolverLimits
+): Result[seq[byte], string] =
+  ## [G399] The instance's `lcn.pm_input`: the section's bindings, catalog and
+  ## bounds, the resolver limits it names or the preset, and the trust state's
+  ## deterministic v2 bytes.
+  let trustBytes = trust.file.encode.valueOr:
+    return err("the trust file does not encode: " & error)
+  var entries: seq[CborEntry] = @[
+    (cbor("format"), cbor(PmInputFormat)),
+    (cbor("trust"), cbor(trustBytes)),
+    (cbor("resolver_limits"), toCbor(limits)),
+  ]
+  for (k, v) in toCbor(p).entries:
+    let name = k.getText.get("")
+    if name in ["storage", "catalog", "limits"]:
+      entries.add((k, v))
+  ok(encodeCbor(cborMap(entries)))
+
+proc checkPackageManager(
+    dc: LcnDaemonConfig, trust: TrustFileState
+): Result[Opt[PmSettings], string] =
+  ## [IMPL-DECISION G399, G491] Check 2's `package_manager` part: logosd composes
+  ## the instance itself (`PmInstance`, hosted, C1), so the section names its state
+  ## assignment and, optionally, its artifact; its bindings' providers are operator
+  ## entries, all `hosted_dynamic`, so no archive enters logosd's process (C1); then
+  ## the composed `lcn.pm_input` passes the Package Manager's own decoder, which
+  ## checks the bindings, the catalog, the bounds, the resolver limits and the trust
+  ## bytes again (ruling C4). Each refusal names the field and quotes no bytes.
+  if dc.package_manager.isNone:
+    return ok(Opt.none(PmSettings))
+  let p = dc.package_manager.get
+  var byId = initTable[string, LcnAppModule]()
+  for m in dc.modules.get(@[]):
+    byId[m.instance] = m
+  if p.artifact.isSome and not isAbsolute(p.artifact.get.local_path):
+    return err("package_manager.artifact.local_path must be an absolute path")
+  if p.artifact.isSome and p.artifact.get.id != PmModule:
+    # [IMPL-DECISION G505] An override is the same library at another place or
+    # build: the Runtime adopts a new hash for the composed instance, never a
+    # new id.
+    return err(
+      "package_manager.artifact.id must be " & PmModule & ", the companion library's id"
+    )
+  if p.storage.len == 0:
+    return err("package_manager.storage holds no binding")
+  var names = initHashSet[string]()
+  var providers: seq[string]
+  for b in p.storage:
+    let w = "package_manager.storage: binding " & b.binding
+    if names.containsOrIncl(b.binding):
+      return err(w & " is named twice")
+    if b.instance == PmInstance:
+      # [G491] The reserved id is never an operator entry, so the next check
+      # would refuse it too; this one says why.
+      return err(w & " names the Package Manager's own instance")
+    if b.instance notin byId:
+      return err(w & ": " & b.instance & " is not an entry of modules")
+    if not byId.getOrDefault(b.instance).isHosted:
+      return err(w & ": " & b.instance & " is not hosted_dynamic")
+    providers.add(b.instance)
+  if p.catalog.storage notin names:
+    return
+      err("package_manager.catalog.storage: " & p.catalog.storage & " is not a binding")
+  let origin = (if p.resolver_limits.isSome: loOperator else: loPreset)
+  let limits = p.resolver_limits.get(presetResolverLimits())
+  let bytes = ?pmInputBytes(p, trust, limits)
+  let checked = decodePmInput(bytes).valueOr:
+    return err("package_manager: " & error)
+  ok(
+    Opt.some(
+      PmSettings(
+        instance: PmInstance,
+        state: p.state,
+        artifact: p.artifact,
+        input: bytes,
+        providers: providers,
+        resolverLimits: checked.resolverLimits,
+        limitsOrigin: origin,
+      )
+    )
+  )
+
+func pmStartLine*(s: PmSettings): string =
+  ## [G399; ruling C3] The start's log line: the resolver limits it composed
+  ## and where they came from. For the operator's log only: protected policy
+  ## input never reaches an error a caller sees (PM l.1514).
+  let l = s.resolverLimits
+  "package_manager: " & s.instance & " gets resolver limits partial_closure_names " &
+    $l.names & ", dependency_depth " & $l.depth & ", candidates_per_name " &
+    $l.candidates & ", assignment_attempts " & $l.attempts & " (" & $s.limitsOrigin & ")"
+
+proc checkGates(
+    dc: LcnDaemonConfig, trust: TrustFileState, hooksBuild: bool
+): Result[HookSelection, string] =
+  ## Check 3: what the development switch gates (decision 11; D27; G300).
+  let development = trust.file.development
+  if dc.policy.kind == LcnDcPolicyKind.Allow_all and not development:
+    return err(
+      "policy: allow-all needs the development switch (logosctl trust development on)"
+    )
+  var hooks = HookSelection()
+  if dc.test_hooks.isSome:
+    if not hooksBuild:
+      return err("test_hooks: this logosd has no test hooks")
+    if not development:
+      return err("test_hooks: needs the development switch")
+    hooks.ctlCommandDelayMs = dc.test_hooks.get.ctl_command_delay_ms
+    hooks.loaderFailureAfterMs = dc.test_hooks.get.loader_failure_after_ms
+    hooks.loaderFailureOnFile = dc.test_hooks.get.loader_failure_on_file
+    hooks.diagnostics = dc.test_hooks.get.diagnostics
+    hooks.prepareUnavailable = dc.test_hooks.get.prepare_unavailable.get(false)
+  ok(hooks)
+
+proc checkCtl(dc: LcnDaemonConfig): Result[CtlSettings, string] =
+  var c = CtlSettings(workers: DefaultWorkers, idleTimeoutMs: DefaultIdleTimeoutMs)
+  if dc.ctl.isNone:
+    return ok(c)
+  let x = dc.ctl.get
+  if x.socket_dir.isSome:
+    if not isAbsolute(x.socket_dir.get):
+      return err("ctl.socket_dir must be an absolute path")
+    c.socketDir = x.socket_dir.get
+  if x.workers.isSome:
+    let w = int(x.workers.get)
+    if w < 1 or w > MaxWorkers:
+      return err("ctl.workers must be 1 to 32")
+    c.workers = w
+  if x.idle_timeout_ms.isSome:
+    let t = int(x.idle_timeout_ms.get)
+    if t < MinIdleTimeoutMs or t > MaxIdleTimeoutMs:
+      return err("ctl.idle_timeout_ms must be 100 to 600000")
+    c.idleTimeoutMs = t
+  ok(c)
+
+proc checkCli(dc: LcnDaemonConfig): Result[CliSettings, string] =
+  ## [G344] The lcn_call instance's settings, with their defaults.
+  var c = CliSettings(
+    workers: DefaultCliWorkers,
+    streams: DefaultCliStreams,
+    idleTimeoutMs: DefaultIdleTimeoutMs,
+    routeIdleMs: DefaultRouteIdleMs,
+  )
+  if dc.cli.isNone:
+    return ok(c)
+  let x = dc.cli.get
+  if x.artifact.isSome:
+    if not isAbsolute(x.artifact.get.local_path):
+      return err("cli.artifact.local_path must be an absolute path")
+    if x.artifact.get.id != LcnCallArtifactId:
+      # [IMPL-DECISION G505] As for `package_manager.artifact`: a new hash is
+      # adopted, a new id never.
+      return err(
+        "cli.artifact.id must be " & LcnCallArtifactId & ", the companion library's id"
+      )
+    c.artifact = x.artifact
+  if x.socket_dir.isSome:
+    if not isAbsolute(x.socket_dir.get):
+      return err("cli.socket_dir must be an absolute path")
+    c.socketDir = x.socket_dir.get
+  if x.workers.isSome:
+    c.workers = int(x.workers.get)
+    if c.workers < 1 or c.workers > MaxWorkers:
+      return err("cli.workers must be 1 to 32")
+  if x.streams.isSome:
+    c.streams = int(x.streams.get)
+    if c.streams < 1 or c.streams > MaxCliStreams:
+      return err("cli.streams must be 1 to 64")
+  if x.idle_timeout_ms.isSome:
+    c.idleTimeoutMs = int(x.idle_timeout_ms.get)
+    if c.idleTimeoutMs < MinIdleTimeoutMs or c.idleTimeoutMs > MaxIdleTimeoutMs:
+      return err("cli.idle_timeout_ms must be 100 to 600000")
+  if x.route_idle_ms.isSome:
+    c.routeIdleMs = int(x.route_idle_ms.get)
+    if c.routeIdleMs < MinRouteIdleMs or c.routeIdleMs > MaxRouteIdleMs:
+      return err("cli.route_idle_ms must be 1000 to 86400000")
+  ok(c)
+
+proc checkAudit(
+    dc: LcnDaemonConfig, checkKey: bool
+): Result[Opt[StoreSettings], string] =
+  ## Check 4: the evidence store needs the key; the key, its kid and the
+  ## Runtime id match the binding (batch E 19).
+  if dc.call_audit.isNone:
+    return ok(Opt.none(StoreSettings))
+  let a = dc.call_audit.get
+  if a.evidence.isSome and checkKey:
+    let e = a.evidence.get
+    checkEvidenceKey(e.secret_key_file, e.kid, dc.runtime.runtime_instance_id).isOkOr:
+      return err("call_audit.evidence: " & error)
+  if a.store.isNone:
+    return ok(Opt.none(StoreSettings))
+  if a.evidence.isNone:
+    return err("call_audit.store needs call_audit.evidence")
+  let s = a.store.get
+  var r = StoreSettings(
+    maxRecords: DefaultStoreRecords,
+    maxAgeDays: DefaultStoreAgeDays,
+    queue: DefaultStoreQueue,
+  )
+  if s.max_records.isSome:
+    r.maxRecords = int(s.max_records.get)
+    if r.maxRecords < 1 or r.maxRecords > MaxStoreRecords:
+      return err("call_audit.store.max_records must be 1 to 100000000")
+  if s.max_age_days.isSome:
+    r.maxAgeDays = int(s.max_age_days.get)
+    if r.maxAgeDays < 1 or r.maxAgeDays > MaxStoreAgeDays:
+      return err("call_audit.store.max_age_days must be 1 to 3650")
+  if s.queue.isSome:
+    r.queue = int(s.queue.get)
+    if r.queue < MinStoreQueue or r.queue > MaxStoreQueue:
+      return err("call_audit.store.queue must be 16 to 1048576")
+  ok(Opt.some(r))
+
+func isUuidV4*(s: string): bool =
+  ## [SPEC RUNTIME l.2592-2593] A lowercase canonical UUID version 4 (RFC
+  ## 9562): 8-4-4-4-12 lowercase hex digits, version 4, variant `10`.
+  if s.len != 36:
+    return false
+  for i, c in s:
+    if i in [8, 13, 18, 23]:
+      if c != '-':
+        return false
+    elif c notin {'0' .. '9', 'a' .. 'f'}:
+      return false
+  s[14] == '4' and s[19] in {'8', '9', 'a', 'b'}
+
+proc checkRemote*(
+    dc: LcnDaemonConfig, testSigningBuild = TestSigningBuild
+): Result[RemoteSettings, string] =
+  ## [IMPL-DECISION G407, G410, G412, G415] `remote`: who signs, and with
+  ## `enabled` the Runtime id the remote profiles require, a policy other than
+  ## `allow-all`, and the deployment's listener and export records.
+  ## `testSigningBuild` is this build's: a test passes `false` to check a
+  ## packaged logosd's refusal.
+  var r = RemoteSettings(signing: rsLogosd)
+  if dc.remote.isNone:
+    return ok(r)
+  let x = dc.remote.get
+  r.enabled = x.enabled
+  if x.signing.isSome:
+    r.signing =
+      case x.signing.get.kind
+      of LcnDcRemoteSigningKind.Logosd: rsLogosd
+      of LcnDcRemoteSigningKind.Key_holder: rsKeyHolder
+      of LcnDcRemoteSigningKind.Process_copy: rsProcessCopy
+  if r.signing == rsProcessCopy and not testSigningBuild:
+    return err(
+      "remote.signing \"process-copy\" is accepted only by a logosd built for tests"
+    )
+  if x.key_holder.isSome:
+    if r.signing != rsKeyHolder:
+      return err("remote.key_holder needs remote.signing \"key-holder\"")
+    ?checkProgramFile("remote.key_holder", x.key_holder.get)
+    r.keyHolder = x.key_holder.get
+  elif r.signing == rsKeyHolder:
+    return err("remote.signing \"key-holder\" needs remote.key_holder")
+  if r.enabled and not isUuidV4(dc.runtime.runtime_instance_id):
+    return err(
+      "runtime.runtime_instance_id must be a lowercase UUID version 4 with remote.enabled"
+    )
+  if r.enabled and dc.policy.kind == LcnDcPolicyKind.Allow_all:
+    # [G415; owner O1 = (i), 2026-11-21] allow-all would admit every
+    # forwarded consumer.
+    return err("policy: allow-all is refused with remote.enabled")
+  if not r.enabled and (x.listeners.isSome or x.exports.isSome):
+    # [G412] The records are validated as Runtime Control validates them by
+    # the derived host configuration's checks (check 5).
+    return err("remote.listeners and remote.exports need remote.enabled")
+  ok(r)
+
+proc checkDaemonConfig*(
+    dc: LcnDaemonConfig, trust: TrustFileState, hooksBuild = HooksBuild, checkKey = true
+): Result[DaemonConfig, string] =
+  ## Checks 2 to 4 of DAEMON.md §3 on a decoded value. `hooksBuild` is this
+  ## build's: a test passes `false` to check a packaged logosd's refusal.
+  ## `checkKey` false skips reading the key file, for a value checked before
+  ## its key exists (`logosctl init`).
+  ?checkNames(dc)
+  let pm = ?checkPackageManager(dc, trust)
+  let hooks = ?checkGates(dc, trust, hooksBuild)
+  let ctl = ?checkCtl(dc)
+  let cli = ?checkCli(dc)
+  let store = ?checkAudit(dc, checkKey)
+  let remote = ?checkRemote(dc)
+  let prep = ?checkPreparations(dc)
+  ok(
+    DaemonConfig(
+      value: dc,
+      prep: prep,
+      ctl: ctl,
+      cli: cli,
+      pm: pm,
+      production: not trust.file.development,
+      store: store,
+      hooks: hooks,
+      remote: remote,
+    )
+  )
+
+{.pop.}

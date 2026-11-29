@@ -1,0 +1,69 @@
+# The layer map of tools/lint/layers.py for logosd-nim (option (c) root layout).
+
+strict = true
+scanned = [
+  "logos_daemon",
+  "logosd.nim",
+  "logosctl.nim",
+  "lcn_call.nim",
+  "logos_keyholder.nim",
+  "tests",
+  "tools",
+]
+search_paths = [""]
+required_layers = ["daemon_cli", "daemon_tests"]
+
+# Unresolved `logos_core/<m>` imports are checked by name against these lists.
+daemon_tls_forbidden = [
+  "src/logos_core/transport/tls/boring.nim",
+  "src/logos_core/transport/tls/engine.nim",
+]
+
+daemon_allowlist = [
+  "authority/scopes",
+  "crypto/slhdsa",
+  "durable",
+  "loader/contract",
+  "orchestration",
+  "orchestration/needs",
+  "orchestration/prepare",
+  "orchestration/settings",
+  "package/resolver",
+  "package/trustdoc",
+  "permissions",
+  "pm/contractset",
+  "pm/input",
+  "remote/carrier",
+  "runtime/authscopes",
+  "runtime/bell",
+  "runtime/engine",
+  "runtime/evidence",
+  "runtime/host",
+  "runtime/host_config",
+  "runtime/hostsup",
+  "runtime/plumbing",
+  "runtime/sanitizervars",
+  "runtime/stateadmin",
+  "runtime/store",
+  "transport/io/peercred",
+  "transport/io/sock",
+  "transport/tls/p256",
+  "transport/tls/signing",
+  "transport/tls/trustsnap",
+  "transport/tls/x509",
+]
+
+testing_importers = [
+  "tools/regen_daemon.nim",
+  "tools/check_installs.nim",
+]
+
+[layers]
+daemon_cli = [
+  "logos_daemon/",
+  "logosd.nim",
+  "logosctl.nim",
+  "lcn_call.nim",
+  "logos_keyholder.nim",
+]
+daemon_tests = ["tests/"]

@@ -1,0 +1,28 @@
+# logosd as a systemd user service (Tier 4b step 4b-6; DECISIONS G58, G146; daemon/docs/DAEMON.md §13).
+# One per user session: logosd runs as its user, never as root. Install with
+#   install -Dm644 logosd.service ~/.config/systemd/user/logosd.service
+#   systemctl --user enable --now logosd
+# The session is ~/.logos-core unless LOGOSCTL_SESSION_DIR or --session-dir says otherwise;
+# create it first with `logosctl init`. stderr is the log (journalctl --user -u logosd).
+
+[Unit]
+Description=Logos Core daemon (logosd)
+
+[Service]
+Type=simple
+ExecStart=%h/.nix-profile/bin/logosd
+KillSignal=SIGTERM
+# Exit 4 (the Module Loader failed) needs a new process: on-failure restarts it, as it does
+# exits 2 and 3. Exit 1 is a refused configuration or trust file, which a restart repeats.
+Restart=on-failure
+RestartPreventExitStatus=1
+RestartSec=2
+# Above logosd's worst exit from the first signal: the preparation phase and its 1 s of handoff
+# (orchestration.prepare_grace_ms, 30 s, with preparations only), the shutdown grace
+# (runtime.shutdown_grace_ms, 10 s), and the destroy retries (grace plus 5 s): 25 s with the
+# defaults, 56 s with preparations, 76 s at the node's figures (grace 20 s). Raise it with
+# either setting (daemon/docs/DEPLOYMENT.md §13).
+TimeoutStopSec=90
+
+[Install]
+WantedBy=default.target

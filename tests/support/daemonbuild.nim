@@ -1,0 +1,81 @@
+## logosd and logosctl for `test_logosd` (Tier 4b step 4b-6; plan §4.4):
+## built once per test process with the suite's memory manager, mode and
+## sanitizer (`childbuild.buildChild`). logosd is a test build
+## (`-d:lcnTestHooks`: the Loader-loss and delay cases select its hooks);
+## logosctl has no hooks, and a link to that logosd beside it is the one its
+## `daemon start` runs (G560), as the flake's logosctl package has.
+## `LCN_LOGOSD` and `LCN_LOGOSCTL` may name prebuilt binaries (`logosd-smoke`
+## only).
+##
+## The key holder has two builds [IMPL] (G410's test hook):
+## - `keyholderProgram`, with no hooks: the holder logosd starts in
+##   `test_remote_tls` and `test_remote_lifecycle`, and every holder
+##   `test_remote_signing` starts itself but one;
+## - `keyholderHookedProgram`, with `-d:lcnTestHooks`: only the holder
+##   `test_remote_signing`'s key-holder mode case starts with
+##   `LCN_TEST_HOLDER_LIMIT_FROZEN=1`, for its exact burst.
+
+import std/os
+import logos_core/testing/childbuild
+
+when defined(posix):
+  import std/posix
+
+var builtD, builtCtl, builtHolder, builtHookedHolder: string
+
+proc logosdProgram*(): string =
+  if builtD.len > 0:
+    return builtD
+  let given = getEnv("LCN_LOGOSD")
+  builtD =
+    if given.len > 0 and fileExists(given):
+      absolutePath(given)
+    else:
+      buildChild("logosd.nim", "logosd", "logosd", @["lcnTestHooks"])
+  builtD
+
+proc linkLogosd(ctl: string): string =
+  ## [G560] `logosd` beside `ctl`, a link to this suite's logosd, replaced
+  ## atomically: suites of other modes build their own directories.
+  when defined(posix):
+    let link = ctl.parentDir / "logosd"
+    let fresh = link & ".tmp-" & $getCurrentProcessId()
+    discard unlink(cstring(fresh))
+    doAssert symlink(cstring(logosdProgram()), cstring(fresh)) == 0,
+      "linking logosd: " & osErrorMsg(osLastError())
+    moveFile(fresh, link) # rename(2): the link itself, replacing the old one
+  ctl
+
+proc logosctlProgram*(): string =
+  if builtCtl.len > 0:
+    return builtCtl
+  let given = getEnv("LCN_LOGOSCTL")
+  builtCtl =
+    if given.len > 0 and fileExists(given):
+      absolutePath(given)
+    else:
+      linkLogosd(buildChild("logosctl.nim", "logosctl", "logosctl"))
+  builtCtl
+
+proc keyholderProgram*(): string =
+  ## [G410, Tier 5 step 5-7a-1] `logos_keyholder`, a program logosd starts:
+  ## no hooks, as packaged (`test_remote_tls`, `test_remote_lifecycle`, and
+  ## `test_remote_signing`'s holders but the burst's).
+  if builtHolder.len == 0:
+    builtHolder =
+      buildChild("logos_keyholder.nim", "logos_keyholder", "logos_keyholder")
+  builtHolder
+
+proc keyholderHookedProgram*(): string =
+  ## [G410] `logos_keyholder` with its test hook (the frozen limit clock,
+  ## `logos_daemon/keyholder.nim`), in a build directory of its own: only for the
+  ## holder `test_remote_signing`'s key-holder mode case starts with
+  ## `LCN_TEST_HOLDER_LIMIT_FROZEN=1`.
+  if builtHookedHolder.len == 0:
+    builtHookedHolder = buildChild(
+      "logos_keyholder.nim",
+      "logos_keyholder",
+      "logos_keyholder-hooks",
+      @["lcnTestHooks"],
+    )
+  builtHookedHolder

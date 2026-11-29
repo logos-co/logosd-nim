@@ -1,0 +1,296 @@
+## The session directory of one logosd (Tier 4b step 4b-6; DECISIONS G88,
+## G293): where it is, its fixed layout, and its lock. docs/DAEMON.md §2.
+##
+##   <session>/                 0700  $HOME/.logos-core by default
+##     lock                           held by logosd while it runs, and by offline writers;
+##                                    it names its holder's pid (G560)
+##     daemon-config.cbor       0600  lcn.daemon_config
+##     trust.cbor               0600  lcn.package_trust (absent: the compiled-in floor)
+##     keys/                    0700  evidence keys and their bindings
+##     remote/                  0700  with remote.enabled: trust.cbor (lcn.remote_trust)
+##     state/                   0700  trust-mark.cbor, remote-trust-mark.cbor, store/,
+##                                    modules/, evidence/
+##     work/                    0700  runtime.work_dir; never emptied (restart locks)
+##     run/                     0700  recreated at each start: logosctl.sock, ep/
+##     logs/                    0700  `logosctl daemon start`'s logosd.log, logosd.log.1 to .3
+##
+## Every directory is owner-only (`durable.ensurePrivateDir`); a session that
+## group or other may access is refused. Not for Windows: logosd and logosctl
+## run on POSIX hosts only (DAEMON.md).
+
+{.push raises: [].}
+
+import std/[os, strutils]
+import results
+import logos_core/durable
+
+when defined(posix):
+  import std/posix
+
+  import std/importutils
+
+export results
+
+const
+  SessionEnv* = "LOGOSCTL_SESSION_DIR" ## [G88]
+  DefaultSessionName* = ".logos-core" ## [G88] under `$HOME`
+  DaemonConfigName* = "daemon-config.cbor"
+  TrustName* = "trust.cbor"
+  TrustMarkName* = "trust-mark.cbor"
+  KeysName* = "keys"
+  StateName* = "state"
+  StoreName* = "store"
+  ModulesName* = "modules"
+  EvidenceName* = "evidence"
+  WorkName* = "work"
+  RunName* = "run"
+  SocketName* = "logosctl.sock"
+  EndpointName* = "ep"
+  RemoteName* = "remote" ## [G408] Tier 5 step 5-7a
+  RemoteTrustMarkName* = "remote-trust-mark.cbor" ## [G408] under `state/`
+  LogsName* = "logs" ## [G560] `logosctl daemon start`'s logs
+  LogName* = "logosd.log" ## [G560] under `logs/`, the current start's
+  OldLogs* = 3 ## [G560] earlier starts' logs kept: logosd.log.1 (the last) to .3
+  MaxHolderBytes = 32 ## [G560] the lock file's holder record, bounded
+  HolderPrograms = ["logosd", "logosctl"] ## [G560] the programs a record may name
+  MaxConfigBytes* = 64 * 1024 * 1024 ## [IMPL] daemon-config.cbor's bound
+  SessionBusy* = "another logosd or an offline logosctl command holds this session"
+
+type Session* = object ## A session directory, resolved to an absolute path.
+  dir*: string
+
+func configPath*(s: Session): string =
+  s.dir / DaemonConfigName
+
+func trustPath*(s: Session): string =
+  s.dir / TrustName
+
+func keysDir*(s: Session): string =
+  s.dir / KeysName
+
+func stateDir*(s: Session): string =
+  s.dir / StateName
+
+func storeDir*(s: Session): string =
+  s.dir / StateName / StoreName
+
+func modulesDir*(s: Session): string =
+  s.dir / StateName / ModulesName
+
+func evidenceDir*(s: Session): string =
+  s.dir / StateName / EvidenceName
+
+func workDir*(s: Session): string =
+  s.dir / WorkName
+
+func runDir*(s: Session): string =
+  s.dir / RunName
+
+func endpointDir*(s: Session): string =
+  s.dir / RunName / EndpointName
+
+func remoteDir*(s: Session): string =
+  s.dir / RemoteName
+
+func remoteTrustPath*(s: Session): string =
+  ## [G408] `remote/trust.cbor`, the remote trust input.
+  s.dir / RemoteName / TrustName
+
+func remoteTrustMarkPath*(s: Session): string =
+  s.dir / StateName / RemoteTrustMarkName
+
+func logsDir*(s: Session): string =
+  ## [G560] `logs/`, made by `logosctl daemon start`.
+  s.dir / LogsName
+
+func logPath*(s: Session): string =
+  s.dir / LogsName / LogName
+
+func oldLogPath*(s: Session, n = 1): string =
+  ## [G560] The log of the `n`th start before the current one, 1 to `OldLogs`.
+  s.dir / LogsName / (LogName & "." & $n)
+
+func socketPath*(s: Session, socketDir = ""): string =
+  ## The logosctl instance's socket: `run/logosctl.sock`, or in `ctl.socket_dir`.
+  (if socketDir.len > 0: socketDir else: s.runDir) / SocketName
+
+proc entryExists*(path: string): bool =
+  ## Whether `path` names any directory entry, a socket or a dangling link
+  ## included (`fileExists` is true only for regular files).
+  when defined(posix):
+    var st: Stat
+    lstat(cstring(path), st) == 0
+  else:
+    fileExists(path) or dirExists(path) or symlinkExists(path)
+
+proc resolveSession*(flag = ""): Result[Session, string] =
+  ## [G88] `--session-dir`, else `$LOGOSCTL_SESSION_DIR`, else
+  ## `$HOME/.logos-core`; relative paths are taken from the working directory.
+  var dir = flag
+  if dir.len == 0:
+    dir = getEnv(SessionEnv)
+  if dir.len == 0:
+    let home = getEnv("HOME")
+    if home.len == 0:
+      return err("no session directory: set --session-dir, " & SessionEnv & " or HOME")
+    dir = home / DefaultSessionName
+  try:
+    dir = absolutePath(dir).normalizedPath
+  except CatchableError as e:
+    return err("the session directory cannot be resolved: " & e.msg)
+  ok(Session(dir: dir))
+
+proc privateDirs(s: Session): seq[string] =
+  @[s.dir, s.keysDir, s.stateDir, s.storeDir, s.modulesDir, s.evidenceDir, s.workDir]
+
+proc createLayout*(s: Session): Result[void, string] =
+  ## [IMPL] Every directory of the layout, 0700, except `run/` (made at start).
+  for d in s.privateDirs:
+    ensurePrivateDir(d).isOkOr:
+      return err("the session directory is not usable: " & error)
+  ok()
+
+proc checkSession*(s: Session): Result[void, string] =
+  ## [IMPL] The session exists, holds a daemon-config, and every directory of
+  ## the layout is owner-only (created when missing, below the root).
+  if not dirExists(s.dir):
+    return err(s.dir & " is not a session: run logosctl init")
+  ensurePrivateDir(s.dir).isOkOr:
+    return err("the session directory is not usable: " & error)
+  if not fileExists(s.configPath):
+    return err(s.dir & " has no " & DaemonConfigName & ": run logosctl init")
+  createLayout(s)
+
+type Holder* = object ## [G560] who holds the session lock, as its record says
+  pid*: int
+  program*: string
+
+proc recordHolder(l: DurableLock) =
+  ## [G560] `<pid> <program>` in the lock file, written by the holder once it
+  ## has the lock, through the lock's own descriptor: a second open would make
+  ## the lock depend on how a filesystem maps `flock` across descriptions. A
+  ## record that cannot be written only leaves the holder unnamed.
+  when defined(posix):
+    privateAccess(DurableLock)
+    let text = $getpid() & " " & getAppFilename().extractFilename & "\n"
+    if ftruncate(l.fd, 0) == 0:
+      discard pwrite(l.fd, unsafeAddr text[0], text.len, 0)
+
+proc lockSession*(s: Session): Result[DurableLock, string] =
+  ## The session's lock, held until released: logosd while it runs, an
+  ## offline writer while it writes. The holder records its pid (G560).
+  let l = acquire(s.dir).mapErr(
+      proc(e: string): string =
+        if "in use" in e: SessionBusy else: e
+    )
+  if l.isOk:
+    recordHolder(l.get)
+  l
+
+func parseHolder*(text: string): Opt[Holder] =
+  ## [G560] A holder record, parsed strictly: decimal digits (no leading
+  ## zero), one space, `logosd` or `logosctl`, an optional newline. Anything
+  ## else is none, never shown.
+  var t = text
+  if t.len > 0 and t[^1] == '\n':
+    t.setLen(t.len - 1)
+  let sp = t.find(' ')
+  if sp < 1 or sp > 10 or t[0] == '0':
+    return Opt.none(Holder)
+  var pid = 0
+  for i in 0 ..< sp:
+    if t[i] notin {'0' .. '9'}:
+      return Opt.none(Holder)
+    pid = pid * 10 + (ord(t[i]) - ord('0'))
+  let program = t[sp + 1 .. ^1]
+  if pid <= 1 or pid > int(high(int32)) or program notin HolderPrograms:
+    return Opt.none(Holder)
+  Opt.some(Holder(pid: pid, program: program))
+
+proc holderOf*(s: Session): Opt[Holder] =
+  ## [G560] The lock's holder as its record names it, when that process is
+  ## alive; none when there is no record, it does not parse, or its process
+  ## is gone. A hint, never a handle: read it only when the lock was found
+  ## held, and never signal by it. A holder that has just taken the lock may
+  ## not have written its record yet, so it may name the previous holder.
+  when defined(posix):
+    let r = readBounded(s.dir / LockName, MaxHolderBytes)
+    if r.isErr or r.get.isNone:
+      return Opt.none(Holder)
+    let bytes = r.get.get
+    var text = newString(bytes.len)
+    if bytes.len > 0:
+      copyMem(addr text[0], unsafeAddr bytes[0], bytes.len)
+    let h = parseHolder(text)
+    if h.isNone or (kill(Pid(h.get.pid), 0) != 0 and errno != EPERM):
+      return Opt.none(Holder)
+    h
+  else:
+    Opt.none(Holder)
+
+proc holderText*(h: Opt[Holder]): string =
+  ## [G560] "held by logosd, pid 123", or that the holder is not recorded.
+  if h.isSome:
+    "held by " & h.get.program & ", pid " & $h.get.pid
+  else:
+    "held by a process that recorded no pid: an offline logosctl command, or a logosd starting or stopping"
+
+proc readSessionFile*(
+    path: string, maxBytes = MaxConfigBytes
+): Result[Opt[seq[byte]], string] =
+  ## [IMPL] A session file, refused when it is not a regular file owned by
+  ## this user with mode 0600 (a link is refused, never followed). None when
+  ## the file is absent.
+  when defined(posix):
+    var st: Stat
+    if lstat(cstring(path), st) != 0:
+      if errno == ENOENT:
+        return ok(Opt.none(seq[byte]))
+      return err(path & " cannot be read: " & $strerror(errno))
+    if not S_ISREG(st.st_mode):
+      return err(path & " is not a regular file")
+    if st.st_uid != getuid():
+      return err(path & " is owned by another user")
+    if (int(st.st_mode) and 0o077) != 0:
+      return err(path & " is accessible to group or other")
+  readBounded(path, maxBytes)
+
+when defined(posix):
+  proc removeTree(path: string): Result[void, string] =
+    ## Removes `path` without following any link: a link is unlinked, a real
+    ## directory emptied the same way, then removed.
+    var st: Stat
+    if lstat(cstring(path), st) != 0:
+      if errno == ENOENT:
+        return ok()
+      return err("cannot inspect " & path & ": " & $strerror(errno))
+    if not S_ISDIR(st.st_mode):
+      if unlink(cstring(path)) != 0 and errno != ENOENT:
+        return err("cannot remove " & path & ": " & $strerror(errno))
+      return ok()
+    var names: seq[string]
+    try:
+      for kind, p in walkDir(path, relative = true, checkDir = true):
+        names.add(p)
+    except OSError as e:
+      return err("cannot list " & path & ": " & e.msg)
+    for n in names:
+      ?removeTree(path / n)
+    if rmdir(cstring(path)) != 0 and errno != ENOENT:
+      return err("cannot remove " & path & ": " & $strerror(errno))
+    ok()
+
+proc resetRunDir*(s: Session): Result[void, string] =
+  ## [IMPL] `run/` emptied and made again, 0700, while logosd holds the lock
+  ## and before the Runtime exists (TRANSPORT l.1101), so a socket left by a
+  ## killed daemon never blocks a restart. No link is followed. `work/` is
+  ## never emptied: it holds the Module Hosts' restart locks (G275).
+  when defined(posix):
+    ?removeTree(s.runDir)
+  ensurePrivateDir(s.runDir).isOkOr:
+    return err(error)
+  ensurePrivateDir(s.endpointDir).isOkOr:
+    return err(error)
+  ok()
+
+{.pop.}

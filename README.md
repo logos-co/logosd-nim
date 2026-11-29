@@ -1,0 +1,44 @@
+# logosd-nim
+
+The Logos Core daemon (`logosd`), shell (`logosctl`), hosted CLI provider (`lcn_call`), and remote key holder (`logos_keyholder`) in Nim. POSIX hosts only (DECISIONS I95).
+
+Depends on `logos-sdk-nim` and `logos-core-nim`.
+
+## Building and testing
+
+### With Nix
+
+```bash
+nix flake check
+nix build .#logosd .#logosctl .#logos-keyholder
+```
+
+### With Nimble
+
+Every Nimble command passes `--useSystemNim` so Nimble uses the pinned Nim compiler on `PATH` and never writes a `nim` entry into `nimble.lock`:
+
+```bash
+nimble --useSystemNim setup -l
+nimble --useSystemNim test
+nimble --useSystemNim test_refc
+nimble --useSystemNim test_release
+nimble --useSystemNim build_lcn_call
+```
+
+On macOS, sanitizers run through the Xcode toolchain:
+
+```bash
+nimble --useSystemNim test_asan
+nimble --useSystemNim test_tsan
+```
+
+To regenerate committed `lcn-gen` outputs:
+
+```bash
+nimble --useSystemNim regen
+```
+
+## Documentation
+
+- [docs/DAEMON.md](docs/DAEMON.md) — `logosd` and `logosctl` architecture, configuration, and shell commands.
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — BCP §5.4 deployment profile.

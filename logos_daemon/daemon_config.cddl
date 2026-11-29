@@ -1,0 +1,243 @@
+; logos-core-nim.daemon-config.v1: logosd's protected deployment input (Tier 4b
+; step 4b-6; DECISIONS I95, G293). One Logos deterministic-CBOR
+; lcn.daemon_config value in <session>/daemon-config.cbor. docs/DAEMON.md
+; documents each field (BCP l.364).
+;
+; logosd derives one logos-core-nim.app-config.v1 value from it
+; (daemon/compose.nim, G294) and hands that to logos_runtime_create; it is not a
+; configuration_format of the library. Where the host configuration has a rule,
+; this format uses it, so a field means the same in both: the rules named
+; lcn.app_* and lcn.ap_* are host_config.cddl's and policy.cddl's, resolved in
+; one document with this one. Every path is absolute. The checks the schema
+; cannot express (reserved names, the strategies an operator may use, the
+; development switch, the evidence key's binding) are applied by
+; daemon/config.nim before anything starts.
+
+lcn.daemon_config = {
+  format: "logos-core-nim.daemon-config.v1",
+  runtime: lcn.dc_runtime,
+  policy: lcn.dc_policy,
+  ? modules: [* lcn.app_module],
+  ? declarations: [* lcn.app_declaration],
+  ? ordering: [* lcn.app_ordering],
+  ? stop_deadlines: [* lcn.app_stop_deadline],
+  ? orchestration: lcn.dc_orchestration,
+  ? call_audit: lcn.dc_call_audit,
+  ? routing: [* lcn.app_routing_rule],
+  ? transport: lcn.app_transport,
+  ? remote: lcn.dc_remote,
+  ? permissions: lcn.dc_permissions,
+  ? state_transfers: [* lcn.app_state_transfer],
+  ? ctl: lcn.dc_ctl,
+  ? cli: lcn.dc_cli,
+  ? package_manager: lcn.dc_package_manager,
+  ? test_hooks: lcn.dc_test_hooks,
+}
+
+; runtime_instance_id: assigned by logosctl init (RUNTIME l.2586) and fixed for
+; the session's life. The directories come from the session layout.
+lcn.dc_runtime = {
+  runtime_instance_id: tstr .size (1..128),
+  ? startup_deadline_ms: uint32,
+  ? stop_deadline_ms: uint32,
+  ? shutdown_grace_ms: uint32,
+  ? apply_deadline_ms: uint32,
+  ? max_payload_depth: uint16,
+  ? module_host: lcn.app_path,
+  ? module_host_env: [* lcn.app_env_name],
+  ? remote_program: lcn.app_path,
+}
+
+; allow-all needs the development switch in the trust file (decision 11).
+; capability-authority: the authority instance is logosd's own; rules are the
+; operator's, and logosd adds the system rules (DAEMON.md §5). recovery: absent
+; is off; logosctl init writes true (RUNTIME l.1592).
+lcn.dc_policy =
+  { kind: "allow-all" } /
+  {
+    kind: "capability-authority",
+    source: tstr .size (1..128),
+    ? decision_validity_ms: uint64,
+    ? audit: { ? records: uint64 },
+    ? evaluation_deadline_ms: uint32,
+    ? recovery: bool,
+    rules: [* lcn.ap_rule],
+  }
+
+; stop_deadlines: the host rule, passed through as it is (DECISIONS G561; HOST-
+; CONFIG.md): an operator instance's explicit and enforcement stops take the
+; entry naming it, else its module's, else runtime.stop_deadline_ms; never
+; inside a Runtime shutdown. An entry naming a system instance or module is
+; refused: logosd's own take runtime.stop_deadline_ms.
+
+; The orchestration module's value (decision 8): the operator instances it
+; starts, and its restart policy. lcn.dc_restart and lcn.dc_override repeat
+; lcn_orchestrator.restart and lcn_orchestrator.override (config.cddl).
+; preparations and prepare_grace_ms are not in that value (DECISIONS G562,
+; G569): logosd passes them with each preparation request it makes (G568), the
+; first signal's and logosctl daemon stop's before the shutdown request, and
+; logosctl module stop's before the stop. prepare_grace_ms bounds a shutdown's
+; preparation phase, 1-600000 (default 30000), outside the shutdown's own
+; grace (G563).
+lcn.dc_orchestration = {
+  ? start: [* lcn.app_instance_id],
+  ? restart: lcn.dc_restart,
+  ? overrides: [* lcn.dc_override],
+  ? resync_ms: uint32,
+  ? preparations: [* lcn.dc_preparation],
+  ? prepare_grace_ms: uint32,
+}
+
+; [G562, G568] One preparation: before an operator instance is stopped or the
+; Runtime shut down, the orchestrator calls method on it over a route of its
+; own and releases the answer unread. Exactly one of module (every instance of
+; it) and instance (this one; its entry wins), naming no system instance or
+; module, and an instance an operator instance in modules. contract: the
+; method's contract (absent: the module's primary_contract, which a
+; capability-authority policy then needs in modules or declarations, for the
+; grant logosd writes). request: one deterministic-CBOR value, at most 65536
+; bytes (absent: the empty map). deadline_ms: 1-600000. undo: the method that
+; reverses it, called after a stop refused or unanswered, or a shutdown request
+; refused (G564). The method's payloads must be unmarked (INTERFACE §1.4.1).
+; daemon/config.nim applies core's validatePreparations, which P7 applies again.
+lcn.dc_preparation = {
+  ? module: tstr .size (1..64),
+  ? instance: lcn.app_instance_id,
+  method: tstr .size (1..128),
+  ? contract: logos.schema_commitment,
+  ? request: bstr .size (1..65536),
+  deadline_ms: uint32,
+  ? undo: lcn.dc_preparation_undo,
+}
+
+lcn.dc_preparation_undo = {
+  method: tstr .size (1..128),
+  ? request: bstr .size (1..65536),
+  deadline_ms: uint32,
+}
+
+lcn.dc_restart =
+  { kind: "disabled" } /
+  {
+    kind: "backoff",
+    initial_delay_ms: uint32,
+    max_delay_ms: uint32,
+    multiplier: uint32,
+    ? max_attempts: uint32,
+    stable_ms: uint32,
+  }
+
+lcn.dc_override = {
+  instance: lcn.app_instance_id,
+  restart: lcn.dc_restart,
+}
+
+; call_records and evidence as in the host configuration; store: logosd's
+; call-evidence store (G301), which needs evidence.
+lcn.dc_call_audit = {
+  ? call_records: uint32,
+  ? evidence: lcn.app_evidence_key,
+  ? store: lcn.dc_evidence_store,
+}
+
+lcn.dc_evidence_store = {
+  ? max_records: uint32,
+  ? max_age_days: uint16,
+  ? queue: uint32,
+}
+
+; profile: absent selects the reference profile, since logosd always selects
+; one (decision 3). initial: the operator instances' settings; logosd adds the
+; system instances' host-ambient settings.
+lcn.dc_permissions = {
+  ? profile: "logos-core-nim.permission-profile.v1",
+  ? initial: [* lcn.app_initial_settings],
+}
+
+; The logosctl instance's socket (G296).
+lcn.dc_ctl = {
+  ? socket_dir: lcn.app_path,
+  ? workers: uint8,
+  ? idle_timeout_ms: uint32,
+}
+
+; The lcn_call instance, the CLI module (DECISIONS G343, G344; DAEMON.md
+; §7a). artifact replaces the library installed with logosd; socket_dir must
+; be owner-only, as ctl.socket_dir; workers 1-32 (default 8), streams 1-64
+; (default 8), idle_timeout_ms 100-600000 (default 30000), route_idle_ms
+; 1000-86400000 (default 600000).
+lcn.dc_cli = {
+  ? artifact: lcn.app_artifact,
+  ? socket_dir: lcn.app_path,
+  ? workers: uint8,
+  ? streams: uint8,
+  ? idle_timeout_ms: uint32,
+  ? route_idle_ms: uint32,
+}
+
+; The Package Manager (DECISIONS G399, G491; DAEMON.md §3;
+; docs/PACKAGE-MANAGER.md): logosd composes it as the reserved hosted_dynamic
+; instance package_manager of logos_package_manager (placement process), from
+; artifact if given, else the companion library installed with logosd, whose
+; BLAKE3-256 is compiled in; with neither, the section refuses to start. state
+; is the instance's state_assignment. storage holds at least one binding, each
+; naming a hosted_dynamic entry of modules, with unique names; catalog.storage
+; names one of them. resolver_limits, when present, holds all four limits;
+; absent, logosd's preset applies (DAEMON.md §3). The lcn.pm_* rules are
+; pm/input.cddl's, resolved in one document as lcn.app_* are. logosd composes
+; the instance's lcn.pm_input from this section and the trust file the start
+; accepted. The former instance field is refused, naming state and artifact.
+lcn.dc_package_manager = {
+  state: tstr .size (1..128),
+  ? artifact: lcn.app_artifact,
+  storage: [* lcn.pm_binding],
+  catalog: lcn.pm_catalog_ref,
+  ? resolver_limits: lcn.pm_resolver_limits,
+  ? limits: lcn.pm_limits,
+  ; [G498] C4's readers: instances this start runs whose ordinary calls may
+  ; observe the installed set and the catalog. Absent: lcn_call when logosd
+  ; composes it, else none. Empty: none.
+  ? readers: [* tstr .size (1..128)],
+}
+
+; Accepted only by a logosd built with lcnTestHooks, with the development
+; switch on (G300); a packaged logosd refuses the field. The Module Loader
+; reports its failure loader_failure_after_ms after the start, or once the
+; file loader_failure_on_file names exists, whichever comes first.
+; prepare_unavailable: logosd's preparation requests name a Runtime no
+; orchestrator registered, so the service answers unavailable at once
+; (RUN-1079; W3-S.3).
+lcn.dc_test_hooks = {
+  ? ctl_command_delay_ms: uint32,
+  ? loader_failure_after_ms: uint32,
+  ? loader_failure_on_file: lcn.app_path,
+  ? diagnostics: lcn.dc_test_diagnostics,
+  ? prepare_unavailable: true,
+}
+
+; count diagnostics holding text, recorded as text the Runtime did not write
+; once the start's own diagnostics are logged (I95, amended 2026-11-16).
+lcn.dc_test_diagnostics = {
+  text: tstr .size (1..1024),
+  count: uint32,
+}
+
+; remote: the remote profile logos.remote.tls-tcp (G407-G410; REMOTE.md).
+; enabled: logosd starts its remote side, which needs runtime_instance_id to be
+; a lowercase UUID version 4 (RUNTIME l.2592-2593) and the remote trust input
+; (section 6a), and refuses policy allow-all (G415). signing: what signs the
+; TLS handshakes with the Runtime's key; absent is "logosd". key-holder needs
+; key_holder, the logos_keyholder program, and key_holder needs key-holder;
+; "process-copy" is accepted only by a logosd built with -d:logosTestSigning.
+; listeners and exports (G412; RUNTIME §9.3.9): the deployment's remote
+; listener and provider export records, as Runtime Control holds them, only
+; with enabled; validated as Runtime Control validates them (l.3319-3321).
+lcn.dc_remote = {
+  enabled: bool,
+  ? signing: lcn.dc_remote_signing,
+  ? key_holder: lcn.app_path,
+  ? listeners: [* lcn.rc_remote_listener_record],
+  ? exports: [* lcn.rc_provider_export_record],
+}
+
+lcn.dc_remote_signing = "logosd" / "key-holder" / "process-copy"

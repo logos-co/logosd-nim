@@ -1,0 +1,43 @@
+# Claim status of each section of the spec, for the daemon (logosd, logosctl, lcn_call; stepW2-X-plan
+# §3.3, §4.2, X0.4; DECISIONS G461). The spec's ledger and its main claims file are core's
+# (conformance/claims/BCP.toml). This file holds the units the daemon implements, `claimed`, and a
+# default that points to core, the ledger's owner, and nothing else (DECISIONS G674): who answers any
+# other unit is read from core's file, which marks each unit claimed here out-of-scope:daemon.
+# BCP-0104's one claimant is the SDK (G461); the daemon's own case is test_deployment's (G672).
+default = "out-of-scope:core"
+
+[units]
+
+# The daemon's units (stepW2-X-plan §4.2 and the X0.4 table).
+"BCP-0038" = "claimed"
+"BCP-0039" = "claimed"
+"BCP-0040" = "claimed"
+"BCP-0041" = "claimed"
+"BCP-0042" = "claimed"
+"BCP-0043" = "claimed"
+"BCP-0044" = "claimed"
+"BCP-0045" = "claimed"
+"BCP-0046" = "claimed"
+"BCP-0047" = "claimed"
+"BCP-0048" = "claimed"
+"BCP-0074" = "claimed"
+"BCP-0075" = "claimed"
+"BCP-0076" = "claimed"
+"BCP-0077" = "claimed"
+"BCP-0078" = "claimed"
+"BCP-0079" = "claimed"
+"BCP-0080" = "claimed"
+"BCP-0082" = "claimed"
+"BCP-0083" = "claimed"
+"BCP-0084" = "claimed"
+"BCP-0085" = "claimed"
+"BCP-0086" = "claimed"
+"BCP-0087" = "claimed"
+"BCP-0089" = "claimed"
+"BCP-0090" = "claimed"
+"BCP-0091" = "claimed"
+"BCP-0094" = "claimed"
+"BCP-0095" = "claimed"
+"BCP-0096" = "claimed"
+"BCP-0101" = "claimed"
+"BCP-0102" = "claimed"

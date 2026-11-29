@@ -1,0 +1,38 @@
+## Rewrites the daemon's committed lcn-gen outputs, from tests/support/genfixtures_daemon.nim:
+## logosd's and the CLI's formats (stepW2-X-plan §4 X0.3). Run from the repository root, by
+## `nimble regen`; it moves with the daemon (X0.5).
+
+import results
+import logos_sdk/codegen/kitgen
+import ../tests/support/genfixtures_daemon
+
+proc main() =
+  writeFile(daemonConfigTypesPath, generatedDaemonConfigTypes().get)
+  echo daemonConfigTypesPath
+  writeFile(trustTypesPath, generatedTrustTypes().get)
+  echo trustTypesPath
+  writeFile(remoteTrustTypesPath, generatedRemoteTrustTypes().get)
+  echo remoteTrustTypesPath
+  writeFile(remoteExposureTypesPath, generatedRemoteExposureTypes().get)
+  echo remoteExposureTypesPath
+  writeFile(evstoreTypesPath, generatedEvstoreTypes().get)
+  echo evstoreTypesPath
+  writeFile(ctlTypesPath, generatedCtlTypes().get)
+  echo ctlTypesPath
+  writeFile(logosctlTypesPath, generatedLogosctlTypes().get)
+  echo logosctlTypesPath
+  writeFile(logosctlKitPath, generatedLogosctlKit().get)
+  echo logosctlKitPath
+  writeFile(cliTypesPath, generatedCliTypes().get)
+  echo cliTypesPath
+  writeFile(lcnCallTypesPath, generatedLcnCallTypes().get)
+  echo lcnCallTypesPath
+  writeFile(lcnCallConfigTypesPath, generatedLcnCallConfigTypes().get)
+  echo lcnCallConfigTypesPath
+  writeFile(lcnCallKitPath, generatedLcnCallKit().get)
+  echo lcnCallKitPath
+  for kind in ExportListKind:
+    writeFile(lcnCallExportsPath(kind), generatedLcnCallExports(kind).get)
+    echo lcnCallExportsPath(kind)
+
+main()

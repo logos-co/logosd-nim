@@ -1,0 +1,28 @@
+; logosd's trust continuity record and the binding of a call-evidence key
+; (Tier 4b step 4b-6; DECISIONS I95, G297, G299). Each is one Logos
+; deterministic-CBOR value in a file of its own; docs/DAEMON.md documents
+; them. The trust file itself, lcn.package_trust, is package/trustdoc.cddl
+; (G396).
+
+; logos-core-nim.trust-mark.v1, <session>/state/trust-mark.cbor: the highest
+; revision of the trust file used and the digest of that revision's bytes
+; (BLAKE3-256; PACKAGE MANAGER l.401-406).
+lcn.trust_mark = {
+  format: "logos-core-nim.trust-mark.v1",
+  revision: uint64,
+  digest: bstr .size 32,
+}
+
+; logos-core-nim.evidence-key.v1, <session>/keys/evidence-<kid>.cbor: the
+; call-evidence key a kid names, and the one Runtime it signs for (CAPABILITY
+; AUTHORITY l.1309, l.1334). kid is the first 16 bytes of BLAKE3-256 of the
+; public key. A retired key keeps its binding, with retired_ms, and loses its
+; secret half.
+lcn.ev_key_binding = {
+  format: "logos-core-nim.evidence-key.v1",
+  kid: bstr .size 16,
+  runtime_instance_id: tstr .size (1..128),
+  public_key: bstr .size 48,
+  created_ms: uint64,
+  ? retired_ms: uint64,
+}

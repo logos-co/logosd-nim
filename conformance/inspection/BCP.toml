@@ -1,0 +1,198 @@
+# BCP requirement units the daemon claims, checked by inspection rather than by a test
+# (stepW2-X-plan §4.2, X0.4): the items moved from conformance/inspection/BCP.toml with their units.
+
+# bcp-non-production-doc (DECISIONS I95, K23, D27; stepW2-X-plan §4.2, X0.4: the daemon's, found by the reverse check)
+[[item]]
+ids = ["BCP-0094"]
+reason = "The deployment documentation part: docs/DAEMON.md §6 states that the development switch makes the deployment non-production, what it enables (allow-all, test_hooks, development trust anchors since step 5-3a-2, G137) and where the designation shows (the start log's NON-PRODUCTION warning and ready line, the deployment field of every logosctl JSON envelope, the banner of its text output). The diagnostics part is tested: test_logosd [BCP-0094] (start log, online and offline commands, text and JSON) and test_ctl_module [BCP-0094] (each response's deployment follows the handoff)."
+
+# bcp-switch-gates (DECISIONS I95, D27, G300)
+[[item]]
+ids = ["BCP-0096"]
+reason = "What the switch gates, found by a grep for `development` over src/: logos_daemon/config.nim check 3 (allow-all and test_hooks are accepted only with it on) and the designation (logos_daemon/assemble.nim's warning, ready line and presentation handoff; logosctl.nim's output). Since step 5-3a-2 it also puts the trust file's development anchors in force (package/trustdoc.nim inForce, which acceptedSigning applies and trust show displays; G137), and nothing else in the file depends on it: the rules, key separation and continuity (logos_daemon/trustfile.nim, which writes it but checks revisions the same either way) run the same with it on or off (test_daemon_config's continuity rows and test_trustdoc's development-anchor case). Nothing under runtime/, authority/, orchestration/ or transport/ reads it, so the Capability Authority's policy evaluation, the host-configuration checks and every Core check run unchanged. test_logosd [BCP-0096] shows one: with the switch on under capability-authority, `module stop logos_module_loader` is still NOT_AUTHORISED; test_daemon_config's continuity rows run with the switch on as well."
+
+# The BCP §5.4 deployment document (DECISIONS I97, G309, G310). Each unit below is claimed by
+# inspection because docs/DEPLOYMENT.md answers every part of its item truthfully, `none` included;
+# each reason names the rows, the parts answered None or Not supported and the tier expected to change
+# them. `spectrace deploydoc` (flake check spec-deploydoc) keeps the rows, the claims and these reasons
+# in step; tests/test_deployment.nim keeps the facts block in step with the code.
+
+# bcp-deploy-doc (DECISIONS I97, G309, G310)
+[[item]]
+ids = ["BCP-0038", "BCP-0039"]
+reason = "docs/DEPLOYMENT.md is logosd's §5.4 document (G310: logosd claims no complete system, owner decision 10 (a), and publishes the document as a deployment that owes it would). Its item table has one row per §5.4 item (rows 0 to 25, split where a part is supported and another is not) and indexes every applicable choice. Its second table is the sweep BCP l.360 needs: a search of the pinned specifications (6cac8335) for 'MUST document', 'MUST be documented', 'documentation MUST', 'MUST identify', 'MUST state', 'MUST describe' and 'documented', read hit by hit, whose hits that assign a choice to a deployment are rows: R l.178, R l.1317, R l.2946, R l.3252, R l.3632, R l.3900, IF l.853, IF l.1473, IF l.3104, CA l.104-106, CA l.404-405, CA l.406, CA l.752, CA l.1207-1208, CA l.1364, T l.803-804, T l.1329-1331, CFG l.134, CFG l.266, PM l.408, PM l.926-931, PM l.950, PM l.1181-1183, PM l.1252, PM l.1721-1727. At 6cac8335 the search was run again over the lines that revision changed; it added IF l.1473, PM l.1727, the Credential Store's duties and BCP l.374 and l.383 (rows 24 and 25). The Package Manager's catalogs and bindings (PM l.834, l.857) are documented in docs/PACKAGE-MANAGER.md §3 and §4; its installation duties (PM l.926-931, l.950, l.1181-1183, l.1721-1727) are rows since step 5-5-4, which installs; the retention policy of its installed-state snapshots (PM l.1731) is step 5-6b's (Tier 5); and the Credential Store's (CS l.319, l.370, l.476) to a Credential Store, which is not deployed either (row 24); the document says so. The other hits are duties of a specification, a record or a message. The items answered None or Not supported are listed under their own units below."
+
+# bcp-deploy-duty-r2946 (DECISIONS I97)
+[[item]]
+ids = ["BCP-0038"]
+reason = "R l.2946 (RUN-0940): the time assurance the selected authority policy needs is documented in docs/HOST-CONFIG.md, Under capability-authority, Time assurance (the host's wall clock trusted for valid_until, each validity also held on a monotonic clock, no skew tolerance; no certificate policy is selected), and indexed by docs/DEPLOYMENT.md's duty table."
+
+# bcp-deploy-duty-ca1207 (DECISIONS G376)
+[[item]]
+ids = ["BCP-0038"]
+reason = "CA l.1207-1208 (CAP-0439): the point at which an evaluation audit record counts as retained is documented in docs/AUTHORITY-POLICY.md, State, Audit retention (acknowledged at its append in memory while the backlog is under 4,096 and no audit write is failing), and indexed by docs/DEPLOYMENT.md's duty table."
+
+# bcp-deploy-duty-r3252 (DECISIONS I97)
+[[item]]
+ids = ["BCP-0038"]
+reason = "R l.3252 and l.3255 (RUN-0965, RUN-0967): snapshot capacity, retention, reclamation and overload are documented in docs/HOST-CONFIG.md, Observation, Limits, and indexed by docs/DEPLOYMENT.md's duty table."
+
+# bcp-deploy-duty-r3632 (DECISIONS I97)
+[[item]]
+ids = ["BCP-0038"]
+reason = "R l.3632 (RUN-1064): resumption after a Runtime restart is told apart from retries after a failure in docs/DEPLOYMENT.md §9 (Recovery: a resumption, not a retry, uncharged; G193, G289) and docs/HOST-CONFIG.md, The reference orchestration module ('Resumption is not a retry'), indexed by the duty table."
+
+# bcp-deploy-duty-r3900 (DECISIONS I97)
+[[item]]
+ids = ["BCP-0038"]
+reason = "R l.3900 (RUN-0740): the one configuration format, logos-core-nim.app-config.v1, with its semantics and how protected bootstrap and deployment inputs are supplied, is docs/HOST-CONFIG.md; logosd derives it from its own protected input, daemon-config.v1 (docs/DAEMON.md §3, The derived host configuration). Indexed by docs/DEPLOYMENT.md's duty table."
+
+# bcp-deploy-duty-t803 (DECISIONS I97)
+[[item]]
+ids = ["BCP-0038"]
+reason = "T l.803-804 (TRN-0309, TRN-0310): the overflow actions for transported event output, the conditions selecting them, the wait bounds (including the unbounded submitWait) and that closing a connection ends its subscriptions are documented in docs/CONFORMANCE.md, Event output overflow, indexed by docs/DEPLOYMENT.md's duty table."
+
+# bcp-deploy-duty-t1329 (DECISIONS I97)
+[[item]]
+ids = ["BCP-0038"]
+reason = "T l.1329-1331 (TRN-0378 to TRN-0380): every Transport limit, its scope (connection or I/O loop) and its behaviour on exhaustion are documented in docs/CONFORMANCE.md, Transport limits, indexed by docs/DEPLOYMENT.md's duty table and §12."
+
+# bcp-deploy-duty-ca1364 (DECISIONS I97)
+[[item]]
+ids = ["BCP-0038"]
+reason = "CA l.1364 (CAP-0415): the evidence export integration (selection by seq, authorization by the owner's offline command on owner-only files, limits, delivery to an O_EXCL 0600 file or a non-terminal stdout) is documented in docs/DAEMON.md §9, Export and Limits, indexed by docs/DEPLOYMENT.md's duty table."
+
+# bcp-deploy-duty-if1473 (DECISIONS G309, G176)
+[[item]]
+ids = ["BCP-0038"]
+reason = "IF l.1473 (IFC-0964): the bound on a subscription's pending deliveries at which a binding ends it is documented in docs/HOST-CONFIG.md, Runtime limits (eventQueue: 1,024 direct deliveries or 16 MiB of event data, then the subscription ends with LOGOS_ERR_MODULE; G176), and for a Runtime Control subscription in Runtime Control subscriptions, Limits (256 queued events; G178, G225). Indexed by docs/DEPLOYMENT.md's duty table, added when the sweep was run again at 6cac8335."
+
+# bcp-deploy-duty-pm1252 (DECISIONS I110, G361)
+[[item]]
+ids = ["BCP-0038"]
+reason = "PM l.1252 (PKG-0597): the maximum value supported for each resolver limit (partial-closure names 4,096, dependency depth 4,095, candidates per name 4,096, assignment attempts 1,048,576) is documented in docs/CONFORMANCE.md, Resolver limits, and indexed by docs/DEPLOYMENT.md's duty table and §12. A configuration above a maximum is refused before any root operation (resolverLimits, decodeResolverLimits)."
+
+# bcp-deploy-pm-sources (DECISIONS I97, G309)
+[[item]]
+ids = ["BCP-0040"]
+reason = "docs/DEPLOYMENT.md row 1 and §1: no Package Manager is packaged (a test build until step 5-6a), so a deployment has no source kind and no package-provenance profile. The hosted test build realizes lgx sources and answers nix unsupported-source (G449; tests [BCP-0033] and [PKG-0190] in tests/test_pm_install.nim); lcn-pkg, the LGX parser and the resolver are tools (I49, I69). Answered None; Tier 5 (step 5-6a) is expected to change it."
+
+# bcp-deploy-protected-inputs (DECISIONS I97, G309)
+[[item]]
+ids = ["BCP-0074"]
+reason = "docs/DEPLOYMENT.md row 2 and §2: each protected input (daemon-config with the policy, module configuration values and state_transfers; the package trust file, lcn.package_trust since step 5-3a-2, and its mark; the evidence key and its binding) with its representation, who writes it (the trust file: init and logosctl trust's writers), its validation at set or by every writer and at every start, and replacement at the next start; revocation of a grant or an execution is immediate (CA §8), a withdrawn switch, a removed anchor or name, a rotated key and a changed policy apply at the next start. Every part Supported."
+
+# bcp-deploy-policy (DECISIONS I97, G309)
+[[item]]
+ids = ["BCP-0075"]
+reason = "docs/DEPLOYMENT.md row 3 and §3: the format (authority-policy.v1, docs/AUTHORITY-POLICY.md), its administration (offline, §17), the system rules S1 to S5 (docs/DAEMON.md §5) and host-ambient for the bootstrap and system instances (docs/PERMISSIONS.md). Every part Supported."
+
+# bcp-deploy-transport (DECISIONS I97, G309)
+[[item]]
+ids = ["BCP-0041"]
+reason = "docs/DEPLOYMENT.md rows 4a, 4b and 4c and §4: the local profile logos.local.unix-stream (Supported); the remote profile logos.remote.tls-tcp, its target side (Supported, step 5-7a-3: listeners, exports and remote routes to this Runtime's providers); test [BCP-0041] in tests/test_deployment.nim compares both with the facts block; its source side, a route from this Runtime's consumer to another Runtime's provider: Not supported, Tier 5 (step 5-7a-4) is expected to change it."
+
+# bcp-deploy-trust (DECISIONS I97, G309)
+[[item]]
+ids = ["BCP-0042"]
+reason = "docs/DEPLOYMENT.md rows 5a to 5d and §5: call-evidence signing is Supported (one key per session bound to the Runtime, rotated offline; G149). Package-signing trust is Supported since step 5-3a-2: the package trust file holds the anchors, each kid's key and exact names and its development marker under one revision, administered offline by logosctl trust (G396, G397; tests tagged PKG-0418 to PKG-0421 in tests/test_daemon_config.nim and tests/test_logosd.nim). Package provenance and source evidence: None, nothing selected and a selection refused until step 5-11 (G398); Tier 5 is expected to change it. Remote Runtime enrollment is Supported since step 5-7a-1: the remote trust input holds the anchors and the enrollment records in RUNTIME's published schema under one revision with its own mark, administered offline by logosctl remote trust and applied at the next start (G408; tests tagged RUN-0493 to RUN-0500 in tests/test_remote_trust.nim)."
+
+# bcp-deploy-loader (DECISIONS I97, G309, G312)
+[[item]]
+ids = ["BCP-0043"]
+reason = "docs/DEPLOYMENT.md rows 6a and 6b and §6: the three strategies with where each runs and how it is selected, and the process mechanism (Supported; test [BCP-0043] in tests/test_deployment.nim compares the Loader's advertised capabilities with the facts block). sandbox and container are Not supported: unadvertised, refused with unsupported-strategy (L l.377); outside Tier 5, no change is planned (DECISIONS D16)."
+
+# bcp-deploy-permissions (DECISIONS I97, G309)
+[[item]]
+ids = ["BCP-0044"]
+reason = "docs/DEPLOYMENT.md row 7 and §7: the one definition, logos-core-nim.host-ambient, its empty constraint map, its facility classes, its enforcer (Runtime admission) and what happens when it cannot be enforced or is revoked (docs/PERMISSIONS.md). Supported; test [BCP-0044] in tests/test_deployment.nim compares the registry with the facts block."
+
+# bcp-deploy-isolation (DECISIONS I97, G309, G265)
+[[item]]
+ids = ["BCP-0045"]
+reason = "docs/DEPLOYMENT.md rows 8a and 8b and §8: isolation and process behaviour are Supported as described (direct modules share logosd's address space; a hosted module has its own process, process group and environment, under logosd's user; test [BCP-0045] in tests/test_deployment.nim checks the uid). Filesystem, network, device, credential and resource controls are Not supported: placement process is not a sandbox (G265). Outside Tier 5, no change is planned (DECISIONS D16). §8 also states the data path."
+
+# bcp-deploy-directories (DECISIONS I97, G309)
+[[item]]
+ids = ["BCP-0046"]
+reason = "docs/DEPLOYMENT.md row 9 and §9: the session's directories and modes, state realization by assignment (G143), retention after retirement, cleanup at start, recovery (resumption, the restart lock and unknown, G275; Loader loss) and migration (state_transfers, I96). Supported; test [BCP-0046] in tests/test_deployment.nim checks the modes and that retirement keeps the state directory."
+
+# bcp-deploy-declarations (DECISIONS I97, G309, G311)
+[[item]]
+ids = ["BCP-0076"]
+reason = "docs/DEPLOYMENT.md rows 10a and 10b and §10: accepted-declaration selection is Supported (daemon-config modules and declarations, one per module name; G55). Exact package/version pinning is None: nothing creates a package-backed module (G311). Tier 5 is expected to change it."
+
+# bcp-deploy-attributes (DECISIONS I97, G309, G47)
+[[item]]
+ids = ["BCP-0077"]
+reason = "docs/DEPLOYMENT.md row 11 and §11: the attribute-source integration of G47 (CA l.104-106): the Runtime's registry as the source, instance id and module name bound to the consumer and target, fixed for an instance's life, a missing fact an evaluation failure, disclosed to the authority only. Supported: a mechanism is described, not a none (G309)."
+
+# bcp-deploy-credential-store (DECISIONS G309, G159)
+[[item]]
+ids = ["BCP-0101"]
+reason = "docs/DEPLOYMENT.md row 24 and §25: no Credential Store is deployed or claimed, so every part of BCP l.374 (credential, format and sealing profiles; backend durability and recovery; operation-record retention; protected delivery and activation) is answered None. The Credential Store is optional (BCP l.287-288) and no tier plans one, so no change is expected. §25 says why none can be deployed by an operator: its module name is reserved, and binding refuses a provider of that name outside the Runtime's own static registrations (test [BCP-0102] in tests/test_deployment.nim)."
+
+# bcp-duty-pm-installation (step 5-5-4, DECISIONS G444, G449, I121)
+[[item]]
+ids = ["BCP-0038"]
+reason = "PM l.926-931 (PKG-0487 to PKG-0489): the installation and inventory scope, shared installation state and the root's path-comparison rules are documented in docs/DEPLOYMENT.md §1, The installation root (the instance's own install/, one inventory per instance, never shared, refused to a second writer by its lock; the rules found at each start), indexed by the duty table since step 5-5-4 (G444, the owner's Q5 (a))."
+
+# bcp-duty-pm-platform (step 5-5-4, DECISIONS G453, G73, I121)
+[[item]]
+ids = ["BCP-0038"]
+reason = "PM l.950 (PKG-0493): the supported os, architecture and abi values and their matching rules are documented in docs/DEPLOYMENT.md §1, The target platform (the host the Package Manager runs on; G73's values and rules), indexed by the duty table since step 5-5-4 (G453)."
+
+# bcp-duty-pm-resources (step 5-5-4, DECISIONS G444, G93, I121)
+[[item]]
+ids = ["BCP-0038"]
+reason = "PM l.1181-1183 (PKG-0498): how a module reaches its packaged resources and data is documented in docs/DEPLOYMENT.md §1, Resource access (through its schema-typed configuration only), indexed by the duty table since step 5-5-4."
+
+# bcp-duty-pm-storage-model (step 5-5-4, DECISIONS G445, I121)
+[[item]]
+ids = ["BCP-0038"]
+reason = "PM l.1721-1727 (PKG-0610): the storage failure model under which installed state is committed is documented in docs/DEPLOYMENT.md §19, The storage failure model (a write is complete once synced: syncfs on Linux ext4 from 5.8, fsync of each file and directory elsewhere, F_FULLFSYNC on Darwin; the index replaced by one atomic rename), indexed by the duty table since step 5-5-4 (G445)."
+
+# bcp-deploy-bounds (DECISIONS I97, G309)
+[[item]]
+ids = ["BCP-0047"]
+reason = "docs/DEPLOYMENT.md rows 12a and 12b and §12: the Runtime's, the Transport's, the Module Loader's and schema processing's bounds are Supported and linked (docs/HOST-CONFIG.md Runtime limits; docs/CONFORMANCE.md Transport limits; max_payload_depth, G241). Package Manager bounds and dependency-resolution limits are None: no Package Manager is packaged (a test build until step 5-6a), though the hosted one's bounds, resolver limits, queues, operation deadline and budget are listed in §12 (G446, G447, G449, G477). Tier 5 (step 5-6a) is expected to change it."
+
+# bcp-deploy-deadlines (DECISIONS I97, G309, G61, G269)
+[[item]]
+ids = ["BCP-0078"]
+reason = "docs/DEPLOYMENT.md row 13 and §13: the five deadlines (the Loader's startup, startup, application, stop, shutdown grace) with their defaults, start points, covered phases and logical effects; the permitted escalation (a Module Host ended by force, G269) and the shared-process limitation (a direct realization is never ended by force; G61, G173). Supported; test [BCP-0078] in tests/test_deployment.nim compares the defaults with the facts block."
+
+# bcp-deploy-upgrade (DECISIONS I97, G309, I87, I96)
+[[item]]
+ids = ["BCP-0079"]
+reason = "docs/DEPLOYMENT.md row 14 and §14: the configuration-preserving upgrade is the operator's workflow (docs/DAEMON.md §11 step 1); package defaults are accepted as the declaration's default_value, and a reset takes the verified complete default from that declaration (docs/HOST-CONFIG.md, Package defaults and reset). Supported."
+
+# bcp-deploy-presentation (DECISIONS I97, G309)
+[[item]]
+ids = ["BCP-0048"]
+reason = "docs/DEPLOYMENT.md row 15 and §15: no presentation profile is selected, and none is assigned (BCP l.346). Answered None, with no tier expected to change it."
+
+# bcp-deploy-installation (DECISIONS I97, G309, G146)
+[[item]]
+ids = ["BCP-0080"]
+reason = "docs/DEPLOYMENT.md rows 16a and 16b and §16: Package Manager installation and inventory scope and shared-state coordination are None (no packaged Package Manager, a test build until step 5-6a; Tier 5 is expected to change it); §1 states the hosted one's: its own instance's install/ root, one inventory per instance, never shared (G444). The protected administration of the operating-system integration material is Supported: a systemd user unit and a launchd agent, installed by the owner, never as root (G146)."
+
+# bcp-deploy-admin-path (DECISIONS I97, G309)
+[[item]]
+ids = ["BCP-0082"]
+reason = "docs/DEPLOYMENT.md row 18a and §17: the administrative path is offline edits of owner-only session files, applying at the next start; the operating system authenticates the owner, and whoever can write the session authorizes every change (docs/DAEMON.md §8). Supported."
+
+# bcp-deploy-approval (DECISIONS I97, G309)
+[[item]]
+ids = ["BCP-0083"]
+reason = "docs/DEPLOYMENT.md row 18b and §17: there is no user-facing approval and so no approval presentation. Answered None, with no tier expected to change it."
+
+# bcp-deploy-activation (DECISIONS I97, G309, G296)
+[[item]]
+ids = ["BCP-0085"]
+reason = "docs/DEPLOYMENT.md row 19 and §17 index docs/DAEMON.md §7, Activation, which documents the five items BCP l.389 lists for the logosctl socket: mechanism, admission (the peer uid), accepted application selection (one instance, seventeen methods), presentation handoff (what crosses at initialization, nothing that authenticates) and failure behaviour; and §7a, which documents the same five for the CLI module's socket (Tier 5 step N-2b, DECISIONS G344): activation through the logosctl instance under its authority, admission by peer uid, one instance fixed by composition, settings at initialization and terminal descriptors per command, and its exit codes. Supported; BCP-0086 to BCP-0089 are tested (step 4b-6, and tests/test_lcn_call.nim for the CLI socket)."
+
+# bcp-deploy-state-at-rest (DECISIONS I97, G309, G143)
+[[item]]
+ids = ["BCP-0091"]
+reason = "docs/DEPLOYMENT.md row 21 and §19: protection at rest (file modes only), other principals and same-user processes, no secret store, backup and synchronization exposure (no sync facility; a copy holds everything, the evidence key included), restore and rollback (continuity, trust reestablish, the operator's backup as move's rollback), retention and deletion (retirement keeps state and is not deletion; logosctl state purge is the separate deletion; no physical erasure claimed, BCP l.401). Supported; test [BCP-0091] in tests/test_deployment.nim checks the modes. BCP-0092 (retirement and removal never described as deletion) is core's, claimed with its own evidence: the Runtime keeps a retired instance's state, and only the separate state purge deletes it (test [BCP-0092] in tests/test_stateadmin.nim)."

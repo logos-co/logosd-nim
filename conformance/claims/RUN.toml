@@ -1,0 +1,25 @@
+# Claim status of each section of the spec, for the daemon (logosd, logosctl, lcn_call; stepW2-X-plan
+# §3.3, §4.2, X0.4; DECISIONS G461). The spec's ledger and its main claims file are core's
+# (conformance/claims/RUN.toml). This file holds the units the daemon implements, `claimed`, and a
+# default that points to core, the ledger's owner, and nothing else (DECISIONS G674): who answers any
+# other unit is read from core's file, which marks each unit claimed here out-of-scope:daemon.
+default = "out-of-scope:core"
+
+[units]
+
+# The daemon's units (stepW2-X-plan §4.2 and the X0.4 table).
+"RUN-0493" = "claimed"
+"RUN-0494" = "claimed"
+"RUN-0495" = "claimed"
+"RUN-0496" = "claimed"
+"RUN-0497" = "claimed"
+"RUN-0498" = "claimed"
+"RUN-0499" = "claimed"
+"RUN-0500" = "claimed"
+"RUN-0869" = "claimed"
+"RUN-0928" = "claimed"
+"RUN-0929" = "claimed"
+# [IMPL-DECISION G568] The deployment's preparation before its own shutdown (W3-S.3; stepW3-S-plan
+# §7): logosd and its ctl instance make the call, so the daemon claims it, with test_logosd's two
+# RUN-1079 cases. Core's file, the owner's, gives it "out-of-scope:daemon" (X0.5's claimant rule; G674).
+"RUN-1079" = "claimed"
