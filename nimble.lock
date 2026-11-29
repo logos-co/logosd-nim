@@ -99,7 +99,7 @@
     },
     "logos_sdk": {
       "version": "0.1.0",
-      "vcsRevision": "e67054d7b72ec221b00537ce310bd31178041f7c",
+      "vcsRevision": "ebcdad56118323c59430fa344da9adf9477ab85b",
       "url": "https://github.com/dlipicar/logos-sdk-nim",
       "downloadMethod": "git",
       "dependencies": [
@@ -108,7 +108,7 @@
         "chronos"
       ],
       "checksums": {
-        "sha1": "1b6cf1fa261a6de5850971b295ff1cc7ec1f8d85"
+        "sha1": "104df4e5e112633a2562a0a9b22712fa3519057a"
       }
     },
     "boringssl": {
@@ -125,7 +125,7 @@
     },
     "logos_core": {
       "version": "0.1.0",
-      "vcsRevision": "ec614b8225e7634b05384c2d98f948fe46068446",
+      "vcsRevision": "d0f05630406f6af66ea764833383e4354193952a",
       "url": "https://github.com/dlipicar/logos-core-nim",
       "downloadMethod": "git",
       "dependencies": [
@@ -141,7 +141,7 @@
         "logos_sdk"
       ],
       "checksums": {
-        "sha1": "98fcac3d61ef2e3f7d693f2a20cba86761e8f730"
+        "sha1": "ce9483e4870b148f157d301968a8e415ba692bc2"
       }
     }
   },
