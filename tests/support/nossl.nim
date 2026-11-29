@@ -29,8 +29,14 @@ func isSslObject*(name: string): bool =
   name.endsWith(".o") and not name.startsWith("._") and
     ("boringssl@sssl@s" in name or "boringssl_units@sssl_" in name)
 
-func isBoringObject(name: string): bool =
-  "@pboringssl@s" in name or "@pboringssl_units@s" in name
+func isBoringObject*(name: string): bool =
+  ## Matches BoringSSL object filenames in a nimcache whether Nim mangled the
+  ## package path as `@pboringssl@s...` (real `nimbledeps/`) or via relative/symlinked
+  ## directory segments `@sboringssl@s...` (worktrees with symlinked `nimbledeps`).
+  name.endsWith(".o") and not name.startsWith("._") and (
+    "@pboringssl@s" in name or "@sboringssl@s" in name or "@pboringssl_units@s" in name or
+    "@sboringssl_units@s" in name
+  )
 
 func compilerLabel(name: string): bool =
   if name.startsWith("GCC_except_table"):

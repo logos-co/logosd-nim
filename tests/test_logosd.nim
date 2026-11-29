@@ -1761,6 +1761,19 @@ when defined(posix):
         checkpoint r.problem
         check r.problem == ""
 
+    test "[IMPL-DECISION G409] isBoringObject matches both @p package paths and worktree-symlink @s paths":
+      check isBoringObject("@pboringssl@scrypto@ssha.c.o")
+      check isBoringObject("@pboringssl_units@scrypto_0.cc.o")
+      check isBoringObject(
+        "@m..@s..@slogos-core-nim@snimbledeps@spkgs2@sboringssl-0.0.16@sboringssl@scrypto@ssha.c.o"
+      )
+      check isBoringObject(
+        "@m..@snimbledeps@spkgs2@sboringssl-0.0.16@sboringssl_units@scrypto_0.cc.o"
+      )
+      check not isBoringObject("@mlogos_daemon@sconfig.nim.c.o")
+      check not isBoringObject("._@pboringssl@scrypto@ssha.c.o")
+      check not isBoringObject("@pboringssl@scrypto@ssha.c")
+
   suite "daemon.logosd: the preparations before a stop or a shutdown (DAEMON.md §7, §13; W3-S.3) [IMPL-DECISION G568] [IMPL-DECISION G563] [IMPL-DECISION G564]":
     teardown:
       endCase()
