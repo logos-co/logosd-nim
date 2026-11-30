@@ -1032,6 +1032,10 @@ when defined(posix):
 
       # Half 1: logosd A in-process (consumer side) + logosd B child process.
       block sourceSide:
+        defer:
+          let until = getMonoTime() + initDuration(seconds = Patience)
+          while hostPids().len > 0 and getMonoTime() < until:
+            sleep(20)
         let dB = startLogosd(p.sB, p.base, "logosd-b-p1")
         defer:
           discard stopChild(dB, StopMs)
@@ -1051,9 +1055,6 @@ when defined(posix):
           discard destroyRuntime(dA)
           dA.release()
           lockA.release()
-          let until = getMonoTime() + initDuration(seconds = Patience)
-          while hostPids().len > 0 and getMonoTime() < until:
-            sleep(20)
 
         let untilA = getMonoTime() + initDuration(seconds = Patience)
         while getMonoTime() < untilA:

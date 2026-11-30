@@ -139,8 +139,8 @@
       }
     },
     "logos_core": {
-      "version": "0.2.1",
-      "vcsRevision": "8971c2fc287b0c11ae4bac4d1d295d5413569be4",
+      "version": "0.2.2",
+      "vcsRevision": "a245b45c9976d8a049abdeb54dfc69b93eb4cddd",
       "url": "https://github.com/dlipicar/logos-core-nim",
       "downloadMethod": "git",
       "dependencies": [
@@ -157,7 +157,7 @@
         "logos_sdk"
       ],
       "checksums": {
-        "sha1": "f44a5ed23920bf21d476ca5c7ffe06df906e88ec"
+        "sha1": "f4295bb2164f5e2d51e7f7586ab97b02fa250358"
       }
     }
   },

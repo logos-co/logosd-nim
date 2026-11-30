@@ -15,11 +15,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796054982,
-        "narHash": "sha256-PXav+lgiYYEkU/i3RFp/2BaodscCZtuj4DFlSyELjVo=",
+        "lastModified": 1796073851,
+        "narHash": "sha256-tqMd9NzVCrnW+G+fkjUj1udEyziIbcjoh/9OoB/IN+8=",
         "owner": "dlipicar",
         "repo": "logos-core-nim",
-        "rev": "8971c2fc287b0c11ae4bac4d1d295d5413569be4",
+        "rev": "a245b45c9976d8a049abdeb54dfc69b93eb4cddd",
         "type": "github"
       },
       "original": {

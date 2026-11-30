@@ -424,10 +424,10 @@ when defined(posix):
       check c.initWith(baseConfig()).code == 0
       check c.ctl("trust", "development", "on").code == 0
       # [G300] Each socket command waits ten times the timeout first.
-      # Under MSan on a busy CI runner, logosd's own start-up can take more
+      # Under ASan/MSan on a busy CI runner, logosd's own start-up can take more
       # than 9 s before its first log line reaches logosd.log.
       let timeoutMs =
-        when defined(msan):
+        when defined(asan) or defined(msan):
           10_000 * Slow
         else:
           3_000 * Slow
