@@ -50,11 +50,11 @@
 
 import std/[atomics, locks, monotimes, os, times]
 import results
-import logos_sdk/abi/[checks, types]
-import logos_sdk/base/[entry, perthread, testhooks]
-import logos_sdk/iface/outcome
+import logos_sdk_common/abi/[checks, types]
+import logos_sdk_common/base/[entry, perthread, testhooks]
+import logos_sdk_common/iface/outcome
 from logos_sdk/kit/rcclient import checkBinding, `$`
-import logos_core/runtime/bell, logos_sdk/kit/rc_types
+import logos_core/runtime/bell, logos_sdk_common/contracts/rc_types
 import logos_core/transport/io/[peercred, sock]
 from logos_core/orchestration import
   prepareForStop, prepareForShutdown, undoPreparation, endPreparation

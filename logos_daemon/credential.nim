@@ -38,7 +38,7 @@
 
 import std/[os, strutils, times]
 import results
-import logos_sdk/base/wipe
+import logos_sdk_common/base/wipe
 import logos_core/durable
 import logos_core/transport/tls/[p256, x509]
 import ./[remote_trust_types, remotetrust, session]

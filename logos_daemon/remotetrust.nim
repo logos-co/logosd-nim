@@ -39,8 +39,8 @@
 
 import std/strutils
 import results
-import logos_sdk/crypto/blake3
-from logos_sdk/cbor import cmpBytes
+import logos_sdk_common/crypto/blake3
+from logos_sdk_common/cbor import cmpBytes
 import logos_core/durable
 import logos_core/transport/tls/[p256, trustsnap, x509]
 import ./[remote_trust_types, session]

@@ -30,11 +30,11 @@
 
 import std/[atomics, locks, monotimes, times]
 import results
-import logos_sdk/abi/types
-import logos_sdk/base/[perthread, testhooks, wipe]
+import logos_sdk_common/abi/types
+import logos_sdk_common/base/[perthread, testhooks, wipe]
 import logos_sdk/codegen/kitrt
-from logos_sdk/codegen/nimrt import wipeTyped
-import logos_sdk/iface/outcome
+from logos_sdk_common/codegen/nimrt import wipeTyped
+import logos_sdk_common/iface/outcome
 from logos_sdk/kit/rcclient import checkBinding, `$`
 import logos_core/runtime/bell
 import logos_core/transport/io/[peercred, sock]

@@ -48,7 +48,7 @@
 
 import std/[json, os, parseopt, sets, strutils, sysrand, tables]
 import results
-import logos_sdk/base/entrymarks
+import logos_sdk_common/base/entrymarks
 import ./logos_daemon/version
 
 proc say(text: string) =
@@ -65,11 +65,14 @@ proc show(text: string) =
 
 when defined(posix):
   import std/[monotimes, posix, times]
-  import logos_sdk/base/hex
-  import logos_sdk/cbor
+  import logos_sdk_common/base/hex
+  import logos_sdk_common/cbor
   import logos_core/durable
-  import logos_sdk/iface/outcome
-  import logos_sdk/kit/[rc_arms, rc_types], logos_core/runtime/stateadmin
+  import logos_sdk_common/iface/outcome
+  import
+    logos_sdk_common/contracts/rc_types,
+    logos_sdk_common/contracts/rc_arms,
+    logos_core/runtime/stateadmin
   import
     ./logos_daemon/[
       compose, credential, ctlwire, evexport, evkey, evstore, remoteexposure,
@@ -79,7 +82,7 @@ when defined(posix):
   from logos_core/transport/io/peercred import peerCred
   from logos_core/orchestration/prepare import DefaultPrepareGraceMs, HandoffMs
   from ./logos_daemon/logging import parseLevel
-  from logos_sdk/codegen/nimrt import wipeTyped
+  from logos_sdk_common/codegen/nimrt import wipeTyped
 
   const
     Usage =

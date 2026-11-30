@@ -35,7 +35,7 @@
 
 import std/[os, strutils]
 import results
-import logos_sdk/base/logtext
+import logos_sdk_common/base/logtext
 import ../session
 import logos_core/durable
 from logos_core/runtime/host_config import checkProgramFile

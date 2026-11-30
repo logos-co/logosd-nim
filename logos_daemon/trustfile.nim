@@ -30,9 +30,9 @@
 
 import std/[algorithm, os, sequtils, strutils]
 import results
-import logos_sdk/base/hex
-import logos_sdk/crypto/blake3
-from logos_sdk/cbor import cmpBytes
+import logos_sdk_common/base/hex
+import logos_sdk_common/crypto/blake3
+from logos_sdk_common/cbor import cmpBytes
 import logos_core/durable
 import logos_core/package/trustdoc
 import ./[evkey, session, trust_types]

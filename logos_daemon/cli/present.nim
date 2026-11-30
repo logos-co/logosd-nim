@@ -22,8 +22,8 @@
 
 import std/[json, strutils]
 import results
-import logos_sdk/cbor
-import logos_sdk/base/wipe
+import logos_sdk_common/cbor
+import logos_sdk_common/base/wipe
 import ../render
 import ./markedout
 

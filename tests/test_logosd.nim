@@ -18,8 +18,8 @@ when defined(posix):
   import std/[json, monotimes, os, sequtils, strutils, times]
   import unittest2
   import logos_core/testing/sanitizerenv
-  import logos_sdk/cbor
-  import logos_sdk/crypto/blake3
+  import logos_sdk_common/cbor
+  import logos_sdk_common/crypto/blake3
   import
     ../logos_daemon/[
       config, daemon_config_types, evkey, evstore, session, sessioninit, trust_types,
@@ -30,13 +30,14 @@ when defined(posix):
   from ../logos_daemon/supervise import heldLocks
   from logos_core/runtime/plumbing import MaxDiagnostics
   from logos_core/transport/io/sock import sunPathMax
-  from logos_sdk/iface/accept import acceptContractSet
+  from logos_sdk_common/iface/accept import acceptContractSet
   from logos_core/durable import
     acquire, ensurePrivateDir, release, removeIfPresent, writeAtomic
   import
     ./support/[clibuild, daemonbuild, daemonproc, evfixture, nossl],
     logos_core/testing/[kittree, modulehostbuild, shortdir, signals, slowdown],
-    logos_sdk/testing/[kitbuild, specdata, testdirs]
+    logos_sdk_common/testing/[specdata, testdirs],
+    logos_sdk/testing/kitbuild
 
   import std/posix
 

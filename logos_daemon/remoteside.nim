@@ -31,7 +31,7 @@ import logos_core/runtime/host
 
 when defined(posix):
   import std/[monotimes, os, posix, strutils, times]
-  import logos_sdk/base/parentwatch
+  import logos_sdk_common/base/parentwatch
   import logos_core/transport/tls/p256
   import ./logging
 

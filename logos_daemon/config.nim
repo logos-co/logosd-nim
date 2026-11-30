@@ -12,7 +12,7 @@
 
 import std/[os, sets, strutils, tables]
 import results
-import logos_sdk/cbor
+import logos_sdk_common/cbor
 import logos_core/loader/contract
 from logos_core/pm/input import
   decodePmInput, PmInputFormat, PmInput, ResolverLimits, names, depth, candidates,

@@ -3,7 +3,7 @@
 
 import std/strutils
 import results, unittest2
-import logos_sdk/pins
+import logos_sdk_common/pins
 from logos_sdk/codegen/kitgen import ExportListKind
 import ./support/genfixtures_daemon
 

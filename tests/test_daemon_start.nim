@@ -21,9 +21,9 @@
 when defined(posix):
   import std/[exitprocs, json, monotimes, os, posix, sequtils, strutils, times]
   import unittest2
-  import logos_sdk/crypto/blake3
-  import logos_sdk/testing/[kitbuild, testdirs]
-  from logos_sdk/iface/accept import acceptContractSet
+  import logos_sdk_common/crypto/blake3
+  import logos_sdk_common/testing/testdirs, logos_sdk/testing/kitbuild
+  from logos_sdk_common/iface/accept import acceptContractSet
   import ../logos_daemon/[config, daemon_config_types, session, sessioninit]
   from logos_core/durable import release, writeAtomic
   from ../logos_daemon/cli/daemonstart import cleanTail, TailLines

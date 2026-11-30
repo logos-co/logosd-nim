@@ -23,7 +23,7 @@
 import std/[locks, monotimes, os, strutils, times]
 import results
 from logos_core/runtime/host import runtimeRequestShutdown
-from logos_sdk/abi/host as abihost import LogosRuntimeHandle
+from logos_sdk_common/abi/host as abihost import LogosRuntimeHandle
 import ./logging
 
 when defined(posix):

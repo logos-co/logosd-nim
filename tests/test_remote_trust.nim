@@ -8,7 +8,7 @@
 when defined(posix):
   import std/[json, os, sequtils, strutils, times]
   import unittest2
-  import logos_sdk/cbor
+  import logos_sdk_common/cbor
   import
     ../logos_daemon/[
       config, credential, daemon_config_types, evkey, remotetrust, session, sessioninit
@@ -20,7 +20,7 @@ when defined(posix):
     ./support/[daemonbuild, daemonproc, genfixtures_daemon],
     logos_core/testing/[shortdir, slowdown]
   from logos_sdk/testing/kitbuild import kitVariant
-  import logos_sdk/testing/specdata
+  import logos_sdk_common/testing/specdata
 
   import std/posix
 

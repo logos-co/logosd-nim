@@ -13,9 +13,9 @@
 
 import std/[algorithm, os, sequtils, strutils]
 import unittest2
-import logos_sdk/cbor
-import logos_sdk/base/hex
-import logos_sdk/crypto/blake3
+import logos_sdk_common/cbor
+import logos_sdk_common/base/hex
+import logos_sdk_common/crypto/blake3
 import
   ../logos_daemon/
     [compose, daemon_config_types, evkey, session, sessioninit, trust_types, trustfile]
@@ -23,26 +23,27 @@ import logos_core/runtime/authz
 from logos_core/runtime/store import openStore, close
 from logos_core/runtime/authscopes import evaluateRequest, AuthorityModule
 from logos_core/authority/facts import InstanceFacts, putInstance, putProvider
-from logos_sdk/kit/rc_types import LogosNSRuntimeControlRouteAccess, encode
-from logos_sdk/cbor/encode import cmpBytes
-import logos_sdk/contracts/generated/lcn_storage_fetch_root
-import logos_sdk/testing/specdata
+from logos_sdk_common/contracts/rc_types import LogosNSRuntimeControlRouteAccess, encode
+from logos_sdk_common/cbor/encode import cmpBytes
+import logos_sdk_common/contracts/generated/lcn_storage_fetch_root
+import logos_sdk_common/testing/specdata
 from logos_core/permissions import PermissionSetting, HostAmbient, profileV1
 from logos_core/loader/contract import LoaderInstanceId, LoaderModuleName
 from logos_core/orchestration/settings import OrchestratorModule
-import logos_sdk/base/clock
+import logos_sdk_common/base/clock
 from logos_core/durable import release, writeAtomic
 from ../logos_daemon/cli/lcn_call_configuration_types import
   LcnCallSettings, LcnCallSettingsDeploymentChoiceKind, decode
 import
   logos_core/testing/[authfixture, childbuild],
-  logos_sdk/testing/[kitbuild, schemasuite],
+  logos_sdk_common/testing/schemasuite,
+  logos_sdk/testing/kitbuild,
   ./support/daemontree
 from logos_core/transport/tls/trust import TrustSnapshot, newTrustSnapshot
 import logos_core/remote/carrier_types
 from logos_core/pm/input import MaxReadDeadlineMs
 from logos_core/pm/contractset import pmContractSet
-import logos_sdk/iface/accept
+import logos_sdk_common/iface/accept
 import logos_core/pins as core_pins
 from logos_core/package/resolver import
   ResolverLimits, resolverLimits, `==`, MaxResolverLimits, names, depth, candidates,

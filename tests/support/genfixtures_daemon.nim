@@ -7,10 +7,10 @@
 
 import std/strutils
 import results
-import logos_sdk/iface/accept
-import logos_sdk/codegen/[kitgen, nimgen, sdkroot]
+import logos_sdk_common/iface/accept
+import logos_sdk_common/codegen/sdkroot, logos_sdk/codegen/[kitgen, nimgen]
 import logos_core/testing/coredocs
-import logos_sdk/testing/specdata
+import logos_sdk_common/testing/specdata
 
 const
   daemonConfigTypesPath* = "logos_daemon/daemon_config_types.nim"
@@ -32,7 +32,7 @@ proc generatedDaemonConfigTypes*(): Result[string, string] =
     nimModule(
       set,
       NimOptions(
-        importPrefix: SdkImportRoot,
+        importPrefix: CommonImportRoot,
         schemaAccessor: "daemonConfigSchema",
         documentsAccessor: "daemonConfigDocuments",
       ),
@@ -48,7 +48,7 @@ proc generatedTrustTypes*(): Result[string, string] =
     nimModule(
       set,
       NimOptions(
-        importPrefix: SdkImportRoot,
+        importPrefix: CommonImportRoot,
         schemaAccessor: "trustSchema",
         documentsAccessor: "trustDocuments",
       ),
@@ -93,7 +93,7 @@ proc generatedRemoteTrustTypes*(): Result[string, string] =
   nimModule(
     set,
     NimOptions(
-      importPrefix: SdkImportRoot,
+      importPrefix: CommonImportRoot,
       schemaAccessor: "remoteTrustSchema",
       documentsAccessor: "remoteTrustDocuments",
     ),
@@ -111,7 +111,7 @@ proc generatedRemoteExposureTypes*(): Result[string, string] =
       ?acceptContractSet(readFile(remoteExposurePrimary), [], [], AcceptOptions())
     nimModule(
       set,
-      NimOptions(importPrefix: SdkImportRoot, schemaAccessor: "remoteExposureSchema"),
+      NimOptions(importPrefix: CommonImportRoot, schemaAccessor: "remoteExposureSchema"),
       false,
     )
   except IOError as e:
@@ -128,7 +128,7 @@ proc generatedEvstoreTypes*(): Result[string, string] =
     nimModule(
       set,
       NimOptions(
-        importPrefix: SdkImportRoot,
+        importPrefix: CommonImportRoot,
         schemaAccessor: "evstoreSchema",
         documentsAccessor: "evstoreDocuments",
       ),
@@ -152,7 +152,7 @@ proc generatedCtlTypes*(): Result[string, string] =
     nimModule(
       set,
       NimOptions(
-        importPrefix: SdkImportRoot,
+        importPrefix: CommonImportRoot,
         schemaAccessor: "ctlSchema",
         documentsAccessor: "ctlDocuments",
       ),
@@ -169,7 +169,7 @@ proc logosctlSet(): Result[ContractSet, string] =
 
 proc generatedLogosctlTypes*(): Result[string, string] =
   ## The logosctl module's types: no method, no event, no configuration.
-  nimModule(?logosctlSet(), NimOptions(importPrefix: SdkImportRoot), false)
+  nimModule(?logosctlSet(), NimOptions(importPrefix: CommonImportRoot), false)
 
 proc generatedLogosctlKit*(): Result[string, string] =
   ## The logosctl module's kit (G296), for `logos_daemon/ctlmodule.nim`.
@@ -193,7 +193,7 @@ proc generatedCliTypes*(): Result[string, string] =
     nimModule(
       set,
       NimOptions(
-        importPrefix: SdkImportRoot,
+        importPrefix: CommonImportRoot,
         schemaAccessor: "cliSchema",
         documentsAccessor: "cliDocuments",
       ),
@@ -222,7 +222,7 @@ proc lcnCallKitParts(): Result[(ContractSet, KitOptions), string] =
 proc generatedLcnCallTypes*(): Result[string, string] =
   ## The CLI module's types (G343): no method, no event.
   let (set, _) = ?lcnCallKitParts()
-  nimModule(set, NimOptions(importPrefix: SdkImportRoot), false)
+  nimModule(set, NimOptions(importPrefix: CommonImportRoot), false)
 
 proc generatedLcnCallConfigTypes*(): Result[string, string] =
   ## Its configuration types, `lcn_call.settings` (G343, G344).

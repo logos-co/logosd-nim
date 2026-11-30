@@ -23,7 +23,7 @@
 {.push raises: [].}
 
 import results
-import logos_sdk/kit/rc_types
+import logos_sdk_common/contracts/rc_types
 
 export results
 

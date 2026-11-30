@@ -44,7 +44,7 @@
 import std/[locks, os, strutils, times, typedthreads]
 import results
 import logos_core/durable
-import logos_sdk/base/testhooks
+import logos_sdk_common/base/testhooks
 import ./evstore_types
 
 export results, evstore_types

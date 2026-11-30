@@ -31,10 +31,10 @@
 import std/strutils except fromHex
 from std/json import escapeJson
 import results
-import logos_sdk/cbor
-import logos_sdk/commitment
-import logos_sdk/base/[hex, wipe]
-import logos_sdk/iface/surface
+import logos_sdk_common/cbor
+import logos_sdk_common/commitment
+import logos_sdk_common/base/[hex, wipe]
+import logos_sdk_common/iface/surface
 
 export results
 

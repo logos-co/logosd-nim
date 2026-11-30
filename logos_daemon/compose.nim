@@ -47,19 +47,19 @@
 
 import std/[algorithm, os, sequtils, sets, strutils, tables]
 import results
-import logos_sdk/cbor
-from logos_sdk/cbor/encode import cmpBytes
+import logos_sdk_common/cbor
+from logos_sdk_common/cbor/encode import cmpBytes
 import logos_core/loader/contract
-from logos_sdk/base/hex import fromHex
-from logos_sdk/abi/host import AppConfigFormat
+from logos_sdk_common/base/hex import fromHex
+from logos_sdk_common/abi/host import AppConfigFormat
 from logos_core/runtime/authscopes import AuthorityModule
 from logos_core/authority/scopes import rcContractInfo
 from logos_core/runtime/host_config import parseHostConfig
 from logos_core/permissions import HostAmbient
 from logos_core/transport/tls/trustsnap import TrustSnapshot, newTrustSnapshot
 import logos_core/remote/carrier
-from logos_sdk/pins import CommitmentModelId, HashProfileId, HashSuiteId
-import logos_sdk/contracts/generated/lcn_storage_fetch_root
+from logos_sdk_common/pins import CommitmentModelId, HashProfileId, HashSuiteId
+import logos_sdk_common/contracts/generated/lcn_storage_fetch_root
 import logos_core/orchestration/[settings, needs]
 import ./cli/callsettings
 from logos_core/pm/contractset import pmContractSet

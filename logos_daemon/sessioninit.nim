@@ -20,8 +20,8 @@
 
 import std/[os, sysrand]
 import results
-import logos_sdk/base/hex
-import logos_sdk/cbor
+import logos_sdk_common/base/hex
+import logos_sdk_common/cbor
 import logos_core/durable
 import logos_core/runtime/store
 import ./[compose, config, evkey, session, trustfile]

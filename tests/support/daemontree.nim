@@ -3,7 +3,7 @@
 ## programs. In the daemon's own repository that is the root (option (c), no `srcDir`).
 
 import std/[os, strutils]
-import logos_sdk/testing/testdirs
+import logos_sdk_common/testing/testdirs
 
 const
   daemonDir* = currentSourcePath().parentDir.parentDir.parentDir

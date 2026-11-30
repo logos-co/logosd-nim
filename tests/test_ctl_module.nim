@@ -11,14 +11,17 @@
 when defined(posix):
   import std/[atomics, hashes, locks, monotimes, os, sequtils, strutils, times]
   import unittest2
-  import logos_sdk/cbor
-  import logos_sdk/crypto/blake3
-  from logos_sdk/base/perthread import releasePerThread
-  import logos_sdk/iface/outcome
+  import logos_sdk_common/cbor
+  import logos_sdk_common/crypto/blake3
+  from logos_sdk_common/base/perthread import releasePerThread
+  import logos_sdk_common/iface/outcome
   from logos_core/runtime/plumbing import
     RcMethod, holdRcAnswerForTests, rcAnswerHeldForTests, releaseRcAnswerForTests
-  import logos_sdk/abi/host as abihost
-  import logos_core/runtime/[engine, host], logos_sdk/kit/[rc_arms, rc_types]
+  import logos_sdk_common/abi/host as abihost
+  import
+    logos_core/runtime/[engine, host],
+    logos_sdk_common/contracts/rc_types,
+    logos_sdk_common/contracts/rc_arms
   from logos_core/durable import DurableLock, release
   from logos_core/loader/contract import LoaderInstanceId
   from logos_core/transport/io/peercred import effectiveUid

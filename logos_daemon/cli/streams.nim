@@ -32,8 +32,8 @@
 
 import std/locks
 import results
-import logos_sdk/abi/types
-from logos_sdk/base/entry import lcnCallback
+import logos_sdk_common/abi/types
+from logos_sdk_common/base/entry import lcnCallback
 
 when defined(posix):
   import std/posix

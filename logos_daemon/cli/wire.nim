@@ -13,9 +13,9 @@
 
 import std/[monotimes, times]
 import results
-import logos_sdk/cbor
-import logos_sdk/base/[utf8clip, wipe]
-from logos_sdk/codegen/nimrt import encodeChecked
+import logos_sdk_common/cbor
+import logos_sdk_common/base/[utf8clip, wipe]
+from logos_sdk_common/codegen/nimrt import encodeChecked
 import logos_core/transport/io/sock
 import ../ctlwire
 import ./[cli_types, fdpass]

@@ -28,10 +28,10 @@
 when defined(posix):
   import std/[json, os, posix, strutils]
   import unittest2
-  import logos_sdk/cbor
-  import logos_sdk/crypto/blake3
-  import logos_sdk/iface/[accept, outcome]
-  import logos_sdk/kit/rc_types
+  import logos_sdk_common/cbor
+  import logos_sdk_common/crypto/blake3
+  import logos_sdk_common/iface/[accept, outcome]
+  import logos_sdk_common/contracts/rc_types
   import
     ../logos_daemon/[
       config, credential, daemon_config_types, remoteexposure, remotetrust, session,
@@ -45,7 +45,7 @@ when defined(posix):
   import
     ./support/[daemonbuild, daemonproc],
     logos_core/testing/[remotebuild, shortdir, slowdown, tls_fixtures],
-    logos_sdk/testing/specdata
+    logos_sdk_common/testing/specdata
 
   type RcOutcome = outcome.Outcome ## (not `choice.Outcome`)
 

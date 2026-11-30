@@ -10,15 +10,18 @@ import
     typedthreads,
   ]
 import std/posix except Time
-import logos_sdk/testing/specdata
+import logos_sdk_common/testing/specdata
 import unittest2
 import logos_core/testing/sanitizerenv
-import logos_sdk/cbor
-import logos_sdk/crypto/blake3
-from logos_sdk/base/perthread import releasePerThread
-from logos_sdk/base/wipe import ChannelsMove
-from logos_sdk/iface/accept import acceptContractSet
-import logos_core/runtime/[engine, host], logos_sdk/kit/[rc_arms, rc_types]
+import logos_sdk_common/cbor
+import logos_sdk_common/crypto/blake3
+from logos_sdk_common/base/perthread import releasePerThread
+from logos_sdk_common/base/wipe import ChannelsMove
+from logos_sdk_common/iface/accept import acceptContractSet
+import
+  logos_core/runtime/[engine, host],
+  logos_sdk_common/contracts/rc_types,
+  logos_sdk_common/contracts/rc_arms
 from logos_core/durable import DurableLock, release
 from logos_core/authority/scopes import sortSet
 import
@@ -29,7 +32,7 @@ from ../../logos_daemon/compose import cliSocketPath
 import ../../logos_daemon/cli/[cli_types, launcher]
 from ../../logos_daemon/cli/wire import writeRequest, readReply
 from logos_core/runtime/authscopes import caRoots, AuthorityModule
-import logos_sdk/testing/testdirs
+import logos_sdk_common/testing/testdirs
 import ./clibuild, logos_core/testing/[kittree, modulehostbuild, shortdir, slowdown]
 
 let liveTree =

@@ -13,8 +13,8 @@
 
 import std/[os, strutils, times]
 import results
-import logos_sdk/base/hex
-import logos_sdk/crypto/blake3, logos_core/crypto/slhdsa
+import logos_sdk_common/base/hex
+import logos_sdk_common/crypto/blake3, logos_core/crypto/slhdsa
 import logos_core/durable
 import logos_core/runtime/evidence
 import ./trust_types

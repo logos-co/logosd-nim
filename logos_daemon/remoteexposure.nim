@@ -26,7 +26,7 @@
 
 import std/[algorithm, os, strutils, tables, times]
 import results
-import logos_sdk/crypto/blake3
+import logos_sdk_common/crypto/blake3
 import logos_core/durable
 import logos_core/runtime/host
 import ./[daemon_config_types, remote_exposure_types, session]

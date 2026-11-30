@@ -97,18 +97,33 @@
         "sha1": "38d45a837f3a9d51e5851615322bf48c90f7ac69"
       }
     },
-    "logos_sdk": {
+    "logos_sdk_common": {
       "version": "0.1.0",
-      "vcsRevision": "ebcdad56118323c59430fa344da9adf9477ab85b",
+      "vcsRevision": "d8006f6d67f0e5746e92ab98dfc67342a82f51a7",
+      "url": "https://github.com/dlipicar/logos-sdk-common",
+      "downloadMethod": "git",
+      "dependencies": [
+        "nim",
+        "results",
+        "unittest2"
+      ],
+      "checksums": {
+        "sha1": "a86db8e942e6e53b3916ed0841dadda3695d5e08"
+      }
+    },
+    "logos_sdk": {
+      "version": "0.2.0",
+      "vcsRevision": "4aa9e58a6373ea086e491ae4ef3cd916349f364c",
       "url": "https://github.com/dlipicar/logos-sdk-nim",
       "downloadMethod": "git",
       "dependencies": [
         "nim",
         "results",
-        "chronos"
+        "chronos",
+        "logos_sdk_common"
       ],
       "checksums": {
-        "sha1": "104df4e5e112633a2562a0a9b22712fa3519057a"
+        "sha1": "d87f1ffa4930db46be15752635ee3171cfda99af"
       }
     },
     "boringssl": {
@@ -124,8 +139,8 @@
       }
     },
     "logos_core": {
-      "version": "0.1.0",
-      "vcsRevision": "d0f05630406f6af66ea764833383e4354193952a",
+      "version": "0.2.0",
+      "vcsRevision": "508945a29764974ba4800e06cbd7c2f31b97bcbd",
       "url": "https://github.com/dlipicar/logos-core-nim",
       "downloadMethod": "git",
       "dependencies": [
@@ -138,12 +153,12 @@
         "httputils",
         "bearssl",
         "chronos",
+        "logos_sdk_common",
         "logos_sdk"
       ],
       "checksums": {
-        "sha1": "ce9483e4870b148f157d301968a8e415ba692bc2"
+        "sha1": "751764f644fb22cd2b81dd384ff73cfbe09cde8e"
       }
     }
-  },
-  "tasks": {}
+  }
 }

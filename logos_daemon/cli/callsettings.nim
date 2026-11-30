@@ -10,7 +10,7 @@
 {.push raises: [], gcsafe.}
 
 import results
-import logos_sdk/kit/rc_types
+import logos_sdk_common/contracts/rc_types
 import ./lcn_call_kit
 
 export results, lcn_call_configuration_types

@@ -16,8 +16,8 @@ when defined(posix):
   import std/[os, posix, strutils]
   from std/times import epochTime
   import unittest2
-  import logos_sdk/cbor
-  import logos_sdk/base/parentwatch
+  import logos_sdk_common/cbor
+  import logos_sdk_common/base/parentwatch
   import
     ../logos_daemon/[
       config, credential, daemon_config_types, remoteside, remotetrust, session,

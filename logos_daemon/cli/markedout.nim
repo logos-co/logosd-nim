@@ -13,8 +13,8 @@
 
 {.push raises: [], gcsafe.}
 
-import logos_sdk/cbor
-import logos_sdk/base/wipe
+import logos_sdk_common/cbor
+import logos_sdk_common/base/wipe
 
 const
   JsonSafe = 9_007_199_254_740_992'u64 ## 2^53, G89's integer bound

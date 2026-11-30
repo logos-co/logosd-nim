@@ -17,9 +17,9 @@
 
 import std/[monotimes, os, strutils, times]
 import results
-import logos_sdk/abi/host as abihost
-import logos_sdk/abi/types
-import logos_sdk/iface/outcome
+import logos_sdk_common/abi/host as abihost
+import logos_sdk_common/abi/types
+import logos_sdk_common/iface/outcome
 import logos_core/orchestration
 import logos_core/runtime/host
 from logos_core/runtime/plumbing import DefaultShutdownGrace

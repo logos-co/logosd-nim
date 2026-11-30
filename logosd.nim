@@ -43,7 +43,7 @@ proc say(text: string) =
 
 when defined(posix):
   import std/[locks, posix]
-  import logos_sdk/abi/host as abihost
+  import logos_sdk_common/abi/host as abihost
   import logos_core/durable
   import logos_core/runtime/host
   from logos_core/orchestration import prepareForShutdown, cancelPreparation

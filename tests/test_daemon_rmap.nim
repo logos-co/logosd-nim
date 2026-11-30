@@ -5,8 +5,8 @@
 
 import std/sequtils
 import unittest2
-import logos_sdk/iface/[accept, cinput, cmap, rmap]
-import logos_sdk/hash/hashinput
+import logos_sdk_common/iface/[accept, cinput, cmap, rmap]
+import logos_sdk_common/hash/hashinput
 from ./support/genfixtures_daemon import
   cliPrimary, ctlPrimary, daemonConfigDocument, evstorePrimary, lcnCallPrimary,
   logosctlPrimary, trustPrimary

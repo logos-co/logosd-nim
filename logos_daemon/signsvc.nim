@@ -26,7 +26,7 @@
 
 import std/[monotimes, os, strutils, tables]
 import results
-import logos_sdk/base/wipe
+import logos_sdk_common/base/wipe
 import logos_core/durable
 import logos_core/remote/carrier
 import logos_core/transport/tls/[p256, signing]

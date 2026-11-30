@@ -16,9 +16,12 @@ when defined(posix):
   import std/[algorithm, json, locks, monotimes, os, sequtils, strutils, tables, times]
   import unittest2
   import logos_core/testing/sanitizerenv
-  import logos_sdk/crypto/blake3
+  import logos_sdk_common/crypto/blake3
   import logos_core/permissions
-  import logos_core/runtime/[engine, host], logos_sdk/kit/[rc_arms, rc_types]
+  import
+    logos_core/runtime/[engine, host],
+    logos_sdk_common/contracts/rc_types,
+    logos_sdk_common/contracts/rc_arms
   from logos_core/runtime/plumbing import
     DefaultStartupDeadline, DefaultLoaderStartupDeadline, DefaultStopDeadline,
     DefaultShutdownGrace, DefaultApplyDeadline, MaxDiagnostics
@@ -33,8 +36,9 @@ when defined(posix):
   from logos_core/authority/policy import DefaultAuditRecords
   from logos_core/transport/io/api import defaultTransportConfig
   from logos_core/orchestration/accounting import nil
-  from logos_sdk/iface/accept import acceptContractSet, acceptBinding, AcceptOptions
-  from logos_sdk/iface/provider import callSurfaceDescriptor
+  from logos_sdk_common/iface/accept import
+    acceptContractSet, acceptBinding, AcceptOptions
+  from logos_sdk_common/iface/provider import callSurfaceDescriptor
   from logos_core/durable import DurableLock, release
   from ../logos_daemon/config import
     DefaultStoreQueue, DefaultStoreRecords, DefaultStoreAgeDays, OrchestratorInstance,
@@ -52,8 +56,8 @@ when defined(posix):
   import
     logos_sdk/testing/kitbuild,
     logos_core/testing/[loaderharness, modulehostbuild, shortdir, slowdown]
-  import logos_sdk/testing/testdirs
-  import logos_sdk/testing/[namescan, sdk_mirrored_names]
+  import logos_sdk_common/testing/testdirs
+  import logos_sdk_common/testing/[namescan, sdk_mirrored_names]
   import logos_core/testing/core_mirrored_names as core_names
   import ./support/daemontree
 

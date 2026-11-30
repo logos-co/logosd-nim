@@ -21,8 +21,8 @@
 import std/[os, strutils]
 import unittest2
 import results
-import logos_sdk/cbor
-from logos_sdk/abi/host import AppConfigFormat
+import logos_sdk_common/cbor
+from logos_sdk_common/abi/host import AppConfigFormat
 import ../logos_daemon/[compose, session, trustfile]
 import logos_core/package/trustdoc
 from logos_core/runtime/host_config import parseHostConfig

@@ -10,7 +10,7 @@
 ## `lcn_call` only from that field.
 
 import std/os
-import logos_sdk/crypto/blake3
+import logos_sdk_common/crypto/blake3
 import logos_sdk/testing/kitbuild
 import ../../logos_daemon/daemon_config_types
 import ./daemontree

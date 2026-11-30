@@ -24,8 +24,8 @@
 when defined(posix):
   import std/[algorithm, json, monotimes, os, sequtils, strutils, times]
   import unittest2
-  import logos_sdk/cbor
-  import logos_sdk/crypto/blake3
+  import logos_sdk_common/cbor
+  import logos_sdk_common/crypto/blake3
   import ../logos_daemon/[config, daemon_config_types, session, sessioninit]
   import logos_core/pins as core_pins
   from ../logos_daemon/compose import PmLibrary
@@ -33,13 +33,15 @@ when defined(posix):
   from logos_core/durable import ensurePrivateDir, writeAtomic
   from logos_core/runtime/protinput import ProtectedInputName
   from logos_core/pm/installed import FileFormat
-  from logos_sdk/iface/accept import acceptContractSet, AcceptOptions
-  from logos_sdk/contracts/generated/lcn_storage_fetch_root import LcnStorageFetchRoot
+  from logos_sdk_common/iface/accept import acceptContractSet, AcceptOptions
+  from logos_sdk_common/contracts/generated/lcn_storage_fetch_root import
+    LcnStorageFetchRoot
   import
     logos_core/testing/[childbuild, modulehostbuild, shortdir, slowdown],
     ./support/[clibuild, daemonbuild, daemonproc],
     logos_core/testing/[pmbuild, pmfixture, sanitizerenv, signals],
-    logos_sdk/testing/[kitbuild, specdata, testdirs]
+    logos_sdk_common/testing/[specdata, testdirs],
+    logos_sdk/testing/kitbuild
 
   import std/posix
 

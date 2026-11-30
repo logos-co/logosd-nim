@@ -34,7 +34,7 @@
 import std/[atomics, os, posix, strutils]
 from std/cmdline import commandLineParams
 import results
-import logos_sdk/base/[entrymarks, parentwatch, testhooks]
+import logos_sdk_common/base/[entrymarks, parentwatch, testhooks]
 import logos_core/remote/carrier
 import logos_core/transport/tls/p256
 import ./[credential, session, signsvc]

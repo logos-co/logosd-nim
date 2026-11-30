@@ -11,7 +11,7 @@
 ## from the installs it judges, so a third-party import would be built from them.
 
 import std/os
-import logos_sdk/testing/lockcheck
+import logos_sdk_common/testing/lockcheck
 
 const developLinks: seq[string] = @[]
   ## Packages this repository may take from a `nimble develop` link instead of an install. None:

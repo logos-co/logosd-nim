@@ -11,11 +11,11 @@ when defined(posix):
   import std/[algorithm, atomics, json, monotimes, os, sequtils, strutils, tempfiles]
   from std/times import inMilliseconds, initDuration
   import unittest2
-  import logos_sdk/cbor
-  import logos_sdk/hash
-  import logos_sdk/base/hex
-  import logos_sdk/iface/[accept, outcome, surface]
-  import logos_sdk/kit/rc_types
+  import logos_sdk_common/cbor
+  import logos_sdk_common/hash
+  import logos_sdk_common/base/hex
+  import logos_sdk_common/iface/[accept, outcome, surface]
+  import logos_sdk_common/contracts/rc_types
   import ../logos_daemon/render
   import logos_core/transport/io/sock
   import ../logos_daemon/cli/[args, fdpass, markedout, present, wire]

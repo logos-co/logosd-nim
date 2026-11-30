@@ -12,7 +12,7 @@
 
 import std/[monotimes, times]
 import results
-import logos_sdk/cbor
+import logos_sdk_common/cbor
 import logos_core/transport/io/[peercred, sock]
 import ./ctl_types
 

@@ -30,11 +30,11 @@
 
 import std/locks
 import results
-import logos_sdk/abi/[checks, types]
-import logos_sdk/base/wipe
-from logos_sdk/base/entry import lcnCallback
-import logos_sdk/iface/outcome
-import logos_sdk/kit/rc_types
+import logos_sdk_common/abi/[checks, types]
+import logos_sdk_common/base/wipe
+from logos_sdk_common/base/entry import lcnCallback
+import logos_sdk_common/iface/outcome
+import logos_sdk_common/contracts/rc_types
 
 export results, types, outcome, rc_types
 

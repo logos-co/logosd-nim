@@ -42,14 +42,14 @@
 
 import std/[algorithm, atomics, json, locks, monotimes, strutils, tables, times]
 import results
-import logos_sdk/cbor
-import logos_sdk/commitment
-import logos_sdk/base/[hex, testhooks, wipe]
-import logos_sdk/hash/hashinput
-import logos_sdk/iface/[accept, provider, surface]
-import logos_sdk/kit/rc_types
-import logos_sdk/abi/[checks, types]
-import logos_sdk/iface/outcome
+import logos_sdk_common/cbor
+import logos_sdk_common/commitment
+import logos_sdk_common/base/[hex, testhooks, wipe]
+import logos_sdk_common/hash/hashinput
+import logos_sdk_common/iface/[accept, provider, surface]
+import logos_sdk_common/contracts/rc_types
+import logos_sdk_common/abi/[checks, types]
+import logos_sdk_common/iface/outcome
 from logos_core/authority/scopes import rcContractInfo
 import ../render
 import ./[args, cli_types, present, routes, rpc, streams, wire]

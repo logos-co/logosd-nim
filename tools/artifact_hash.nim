@@ -4,8 +4,8 @@
 ## file, so the digest is of the bytes the Module Loader will check.
 
 import std/os
-import logos_sdk/crypto/blake3
-import logos_sdk/base/hex
+import logos_sdk_common/crypto/blake3
+import logos_sdk_common/base/hex
 
 proc main(): int =
   if paramCount() != 1:

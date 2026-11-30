@@ -42,10 +42,10 @@
 
 import std/[monotimes, os, strutils, times]
 import results
-import logos_sdk/base/wipe
-from logos_sdk/codegen/nimrt import wipeTyped
-import logos_sdk/iface/outcome
-import logos_sdk/kit/rc_types
+import logos_sdk_common/base/wipe
+from logos_sdk_common/codegen/nimrt import wipeTyped
+import logos_sdk_common/iface/outcome
+import logos_sdk_common/contracts/rc_types
 import ../[ctl_types, ctlwire]
 import ./[cli_types, wire]
 

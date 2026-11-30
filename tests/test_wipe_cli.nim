@@ -24,9 +24,9 @@ when defined(posix):
   const LivePrefix = "lcw" ## the short directories' prefix
   include ./support/lcncall_live
   import std/sysrand
-  import logos_sdk/base/wipeaudit
-  from logos_sdk/base/wipe import wipe
-  from logos_sdk/codegen/nimrt import wipeTyped
+  import logos_sdk_common/base/wipeaudit
+  from logos_sdk_common/base/wipe import wipe
+  from logos_sdk_common/codegen/nimrt import wipeTyped
   from logos_core/runtime/hostsup import hostEnds, setWipeAudit
 
   # The patterns ---------------------------------------------------------------------

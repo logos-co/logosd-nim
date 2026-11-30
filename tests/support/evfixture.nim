@@ -3,9 +3,9 @@
 ## (`test_evidence_store`, `test_logosd`; DECISIONS G301).
 
 import results
-import logos_sdk/[cbor, commitment, hash]
-import logos_sdk/iface/accept
-import logos_sdk/testing/specdata
+import logos_sdk_common/[cbor, commitment, hash]
+import logos_sdk_common/iface/accept
+import logos_sdk_common/testing/specdata
 import logos_core/authority/scopes
 import logos_core/runtime/evidence
 

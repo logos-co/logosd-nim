@@ -5,29 +5,31 @@
 # at the lift logosd-nim's flake.nix calls it with its own tree and the two inputs, and this file
 # does not change.
 {
-  # The SDK's nixpkgs (at the lift, `nixpkgs.follows` the SDK input's).
+  # Common's nixpkgs (at the lift, `nixpkgs.follows` the common input's).
   nixpkgs,
+  # Common's outputs (nix/common.nix, or the logos-sdk-common input).
+  common,
   # The SDK's outputs (nix/sdk.nix, or the logos-sdk-nim input).
   sdk,
-  # Core's outputs (nix/core.nix, or the logos-core-nim input, whose SDK follows this one's).
+  # Core's outputs (nix/core.nix, or the logos-core-nim input, whose common/SDK follow this one's).
   core,
-  # This package's tree, as nix/sdk.nix describes it, with the daemon's `tools` directory.
+  # This package's tree, as nix/common.nix describes it, with the daemon's `tools` directory.
   tree,
   # Packages a flake input provides instead of a fetch (nix/nimble-deps.nix): at the lift
-  # { logos_sdk = <the SDK input>; logos_core = <core's>; }. Inside the monorepo none (G434).
+  # { logos_sdk_common = <common>; logos_sdk = <sdk>; logos_core = <core>; }.
   overrides ? { },
 }:
 let
   inherit (nixpkgs) lib;
-  inherit (sdk.lib) forAllSystems versionOf;
+  inherit (common.lib) forAllSystems versionOf;
 
   daemonVersion = versionOf (tree.root + "/${tree.nimble}");
-  testFiles = sdk.lib.testFilesIn tree.root tree.tests;
-  # [DECISIONS G670] What spectrace reads of the daemon (nix/sdk.nix's `specTreeOf`): its conformance
+  testFiles = common.lib.testFilesIn tree.root tree.tests;
+  # [DECISIONS G670] What spectrace reads of the daemon (nix/common.nix's `specTreeOf`): its conformance
   # tree, its suites, its sources and docs (the deployment document, and the code sites the re-pin's
   # list names, G675), its sources as `srcPaths` (after the lift `src` is its root). It holds no
   # ledger and no spec data.
-  specTree = sdk.lib.specTreeOf tree (
+  specTree = common.lib.specTreeOf tree (
     [
       "${tree.dir}/conformance"
       tree.tests
@@ -37,7 +39,7 @@ let
   );
   daemonSpec =
     cmd:
-    "spectrace --package daemon --root . --src-dir ${sdk.lib.srcDirOf tree} --sdk-root ${sdk.specTree} --sdk-src-dir ${sdk.specSrcDir} --core-root ${core.specTree} --core-src-dir ${core.specSrcDir} ${cmd}";
+    "spectrace --package daemon --root . --src-dir ${common.lib.srcDirOf tree} --common-root ${common.specTree} --common-src-dir ${common.specSrcDir} --sdk-root ${sdk.specTree} --sdk-src-dir ${sdk.specSrcDir} --core-root ${core.specTree} --core-src-dir ${core.specSrcDir} ${cmd}";
   # The daemon's sources for its lints (nix/sdk.nix's `tree`).
   srcPaths = tree.srcPaths or [ tree.src ];
 
@@ -122,7 +124,7 @@ let
             cp ${coreSrc}/logos_package_manager.nim build/pm-src/logos_package_manager.nim
             nim c --mm:orc -d:release -d:noSignalHandler --app:lib \
               --path:${coreSrc} \
-              --import:logos_sdk/base/hostsignals \
+              --import:logos_sdk_common/base/hostsignals \
               --nimMainPrefix:liblogos_package_manager ${
                 if pkgs.stdenv.hostPlatform.isDarwin then
                   "--passL:-Wl,-exported_symbols_list,${coreSrc}/logos_core/pm/logos_package_manager_kit.exports"
