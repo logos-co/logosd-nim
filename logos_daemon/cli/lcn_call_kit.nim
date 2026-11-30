@@ -24,13 +24,13 @@ const
   declaresEvents = false
 
 const
-  configurationDocument = "; lcn_call configuration (DECISIONS G343, G344): what logosd provisions for its\x0A; CLI instance at every start, from daemon-config cli and the trust file. A\x0A; supporting schema, resolved against itself and the common schema only. The\x0A; instance reads it once, at initialization (startup-only).\x0A\x0Alcn_call.settings = {\x0A  ; The owner-only launcher socket the instance binds (cli.cddl).\x0A  socket: tstr .size (1..1024),\x0A  ; The trust file\'s development switch (D27): non-production puts the\x0A  ; NON-PRODUCTION banner before every text output and names it in every JSON\x0A  ; envelope (BOOTSTRAP l.103-104; G89), as logosctl\'s own commands do.\x0A  deployment: \"production\" / \"non-production\",\x0A  ; One-shot commands in service at once (1-32); one more is refused busy.\x0A  workers: uint8,\x0A  ; Subscriptions and event streams at once (1-64).\x0A  streams: uint8,\x0A  ; A connection without a complete request is closed after this.\x0A  idle_timeout_ms: uint32,\x0A  ; A route unused for this long is closed (G348; the idle policy, G350).\x0A  route_idle_ms: uint32,\x0A}\x0A"
+  configurationDocument = "; lcn_call configuration (DECISIONS G343, G344): what logosd provisions for its\x0A; CLI instance at every start, from daemon-config cli and the trust file. A\x0A; supporting schema, resolved against itself and the common schema only. The\x0A; instance reads it once, at initialization (startup-only).\x0A\x0Alcn_call.settings = {\x0A  ; The owner-only launcher socket the instance binds (cli.cddl).\x0A  socket: tstr .size (1..1024),\x0A  ; The trust file\'s development switch (D27): non-production puts the\x0A  ; NON-PRODUCTION banner before every text output and names it in every JSON\x0A  ; envelope (BOOTSTRAP l.103-104; G89), as logosctl\'s own commands do.\x0A  deployment: \"production\" / \"non-production\",\x0A  ; One-shot commands in service at once (1-32); one more is refused busy.\x0A  workers: uint8,\x0A  ; Subscriptions and event streams at once (1-64).\x0A  streams: uint8,\x0A  ; A connection without a complete request is closed after this.\x0A  idle_timeout_ms: uint32,\x0A  ; A route unused for this long is closed (G348; the idle policy, G350).\x0A  route_idle_ms: uint32,\x0A  ; Configured remote nodes from daemon-config remote.nodes (G418; 5-7a-4).\x0A  ? nodes: [* lcn_call.node],\x0A}\x0A\x0Alcn_call.node = {\x0A  name: tstr .size (1..63),\x0A  runtime_instance_id: tstr .size (1..128),\x0A  host: tstr .size (1..255),\x0A  port: uint16,\x0A}\x0A"
   configurationRoot* = "lcn_call.settings" ## [SPEC CONFIG §2] the configuration value's type
   configurationRoots* = ConfigurationRoots(
-    schemaRoot: [0xE9'u8, 0x99, 0x08, 0xEA, 0x4E, 0x04, 0xCF, 0x13, 0xEF, 0x03, 0xE4, 0x87, 0x5E, 0x36, 0x39, 0x91,
-  0x20, 0xDC, 0x71, 0xE4, 0xAA, 0x31, 0xAF, 0x0F, 0x49, 0x11, 0xF6, 0xC7, 0x54, 0x69, 0xD0, 0xA1],
-    subtreeRoot: [0x19'u8, 0xB5, 0xF5, 0xCA, 0x07, 0xCA, 0x46, 0x57, 0x75, 0x32, 0xE6, 0x0F, 0x40, 0xB3, 0xEA, 0x5F,
-  0x25, 0x4B, 0x37, 0xE4, 0xE3, 0x7B, 0x44, 0xD0, 0xC4, 0xC6, 0x0E, 0x73, 0x74, 0x52, 0x7D, 0xA5],
+    schemaRoot: [0xAD'u8, 0xC7, 0xFE, 0xBE, 0xF0, 0x0F, 0x02, 0xC2, 0x86, 0xE9, 0x46, 0xA2, 0x1E, 0x6B, 0x16, 0xB2,
+  0x10, 0x08, 0xCA, 0xDF, 0x2B, 0x1A, 0x56, 0xFC, 0x3C, 0xD0, 0xDB, 0x3A, 0xC3, 0x04, 0xE1, 0xE4],
+    subtreeRoot: [0xF7'u8, 0x56, 0xA6, 0x2B, 0x1D, 0x13, 0x5F, 0x18, 0x11, 0xC4, 0x03, 0xD3, 0xD6, 0x5C, 0x26, 0xBE,
+  0x5A, 0xF0, 0xC2, 0x24, 0xCA, 0x16, 0x1F, 0x27, 0xCA, 0x07, 0x40, 0x6E, 0x5A, 0x0A, 0x00, 0x91],
   ) ## recomputed by lcn-gen from the document
   liveReconfiguration* = false
   noDocuments: array[0, string] = []

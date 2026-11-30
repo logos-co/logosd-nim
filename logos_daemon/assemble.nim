@@ -15,7 +15,7 @@
 
 {.push raises: [].}
 
-import std/[monotimes, os, strutils, times]
+import std/[monotimes, os, times]
 import results
 import logos_sdk_common/abi/host as abihost
 import logos_sdk_common/abi/types
@@ -318,6 +318,18 @@ proc assembleDaemon*(
         )
     for line in r.conflicts & r.report:
       logWarn("remote-trust-report: " & line)
+    for n in prepared.config.remote.nodes:
+      var activelyEnrolled = false
+      for ks in r.accepted.keys:
+        if ks.key.runtime == n.runtimeId and ks.key.profile == TlsTcpProfile and
+            ks.records.len == 1 and ks.records[0].active:
+          activelyEnrolled = true
+          break
+      if not activelyEnrolled:
+        logWarn(
+          "remote.nodes: node " & n.name & " names Runtime " & n.runtimeId &
+            " which has no active enrollment"
+        )
   for line in prepared.policyReport:
     # [G415] A Runtime the policy names without an active enrollment.
     logWarn("authority-policy-report: " & line)

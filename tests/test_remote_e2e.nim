@@ -1,0 +1,1167 @@
+## End-to-end two-daemon remote routes (Tier 5 step 5-7a-4, D4; DECISIONS G416,
+## G418, G572-G575; 5-7a plan §3.12, §3.13, §3.15, §3.16).
+##
+## Two real `logosd` sessions (A and B) on one host, enrolled both ways through
+## `logosctl remote credential new`, `logosctl remote trust init`, and
+## `logosctl remote trust import @peer --node NAME --address HOST:PORT` (D3).
+## Hosted consumer (`lcn_call` on A) calling hosted providers (`meter_module` and
+## `vault_module` on B). No core spec tags here (DECISIONS G461).
+##
+## Covers:
+## - `connect_remote` & outbound RC (`lcn_call --node b` `describe`, `call`,
+##   `subscribe`, and `{op: "rc"}` refused on `local`, accepted on `--node b`),
+## - `establish_route`, materialize, call, events, route reuse/idle close,
+##   and release-before-destroy on clean stop,
+## - marked method local refusal on `--node b` (exit 1 naming the method before
+##   reading any `@FILE` / pipe),
+## - target daemon `SIGKILL` recovery (next command fails `TRANSPORT_ERROR`
+##   without replay; after restart, next command lazily reconnects and succeeds),
+## - live continuation follow (`hops.nim`): scripted TLS peer `hop` answers
+##   `establish_route` with continuations to B (followed at B's configured
+##   address, ignoring the bogus continuation address), to A's own Runtime
+##   (exit 1), to `hop` itself (cycle, exit 4), and to an unknown Runtime (exit 1),
+## - payload-path proof (§3.16): in-process pair of `logosd` A and B with
+##   hosted `lcn_call` and hosted `meter_module`, proving 0 request/response/event
+##   payload bytes cross either `logosd`'s host carrier (`hostsup.traceMarkers`).
+
+when defined(posix):
+  import std/[atomics, json, locks, monotimes, os, posix, strutils, times]
+  import chronos
+  import chronos/selectors2
+  import unittest2
+  import results
+  import logos_sdk_common/cbor
+  import logos_sdk_common/cbor/encode
+  import logos_sdk_common/crypto/blake3
+  import logos_sdk_common/base/wipe
+  import logos_sdk_common/iface/[accept, outcome, provider]
+  import logos_sdk_common/contracts/rc_types
+  import logos_sdk_common/testing/specdata
+  from logos_core/authority/scopes import sortSet
+  from logos_core/durable import DurableLock, release
+  import logos_core/runtime/[engine, host]
+  from logos_core/runtime/hostsup import traceMarkers, traced
+  import logos_core/transport/[boundary, envelope, hello, limits]
+  import logos_core/transport/tls
+  import logos_core/transport/tls/stream as tlsstream
+  import
+    logos_core/testing/
+      [kittree, modulehostbuild, remotebuild, sanitizerenv, shortdir, slowdown]
+  from logos_core/testing/tls_fixtures import
+    Party, newParty, free, fastConfig, keySigner, pinnedCheck, TlsStream
+  import
+    ../logos_daemon/[
+      assemble, config, credential, daemon_config_types, logging, remotetrust, session,
+      sessioninit,
+    ]
+  from ../logos_daemon/compose import cliSocketPath
+  import ../logos_daemon/cli/[cli_types, launcher]
+  import ./support/[clibuild, daemonbuild, daemonproc]
+
+  const
+    Load = when compileOption("mm", "refc"): 4 else: 1
+    ReadyMs = 120_000 * Slow * Load
+    StopMs = 60_000 * Slow * Load
+    Patience = 60 * Slow * Load
+    Timeout = 30_000 * Slow * Load
+    MeterInstance = "meter-1"
+    VaultInstance = "vault-1"
+    HopId = "3c4d5e6f-7a8b-4c9d-9e0f-1a2b3c4d5e6f"
+    UnknownId = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
+
+  let
+    e2eTree = coreKitTreeOf(currentSourcePath())
+    dExe = logosdProgram()
+    ctlExe = logosctlProgram()
+    rExe = remoteProgram()
+    hostExe = moduleHostProgram()
+    cliArt = cliArtifact()
+    meterLib = buildKitLibraryIn(e2eTree, "meter_impl.nim", "e2emeter")
+    vaultLib = buildKitLibraryIn(e2eTree, "vault_impl.nim", "e2evault")
+    meterBinding = acceptBinding(
+        "meter_module", Opt.some(mirror("IFC/3.9.1.module.cddl"))
+      )
+      .expect("meter binding")
+    meterRoot = @(meterBinding.primary.get.root)
+    vaultRoot = @(
+      acceptContractSet(readFile(coreKitDir / "vault_module.cddl"))
+      .expect("vault contract").primary.root
+    )
+
+  proc textOf(b: openArray[byte]): string =
+    result = newString(b.len)
+    for i, x in b:
+      result[i] = char(x)
+
+  proc textBytes(s: string): seq[byte] =
+    @(s.toOpenArrayByte(0, s.high))
+
+  proc digestOfFile(path: string): seq[byte] =
+    var h: Blake3Hasher
+    h.init()
+    let bytes = readFile(path)
+    h.update(bytes.toOpenArrayByte(0, bytes.high))
+    @(h.finish())
+
+  proc freePort(): uint16 =
+    let fd = socket(posix.AF_INET, posix.SOCK_STREAM, 0)
+    doAssert fd.cint >= 0
+    var sa: Sockaddr_in
+    sa.sin_family = TSa_Family(posix.AF_INET)
+    sa.sin_addr.s_addr = htonl(0x7f000001'u32)
+    doAssert bindSocket(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
+    var slen = SockLen(sizeof(sa))
+    doAssert getsockname(fd, cast[ptr SockAddr](addr sa), addr slen) == 0
+    result = ntohs(sa.sin_port)
+    discard posix.close(fd)
+
+  func dcTlsAddr(port: uint16): LcnRcRemoteListenerAddress =
+    LcnRcRemoteListenerAddress(
+      kind: LcnRcRemoteListenerAddressKind.lcn_Rc_tls_tcp_runtime_address,
+      arm_lcn_Rc_tls_tcp_runtime_address:
+        LcnRcTlsTcpRuntimeAddress(host: "127.0.0.1", port: port),
+    )
+
+  proc hostedMod(instance, module: string, root: seq[byte], lib: string): LcnAppModule =
+    LcnAppModule(
+      instance: instance,
+      module: module,
+      primary_contract: Opt.some(SchemaCommitment(schema_root: root)),
+      implementation: LcnAppImplementation(
+        kind: LcnAppImplementationKind.Process_hosted_dynamic,
+        arm_Process_hosted_dynamic: LcnAppImplementationARProcessHostedDynamicMap(
+          artifact:
+            LcnAppArtifact(id: instance, local_path: lib, hash: digestOfFile(lib))
+        ),
+      ),
+    )
+
+  proc connectRemoteAllow(runtimes: seq[string]): LcnApRule =
+    ## [G574] Allows `lcn_call` to `connect_remote` toward `runtimes`.
+    var rs = runtimes
+    sortSet(rs)
+    LcnApRule(
+      kind: LcnApRuleKind.lcn_Ap_allow,
+      arm_lcn_Ap_allow: LcnApAllow(
+        subject: LcnApSubject(instances: Opt.some(@[CliInstance])),
+        scopes: @[
+          LcnApScope(
+            kind: LcnApScopeKind.lcn_Ap_runtime_control,
+            arm_lcn_Ap_runtime_control: LcnApRuntimeControl(runtimes: Opt.some(rs)),
+          )
+        ],
+      ),
+    )
+
+  proc remoteRcAllow(sourceId: string, methods: openArray[string]): LcnApRule =
+    var ms: seq[LcnApDecl]
+    for m in methods:
+      ms.add(LcnApDecl(kind: LcnApDeclKind.Tstr, arm_Tstr: m))
+    sortSet(ms)
+    LcnApRule(
+      kind: LcnApRuleKind.lcn_Ap_allow,
+      arm_lcn_Ap_allow: LcnApAllow(
+        subject: LcnApSubject(
+          runtimes: Opt.some(@[sourceId]), instances: Opt.some(@[CliInstance])
+        ),
+        scopes: @[
+          LcnApScope(
+            kind: LcnApScopeKind.lcn_Ap_runtime_control,
+            arm_lcn_Ap_runtime_control: LcnApRuntimeControl(methods: Opt.some(ms)),
+          )
+        ],
+      ),
+    )
+
+  proc remoteProviderAllow(
+      sourceId: string, root: seq[byte], actions: openArray[LcnApActionKind]
+  ): LcnApRule =
+    var xs: seq[LcnApAction]
+    for a in actions:
+      xs.add(LcnApAction(kind: a))
+    sortSet(xs)
+    LcnApRule(
+      kind: LcnApRuleKind.lcn_Ap_allow,
+      arm_lcn_Ap_allow: LcnApAllow(
+        subject: LcnApSubject(
+          runtimes: Opt.some(@[sourceId]), instances: Opt.some(@[CliInstance])
+        ),
+        scopes: @[
+          LcnApScope(
+            kind: LcnApScopeKind.lcn_Ap_provider_access,
+            arm_lcn_Ap_provider_access: LcnApProviderAccess(
+              contract: LcnApProviderAccessContractChoice(
+                kind: LcnApProviderAccessContractChoiceKind.logos_Schema_commitment,
+                arm_logos_Schema_commitment: SchemaCommitment(schema_root: root),
+              ),
+              actions: xs,
+            ),
+          )
+        ],
+      ),
+    )
+
+  proc localPublishAllow(instance: string, root: seq[byte]): LcnApRule =
+    LcnApRule(
+      kind: LcnApRuleKind.lcn_Ap_allow,
+      arm_lcn_Ap_allow: LcnApAllow(
+        subject: LcnApSubject(instances: Opt.some(@[instance])),
+        scopes: @[
+          LcnApScope(
+            kind: LcnApScopeKind.lcn_Ap_provider_access,
+            arm_lcn_Ap_provider_access: LcnApProviderAccess(
+              contract: LcnApProviderAccessContractChoice(
+                kind: LcnApProviderAccessContractChoiceKind.logos_Schema_commitment,
+                arm_logos_Schema_commitment: SchemaCommitment(schema_root: root),
+              ),
+              actions: @[LcnApAction(kind: LcnApActionKind.Publish_event)],
+            ),
+          )
+        ],
+      ),
+    )
+
+  proc ctl(s: Session, dir: string, args: varargs[string]): Ran =
+    runOnce(
+      ctlExe, @["--session-dir", s.dir, "--text"] & @args, dir, timeoutMs = ReadyMs
+    )
+
+  proc ctlJson(
+      s: Session, dir: string, args: varargs[string]
+  ): (int, JsonNode, string) =
+    let r = runOnce(
+      ctlExe, @["--session-dir", s.dir, "--json"] & @args, dir, timeoutMs = ReadyMs
+    )
+    let j =
+      try:
+        parseJson(r.stdout)
+      except CatchableError:
+        newJNull()
+    (r.code, j, r.stdout & r.stderr)
+
+  proc startLogosd(s: Session, dir, name: string): Child =
+    spawnChild(dExe, @["--session-dir", s.dir], dir, name)
+
+  proc waitReady(s: Session, dir: string, d: Child): bool =
+    let until = getMonoTime() + initDuration(milliseconds = ReadyMs)
+    while getMonoTime() < until:
+      if not d.alive:
+        return false
+      let r = ctl(s, dir, "status", "--timeout", "2s")
+      if r.code == 0:
+        return true
+      sleep(50)
+    false
+
+  proc waitProvidersReady(
+      s: Session, dir: string, instances: openArray[string]
+  ): Result[seq[(string, string)], string] =
+    ## Waits until every instance in `instances` is `ready` in `module ls` and
+    ## returns `(instance, providerId)` pairs.
+    let until = getMonoTime() + initDuration(milliseconds = ReadyMs)
+    while getMonoTime() < until:
+      let (code, j, _) = ctlJson(s, dir, "module", "ls")
+      if code == 0 and j.kind == JObject:
+        let mods = j{"result", "modules"}
+        if mods.kind == JArray:
+          var found: seq[(string, string)] = @[]
+          for inst in instances:
+            for m in mods:
+              if m{"instance"}.getStr == inst and m{"state"}.getStr == "ready":
+                let pid = m{"provider", "provider"}.getStr
+                if pid.len > 0:
+                  found.add((inst, pid))
+                  break
+          if found.len == instances.len:
+            return ok(found)
+      sleep(50)
+    err("timed out waiting for providers to become ready")
+
+  proc runCliRaw(
+      s: Session, dir: string, msg: LcnCliMessage, files: seq[cint] = @[]
+  ): (int, string, string) =
+    let outPath = dir / ("cli-out-" & $getMonoTime().ticks)
+    let errPath = dir / ("cli-err-" & $getMonoTime().ticks)
+    let ofd = open(cstring(outPath), O_RDWR or O_CREAT or O_TRUNC, 0o600)
+    let efd = open(cstring(errPath), O_RDWR or O_CREAT or O_TRUNC, 0o600)
+    doAssert ofd >= 0 and efd >= 0
+    var la = Launch(
+      cliSocket: s.runDir / "lcn_call.sock",
+      ctlSocket: s.runDir / "logosctl.sock",
+      message: msg,
+      stdoutFd: ofd,
+      stderrFd: efd,
+      files: files,
+      timeoutMs: Timeout,
+      cancelFd: -1,
+    )
+    let r = launch(la)
+    discard posix.close(ofd)
+    discard posix.close(efd)
+    for f in files:
+      discard posix.close(f)
+    let o = readFile(outPath)
+    let e = readFile(errPath)
+    removeFile(outPath)
+    removeFile(errPath)
+    if r.isOk:
+      (r.get, o, e)
+    else:
+      (r.error.exit, o, r.error.message & "\n" & e)
+
+  # Scripted continuation peer (`hop`) ----------------------------------------------------
+
+  type
+    HopMode = enum
+      hmToB
+      hmToOwn
+      hmCycle
+      hmUnknown
+
+    HopCfg = object
+      server: Party
+      client: Party
+      targetRuntime: string
+      targetProvider: string
+      meterRoot: seq[byte]
+      meterSurface: seq[byte]
+      mode: HopMode
+
+    HopPeerObj = object
+      cfgChan: Channel[HopCfg]
+      mode: Atomic[int]
+      port: uint16
+      stopping: Atomic[bool]
+      ready: Atomic[bool]
+      accepts: Atomic[int]
+      thread: Thread[ptr HopPeerObj]
+      started: bool
+
+    HopPeer = ptr HopPeerObj
+
+  proc rcBoundaryOf(): Boundary =
+    let docs = rcDocuments()
+    let set = acceptContractSet(docs[0], docs[1], docs[2], AcceptOptions(system: true))
+      .expect("RC contract")
+    boundary(set, set.primary.root).expect("RC boundary")
+
+  proc sendHopOk(
+      s: TlsStream, rcB: Boundary, reqId: uint64, bare: string, respBytes: seq[byte]
+  ): Future[void] {.async.} =
+    let val = decodeCbor(respBytes).valueOr:
+      return
+    let comm = rcB.commitResponse(bare, val).valueOr:
+      return
+    let msg = encodeCbor(
+      toCbor(
+        Message(
+          kind: mkResponse,
+          response: Response(id: reqId, ok: true, resultMap: val, commitment: comm),
+        )
+      )
+    )
+    discard await s.writeFrame(msg)
+
+  proc handleHopConn(
+      hp: HopPeer, cfg: HopCfg, s: TlsStream, rcB: Boundary
+  ): Future[void] {.async.} =
+    defer:
+      asyncSpawn s.close()
+    let f = await s.readFrame()
+    if f.isErr or f.get.isNone:
+      return
+    let (h, _) = readHello(f.get.get.body).valueOr:
+      return
+    if h.module != "logos_runtime_control":
+      return
+    let okHello = helloRequest("logos_runtime_control", @[], rcB.selected).valueOr:
+      return
+    if (await s.writeFrame(okHello)).isErr:
+      return
+    let hopAddr = LogosNSRuntimeModuleProviderAddress(
+      runtime_instance_id: Opt.some(cfg.server.id), provider: "p-hop-facade"
+    )
+    while not hp.stopping.load:
+      let rf = await s.readFrame()
+      if rf.isErr or rf.get.isNone:
+        return
+      let dm = decodeMessage(rf.get.get.body, defaultLimits().payloadDepth).valueOr:
+        return
+      if dm.kind != mkRequest:
+        continue
+      let req = dm.request
+      case req.methodName
+      of "list_modules":
+        let rec = LogosNSRuntimeControlModuleRecord(
+          module: "meter_module",
+          instance: Opt.some("hop-meter"),
+          state: LogosNSRuntimeControlState(kind: LogosNSRuntimeControlStateKind.Ready),
+          provider: Opt.some(hopAddr),
+          primary_contract: Opt.some(SchemaCommitment(schema_root: cfg.meterRoot)),
+        )
+        let resp = encode(LogosNSRuntimeControlListModulesResponse(modules: @[rec]))
+        if resp.isOk:
+          await sendHopOk(s, rcB, req.id, "list_modules", resp.get)
+      of "describe_provider":
+        let resp = encode(
+          LogosNSRuntimeControlDescribeProviderResponse(
+            provider: hopAddr, surface: cfg.meterSurface
+          )
+        )
+        if resp.isOk:
+          await sendHopOk(s, rcB, req.id, "describe_provider", resp.get)
+      of "establish_route":
+        let m = HopMode(hp.mode.load)
+        let (tgtRt, tgtProv) =
+          case m
+          of hmToB:
+            (cfg.targetRuntime, cfg.targetProvider)
+          of hmToOwn:
+            (cfg.client.id, cfg.targetProvider)
+          of hmCycle:
+            (cfg.server.id, "p-hop-facade")
+          of hmUnknown:
+            (UnknownId, cfg.targetProvider)
+        # Deliberately pass a bogus port (9) in the continuation's address so
+        # `hops.nim` MUST use the configured node address for `b`, never this one!
+        let bogusEp = LogosNSRuntimeControlRuntimeEndpoint(
+          runtime_instance_id: Opt.some(tgtRt),
+          address: LogosNSRuntimeControlRuntimeAddress(
+            kind:
+              LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
+            arm_logos_NS_runtime_control_Tls_tcp_runtime_address: LogosNSRuntimeControlTlsTcpRuntimeAddress(
+              host: "127.0.0.1", port: 9, profile: Opt.some("logos.remote.tls-tcp")
+            ),
+          ),
+        )
+        let cont = LogosNSRuntimeControlRouteContinuation(
+          provider: hopAddr,
+          target: LogosNSRuntimeControlRemoteProviderTarget(
+            runtime: bogusEp, provider: Opt.some(tgtProv)
+          ),
+        )
+        let resp = encode(
+          LogosNSRuntimeControlEstablishRouteResponse(
+            routes: @[], continuations: @[cont]
+          )
+        )
+        if resp.isOk:
+          await sendHopOk(s, rcB, req.id, "establish_route", resp.get)
+      else:
+        let errFrame = encodeCbor(
+          toCbor(
+            Message(
+              kind: mkResponse,
+              response: Response(
+                id: req.id, ok: false, failure: InvocationFailure(code: ecNotAuthorised)
+              ),
+            )
+          )
+        )
+        discard await s.writeFrame(errFrame)
+
+  proc runHopServer(hp: HopPeer, cfg: HopCfg) {.async.} =
+    let ctx = newTlsContext(tlsServer, cfg.server.cert).valueOr:
+      hp.ready.store(true)
+      return
+    defer:
+      ctx.free()
+    let reg = newStreamRegistry()
+    let signer = keySigner(cfg.server.key, tlsServer)
+    let peer = pinnedCheck([cfg.client])
+    let rcB = rcBoundaryOf()
+    let handler: StreamHandler = proc(
+        s: TlsStream
+    ): Future[void] {.async: (raises: []), gcsafe.} =
+      discard hp.accepts.fetchAdd(1)
+      try:
+        await handleHopConn(hp, cfg, s, rcB)
+      except CatchableError:
+        discard
+    let srv = tlsstream.serve(
+      "127.0.0.1", hp.port, ctx, peer, signer, fastConfig(5_000), handler, reg
+    ).valueOr:
+      hp.ready.store(true)
+      return
+    hp.ready.store(true)
+    while not hp.stopping.load:
+      try:
+        await sleepAsync(chronos.milliseconds(25))
+      except CatchableError:
+        break
+    await reg.closeAll()
+    await srv.close()
+
+  proc hopThread(hp: HopPeer) {.thread.} =
+    let cfg = hp.cfgChan.recv()
+    try:
+      waitFor runHopServer(hp, cfg)
+    except CatchableError:
+      discard
+    let disp = getThreadDispatcher()
+    discard disp.getIoHandler().close2()
+    disp.callbacks.clear()
+    setThreadDispatcher(nil)
+
+  proc startHopPeer(cfg: HopCfg): HopPeer =
+    let hp = createShared(HopPeerObj)
+    hp.cfgChan.open()
+    hp.mode.store(ord(cfg.mode))
+    hp.port = freePort()
+    hp.cfgChan.send(cfg)
+    try:
+      createThread(hp.thread, hopThread, hp)
+      hp.started = true
+    except ResourceExhaustedError:
+      hp.started = false
+    while not hp.ready.load:
+      sleep(5)
+    hp
+
+  proc stopHopPeer(hp: HopPeer) =
+    if hp == nil:
+      return
+    hp.stopping.store(true)
+    if hp.started:
+      joinThread(hp.thread)
+      hp.started = false
+    hp.cfgChan.close()
+    freeShared(hp)
+
+  # In-process log capture for the payload-path proof -------------------------------------
+
+  var
+    logLock: Lock
+    logBuf: ptr UncheckedArray[char]
+    logLen: int
+  const LogCap = 1 shl 20
+  initLock(logLock)
+  logBuf = cast[ptr UncheckedArray[char]](allocShared0(LogCap))
+
+  proc captureLog(line: string) {.nimcall, gcsafe, raises: [].} =
+    withLock logLock:
+      for c in line & "\n":
+        if logLen < LogCap:
+          logBuf[logLen] = c
+          inc logLen
+
+  proc capturedLog(): string =
+    withLock logLock:
+      result = newString(logLen)
+      for i in 0 ..< logLen:
+        result[i] = logBuf[i]
+
+  proc notifyTest() {.nimcall, gcsafe, raises: [].} =
+    discard
+
+  # Two-session builder -------------------------------------------------------------------
+
+  type Pair = object
+    base: string
+    sA, sB: Session
+    idA, idB: string
+    portB: uint16
+    meterProv: string
+    hop: HopPeer
+    hopParty: Party
+    hasHop: bool
+
+  var pairSeq = 0
+
+  proc buildPair(withVault = false, withHop = false): Pair =
+    inc pairSeq
+    result.base = makeShortBase(
+      "re2e" & $pairSeq,
+      deepest = "/a/run/ep/12345678/logos_meter_module.sock",
+      perCase = true,
+    )
+    result.sA = Session(dir: result.base / "a")
+    result.sB = Session(dir: result.base / "b")
+    result.portB = freePort()
+
+    # Initial daemon-configs (before peer IDs and retained provider IDs are known).
+    var dcA = defaultDaemonConfig("assigned-by-init")
+    dcA.runtime.module_host = Opt.some(hostExe)
+    dcA.runtime.module_host_env = Opt.some(@SanitizerEnv)
+    dcA.runtime.remote_program = Opt.some(rExe)
+    dcA.runtime.stop_deadline_ms = Opt.some(uint32(Patience * 1000))
+    dcA.runtime.shutdown_grace_ms = Opt.some(uint32(Patience * 1000))
+    dcA.cli = Opt.some(LcnDcCli(artifact: Opt.some(cliArt)))
+    dcA.remote = Opt.some(LcnDcRemote(enabled: true))
+
+    var dcB = defaultDaemonConfig("assigned-by-init")
+    dcB.runtime.module_host = Opt.some(hostExe)
+    dcB.runtime.module_host_env = Opt.some(@SanitizerEnv)
+    dcB.runtime.remote_program = Opt.some(rExe)
+    dcB.runtime.stop_deadline_ms = Opt.some(uint32(Patience * 1000))
+    dcB.runtime.shutdown_grace_ms = Opt.some(uint32(Patience * 1000))
+    var modsB = @[hostedMod(MeterInstance, "meter_module", meterRoot, meterLib)]
+    var startB = @[MeterInstance]
+    if withVault:
+      when ChannelsMove:
+        modsB.add(hostedMod(VaultInstance, "vault_module", vaultRoot, vaultLib))
+        startB.add(VaultInstance)
+    dcB.modules = Opt.some(modsB)
+    var orchB = dcB.orchestration.get(LcnDcOrchestration())
+    orchB.start = Opt.some(startB)
+    dcB.orchestration = Opt.some(orchB)
+    let lB = LcnRcRemoteListenerRecord(
+      address: dcTlsAddr(result.portB), enabled: true, runtime_control_enabled: true
+    )
+    dcB.remote = Opt.some(LcnDcRemote(enabled: true, listeners: Opt.some(@[lB])))
+
+    let cfgAPath = result.base / "init-a.cbor"
+    let cfgBPath = result.base / "init-b.cbor"
+    writeFile(cfgAPath, textOf(dcA.encode.expect("encode A")))
+    writeFile(cfgBPath, textOf(dcB.encode.expect("encode B")))
+
+    let initA = ctl(result.sA, result.base, "init", "--config", "@" & cfgAPath)
+    doAssert initA.code == 0, "init A: " & initA.stdout & initA.stderr
+    let initB = ctl(result.sB, result.base, "init", "--config", "@" & cfgBPath)
+    doAssert initB.code == 0, "init B: " & initB.stdout & initB.stderr
+
+    doAssert ctl(result.sA, result.base, "remote", "trust", "init").code == 0
+    doAssert ctl(result.sB, result.base, "remote", "trust", "init").code == 0
+    doAssert ctl(result.sA, result.base, "remote", "credential", "new").code == 0
+    doAssert ctl(result.sB, result.base, "remote", "credential", "new").code == 0
+
+    let (curA0, _) = readDaemonConfig(result.sA).expect("dc A")
+    let (curB0, _) = readDaemonConfig(result.sB).expect("dc B")
+    result.idA = curA0.runtime.runtime_instance_id
+    result.idB = curB0.runtime.runtime_instance_id
+
+    # Boot B once briefly to discover the Runtime-assigned provider IDs (retained
+    # in B's store across restarts), then configure `remote.exports` with them.
+    let probeB = startLogosd(result.sB, result.base, "logosd-b-probe")
+    doAssert waitReady(result.sB, result.base, probeB), "probe B ready"
+    let provs =
+      waitProvidersReady(result.sB, result.base, startB).expect("probe B providers")
+    doAssert stopChild(probeB, StopMs) == 0
+    var expsB: seq[LcnRcProviderExportRecord]
+    for (inst, pid) in provs:
+      if inst == MeterInstance:
+        result.meterProv = pid
+      expsB.add(
+        LcnRcProviderExportRecord(
+          listener: dcTlsAddr(result.portB),
+          provider: LcnRtModuleProviderAddress(provider: pid),
+          enabled: true,
+        )
+      )
+
+    let peerA = currentCredential(result.sA).expect("cred A").get.peerFile
+    let peerB = currentCredential(result.sB).expect("cred B").get.peerFile
+
+    # Enroll both ways; A uses D3 `--node b --address 127.0.0.1:<portB>`!
+    let impAB = ctl(
+      result.sA,
+      result.base,
+      "remote",
+      "trust",
+      "import",
+      "@" & peerB,
+      "--node",
+      "b",
+      "--address",
+      "127.0.0.1:" & $result.portB,
+    )
+    doAssert impAB.code == 0, "import B->A: " & impAB.stdout & impAB.stderr
+    let impBA = ctl(result.sB, result.base, "remote", "trust", "import", "@" & peerA)
+    doAssert impBA.code == 0, "import A->B: " & impBA.stdout & impBA.stderr
+
+    # Optionally start scripted continuation peer `hop` and enroll it in A!
+    var allowedTargets = @[result.idB]
+    if withHop:
+      result.hopParty = newParty(HopId)
+      result.hasHop = true
+      let credA = currentCredential(result.sA).expect("cred A").get
+      let clientParty = Party(id: result.idA, cert: credA.certificate, spki: credA.spki)
+      result.hop = startHopPeer(
+        HopCfg(
+          server: result.hopParty,
+          client: clientParty,
+          targetRuntime: result.idB,
+          targetProvider: result.meterProv,
+          meterRoot: meterRoot,
+          meterSurface: callSurfaceDescriptor(meterBinding).expect("meter surface"),
+          mode: hmToB,
+        )
+      )
+      let hopPeerFile = result.base / "hop.cbor"
+      let hopAnchor = LcnRemoteAnchor(
+        id: anchorIdOf(result.hopParty.cert), certificate: result.hopParty.cert
+      )
+      let hopRec = remotetrust
+        .activeRecord(
+          HopId, "logos.remote.tls-tcp", 1, hopAnchor.id, @[result.hopParty.spki]
+        )
+        .expect("hop record")
+      writeFile(
+        hopPeerFile,
+        textOf(LcnRemotePeer(anchor: hopAnchor, enrollment: hopRec).encode.get),
+      )
+      let impHop = ctl(
+        result.sA,
+        result.base,
+        "remote",
+        "trust",
+        "import",
+        "@" & hopPeerFile,
+        "--node",
+        "hop",
+        "--address",
+        "127.0.0.1:" & $result.hop.port,
+      )
+      doAssert impHop.code == 0, "import hop->A: " & impHop.stdout & impHop.stderr
+      allowedTargets.add(HopId)
+
+    # Set policy rules on A (G574 connect_remote) and B (exports + forwarded RC + provider access).
+    var (curA, _) = readDaemonConfig(result.sA).expect("dc A after import")
+    var rulesA = @[connectRemoteAllow(allowedTargets)]
+    sortSet(rulesA)
+    curA.policy.arm_Capability_authority.rules = rulesA
+    let setAPath = result.base / "set-a.cbor"
+    writeFile(setAPath, textOf(curA.encode.expect("encode A2")))
+    let setA = ctl(result.sA, result.base, "daemon", "config", "set", "@" & setAPath)
+    doAssert setA.code == 0, "set A: " & setA.stdout & setA.stderr
+
+    var (curB, _) = readDaemonConfig(result.sB).expect("dc B after import")
+    var remB = curB.remote.get
+    remB.exports = Opt.some(expsB)
+    curB.remote = Opt.some(remB)
+    var rulesB = @[
+      remoteRcAllow(
+        result.idA,
+        [
+          "get_self", "list_modules", "describe_provider", "establish_route",
+          "renew_route", "close_route",
+        ],
+      ),
+      remoteProviderAllow(
+        result.idA,
+        meterRoot,
+        [
+          LcnApActionKind.Discover, LcnApActionKind.Establish_route,
+          LcnApActionKind.Renew_route, LcnApActionKind.Call,
+          LcnApActionKind.Subscribe_event,
+        ],
+      ),
+      localPublishAllow(MeterInstance, meterRoot),
+    ]
+    if withVault:
+      when ChannelsMove:
+        rulesB.add(
+          remoteProviderAllow(result.idA, vaultRoot, [LcnApActionKind.Discover])
+        )
+    sortSet(rulesB)
+    curB.policy.arm_Capability_authority.rules = rulesB
+    let setBPath = result.base / "set-b.cbor"
+    writeFile(setBPath, textOf(curB.encode.expect("encode B2")))
+    let setB = ctl(result.sB, result.base, "daemon", "config", "set", "@" & setBPath)
+    doAssert setB.code == 0, "set B: " & setB.stdout & setB.stderr
+
+  proc cleanupPair(p: var Pair) =
+    if p.hop != nil:
+      stopHopPeer(p.hop)
+      p.hop = nil
+    if p.hasHop:
+      p.hopParty.free()
+      p.hasHop = false
+
+  suite "remote.e2e: two logosd sessions, lcn_call --node, rc op, hops, crash recovery, payload path":
+    teardown:
+      killAll()
+      endCaseBases(testStatusIMPL == TestStatus.FAILED)
+
+    test "two logosd sessions: describe, call, subscribe, rc op, marked refusal, continuation follow, crash recovery":
+      var p = buildPair(withVault = true, withHop = true)
+      defer:
+        cleanupPair(p)
+      let dB = startLogosd(p.sB, p.base, "logosd-b")
+      let dA = startLogosd(p.sA, p.base, "logosd-a")
+      check waitReady(p.sB, p.base, dB)
+      check waitReady(p.sA, p.base, dA)
+      let wantProvs =
+        when ChannelsMove:
+          @[MeterInstance, VaultInstance]
+        else:
+          @[MeterInstance]
+      check waitProvidersReady(p.sB, p.base, wantProvs).isOk
+
+      # 1. describe --node b
+      let (dCode, dJson, dRaw) =
+        ctlJson(p.sA, p.base, "describe", "meter_module", "--node", "b")
+      checkpoint dRaw
+      check dCode == 0
+      check dJson{"status"}.getStr == "ok"
+      check dJson{"result", "node"}.getStr == "b"
+      check dJson{"result", "module"}.getStr == "meter_module"
+
+      # 2. call --node b (establish_route, materialize over target leg, call, reuse)
+      let (c1Code, c1Json, c1Raw) = ctlJson(
+        p.sA, p.base, "call", "meter_module", "read", "channel=7", "--node", "b"
+      )
+      checkpoint c1Raw
+      check c1Code == 0
+      check c1Json{"result", "label"}.getStr == "ch7"
+      # Second call reuses the open remote binding and route.
+      let (c2Code, c2Json, c2Raw) = ctlJson(
+        p.sA, p.base, "call", "meter_module", "read", "channel=8", "--node", "b"
+      )
+      checkpoint c2Raw
+      check c2Code == 0
+      check c2Json{"result", "label"}.getStr == "ch8"
+
+      # 3. subscribe --node b (channel 24 publishes meter.changed_event)
+      let subChild = spawnChild(
+        ctlExe,
+        @[
+          "--session-dir", p.sA.dir, "--json", "subscribe", "meter_module", "changed",
+          "--count", "1", "--for", "15s", "--node", "b",
+        ],
+        p.base,
+        "sub-b",
+      )
+      sleep(800 * Slow)
+      let (trigCode, _, trigRaw) = ctlJson(
+        p.sA, p.base, "call", "meter_module", "read", "channel=24", "--node", "b"
+      )
+      checkpoint trigRaw
+      check trigCode == 0
+      let subExit = waitExit(subChild, 15_000 * Slow)
+      let subOut = readFile(subChild.outPath)
+      checkpoint "sub out: " & subOut & "\nsub err: " & readFile(subChild.errPath)
+      check subExit == 0
+      check "meter.changed_event" in subOut
+
+      # 4. {op: "rc"} via lcn_call socket: refused on local, accepted on --node b,
+      #    connect_remote refused INVALID_PARAMS on remote binding.
+      let (rcLocExit, rcLocOut, _) = runCliRaw(
+        p.sA,
+        p.base,
+        LcnCliMessage(
+          output: LcnCliOutput(kind: LcnCliOutputKind.Json),
+          command: LcnCliCommand(
+            kind: LcnCliCommandKind.lcn_Cli_rc_command,
+            arm_lcn_Cli_rc_command:
+              LcnCliRcCommand(`method`: "get_self", params: encodeCbor(cborMap())),
+          ),
+        ),
+      )
+      check rcLocExit == 1 and "remote" in rcLocOut
+
+      let (rcRemExit, rcRemOut, rcRemErr) = runCliRaw(
+        p.sA,
+        p.base,
+        LcnCliMessage(
+          target: Opt.some("b"),
+          output: LcnCliOutput(kind: LcnCliOutputKind.Json),
+          command: LcnCliCommand(
+            kind: LcnCliCommandKind.lcn_Cli_rc_command,
+            arm_lcn_Cli_rc_command:
+              LcnCliRcCommand(`method`: "get_self", params: encodeCbor(cborMap())),
+          ),
+        ),
+      )
+      checkpoint rcRemOut & rcRemErr
+      check rcRemExit == 0
+      let rcRemJson = parseJson(rcRemOut)
+      check rcRemJson{"result", "consumer", "runtime_instance_id"}.getStr == p.idA
+      check rcRemJson{"result", "consumer", "module_instance_id"}.getStr == CliInstance
+
+      let (rcNestedExit, rcNestedOut, _) = runCliRaw(
+        p.sA,
+        p.base,
+        LcnCliMessage(
+          target: Opt.some("b"),
+          output: LcnCliOutput(kind: LcnCliOutputKind.Json),
+          command: LcnCliCommand(
+            kind: LcnCliCommandKind.lcn_Cli_rc_command,
+            arm_lcn_Cli_rc_command:
+              LcnCliRcCommand(`method`: "connect_remote", params: encodeCbor(cborMap())),
+          ),
+        ),
+      )
+      check rcNestedExit == 4
+      check "METHOD_NOT_FOUND" in rcNestedOut
+
+      # 5. Marked method local refusal on --node b (before any pipe is read).
+      when ChannelsMove:
+        var fds: array[2, cint]
+        doAssert pipe(fds) == 0
+        let secret = "remote-marked-secret-must-not-be-read"
+        doAssert posix.write(fds[1], unsafeAddr secret[0], secret.len) == secret.len
+        discard posix.close(fds[1])
+        let kept = dup(fds[0])
+        let slotPath = p.base / "slot.txt"
+        writeFile(slotPath, "1")
+        let slotFd = open(cstring(slotPath), O_RDONLY)
+        doAssert slotFd >= 0
+        let (mkExit, mkOut, _) = runCliRaw(
+          p.sA,
+          p.base,
+          LcnCliMessage(
+            target: Opt.some("b"),
+            output: LcnCliOutput(kind: LcnCliOutputKind.Json),
+            command: LcnCliCommand(
+              kind: LcnCliCommandKind.lcn_Cli_call_command,
+              arm_lcn_Cli_call_command: LcnCliCallCommand(
+                provider: LcnCliProvider(module: "vault_module"),
+                `method`: "store",
+                args: Opt.some(
+                  @[
+                    LcnCliArg(
+                      kind: LcnCliArgKind.lcn_Cli_file_arg,
+                      arm_lcn_Cli_file_arg: LcnCliFileArg(name: "slot", fd: 2),
+                    ),
+                    LcnCliArg(
+                      kind: LcnCliArgKind.lcn_Cli_file_arg,
+                      arm_lcn_Cli_file_arg: LcnCliFileArg(name: "secret", fd: 3),
+                    ),
+                  ]
+                ),
+              ),
+            ),
+          ),
+          files = @[slotFd, fds[0]],
+        )
+        checkpoint mkOut
+        check mkExit == 1
+        check "store" in mkOut and "remote" in mkOut
+        var unread = newSeq[byte](64)
+        let n = posix.read(kept, addr unread[0], unread.len)
+        discard posix.close(kept)
+        check n == secret.len
+
+      # 6. Continuation follow (`hops.nim`):
+      #    (a) hop -> b (uses b's configured address, ignoring hop's bogus port 9!)
+      p.hop.mode.store(ord(hmToB))
+      let (hopOkCode, hopOkJson, hopOkRaw) = ctlJson(
+        p.sA, p.base, "call", "meter_module", "read", "channel=9", "--node", "hop"
+      )
+      checkpoint hopOkRaw
+      check hopOkCode == 0
+      check hopOkJson{"result", "label"}.getStr == "ch9"
+      check p.hop.accepts.load >= 1
+
+      #    (b) hop -> A's own Runtime (refused exit 1)
+      #    Note: reuse different channel won't bypass cached route if key is on b;
+      #    subscribe uses a fresh route key ("subscribe_events"), so each mode hits hop!
+      p.hop.mode.store(ord(hmToOwn))
+      let (hopOwnCode, hopOwnJson, hopOwnRaw) = ctlJson(
+        p.sA, p.base, "subscribe", "meter_module", "changed", "--count", "1", "--node",
+        "hop",
+      )
+      checkpoint hopOwnRaw
+      check hopOwnCode == 1
+      check "without --node" in hopOwnJson{"message"}.getStr
+
+      #    (c) hop -> hop (cycle, fault exit 4)
+      p.hop.mode.store(ord(hmCycle))
+      let (hopCycCode, hopCycJson, hopCycRaw) = ctlJson(
+        p.sA, p.base, "subscribe", "meter_module", "changed", "--count", "1", "--node",
+        "hop",
+      )
+      checkpoint hopCycRaw
+      check hopCycCode == 4
+      check "cycle" in hopCycJson{"message"}.getStr
+
+      #    (d) hop -> unknown Runtime (refused exit 1)
+      p.hop.mode.store(ord(hmUnknown))
+      let (hopUnkCode, hopUnkJson, hopUnkRaw) = ctlJson(
+        p.sA, p.base, "subscribe", "meter_module", "changed", "--count", "1", "--node",
+        "hop",
+      )
+      checkpoint hopUnkRaw
+      check hopUnkCode == 1
+      check UnknownId in hopUnkJson{"message"}.getStr
+
+      # 7. Target daemon B crash & recovery: SIGKILL B -> next call fails
+      #    without replay -> restart B -> next call reconnects and succeeds.
+      dB.killChild()
+      sleep(300 * Slow)
+      let (deadCode, deadJson, deadRaw) = runCliRaw(
+        p.sA,
+        p.base,
+        LcnCliMessage(
+          target: Opt.some("b"),
+          output: LcnCliOutput(kind: LcnCliOutputKind.Json),
+          command: LcnCliCommand(
+            kind: LcnCliCommandKind.lcn_Cli_rc_command,
+            arm_lcn_Cli_rc_command:
+              LcnCliRcCommand(`method`: "get_self", params: encodeCbor(cborMap())),
+          ),
+        ),
+      )
+      checkpoint deadJson & deadRaw
+      check deadCode == 4
+      check "TRANSPORT_ERROR" in deadJson
+
+      let dB2 = startLogosd(p.sB, p.base, "logosd-b2")
+      check waitReady(p.sB, p.base, dB2)
+      check waitProvidersReady(p.sB, p.base, @[MeterInstance]).isOk
+      let (recCode, recJson, recRaw) = ctlJson(
+        p.sA, p.base, "call", "meter_module", "read", "channel=11", "--node", "b"
+      )
+      checkpoint recRaw
+      check recCode == 0
+      check recJson{"result", "label"}.getStr == "ch11"
+
+      # Clean shutdown of both daemons (release-before-destroy).
+      check stopChild(dA, StopMs) == 0
+      check stopChild(dB2, StopMs) == 0
+
+    test "payload-path proof: 0 request, response, or event payload frames cross logosd":
+      # Test both halves with one in-process logosd at a time (`assembleDaemon`
+      # uses one in-process ctl singleton), so `hostsup.traceMarkers` observes
+      # every host-carrier frame on logosd A (consumer host `lcn_call`) and then
+      # on logosd B (provider host `meter-1`).
+      setLogSink(captureLog)
+      var p = buildPair(withVault = false, withHop = false)
+      defer:
+        cleanupPair(p)
+
+      let channel = 0x6C636E31'u32
+      let respLabel = "ch" & $channel
+      let payloadMarks = [
+        encodeCbor(cbor(uint64(channel))),
+        textBytes(respLabel),
+        encodeCbor(cbor(0x6C636E32'u64)),
+        encodeCbor(cbor(0x6C636E33'u64)),
+      ]
+
+      # Half 1: logosd A in-process (consumer side) + logosd B child process.
+      block sourceSide:
+        let dB = startLogosd(p.sB, p.base, "logosd-b-p1")
+        defer:
+          discard stopChild(dB, StopMs)
+        check waitReady(p.sB, p.base, dB)
+        check waitProvidersReady(p.sB, p.base, @[MeterInstance]).isOk
+
+        var lockA = lockSession(p.sA).expect("lock A")
+        var dA = assembleDaemon(
+            p.sA, AssembleOptions(version: "e2e", notify: notifyTest)
+          )
+          .expect("assemble A")
+        doAssert startDaemon(dA).isOk
+        defer:
+          traceMarkers([])
+          discard runtimeRequestShutdown(dA.rt)
+          discard runtimeWaitForShutdown(dA.rt)
+          discard destroyRuntime(dA)
+          dA.release()
+          lockA.release()
+          let until = getMonoTime() + initDuration(seconds = Patience)
+          while hostPids().len > 0 and getMonoTime() < until:
+            sleep(20)
+
+        let untilA = getMonoTime() + initDuration(seconds = Patience)
+        while getMonoTime() < untilA:
+          if ctl(p.sA, p.base, "status", "--timeout", "2s").code == 0:
+            break
+          sleep(50)
+
+        traceMarkers(payloadMarks)
+        let (rCode, rJson, rRaw) = ctlJson(
+          p.sA,
+          p.base,
+          "call",
+          "meter_module",
+          "read",
+          "channel=" & $channel,
+          "--node",
+          "b",
+        )
+        checkpoint rRaw
+        check rCode == 0
+        check rJson{"result", "label"}.getStr == respLabel
+        let (eCode, _, eRaw) = ctlJson(
+          p.sA, p.base, "call", "meter_module", "read", "channel=24", "--node", "b"
+        )
+        checkpoint eRaw
+        check eCode == 0
+        let (framesA, hitsA) = traced()
+        checkpoint "source logosd A: traced frames=" & $framesA & " hits=" & $hitsA
+        check framesA > 0
+        check hitsA == 0
+        check respLabel notin capturedLog()
+        traceMarkers([])
+
+      # Half 2: logosd B in-process (provider side) + logosd A child process.
+      block targetSide:
+        var lockB = lockSession(p.sB).expect("lock B")
+        var dB = assembleDaemon(
+            p.sB, AssembleOptions(version: "e2e", notify: notifyTest)
+          )
+          .expect("assemble B")
+        doAssert startDaemon(dB).isOk
+        defer:
+          traceMarkers([])
+          discard runtimeRequestShutdown(dB.rt)
+          discard runtimeWaitForShutdown(dB.rt)
+          discard destroyRuntime(dB)
+          dB.release()
+          lockB.release()
+          let until = getMonoTime() + initDuration(seconds = Patience)
+          while hostPids().len > 0 and getMonoTime() < until:
+            sleep(20)
+
+        let untilB = getMonoTime() + initDuration(seconds = Patience)
+        while getMonoTime() < untilB:
+          if ctl(p.sB, p.base, "status", "--timeout", "2s").code == 0:
+            break
+          sleep(50)
+        check waitProvidersReady(p.sB, p.base, @[MeterInstance]).isOk
+
+        let dA = startLogosd(p.sA, p.base, "logosd-a-p2")
+        defer:
+          discard stopChild(dA, StopMs)
+        check waitReady(p.sA, p.base, dA)
+
+        # Warm up route, then trace provider-side lane 2 admission frames.
+        let (wCode, _, wRaw) = ctlJson(
+          p.sA, p.base, "call", "meter_module", "read", "channel=1", "--node", "b"
+        )
+        checkpoint wRaw
+        check wCode == 0
+
+        traceMarkers(payloadMarks)
+        let (rCode, rJson, rRaw) = ctlJson(
+          p.sA,
+          p.base,
+          "call",
+          "meter_module",
+          "read",
+          "channel=" & $channel,
+          "--node",
+          "b",
+        )
+        checkpoint rRaw
+        check rCode == 0
+        check rJson{"result", "label"}.getStr == respLabel
+        let (eCode, _, eRaw) = ctlJson(
+          p.sA, p.base, "call", "meter_module", "read", "channel=24", "--node", "b"
+        )
+        checkpoint eRaw
+        check eCode == 0
+        let (framesB, hitsB) = traced()
+        checkpoint "target logosd B: traced frames=" & $framesB & " hits=" & $hitsB
+        check framesB > 0
+        check hitsB == 0
+        check respLabel notin capturedLog()
+
+        # Positive control: the method name ("read") DOES cross lane 2 admission on B.
+        traceMarkers([textBytes("read")])
+        let (pCode, _, pRaw) = ctlJson(
+          p.sA, p.base, "call", "meter_module", "read", "channel=5", "--node", "b"
+        )
+        checkpoint pRaw
+        check pCode == 0
+        check traced().hits > 0
+        traceMarkers([])
+else:
+  import unittest2
+
+  suite "remote.e2e":
+    test "remote e2e skipped on non-POSIX":
+      skip()

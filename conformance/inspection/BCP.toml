@@ -90,7 +90,7 @@ reason = "docs/DEPLOYMENT.md row 3 and §3: the format (authority-policy.v1, doc
 # bcp-deploy-transport (DECISIONS I97, G309)
 [[item]]
 ids = ["BCP-0041"]
-reason = "docs/DEPLOYMENT.md rows 4a, 4b and 4c and §4: the local profile logos.local.unix-stream (Supported); the remote profile logos.remote.tls-tcp, its target side (Supported, step 5-7a-3: listeners, exports and remote routes to this Runtime's providers); test [BCP-0041] in tests/test_deployment.nim compares both with the facts block; its source side, a route from this Runtime's consumer to another Runtime's provider: Not supported, Tier 5 (step 5-7a-4) is expected to change it."
+reason = "docs/DEPLOYMENT.md rows 4a, 4b and 4c and §4: the local profile logos.local.unix-stream (Supported); the remote profile logos.remote.tls-tcp, its target side (Supported, step 5-7a-3: listeners, exports and remote routes to this Runtime's providers) and its source side (Supported, step 5-7a-4: connect_remote, outbound RC and remote routes through supervised logos_remote target processes and lcn_call remote.nodes, with payloads off logosd; G416, G418, G572-G575); test [BCP-0041] in tests/test_deployment.nim compares the advertised profiles with the facts block, and tests/test_remote_e2e.nim exercises two logosd sessions end to end. Every part Supported."
 
 # bcp-deploy-trust (DECISIONS I97, G309)
 [[item]]

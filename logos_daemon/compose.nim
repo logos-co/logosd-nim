@@ -848,7 +848,14 @@ func cliSocketPath*(s: Session, c: DaemonConfig): string =
 proc cliRecord(
     s: Session, c: DaemonConfig, artifact: LcnAppArtifact
 ): Result[LcnAppModule, string] =
-  ## [G343] The lcn_call instance: hosted, its settings provisioned.
+  ## [G343, G418] The lcn_call instance: hosted, its settings provisioned.
+  var cliNodes: seq[LcnCallNode]
+  for n in c.remote.nodes:
+    cliNodes.add(
+      LcnCallNode(
+        name: n.name, runtime_instance_id: n.runtimeId, host: n.host, port: n.port
+      )
+    )
   let settings = LcnCallSettings(
     socket: cliSocketPath(s, c),
     deployment: LcnCallSettingsDeploymentChoice(
@@ -862,6 +869,8 @@ proc cliRecord(
     streams: uint8(c.cli.streams),
     idle_timeout_ms: uint32(c.cli.idleTimeoutMs),
     route_idle_ms: uint32(c.cli.routeIdleMs),
+    nodes: (if cliNodes.len > 0: Opt.some(cliNodes)
+    else: Opt.none(seq[LcnCallNode])),
   )
   let declaration = ?lcnCallDeclaration()
   let provisioned = ?encodeSettings(settings)

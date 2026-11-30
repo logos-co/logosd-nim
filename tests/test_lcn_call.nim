@@ -167,6 +167,16 @@ when defined(posix):
       checkpoint node.said
       check node.exit == 1
       check "elsewhere" in node.env{"message"}.getStr
+      # `{op: "rc"}` is refused on `local` (only for configured remote nodes).
+      let rcLocal = l.run(
+        LcnCliCommand(
+          kind: LcnCliCommandKind.lcn_Cli_rc_command,
+          arm_lcn_Cli_rc_command: LcnCliRcCommand(`method`: "get_self", params: @[]),
+        )
+      )
+      checkpoint rcLocal.said
+      check rcLocal.exit == 1
+      check "remote" in rcLocal.env{"message"}.getStr
       # `discover` alone on bulk: describe works, the route is not authorised.
       check l.run(describeOf("bulk_module")).exit == 0
       let na = l.run(callOf("bulk_module", "send", [("size", "1")]))

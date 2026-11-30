@@ -48,7 +48,7 @@ CONFORMANCE and `conformance/`.
 | 3 | l.365 | authority-policy format, administration, permissions of bootstrap and system instances | Supported | — | `authority-policy.v1` in daemon-config; system rules S1–S5, and S6–S8 with the CLI module; host-ambient for system instances | [§3](#3-authority-policy) | BCP-0075 |
 | 4a | l.366 | local transport profile | Supported | — | `logos.local.unix-stream` | [§4](#4-transport) | BCP-0041 |
 | 4b | l.366 | remote transport profile, this Runtime's providers served to enrolled Runtimes (the target side) | Supported | — | `logos.remote.tls-tcp` with `remote.enabled`; listeners and exports disabled by default; `logos.remote.quic` not enabled | [§4](#4-transport) | BCP-0041 |
-| 4c | l.366 | remote transport profile, this Runtime's consumers routed to another Runtime's providers (the source side) | Not supported | Tier 5 | logosd opens no connection to another Runtime; an operation that needs another Runtime's provider finds none and fails | [§4](#4-transport) | BCP-0041 |
+| 4c | l.366 | remote transport profile, this Runtime's consumers routed to another Runtime's providers (the source side) | Supported | — | `logos.remote.tls-tcp` with `remote.enabled`, `runtime.remote_program` (`logos_remote target`), active target enrollment, and a `runtime-control` policy rule naming `runtimes`; `lcn_call` nodes in `remote.nodes`; payloads stay off logosd | [§4](#4-transport) | BCP-0041 |
 | 5a | l.367 | call-evidence signing trust | Supported | — | one evidence key per session, bound to the Runtime, rotated offline | [§5](#5-trust-inputs) | BCP-0042 |
 | 5b | l.367 | package-signing trust | Supported | — | the package trust file: anchors with exact names under one revision, administered offline by `logosctl trust` | [§5](#5-trust-inputs) | BCP-0042 |
 | 5c | l.367 | package-provenance and source-evidence requirements | None | Tier 5 | none selected; a selection is refused until step 5-11 | [§5](#5-trust-inputs) | BCP-0042 |
@@ -279,9 +279,15 @@ Items 4a, 4b and 4c.
   connection (RUNTIME §9.3.8; DECISIONS G414; [REMOTE.md](../../docs/REMOTE.md), "Remote routes to
   this Runtime's providers"). logosd's diagnostics record each admission, refusal and end, and each
   failed handshake at a listener (G417, G570, G571; [DAEMON.md](DAEMON.md) §10).
-- **The source side** (item 4c; step 5-7a-4): not supported. logosd opens no connection to another
-  Runtime, so no consumer of this Runtime has a route to another Runtime's provider, and an operation
-  that needs one finds none and fails (BCP l.408-410).
+- **The source side** (item 4c; step 5-7a-4): with `remote.enabled` and `runtime.remote_program`,
+  consumers authorized by a `runtime-control` rule naming `runtimes` (G574) acquire bindings to actively
+  enrolled Runtimes with `connect_remote` through one supervised `logos_remote target` process per target
+  Runtime (G416, G572, G575). Materialized remote routes connect a hosted consumer directly to the target
+  process's unix-stream local leg (`consumer host <-> target process <-> TLS <-> listener process <->
+  provider host`), never routing module payloads through logosd (G573). `lcn_call` receives configured
+  remote nodes from `remote.nodes` (G418), refuses marked methods on remote nodes locally, follows
+  continuations only over configured node addresses (`hops.nim`), and releases its remote bindings before
+  destroy.
 
 ## 5. Trust inputs
 

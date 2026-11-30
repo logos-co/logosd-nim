@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; lcn_call configuration (DECISIONS G343, G344): what logosd provisions for its\x0A; CLI instance at every start, from daemon-config cli and the trust file. A\x0A; supporting schema, resolved against itself and the common schema only. The\x0A; instance reads it once, at initialization (startup-only).\x0A\x0Alcn_call.settings = {\x0A  ; The owner-only launcher socket the instance binds (cli.cddl).\x0A  socket: tstr .size (1..1024),\x0A  ; The trust file\'s development switch (D27): non-production puts the\x0A  ; NON-PRODUCTION banner before every text output and names it in every JSON\x0A  ; envelope (BOOTSTRAP l.103-104; G89), as logosctl\'s own commands do.\x0A  deployment: \"production\" / \"non-production\",\x0A  ; One-shot commands in service at once (1-32); one more is refused busy.\x0A  workers: uint8,\x0A  ; Subscriptions and event streams at once (1-64).\x0A  streams: uint8,\x0A  ; A connection without a complete request is closed after this.\x0A  idle_timeout_ms: uint32,\x0A  ; A route unused for this long is closed (G348; the idle policy, G350).\x0A  route_idle_ms: uint32,\x0A}\x0A"
+  primaryDocument = "; lcn_call configuration (DECISIONS G343, G344): what logosd provisions for its\x0A; CLI instance at every start, from daemon-config cli and the trust file. A\x0A; supporting schema, resolved against itself and the common schema only. The\x0A; instance reads it once, at initialization (startup-only).\x0A\x0Alcn_call.settings = {\x0A  ; The owner-only launcher socket the instance binds (cli.cddl).\x0A  socket: tstr .size (1..1024),\x0A  ; The trust file\'s development switch (D27): non-production puts the\x0A  ; NON-PRODUCTION banner before every text output and names it in every JSON\x0A  ; envelope (BOOTSTRAP l.103-104; G89), as logosctl\'s own commands do.\x0A  deployment: \"production\" / \"non-production\",\x0A  ; One-shot commands in service at once (1-32); one more is refused busy.\x0A  workers: uint8,\x0A  ; Subscriptions and event streams at once (1-64).\x0A  streams: uint8,\x0A  ; A connection without a complete request is closed after this.\x0A  idle_timeout_ms: uint32,\x0A  ; A route unused for this long is closed (G348; the idle policy, G350).\x0A  route_idle_ms: uint32,\x0A  ; Configured remote nodes from daemon-config remote.nodes (G418; 5-7a-4).\x0A  ? nodes: [* lcn_call.node],\x0A}\x0A\x0Alcn_call.node = {\x0A  name: tstr .size (1..63),\x0A  runtime_instance_id: tstr .size (1..128),\x0A  host: tstr .size (1..255),\x0A  port: uint16,\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -22,6 +22,12 @@ perThread(
 discard generatedSchema()
 
 type
+  LcnCallNode* = object
+    host*: string
+    name*: string
+    port*: uint16
+    runtime_instance_id*: string
+
   LcnCallSettingsDeploymentChoiceKind* {.pure.} = enum
     Non_production
     Production
@@ -36,11 +42,16 @@ type
   LcnCallSettings* = object
     deployment*: LcnCallSettingsDeploymentChoice
     idle_timeout_ms*: uint32
+    nodes*: Opt[seq[LcnCallNode]]
     route_idle_ms*: uint32
     socket*: string
     streams*: uint8
     workers*: uint8
 
+proc toCbor*(x: LcnCallNode): CborValue
+proc fromChecked*(T: type LcnCallNode, v: CborValue): LcnCallNode
+proc stepEncLcnCallNode*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCallNode*(w: var DecWork, v: CborValue, dst: pointer)
 proc toCbor*(x: LcnCallSettings): CborValue
 proc fromChecked*(T: type LcnCallSettings, v: CborValue): LcnCallSettings
 proc toCbor*(x: LcnCallSettingsDeploymentChoice): CborValue
@@ -49,6 +60,40 @@ proc stepEncLcnCallSettingsDeploymentChoice*(w: var EncWork, src: pointer, dst: 
 proc stepDecLcnCallSettingsDeploymentChoice*(w: var DecWork, v: CborValue, dst: pointer)
 proc stepEncLcnCallSettings*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnCallSettings*(w: var DecWork, v: CborValue, dst: pointer)
+
+proc stepEncLcnCallNode*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCallNode](src)
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](4))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("host")
+  node.entries[k].value = cbor(x.host)
+  inc k
+  node.entries[k].key = cbor("name")
+  node.entries[k].value = cbor(x.name)
+  inc k
+  node.entries[k].key = cbor("port")
+  node.entries[k].value = cbor(uint64(x.port))
+  inc k
+  node.entries[k].key = cbor("runtime_instance_id")
+  node.entries[k].value = cbor(x.runtime_instance_id)
+  inc k
+
+proc stepDecLcnCallNode*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCallNode](dst)
+  r[] = LcnCallNode()
+  r.host = v.lookup("host").get.text
+  r.name = v.lookup("name").get.text
+  r.port = uint16(v.lookup("port").get.uint)
+  r.runtime_instance_id = v.lookup("runtime_instance_id").get.text
+
+proc toCbor*(x: LcnCallNode): CborValue =
+  runEnc(stepEncLcnCallNode, addr x)
+
+proc fromChecked*(T: type LcnCallNode, v: CborValue): LcnCallNode =
+  var r: LcnCallNode
+  runDec(stepDecLcnCallNode, v, addr r)
+  r
 
 proc stepEncLcnCallSettingsDeploymentChoice*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnCallSettingsDeploymentChoice](src)
@@ -78,7 +123,10 @@ proc fromChecked*(T: type LcnCallSettingsDeploymentChoice, v: CborValue): LcnCal
 
 proc stepEncLcnCallSettings*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnCallSettings](src)
-  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](6))
+  var n = 6
+  if x.nodes.isSome:
+    inc n
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
   dst[] = node
   var k = 0
   node.entries[k].key = cbor("deployment")
@@ -87,6 +135,13 @@ proc stepEncLcnCallSettings*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   node.entries[k].key = cbor("idle_timeout_ms")
   node.entries[k].value = cbor(uint64(x.idle_timeout_ms))
   inc k
+  if x.nodes.isSome:
+    node.entries[k].key = cbor("nodes")
+    let a2 = newCborArray(x.nodes.get.len)
+    node.entries[k].value = a2
+    for i3 in 0 ..< x.nodes.get.len:
+      w.later(stepEncLcnCallNode, addr x.nodes.get[i3], addr a2.items[i3])
+    inc k
   node.entries[k].key = cbor("route_idle_ms")
   node.entries[k].value = cbor(uint64(x.route_idle_ms))
   inc k
@@ -106,6 +161,12 @@ proc stepDecLcnCallSettings*(w: var DecWork, v: CborValue, dst: pointer) =
   let f1 = v.lookup("deployment").get
   w.later(stepDecLcnCallSettingsDeploymentChoice, f1, addr r.deployment)
   r.idle_timeout_ms = uint32(v.lookup("idle_timeout_ms").get.uint)
+  let f4 = v.lookup("nodes")
+  if f4.isSome:
+    r.nodes = Opt.some(default(seq[LcnCallNode]))
+    r.nodes.get.setLen(f4.get.items.len)
+    for i5 in 0 ..< f4.get.items.len:
+      w.later(stepDecLcnCallNode, f4.get.items[i5], addr r.nodes.get[i5])
   r.route_idle_ms = uint32(v.lookup("route_idle_ms").get.uint)
   r.socket = v.lookup("socket").get.text
   r.streams = uint8(v.lookup("streams").get.uint)
@@ -118,6 +179,20 @@ proc fromChecked*(T: type LcnCallSettings, v: CborValue): LcnCallSettings =
   var r: LcnCallSettings
   runDec(stepDecLcnCallSettings, v, addr r)
   r
+
+proc fromCbor*(T: type LcnCallNode, v: CborValue): Result[LcnCallNode, string] =
+  ## A value checked against `lcn_call.node`.
+  ?generatedSchema().check("lcn_call.node", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnCallNode): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn_call.node`.
+  generatedSchema().encodeChecked("lcn_call.node", toCbor(x))
+
+proc decode*(T: type LcnCallNode, data: openArray[byte]): Result[LcnCallNode, string] =
+  ## One deterministic-CBOR `lcn_call.node` value.
+  let v = ?generatedSchema().decodeChecked("lcn_call.node", data)
+  ok(fromChecked(T, v))
 
 proc fromCbor*(T: type LcnCallSettings, v: CborValue): Result[LcnCallSettings, string] =
   ## A value checked against `lcn_call.settings`.

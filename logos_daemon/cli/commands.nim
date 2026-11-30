@@ -52,7 +52,7 @@ import logos_sdk_common/abi/[checks, types]
 import logos_sdk_common/iface/outcome
 from logos_core/authority/scopes import rcContractInfo
 import ../render
-import ./[args, cli_types, present, routes, rpc, streams, wire]
+import ./[args, cli_types, hops, nodes, present, routes, rpc, streams, wire]
 
 testHooksMarker("lcn_call_commands") # [PKG-0555] the watch's hook (`LCN_TEST_CLI_WATCH`)
 
@@ -79,6 +79,7 @@ type
   Env* = object ## What every command shares; plain values, copied per worker.
     rc*: ptr LogosRuntimeControlBinding
     routes*: RouteTable
+    nodes*: NodeTable ## [G418] configured remote nodes; nil in local-only unit tests
     hub*: Hub ## the streams' (`streams.nim`)
     stopping*: ptr Atomic[bool] ## the server's: lcn_call is stopping; nil: never
     production*: bool
@@ -101,12 +102,16 @@ type
     message*: string
     detail*: Opt[seq[byte]]
     declared*: bool ## the message is a provider's text
+    marked*: bool ## [§3.12] failure of a marked method: erase copies after writing
     silent*: bool ## cancelled: nothing more is written
 
   Ctx = object
     env: Env
     rc: ptr LogosRuntimeControlBinding ## the target's binding
     target: string
+    isRemote: bool
+    remoteRuntimeId: string
+    dropNode: ptr bool ## when set true on `ecTransport`, releaseLease drops the binding
     pres: Presenter
     fds: seq[cint]
     cancelFd: cint
@@ -134,6 +139,11 @@ func rcStop(f: Failure): Stop =
     return cancelled()
   Stop(exit: ExitRc, code: $f.code, message: f.message, detail: f.detail)
 
+proc rcStop(c: Ctx, f: Failure): Stop =
+  if f.code == ecTransport and c.dropNode != nil:
+    c.dropNode[] = true
+  rcStop(f)
+
 func hexOf(d: Digest): string =
   toHex(d)
 
@@ -154,24 +164,16 @@ func providerText(a: LogosNSRuntimeModuleProviderAddress): string =
   else:
     a.provider
 
-# Targets (G347) ------------------------------------------------------------------------
+# Targets (G347, G418) ------------------------------------------------------------------
 
-proc targetBinding(
-    env: Env, name: string
-): Result[ptr LogosRuntimeControlBinding, Stop] =
-  ## [G347] The binding a node name stands for: `local` only, until 5-7a.
-  ## [G349 N-2d] A marked method is never called through another binding:
-  ## `runCall` refuses it unless the target is `local`, so 5-7a's node
-  ## bindings, and `hops.nextHop`, never see a marked payload.
+proc checkTarget(env: Env, name: string): Result[void, Stop] =
+  ## [G347, G418] Checks that `name` is valid and either `local` or a configured
+  ## remote node.
   if not validNodeName(name):
     return err(refused("a node name is [a-z][a-z0-9_-], at most 63 bytes"))
-  if name != LocalNode:
-    return err(
-      refused(
-        "unknown node " & name & " (other nodes need remote Runtimes, Tier 5 step 5-7a)"
-      )
-    )
-  ok(env.rc)
+  if name != LocalNode and (env.nodes == nil or not env.nodes.hasNode(name)):
+    return err(refused("unknown node " & name))
+  ok()
 
 # Input -----------------------------------------------------------------------------------
 
@@ -289,7 +291,7 @@ proc findRecord(
     let r = rcCall(
       c.rc, "list_modules", req, LogosNSRuntimeControlListModulesResponse, c.cancelFd
     ).valueOr:
-      return err(rcStop(error))
+      return err(c.rcStop(error))
     for m in r.modules:
       if m.module == module and (instance.isNone or m.instance == instance):
         found.add(m)
@@ -319,11 +321,7 @@ proc findRecord(
       msg.add(": " & rec.reason.get)
     return err(Stop(exit: ExitRc, code: $ecNotReady, message: msg))
   if rec.provider.isNone:
-    return err(
-      refused(
-        module & " has no local provider (remote providers come with Tier 5 step 5-7a)"
-      )
-    )
+    return err(refused(module & " has no provider"))
   ok(rec)
 
 proc describe(
@@ -336,7 +334,7 @@ proc describe(
     c.rc, "describe_provider", req, LogosNSRuntimeControlDescribeProviderResponse,
     c.cancelFd,
   ).valueOr:
-    return err(rcStop(error))
+    return err(c.rcStop(error))
   let b = acceptCallSurfaceDescriptor(
     r.surface, module, AcceptOptions(system: module.startsWith("logos_"))
   ).valueOr:
@@ -635,8 +633,73 @@ func classify*(r: CallResult): Stop =
     # l.3920) and every code not named.
     Stop(exit: ExitRc, code: $f.code, message: f.message, detail: f.detail)
 
+proc acquireRoute(
+    c: Ctx, spec: RouteSpec, accessKind: string, member: Digest, deadline: Opt[int]
+): Result[Lease, Stop] =
+  ## [G347, G348, G418] Acquires a route lease for `spec`. On a remote node,
+  ## follows continuations through `hops.nextHop` over configured node bindings
+  ## only (never the continuation's address, at most `MaxHops`, cycle-checked).
+  if not c.isRemote:
+    var localSpec = spec
+    localSpec.rc = c.rc
+    localSpec.allowContinuations = false
+    return c.env.routes.acquire(localSpec, deadline, c.cancelFd).mapErr(
+        proc(f: Failure): Stop =
+          c.rcStop(f)
+      )
+  var curTarget = c.target
+  var curRuntimeId = c.remoteRuntimeId
+  var curProvider = spec.provider
+  var hasHopLease = false
+  var hopLease: NodeLease
+  defer:
+    if hasHopLease:
+      releaseLease(hopLease)
+  var path: seq[HopStep] =
+    @[HopStep(runtimeId: curRuntimeId, provider: curProvider.provider)]
+  while true:
+    var hopSpec = spec
+    hopSpec.key = routeKey(curTarget, curProvider, spec.contract, accessKind, member)
+    hopSpec.provider = curProvider
+    hopSpec.rc = if hasHopLease: hopLease.rc else: c.rc
+    hopSpec.allowContinuations = true
+    let r = c.env.routes.acquire(hopSpec, deadline, c.cancelFd)
+    if r.isOk:
+      return ok(r.get)
+    let f = r.error
+    if f.code == ecTransport:
+      if hasHopLease:
+        hopLease.dropOnRelease = true
+      elif c.dropNode != nil:
+        c.dropNode[] = true
+      return err(rcStop(f))
+    if f.continuation.isNone:
+      return err(rcStop(f))
+    if hasHopLease:
+      releaseLease(hopLease)
+      hasHopLease = false
+    let ownId = c.env.nodes.ownRuntimeId(c.cancelFd).valueOr:
+      return err(rcStop(error))
+    let nh = nextHop(c.env.nodes.configuredNodes(), ownId, path, f.continuation.get).valueOr:
+      return err(Stop(exit: error.exit, code: error.code, message: error.message))
+    path.add(nh.step)
+    let nl = acquireNode(c.env.nodes, nh.node).valueOr:
+      return err(rcStop(error))
+    hopLease = nl
+    hasHopLease = true
+    curTarget = nh.node
+    curRuntimeId = nh.step.runtimeId
+    curProvider = LogosNSRuntimeModuleProviderAddress(
+      runtime_instance_id: Opt.some(nh.step.runtimeId), provider: nh.provider
+    )
+
 proc callWithRetry(
-    c: Ctx, spec: RouteSpec, bare: string, params: openArray[byte]
+    c: Ctx,
+    spec: RouteSpec,
+    accessKind: string,
+    member: Digest,
+    bare: string,
+    params: openArray[byte],
 ): Result[CallResult, Stop] =
   ## [G348; plan §3.5 step 8] The call through a leased route, made once more
   ## on a new route when `retryable`, within what remains of the deadline.
@@ -649,10 +712,10 @@ proc callWithRetry(
       if attempt > 0 and left <= 0:
         break # rule 4: no time left; the first outcome stands
       deadline = Opt.some(max(left, 1))
-    let lease = c.env.routes.acquire(spec, deadline, c.cancelFd).valueOr:
+    let lease = c.acquireRoute(spec, accessKind, member, deadline).valueOr:
       if attempt > 0:
         break # the first outcome stands
-      return err(rcStop(error))
+      return err(error)
     let r = callRoute(lease.route, lease.lock, bare, params, deadline, c.cancelFd)
     let again = attempt == 0 and r.retryable
     if again:
@@ -691,6 +754,15 @@ proc runCall(c: Ctx, cmd: LcnCliCallCommand): Result[void, Stop] =
     )
   let marked = m.sensitiveRequest or m.sensitiveResponse
   if marked:
+    if c.target != LocalNode:
+      # [SPEC INTERFACE l.373; G347, G418] A remote node must not carry a
+      # marked payload.
+      return err(
+        refused(
+          m.bare &
+            " carries marked payloads, which have no remote path (INTERFACE l.373)"
+        )
+      )
     when not ChannelsMove:
       # [G277] A refc Module Host refuses the marked route only at
       # materialization, after the inputs were read.
@@ -698,15 +770,6 @@ proc runCall(c: Ctx, cmd: LcnCliCallCommand): Result[void, Stop] =
         refused(
           m.bare & " carries marked payloads, which this build of lcn_call " &
             "does not erase (" & MarkedUnsupportedByHost & ")"
-        )
-      )
-    if c.target != LocalNode:
-      # [SPEC INTERFACE l.373; G347] `targetBinding` admits `local` only today;
-      # a remote node (5-7a) must not carry a marked payload either.
-      return err(
-        refused(
-          m.bare &
-            " carries marked payloads, which have no remote path (INTERFACE l.373)"
         )
       )
   let sh = requestShape(p.set, m).valueOr:
@@ -762,16 +825,24 @@ proc runCall(c: Ctx, cmd: LcnCliCallCommand): Result[void, Stop] =
       return err(refused(error))
     params = encodeCbor(value)
     wipe(value)
-  var outcome = c.callWithRetry(spec, m.bare, params)
+  var outcome = c.callWithRetry(spec, "methods", root, m.bare, params)
   wipe(params)
   if outcome.isErr:
     return err(outcome.error)
   if outcome.get.cancelled:
     if outcome.get.ok:
       wipe(outcome.value.response)
+    elif marked:
+      wipe(outcome.value.failure.message)
+      wipe(outcome.value.failure.detail)
     return err(cancelled())
   if not outcome.get.ok:
-    return err(classify(outcome.get))
+    var st = classify(outcome.get)
+    st.marked = marked
+    if marked:
+      wipe(outcome.value.failure.message)
+      wipe(outcome.value.failure.detail)
+    return err(st)
   var v: CborValue
   var decoded = false
   markedScope(m.sensitiveResponse):
@@ -1011,8 +1082,8 @@ proc runSubscribe(c: Ctx, cmd: LcnCliSubscribeCommand): Result[void, Stop] =
     access: LogosNSRuntimeControlRouteAccess(subscribe_events: Opt.some(@[@root])),
     schema: p.schema,
   )
-  let lease = c.env.routes.acquire(spec, Opt.none(int), c.cancelFd).valueOr:
-    return err(rcStop(error))
+  let lease = c.acquireRoute(spec, "subscribe_events", root, Opt.none(int)).valueOr:
+    return err(error)
   let s = c.env.hub.open(lease.handle, 1).valueOr:
     c.env.routes.done(lease)
     return err(Stop(exit: ExitUnreachable, message: error))
@@ -1080,6 +1151,8 @@ proc runEvents(c: Ctx, cmd: LcnCliEventsCommand): Result[void, Stop] =
       c.rc.vtable.subscribe(c.rc, cstring(id), handler(), s.userData(i), s.idSlot(i))
     if int64(r.code) != 0:
       s.settle(i, false)
+      if c.isRemote and r.code == CErrorCode(ord(ecTransport)) and c.dropNode != nil:
+        c.dropNode[] = true
       res = Result[void, Stop].err(subscribeFailure(r))
       break
     inc made
@@ -1322,8 +1395,8 @@ proc pmSend(
 ): Result[CallResult, Stop] =
   ## [G503] One call of the Package Manager's `bare`: the request checked against its
   ## request rule first (exit 1), then sent with `c`'s deadline.
-  let (m, spec, _, params) = ?c.pmChecked(p, bare, request)
-  c.callWithRetry(spec, m.bare, params)
+  let (m, spec, root, params) = ?c.pmChecked(p, bare, request)
+  c.callWithRetry(spec, "methods", root, m.bare, params)
 
 proc pmAnswer(r: CallResult, reader: bool): Result[CborValue, Stop] =
   ## The call's answer, decoded; a failure as `classify` says, an opaque one of a
@@ -1443,8 +1516,8 @@ proc openSub(c: Ctx, p: Provider, id: string, meth: Digest): Result[Sub, Stop] =
     ),
     schema: p.schema,
   )
-  let lease = c.env.routes.acquire(spec, Opt.none(int), c.cancelFd).valueOr:
-    return err(rcStop(error))
+  let lease = c.acquireRoute(spec, "methods+subscribe_events", both, Opt.none(int)).valueOr:
+    return err(error)
   let s = c.env.hub.open(lease.handle, 1).valueOr:
     c.env.routes.done(lease)
     return err(Stop(exit: ExitUnreachable, message: error))
@@ -1907,6 +1980,27 @@ proc runCatalog(c: Ctx, cmd: LcnCliCatalogCommand): Result[void, Stop] =
     return err(outputStop(error))
   ok()
 
+# rc op (G347, G418) ------------------------------------------------------------------------
+
+proc runRc(c: Ctx, cmd: LcnCliRcCommand): Result[void, Stop] =
+  ## [G347, G418; RUNTIME l.229] One Runtime Control call on a remote node's
+  ## binding. Refused on `local`.
+  if c.target == LocalNode or not c.isRemote:
+    return err(refused("the rc op is for remote nodes (pass --node NAME)"))
+  let bytes = rcBytes(c.rc, cmd.`method`, cmd.params, c.cancelFd, c.deadline).valueOr:
+    return err(c.rcStop(error))
+  let v = decodeCbor(bytes).valueOr:
+    return err(
+      Stop(
+        exit: ExitRc,
+        code: $ecModule,
+        message: "the " & cmd.`method` & " response is not Logos deterministic CBOR",
+      )
+    )
+  c.pres.doneValue(v).isOkOr:
+    return err(outputStop(error))
+  ok()
+
 # A request ---------------------------------------------------------------------------------
 
 func what(cmd: LcnCliCommand): string =
@@ -1933,7 +2027,7 @@ func what(cmd: LcnCliCommand): string =
     "catalog list"
 
 proc run*(env: Env, job: Job): Done =
-  ## [G344-G349] One request: its output written to the launcher's
+  ## [G344-G349, G418] One request: its output written to the launcher's
   ## descriptors, its exit code returned. The descriptors stay open; the
   ## caller closes them before it answers `done`.
   let what0 = what(job.msg.command)
@@ -1957,15 +2051,34 @@ proc run*(env: Env, job: Job): Done =
   )
   type R = Result[void, Stop]
   var r = R.ok()
+  var hasLease = false
+  var nl: NodeLease
+  defer:
+    if hasLease:
+      releaseLease(nl)
   block run0:
-    if job.msg.command.kind == LcnCliCommandKind.lcn_Cli_rc_command:
-      r = R.err(refused("the rc op comes with remote Runtimes (Tier 5 step 5-7a)"))
+    let chk = checkTarget(env, c.target)
+    if chk.isErr:
+      r = R.err(chk.error)
       break run0
-    let b = targetBinding(env, c.target)
-    if b.isErr:
-      r = R.err(b.error)
+    if job.msg.command.kind == LcnCliCommandKind.lcn_Cli_rc_command and
+        c.target == LocalNode:
+      r = R.err(refused("the rc op is for remote nodes (pass --node NAME)"))
       break run0
-    c.rc = b.get
+    if env.nodes != nil:
+      let acquired = acquireNode(env.nodes, c.target)
+      if acquired.isErr:
+        r = R.err(rcStop(acquired.error))
+        break run0
+      nl = acquired.get
+      hasLease = true
+      c.rc = nl.rc
+      c.isRemote = nl.isRemote
+      c.remoteRuntimeId = nl.runtimeId
+      if nl.isRemote:
+        c.dropNode = addr nl.dropOnRelease
+    else:
+      c.rc = env.rc
     case job.msg.command.kind
     of LcnCliCommandKind.lcn_Cli_call_command:
       r = runCall(c, job.msg.command.arm_lcn_Cli_call_command)
@@ -1980,12 +2093,15 @@ proc run*(env: Env, job: Job): Done =
     of LcnCliCommandKind.lcn_Cli_catalog_command:
       r = runCatalog(c, job.msg.command.arm_lcn_Cli_catalog_command)
     of LcnCliCommandKind.lcn_Cli_rc_command:
-      r = R.err(refused("the rc op comes with remote Runtimes (Tier 5 step 5-7a)"))
+      r = runRc(c, job.msg.command.arm_lcn_Cli_rc_command)
   if r.isOk:
     return Done(exit: ExitOk, what: what0)
-  let s = r.error
+  var s = r.error
   if not s.silent:
-    discard c.pres.failed(s.code, s.message, s.detail, s.declared)
+    discard c.pres.failed(s.code, s.message, s.detail, s.declared, s.marked)
+  if s.marked:
+    wipe(s.message)
+    wipe(s.detail)
   Done(exit: s.exit, what: what0, code: s.code)
 
 {.pop.}

@@ -41,8 +41,8 @@ import logos_core/transport/io/[peercred, sock]
 import ../logging
 import
   ./[
-    cli_types, commands, lcn_call_configuration_types, lcn_call_kit, routes, streams,
-    wire,
+    cli_types, commands, lcn_call_configuration_types, lcn_call_kit, nodes, routes,
+    streams, wire,
   ]
 
 when defined(posix):
@@ -488,6 +488,7 @@ proc initModule(
   s.env = Env(
     rc: init.services.runtimeControl,
     routes: newRouteTable(init.services.runtimeControl, int(config.route_idle_ms)),
+    nodes: newNodeTable(init.services, config.nodes.get(@[])),
     hub: hub,
     # [G503] Never freed, as the hub: a worker may hold it until the last command ends.
     pm: cast[ptr PmGate](allocShared0(sizeof(PmGate))),
@@ -525,6 +526,7 @@ proc initModule(
   except ResourceExhaustedError as e:
     stop(s)
     closeTable(s.env.routes)
+    closeNodeTable(s.env.nodes)
     freeServer(s)
     return fail("cannot start a thread: " & e.msg)
   withLock s.lock:
@@ -537,6 +539,8 @@ proc destroyModule(m: CallServer) =
   if m.s != nil:
     stop(m.s)
     closeTable(m.s.env.routes) # [IF l.3927] after every worker has ended
+    closeNodeTable(m.s.env.nodes)
+      # [IF l.3892; IFC-0503] release remote bindings before destroy
     freeServer(m.s)
     m.s = nil
 

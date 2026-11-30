@@ -111,10 +111,17 @@ type
     rsProcessCopy = "process-copy"
       ## each TLS process with its own copy: test builds only
 
-  RemoteSettings* = object ## [G407, G410] `remote`
+  RemoteNode* = object ## [G418] One configured remote node in `remote.nodes`
+    name*: string
+    runtimeId*: string
+    host*: string
+    port*: uint16
+
+  RemoteSettings* = object ## [G407, G410, G418] `remote`
     enabled*: bool
     signing*: RemoteSigning
     keyHolder*: string ## `rsKeyHolder`: the program's absolute path
+    nodes*: seq[RemoteNode]
 
   HookSelection* = object ## [G300] what `test_hooks` selects, in a hook build
     ctlCommandDelayMs*: Opt[uint32]
@@ -621,12 +628,103 @@ func isUuidV4*(s: string): bool =
       return false
   s[14] == '4' and s[19] in {'8', '9', 'a', 'b'}
 
+func isRemoteNodeName*(s: string): bool =
+  ## [G418; 5-7a plan §3.15] Lowercase letters, digits and `-`, 1..63 bytes,
+  ## starting with a lowercase letter (and never the built-in `local`).
+  if s.len == 0 or s.len > 63 or s == "local" or s[0] notin {'a' .. 'z'}:
+    return false
+  for c in s:
+    if c notin {'a' .. 'z', '0' .. '9', '-'}:
+      return false
+  true
+
+proc parseHostPort*(s: string): Result[(string, uint16), string] =
+  ## [G418] Parses `HOST:PORT` or `[IPV6]:PORT` with port in 1..65535.
+  if s.len == 0:
+    return err("empty address")
+  var host, portText: string
+  if s[0] == '[':
+    let closeIdx = s.find(']')
+    if closeIdx < 2 or closeIdx + 2 > s.len or s[closeIdx + 1] != ':':
+      return err("expected [HOST]:PORT")
+    host = s[1 ..< closeIdx]
+    portText = s[closeIdx + 2 .. ^1]
+  else:
+    let colon = s.rfind(':')
+    if colon <= 0 or colon == s.high:
+      return err("expected HOST:PORT")
+    if s.find(':') != colon:
+      return err("IPv6 addresses must be bracketed as [HOST]:PORT")
+    host = s[0 ..< colon]
+    portText = s[colon + 1 .. ^1]
+  if host.len == 0 or host.len > 255:
+    return err("host must be 1..255 bytes")
+  for c in host:
+    if c <= ' ' or c == '\x7F':
+      return err("host contains whitespace or control characters")
+  if portText.len == 0 or portText.len > 5:
+    return err("port must be 1..65535")
+  var port = 0
+  for c in portText:
+    if c notin {'0' .. '9'}:
+      return err("port must be digits (1..65535)")
+    port = port * 10 + (ord(c) - ord('0'))
+  if port < 1 or port > 65535:
+    return err("port must be 1..65535")
+  ok((host, uint16(port)))
+
+proc withRemoteNode*(
+    dc: LcnDaemonConfig, name, runtimeId, host: string, port: uint16
+): Result[LcnDaemonConfig, string] =
+  ## [G418; 5-7a plan §3.15] Returns `dc` with `remote.nodes` extended by
+  ## `(name, runtimeId, host, port)`. Refuses when `remote.enabled` is off,
+  ## `name` is invalid/reserved/duplicate, or `runtimeId` is invalid/own id.
+  if name == "local":
+    return err("remote.nodes: node name \"local\" is reserved")
+  if not isRemoteNodeName(name):
+    return err(
+      "remote.nodes: node name \"" & name &
+        "\" must be lowercase letters, digits and '-' (starting with a letter)"
+    )
+  if not isUuidV4(runtimeId):
+    return err(
+      "remote.nodes: node \"" & name &
+        "\" runtime_instance_id must be a lowercase UUID version 4"
+    )
+  if runtimeId == dc.runtime.runtime_instance_id:
+    return err("remote.nodes: node \"" & name & "\" names this Runtime")
+  if dc.remote.isNone or not dc.remote.get.enabled:
+    return err("daemon-config has remote disabled; enable remote.enabled first")
+  var next = dc
+  var rem = next.remote.get
+  var list = rem.nodes.get(@[])
+  for existing in list:
+    if existing.name == name:
+      return err("remote.nodes already has a node named \"" & name & "\"")
+  list.add(
+    LcnDcRemoteNode(
+      name: name,
+      endpoint: LcnDcRemoteEndpoint(
+        runtime_instance_id: Opt.some(runtimeId),
+        address: LcnRcRemoteListenerAddress(
+          kind: LcnRcRemoteListenerAddressKind.lcn_Rc_tls_tcp_runtime_address,
+          arm_lcn_Rc_tls_tcp_runtime_address: LcnRcTlsTcpRuntimeAddress(
+            host: host, port: port, profile: Opt.some("logos.remote.tls-tcp")
+          ),
+        ),
+      ),
+    )
+  )
+  rem.nodes = Opt.some(list)
+  next.remote = Opt.some(rem)
+  ok(next)
+
 proc checkRemote*(
     dc: LcnDaemonConfig, testSigningBuild = TestSigningBuild
 ): Result[RemoteSettings, string] =
-  ## [IMPL-DECISION G407, G410, G412, G415] `remote`: who signs, and with
+  ## [IMPL-DECISION G407, G410, G412, G415, G418] `remote`: who signs, and with
   ## `enabled` the Runtime id the remote profiles require, a policy other than
-  ## `allow-all`, and the deployment's listener and export records.
+  ## `allow-all`, the deployment's listener and export records, and `nodes`.
   ## `testSigningBuild` is this build's: a test passes `false` to check a
   ## packaged logosd's refusal.
   var r = RemoteSettings(signing: rsLogosd)
@@ -663,6 +761,47 @@ proc checkRemote*(
     # [G412] The records are validated as Runtime Control validates them by
     # the derived host configuration's checks (check 5).
     return err("remote.listeners and remote.exports need remote.enabled")
+  if not r.enabled and x.nodes.isSome:
+    return err("remote.nodes needs remote.enabled")
+  if x.nodes.isSome:
+    var seen: HashSet[string]
+    for n in x.nodes.get:
+      if n.name == "local":
+        return err("remote.nodes: node name \"local\" is reserved")
+      if not isRemoteNodeName(n.name):
+        return err(
+          "remote.nodes: node name \"" & n.name &
+            "\" must be lowercase letters, digits and '-' (starting with a letter)"
+        )
+      if n.name in seen:
+        return err("remote.nodes: duplicate node name \"" & n.name & "\"")
+      seen.incl(n.name)
+      if n.endpoint.runtime_instance_id.isNone:
+        return err(
+          "remote.nodes: node \"" & n.name & "\" needs endpoint.runtime_instance_id"
+        )
+      let rid = n.endpoint.runtime_instance_id.get
+      if not isUuidV4(rid):
+        return err(
+          "remote.nodes: node \"" & n.name &
+            "\" runtime_instance_id must be a lowercase UUID version 4"
+        )
+      if rid == dc.runtime.runtime_instance_id:
+        return err("remote.nodes: node \"" & n.name & "\" names this Runtime")
+      if n.endpoint.address.kind !=
+          LcnRcRemoteListenerAddressKind.lcn_Rc_tls_tcp_runtime_address:
+        return err("remote.nodes: node \"" & n.name & "\" must use a tls-tcp address")
+      let a = n.endpoint.address.arm_lcn_Rc_tls_tcp_runtime_address
+      if a.host.len == 0 or a.port == 0:
+        return
+          err("remote.nodes: node \"" & n.name & "\" needs a non-empty host and port")
+      if a.profile.isSome and a.profile.get != "logos.remote.tls-tcp":
+        return err(
+          "remote.nodes: node \"" & n.name & "\" profile must be logos.remote.tls-tcp"
+        )
+      r.nodes.add(
+        RemoteNode(name: n.name, runtimeId: rid, host: a.host, port: uint16(a.port))
+      )
   ok(r)
 
 proc checkDaemonConfig*(

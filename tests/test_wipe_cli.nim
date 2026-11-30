@@ -28,6 +28,7 @@ when defined(posix):
   from logos_sdk_common/base/wipe import wipe
   from logos_sdk_common/codegen/nimrt import wipeTyped
   from logos_core/runtime/hostsup import hostEnds, setWipeAudit
+  import ../logos_daemon/cli/present
 
   # The patterns ---------------------------------------------------------------------
 
@@ -412,6 +413,56 @@ when defined(posix):
         check o.exit == 0
         check o.quiet and finds(o.output) == 0
         o.wipe
+        check hits() == 0
+
+      test "[IFC-0575] W-13f2: marked-aware present.failed erases provider failure message and detail in JSON and text":
+        for isJson in [true, false]:
+          for decl in [true, false]:
+            let (op, ofd) = outFile(wl.outDir)
+            let (ep, efd) = outFile(wl.outDir)
+            let p = Presenter(
+              json: isJson,
+              deployment: "production",
+              command: "call vault_module.store",
+              output: sinkOf(ofd, -1),
+              errors: sinkOf(efd, -1),
+            )
+            var msg = newStringOfCap(64)
+            msg.add("bad: ")
+            msg.add(canaryText)
+            var detVal = cborMap((cbor("note"), cbor(canary)))
+            var detBytes = encodeCbor(detVal)
+            wipe(detVal)
+            var detOpt = Opt.some(move detBytes)
+            let wRes =
+              p.failed("MODULE_ERROR", msg, detOpt, declared = decl, marked = true)
+            wipe(msg)
+            if detOpt.isSome:
+              wipe(detOpt.value)
+            discard posix.close(ofd)
+            discard posix.close(efd)
+            check wRes.isOk
+            var gotOut = readFile(op)
+            var gotErr = readFile(ep)
+            removeFile(op)
+            removeFile(ep)
+            if isJson:
+              check gotErr.len == 0
+              check gotOut.holds("\"status\":\"error\"", "", "")
+              check gotOut.holds("\"code\":\"MODULE_ERROR\"", "", "")
+              check gotOut.holds("bad: ", canaryText, "")
+              check gotOut.holds("\"note\":\"", hexText, "\"")
+              if decl:
+                check "(declared)" in gotOut
+            else:
+              check gotOut.len == 0
+              check gotErr.startsWith("logosctl: MODULE_ERROR: ")
+              check gotErr.holds("bad: ", canaryText, "")
+              check gotErr.holds("h'", hexText, "'")
+              if decl:
+                check "(declared)" in gotErr
+            wipe(gotOut)
+            wipe(gotErr)
         check hits() == 0
 
       test "[IFC-0575] W-13g: no pattern in the log, and every host ends gracefully, none with a hit":

@@ -830,6 +830,103 @@ when defined(posix):
       if not ok:
         checkpoint(log)
 
+    test "[IMPL-DECISION G418] logosctl remote trust import --node NAME --address ADDR: paired flags, writes trust then daemon-config, partial failure keeps trust":
+      let c = newCase()
+      check c.initRemote(true).code == 0
+      check c.ctl("remote", "trust", "init").code == 0
+      check c.ctl("remote", "credential", "new").code == 0
+      let peerPath = c.dir / "b.cbor"
+      writeFile(
+        peerPath,
+        textOf(LcnRemotePeer(anchor: b.anchor, enrollment: b.active(1)).encode.get),
+      )
+      # Paired flags required; nothing written on misuse.
+      let onlyNode =
+        c.ctl("remote", "trust", "import", "@" & peerPath, "--node", "peer-b")
+      check onlyNode.code == 1 and "--node" in onlyNode.stderr and
+        "--address" in onlyNode.stderr
+      let onlyAddr = c.ctl(
+        "remote", "trust", "import", "@" & peerPath, "--address", "127.0.0.1:7443"
+      )
+      check onlyAddr.code == 1 and "--node" in onlyAddr.stderr and
+        "--address" in onlyAddr.stderr
+      let badName = c.ctl(
+        "remote",
+        "trust",
+        "import",
+        "@" & peerPath,
+        "--node",
+        "local",
+        "--address",
+        "127.0.0.1:7443",
+      )
+      check badName.code == 1 and "reserved" in badName.stderr
+      let badAddr = c.ctl(
+        "remote",
+        "trust",
+        "import",
+        "@" & peerPath,
+        "--node",
+        "peer-b",
+        "--address",
+        "127.0.0.1:0",
+      )
+      check badAddr.code == 1 and "1..65535" in badAddr.stderr
+      check readRemoteTrust(c.s).get.get.file.revision == 1
+
+      # Happy path: trust revision advances AND daemon-config gains remote.nodes entry.
+      let okImp = c.ctlJson(
+        "remote",
+        "trust",
+        "import",
+        "@" & peerPath,
+        "--node",
+        "peer-b",
+        "--address",
+        "127.0.0.1:7443",
+      )
+      check okImp{"status"}.getStr == "ok"
+      check okImp{"result", "revision"}.getInt == 2
+      check okImp{"result", "node", "name"}.getStr == "peer-b"
+      check okImp{"result", "node", "runtime"}.getStr == IdB
+      check okImp{"result", "node", "host"}.getStr == "127.0.0.1"
+      check okImp{"result", "node", "port"}.getInt == 7443
+      let (dcAfter, _) = readDaemonConfig(c.s).get
+      check dcAfter.remote.get.nodes.isSome and dcAfter.remote.get.nodes.get.len == 1
+      check dcAfter.remote.get.nodes.get[0].name == "peer-b"
+      check dcAfter.remote.get.nodes.get[0].endpoint.runtime_instance_id == Opt.some(
+        IdB
+      )
+
+      # Partial failure (second write fails because duplicate node name "peer-b"):
+      # first write (trust.cbor) STILL commits (rev 3) and error says node entry is missing
+      # and how to add it via daemon config set.
+      let peerCPath = c.dir / "c.cbor"
+      writeFile(
+        peerCPath,
+        textOf(LcnRemotePeer(anchor: c3.anchor, enrollment: c3.active(1)).encode.get),
+      )
+      let partial = c.ctl(
+        "remote",
+        "trust",
+        "import",
+        "@" & peerCPath,
+        "--node",
+        "peer-b",
+        "--address",
+        "127.0.0.1:7444",
+      )
+      check partial.code == 1
+      check "remote trust import succeeded (revision 3)" in partial.stderr
+      check "missing from daemon-config" in partial.stderr
+      check "daemon config set" in partial.stderr
+      let rtAfter = readRemoteTrust(c.s).get.get.file
+      check rtAfter.revision == 3
+      check rtAfter.enrollments.anyIt(keyOf(it).runtime == IdC)
+      # daemon-config still has only peer-b.
+      let (dcStill, _) = readDaemonConfig(c.s).get
+      check dcStill.remote.get.nodes.get.len == 1
+
   # The fixtures' keys, which only `free` releases.
   for p in [a, b, c3]:
     p.free()

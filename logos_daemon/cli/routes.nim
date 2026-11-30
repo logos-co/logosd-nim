@@ -131,6 +131,8 @@ type
     provider*: LogosNSRuntimeModuleProviderAddress
     access*: LogosNSRuntimeControlRouteAccess
     schema*: seq[byte] ## the projected `logos.schema_response`
+    rc*: ptr LogosRuntimeControlBinding ## nil: the table's local binding
+    allowContinuations*: bool ## true on a remote binding (`hops.nim` follows them)
 
   Lease* = object ## One command's use of a route's current handle.
     slot: int
@@ -250,7 +252,11 @@ proc releaseBox(b: ptr Box) =
   freeBox(b)
 
 proc materialize(
-    t: RouteTable, routeId: string, contract: Digest, schema: openArray[byte]
+    t: RouteTable,
+    rc: ptr LogosRuntimeControlBinding,
+    routeId: string,
+    contract: Digest,
+    schema: openArray[byte],
 ): Result[ptr Box, Failure] =
   ## [SPEC INTERFACE l.3901-3908] A handle for `routeId`, with its two end
   ## registrations (IF l.1477).
@@ -264,8 +270,8 @@ proc materialize(
       nil
     else:
       cast[ptr UncheckedArray[uint8]](unsafeAddr schema[0])
-  let r = t.rc.vtable.materializeRoute(
-    t.rc, cstring(routeId), addr root, p, csize_t(schema.len), addr box.handle
+  let r = rc.vtable.materializeRoute(
+    rc, cstring(routeId), addr root, p, csize_t(schema.len), addr box.handle
   )
   let shaped = checkOutcome(r, handleShape(box.handle.vtable, box.handle.state))
   if shaped.isErr:
@@ -329,10 +335,19 @@ proc establish(
     provider: Opt.some(spec.provider),
     access: spec.access,
   )
+  let estRc = if spec.rc != nil: spec.rc else: t.rc
   let resp = ?rcCall(
-    t.rc, "establish_route", req, LogosNSRuntimeControlEstablishRouteResponse, cancelFd
+    estRc, "establish_route", req, LogosNSRuntimeControlEstablishRouteResponse, cancelFd
   )
   if resp.continuations.len > 0:
+    if spec.allowContinuations and resp.routes.len == 0:
+      return err(
+        Failure(
+          code: ecNotReady,
+          message: "continuation",
+          continuation: Opt.some(resp.continuations[0]),
+        )
+      )
     # [G347; R l.3019-3020] The local binding resolves continuations itself.
     return err(
       failure(
@@ -348,7 +363,7 @@ proc establish(
   let rec = resp.routes[0]
   if rec.state.kind != LogosNSRuntimeControlRouteStateKind.Ready:
     return err(failureOfRecord(rec))
-  let box = ?t.materialize(rec.route, spec.contract, spec.schema)
+  let box = ?t.materialize(estRc, rec.route, spec.contract, spec.schema)
   ok((rec.route, expiresOf(rec), box))
 
 proc closeRoute(t: RouteTable, routeId: string) =
@@ -465,7 +480,7 @@ proc renew(t: RouteTable, i: int) =
     if r.isErr or r.get.route.state.kind != LogosNSRuntimeControlRouteStateKind.Ready:
       break attempt
     expires = expiresOf(r.get.route)
-    let b = t.materialize(routeId, contract, schemaBytes)
+    let b = t.materialize(t.rc, routeId, contract, schemaBytes)
     if b.isErr:
       break attempt
     fresh = b.get

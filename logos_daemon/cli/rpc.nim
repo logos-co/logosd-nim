@@ -46,6 +46,7 @@ type
     code*: ErrorCode
     message*: string
     detail*: Opt[seq[byte]]
+    continuation*: Opt[LogosNSRuntimeControlRouteContinuation]
 
   CallResult* = object ## A provider call's outcome.
     cancelled*: bool ## the launcher cancelled before the outcome
@@ -132,17 +133,18 @@ proc onComplete(
   var code = ecOk
   var resp, msg, det: SharedBuf
   var hasM, hasD = false
-  let st = checkOutcome(status, completionShape(response, responseLen, owner))
+  var st = checkOutcome(status, completionShape(response, responseLen, owner))
   if st.isErr:
     code = st.error.code
     if st.error.message.isSome:
-      let m = st.error.message.get
-      msg = shareRaw(unsafeAddr m[0], m.len)
-      hasM = m.len > 0
+      if st.error.message.get.len > 0:
+        msg = shareRaw(unsafeAddr st.error.message.get[0], st.error.message.get.len)
+        hasM = true
     if st.error.detail.isSome:
-      let d = st.error.detail.get
-      det = shareRaw(unsafeAddr d[0], d.len)
-      hasD = d.len > 0
+      if st.error.detail.get.len > 0:
+        det = shareRaw(unsafeAddr st.error.detail.get[0], st.error.detail.get.len)
+        hasD = true
+    wipe(st.eResultPrivate)
   elif response != nil and responseLen > 0:
     resp = shareRaw(response, int(responseLen))
   if ownerValid(owner) and owner.release != nil:
@@ -316,10 +318,12 @@ proc rcBytes*(
     bare: string,
     params: openArray[byte],
     cancelFd: cint = -1,
+    deadlineMs: Opt[int] = Opt.some(RcDeadlineMs),
 ): Result[seq[byte], Failure] =
   ## [SPEC INTERFACE §5.2] One Runtime Control call: the response's bytes. A
   ## cancelled call is CANCELLED.
-  let r = callAsync(rc, nil, bare, params, Opt.some(RcDeadlineMs), cancelFd, noSide())
+  let lim = Opt.some(min(deadlineMs.get(RcDeadlineMs), RcDeadlineMs))
+  let r = callAsync(rc, nil, bare, params, lim, cancelFd, noSide())
   if r.cancelled and not r.ok:
     return err(failure(ecCancelled, "the launcher cancelled"))
   if not r.ok:

@@ -13,6 +13,7 @@
 
 {.push raises: [], gcsafe.}
 
+import results
 import logos_sdk_common/cbor
 import logos_sdk_common/base/wipe
 
@@ -89,12 +90,22 @@ proc safeAt(o: var Out, s: openArray[char], i: var int): bool =
     return true
   false
 
-proc jsonText(o: var Out, s: openArray[char]) =
-  ## A JSON string as std/json's `escapeJson` writes it, then `terminalSafe`.
-  o.put('"')
+proc putSafe(o: var Out, s: openArray[char]) =
+  ## Writes `s` with `terminalSafe`'s escapes, without allocating.
   var i = 0
   while i < s.len:
     if o.safeAt(s, i):
+      continue
+    o.put(s[i])
+    inc i
+
+proc jsonText(o: var Out, s: openArray[char], safe = true) =
+  ## A JSON string as std/json's `escapeJson` writes it, plus `terminalSafe`
+  ## when `safe` is true.
+  o.put('"')
+  var i = 0
+  while i < s.len:
+    if safe and o.safeAt(s, i):
       continue
     let c = s[i]
     case c
@@ -352,6 +363,91 @@ proc markedTextLine*(v: CborValue): string =
   ## The response in diagnostic notation and a newline.
   exact(o):
     o.diag(v, safe = true)
+    o.put('\n')
+
+proc markedFailedJsonLine*(
+    deployment, command, code, message: string, detail: Opt[seq[byte]], declared: bool
+): string =
+  ## [G349; 5-7a plan §3.12] A marked method's failure envelope in one buffer
+  ## of its final size, so the caller can wipe it after writing.
+  var hasDecoded = false
+  var decodedVal: CborValue
+  if detail.isSome:
+    markedScope(true):
+      let d = decodeCbor(detail.get)
+      if d.isOk:
+        decodedVal = d.get
+        hasDecoded = true
+  defer:
+    if hasDecoded:
+      wipe(decodedVal)
+  var declMsg = ""
+  if declared and message.len > 0:
+    declMsg = exact(d):
+      d.jsonText(message, safe = false)
+      d.put(" (declared)")
+  defer:
+    if declMsg.len > 0:
+      wipe(declMsg)
+  exact(o):
+    o.put("{\"deployment\":")
+    o.jsonText(deployment)
+    o.put(",\"command\":")
+    o.jsonText(command)
+    o.put(",\"status\":\"error\"")
+    if code.len > 0:
+      o.put(",\"code\":")
+      o.jsonText(code)
+    if message.len > 0:
+      o.put(",\"message\":")
+      if declared:
+        o.jsonText(declMsg)
+      else:
+        o.jsonText(message)
+    if detail.isSome:
+      o.put(",\"detail\":")
+      if hasDecoded:
+        o.json(decodedVal)
+      else:
+        o.put("{\"hex\":\"")
+        o.putHex(detail.get)
+        o.put("\"}")
+    o.put("}\n")
+
+proc markedFailedTextLine*(
+    code, message: string, detail: Opt[seq[byte]], declared: bool
+): string =
+  ## [G349; 5-7a plan §3.12] A marked method's failure text line in one buffer
+  ## of its final size, so the caller can wipe it after writing.
+  var hasDecoded = false
+  var decodedVal: CborValue
+  if detail.isSome:
+    markedScope(true):
+      let d = decodeCbor(detail.get)
+      if d.isOk:
+        decodedVal = d.get
+        hasDecoded = true
+  defer:
+    if hasDecoded:
+      wipe(decodedVal)
+  exact(o):
+    o.put("logosctl: ")
+    if code.len > 0:
+      o.putSafe(code)
+      o.put(": ")
+    if declared and message.len > 0:
+      o.jsonText(message, safe = true)
+      o.put(" (declared)")
+    else:
+      o.putSafe(message)
+    if detail.isSome:
+      o.put("\n  detail: ")
+      if hasDecoded:
+        o.diag(decodedVal, safe = true)
+      else:
+        o.put("h'")
+        o.putHex(detail.get)
+        o.put('\'')
     o.put('\n')
 
 {.pop.}

@@ -145,7 +145,7 @@ offline (the session's files; writers hold its lock):
   remote trust anchor remove --id HEX
   remote trust enroll add @RECORD
   remote trust enroll revoke RUNTIME [--profile tls-tcp|quic]
-  remote trust import @PEER
+  remote trust import @PEER [--node NAME --address ADDR]
   remote credential new [--days N]
   remote credential show
   remote credential rotate [--days N]
@@ -2484,24 +2484,89 @@ fields); --provider names an export of that listener."""
       let bytes = ?readValue(spec)
       let peer = decodePeer(bytes).valueOr:
         return err(fail(ExitUsage, spec[1 .. ^1] & ": " & error))
-      if c.opt("node").isSome or c.opt("address").isSome:
+      let nodeOpt = c.opt("node")
+      let addrOpt = c.opt("address")
+      if nodeOpt.isSome != addrOpt.isSome:
         return err(
-          usage("remote trust import --node comes with the lcn_call nodes (5-7a-4)")
+          usage(
+            "remote trust import needs --node NAME and --address HOST:PORT together"
+          )
         )
+      var nodeName, nodeHost = ""
+      var nodePort = 0'u16
+      if nodeOpt.isSome:
+        nodeName = nodeOpt.get
+        if nodeName == "local":
+          return err(fail(ExitUsage, "node name \"local\" is reserved"))
+        if not isRemoteNodeName(nodeName):
+          return err(
+            fail(
+              ExitUsage,
+              "node name \"" & nodeName &
+                "\" must be lowercase letters, digits and '-' (starting with a letter)",
+            )
+          )
+        let hp = parseHostPort(addrOpt.get).valueOr:
+          return err(fail(ExitUsage, "--address " & addrOpt.get & ": " & error))
+        nodeHost = hp[0]
+        nodePort = hp[1]
+        if keyOf(peer.enrollment).profile != TlsTcpProfile:
+          return err(
+            fail(
+              ExitUsage,
+              "remote trust import --node supports only " & TlsTcpProfile & " peers",
+            )
+          )
       var lock = ?locked(s)
       defer:
         lock.release()
       let cur = ?remoteCurrent(s)
       let ch = ?remoteCommit(s, cur, cur.file.withPeer(peer))
-      ok(
-        s.remoteWritten(
-          "remote trust import",
-          ch,
-          "anchor " & lowerHex(peer.anchor.id) & " and " & $keyOf(peer.enrollment) &
-            " at revision " & $revisionOf(peer.enrollment) & " imported",
-          %*{"id": lowerHex(peer.anchor.id), "record": recordJson(peer.enrollment)},
+      let peerRuntime = keyOf(peer.enrollment).runtime
+      var j = %*{"id": lowerHex(peer.anchor.id), "record": recordJson(peer.enrollment)}
+      var text =
+        "anchor " & lowerHex(peer.anchor.id) & " and " & $keyOf(peer.enrollment) &
+        " at revision " & $revisionOf(peer.enrollment) & " imported"
+      if nodeOpt.isSome:
+        proc addNodeToConfig(): Result[void, string] =
+          let (curDc, _) = ?readDaemonConfig(s)
+          let updated =
+            ?withRemoteNode(curDc, nodeName, peerRuntime, nodeHost, nodePort)
+          let nextBytes = ?updated.encode
+          let t = ?readTrust(s)
+          discard ?prepareDaemon(
+            s,
+            nextBytes,
+            t,
+            hooksBuild = true,
+            exe = getAppFilename(),
+            pmCompanion = true,
+          )
+          writeAtomic(s.dir, DaemonConfigName, nextBytes)
+
+        let added = addNodeToConfig()
+        if added.isErr:
+          return err(
+            fail(
+              ExitUsage,
+              "remote trust import succeeded (revision " & $ch.state.file.revision &
+                "), but adding node \"" & nodeName & "\" to daemon-config failed (" &
+                added.error &
+                "): the node entry is missing from daemon-config; add it under " &
+                "remote.nodes with `logosctl daemon config get` and `logosctl daemon config set`",
+            )
+          )
+        j["node"] = %*{
+          "name": nodeName,
+          "runtime": peerRuntime,
+          "host": nodeHost,
+          "port": int(nodePort),
+        }
+        text.add(
+          "; node " & nodeName & " (" & nodeHost & ":" & $nodePort &
+            ") added to daemon-config"
         )
-      )
+      ok(s.remoteWritten("remote trust import", ch, text, j))
     else:
       err(usage("unknown remote trust command " & sub))
 

@@ -18,4 +18,13 @@ lcn_call.settings = {
   idle_timeout_ms: uint32,
   ; A route unused for this long is closed (G348; the idle policy, G350).
   route_idle_ms: uint32,
+  ; Configured remote nodes from daemon-config remote.nodes (G418; 5-7a-4).
+  ? nodes: [* lcn_call.node],
+}
+
+lcn_call.node = {
+  name: tstr .size (1..63),
+  runtime_instance_id: tstr .size (1..128),
+  host: tstr .size (1..255),
+  port: uint16,
 }

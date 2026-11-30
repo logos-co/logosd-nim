@@ -229,15 +229,26 @@ lcn.dc_test_diagnostics = {
 ; TLS handshakes with the Runtime's key; absent is "logosd". key-holder needs
 ; key_holder, the logos_keyholder program, and key_holder needs key-holder;
 ; "process-copy" is accepted only by a logosd built with -d:logosTestSigning.
-; listeners and exports (G412; RUNTIME §9.3.9): the deployment's remote
-; listener and provider export records, as Runtime Control holds them, only
-; with enabled; validated as Runtime Control validates them (l.3319-3321).
+; listeners, exports and nodes (G412, G418; RUNTIME §9.3.9): the deployment's
+; remote listener and provider export records, and lcn_call's configured remote
+; nodes, only with enabled.
 lcn.dc_remote = {
   enabled: bool,
   ? signing: lcn.dc_remote_signing,
   ? key_holder: lcn.app_path,
   ? listeners: [* lcn.rc_remote_listener_record],
   ? exports: [* lcn.rc_provider_export_record],
+  ? nodes: [* lcn.dc_remote_node],
+}
+
+lcn.dc_remote_endpoint = {
+  ? runtime_instance_id: lcn.rt_runtime_instance_id,
+  address: lcn.rc_remote_listener_address,
+}
+
+lcn.dc_remote_node = {
+  name: tstr .size (1..63),
+  endpoint: lcn.dc_remote_endpoint,
 }
 
 lcn.dc_remote_signing = "logosd" / "key-holder" / "process-copy"

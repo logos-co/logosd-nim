@@ -134,7 +134,8 @@ const
     "lcn.dc_restart", "lcn.dc_override", "lcn.dc_call_audit", "lcn.dc_evidence_store",
     "lcn.dc_permissions", "lcn.dc_ctl", "lcn.dc_cli", "lcn.dc_package_manager",
     "lcn.dc_test_hooks", "lcn.dc_test_diagnostics", "lcn.dc_remote",
-    "lcn.dc_remote_signing", "lcn.dc_preparation", "lcn.dc_preparation_undo",
+    "lcn.dc_remote_endpoint", "lcn.dc_remote_node", "lcn.dc_remote_signing",
+    "lcn.dc_preparation", "lcn.dc_preparation_undo",
   ]
   TrustRules = ["lcn.trust_mark", "lcn.ev_key_binding"]
   TrustdocRules = [
@@ -748,6 +749,148 @@ suite "dc.remote: allow-all, listeners and exports [IMPL-DECISION G412] [IMPL-DE
         let r = prepared(withProgram(withRecords(@[])))
         if r.isOk: "" else: r.error
     )
+
+  test "[IMPL-DECISION G418] remote.nodes: validated, refused without remote.enabled, passed into lcn_call settings":
+    const PeerB = "7d0e3f1a-9b2c-4a5d-8e6f-1a2b3c4d5e6f"
+    const PeerC = "8e1f4a2b-0c3d-4b6e-9f70-2b3c4d5e6f70"
+    proc nodeJson(name, rid, address: string): string =
+      "{\"name\": \"" & name & "\", \"endpoint\": {" &
+        (if rid.len > 0: "\"runtime_instance_id\": \"" & rid & "\", " else: "") &
+        "\"address\": " & address & "}}"
+
+    proc withNodes(nodes: seq[string], enabled = true): string =
+      "{\"enabled\": " & $enabled & ", \"nodes\": [" & nodes.join(", ") & "]}"
+
+    let okTwo = checked(
+      remoteText(
+        withNodes(
+          @[
+            nodeJson("peer-b", PeerB, tlsAddress(7410)),
+            nodeJson(
+              "peer-c",
+              PeerC,
+              tlsAddress(7411, ", \"profile\": \"logos.remote.tls-tcp\""),
+            ),
+          ]
+        )
+      )
+    )
+    check okTwo.isOk
+    if okTwo.isOk:
+      check okTwo.get.remote.nodes.len == 2
+      check okTwo.get.remote.nodes[0] ==
+        RemoteNode(name: "peer-b", runtimeId: PeerB, host: "127.0.0.1", port: 7410)
+      check okTwo.get.remote.nodes[1] ==
+        RemoteNode(name: "peer-c", runtimeId: PeerC, host: "127.0.0.1", port: 7411)
+
+    for (rem, why) in [
+      (
+        withNodes(@[nodeJson("peer-b", PeerB, tlsAddress(7410))], enabled = false),
+        "remote.nodes needs remote.enabled",
+      ),
+      (
+        withNodes(@[nodeJson("local", PeerB, tlsAddress(7410))]),
+        "\"local\" is reserved",
+      ),
+      (
+        withNodes(@[nodeJson("PeerB", PeerB, tlsAddress(7410))]),
+        "lowercase letters, digits and '-'",
+      ),
+      (
+        withNodes(@[nodeJson("peer_b", PeerB, tlsAddress(7410))]),
+        "lowercase letters, digits and '-'",
+      ),
+      (
+        withNodes(
+          @[
+            nodeJson("peer-b", PeerB, tlsAddress(7410)),
+            nodeJson("peer-b", PeerC, tlsAddress(7411)),
+          ]
+        ),
+        "duplicate node name",
+      ),
+      (
+        withNodes(@[nodeJson("peer-b", "", tlsAddress(7410))]),
+        "needs endpoint.runtime_instance_id",
+      ),
+      (
+        withNodes(@[nodeJson("peer-b", "not-a-uuid", tlsAddress(7410))]),
+        "lowercase UUID version 4",
+      ),
+      (
+        withNodes(@[nodeJson("peer-b", RemoteId, tlsAddress(7410))]),
+        "names this Runtime",
+      ),
+      (
+        withNodes(
+          @[
+            nodeJson(
+              "peer-b", PeerB,
+              "{\"transport\": \"quic\", \"host\": \"127.0.0.1\", \"port\": 7410}",
+            )
+          ]
+        ),
+        "must use a tls-tcp address",
+      ),
+      (
+        withNodes(
+          @[
+            nodeJson(
+              "peer-b", PeerB, tlsAddress(7410, ", \"profile\": \"logos.remote.quic\"")
+            )
+          ]
+        ),
+        "profile must be logos.remote.tls-tcp",
+      ),
+    ]:
+      checkpoint why
+      check why in refusal(remoteText(rem))
+
+    # parseHostPort and withRemoteNode helpers (D3)
+    check parseHostPort("127.0.0.1:9443").get == ("127.0.0.1", 9443'u16)
+    check parseHostPort("[::1]:9443").get == ("::1", 9443'u16)
+    check parseHostPort("127.0.0.1:0").isErr
+    check parseHostPort("127.0.0.1:70000").isErr
+    check parseHostPort("no-port").isErr
+    check parseHostPort("::1:9443").isErr
+    let baseDc = dcOf(remoteText("{\"enabled\": true}"))
+    let added = withRemoteNode(baseDc, "peer-b", PeerB, "127.0.0.1", 7410'u16)
+    check added.isOk and added.get.remote.get.nodes.get.len == 1
+    check withRemoteNode(added.get, "peer-b", PeerC, "127.0.0.1", 7411'u16).isErr
+    check withRemoteNode(baseDc, "peer-self", RemoteId, "127.0.0.1", 7410'u16).isErr
+    check withRemoteNode(dcOf(dcText()), "peer-b", PeerB, "127.0.0.1", 7410'u16).isErr
+
+    # Compose provisions remote.nodes into lcn_call.settings.
+    let cliArt =
+      "{\"artifact\": {\"id\": \"lcn_call\", \"local_path\": \"" & dq(getAppFilename()) &
+      "\", \"hash\": h'" & repeat("00", 32) &
+      "', \"hash_suite\": \"logos.hash-suite.blake3-256\"}}"
+    let withCli = dcText(
+        extra =
+          "\"cli\": " & cliArt & ", \"remote\": " &
+          withNodes(@[nodeJson("peer-b", PeerB, tlsAddress(7410))])
+      )
+      .replace(
+        "{\"runtime_instance_id\": \"rt-1\"}",
+        "{\"runtime_instance_id\": \"" & RemoteId & "\", \"module_host\": \"" &
+          dq(getAppFilename()) & "\"}",
+      )
+    let p = prepared(withCli)
+    if p.isErr:
+      checkpoint p.error
+    check p.isOk
+    if p.isOk:
+      var found = false
+      for m in p.get.composition.appConfig.modules:
+        if m.instance == CliInstance:
+          found = true
+          let cfg = LcnCallSettings.decode(m.provisioned_configuration.get).get
+          check cfg.nodes.isSome and cfg.nodes.get.len == 1
+          check cfg.nodes.get[0].name == "peer-b"
+          check cfg.nodes.get[0].runtime_instance_id == PeerB
+          check cfg.nodes.get[0].host == "127.0.0.1"
+          check cfg.nodes.get[0].port == 7410'u16
+      check found
 
 # dc.compose -------------------------------------------------------------------------
 

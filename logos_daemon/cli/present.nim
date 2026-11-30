@@ -163,11 +163,30 @@ proc doneMarked*(p: Presenter, v: CborValue): Result[void, SinkError] =
   r
 
 proc failed*(
-    p: Presenter, code, message: string, detail = Opt.none(seq[byte]), declared = false
+    p: Presenter,
+    code, message: string,
+    detail = Opt.none(seq[byte]),
+    declared = false,
+    marked = false,
 ): Result[void, SinkError] =
-  ## [G349] A failure: the envelope on stdout, or the banner and
-  ## `logosctl: CODE: message` on stderr. `declared` marks text a provider or
-  ## a Runtime forwarded.
+  ## [G349; 5-7a plan §3.12] A failure: the envelope on stdout, or the banner
+  ## and `logosctl: CODE: message` on stderr. `declared` marks text a provider
+  ## or a Runtime forwarded. When `marked` is true (a failure of a marked
+  ## method), the output line is built in one buffer and wiped after the write
+  ## so provider-supplied failure text or detail leaves no copy in lcn_call.
+  if marked:
+    if p.json:
+      var text =
+        markedFailedJsonLine(p.deployment, p.command, code, message, detail, declared)
+      let r = p.output.put(text)
+      wipe(text)
+      return r
+    if p.nonProduction:
+      ?p.errors.line(Banner)
+    var text = markedFailedTextLine(code, message, detail, declared)
+    let r = p.errors.put(text)
+    wipe(text)
+    return r
   let msg =
     if declared and message.len > 0:
       declaredText(message)

@@ -346,15 +346,26 @@ lcn.dc_test_diagnostics = {
 ; TLS handshakes with the Runtime's key; absent is "logosd". key-holder needs
 ; key_holder, the logos_keyholder program, and key_holder needs key-holder;
 ; "process-copy" is accepted only by a logosd built with -d:logosTestSigning.
-; listeners and exports (G412; RUNTIME §9.3.9): the deployment's remote
-; listener and provider export records, as Runtime Control holds them, only
-; with enabled; validated as Runtime Control validates them (l.3319-3321).
+; listeners, exports and nodes (G412, G418; RUNTIME §9.3.9): the deployment's
+; remote listener and provider export records, and lcn_call's configured remote
+; nodes, only with enabled.
 lcn.dc_remote = {
   enabled: bool,
   ? signing: lcn.dc_remote_signing,
   ? key_holder: lcn.app_path,
   ? listeners: [* lcn.rc_remote_listener_record],
   ? exports: [* lcn.rc_provider_export_record],
+  ? nodes: [* lcn.dc_remote_node],
+}
+
+lcn.dc_remote_endpoint = {
+  ? runtime_instance_id: lcn.rt_runtime_instance_id,
+  address: lcn.rc_remote_listener_address,
+}
+
+lcn.dc_remote_node = {
+  name: tstr .size (1..63),
+  endpoint: lcn.dc_remote_endpoint,
 }
 
 lcn.dc_remote_signing = "logosd" / "key-holder" / "process-copy"
@@ -380,7 +391,7 @@ them ([PACKAGE-MANAGER.md](../../docs/PACKAGE-MANAGER.md) for the last).
 | `orchestration` | `start`: the operator instances the orchestrator starts, in order; `restart`, `overrides`, `resync_ms`: its restart policy ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "The reference orchestration module"). An override may name `logosctl` or `authority`, and with a `package_manager` section `package_manager`. `start` may not name `package_manager`: logosd starts it itself, after the operator's list (G491). `preparations` and `prepare_grace_ms` are not part of the orchestrator's value: logosd passes them with each preparation request it makes (§7, §13; DECISIONS G562, G568). `preparations`: the calls the orchestrator makes before an operator instance is stopped or the Runtime shut down, each `lcn.dc_preparation`, checked by core's `validatePreparations` and logosd's rules: operator modules only, an `instance` in `modules`, and under `capability-authority` a contract, the entry's own or its module's `primary_contract`, for the grant logosd writes (S2). `prepare_grace_ms`: the bound of a shutdown's preparation phase, 1 to 600000, default 30000, before and outside `shutdown_grace_ms` (G563). |
 | `call_audit` | `call_records` and `evidence` as in the host configuration; `store` (§9) needs `evidence`. |
 | `routing`, `transport` | As in the host configuration. |
-| `remote` | The remote profile `logos.remote.tls-tcp` ([REMOTE.md](../../docs/REMOTE.md); DECISIONS G407-G410). `enabled`: logosd starts its remote side, which reads the remote trust input (§6a) and needs `runtime.runtime_instance_id` to be a lowercase UUID version 4 (RUNTIME l.2592-2593). `signing`: what signs the TLS handshakes with the Runtime's key, `logosd` (the default) or `key-holder`, the `logos_keyholder` program at `key_holder` (an absolute path, checked as `runtime.module_host` is); `process-copy` is refused except by a logosd built for tests. |
+| `remote` | The remote profile `logos.remote.tls-tcp` ([REMOTE.md](../../docs/REMOTE.md); DECISIONS G407-G410, G412, G416, G418). `enabled`: logosd starts its remote side, which reads the remote trust input (§6a) and needs `runtime.runtime_instance_id` to be a lowercase UUID version 4 (RUNTIME l.2592-2593). `signing`: what signs the TLS handshakes with the Runtime's key, `logosd` (the default) or `key-holder`, the `logos_keyholder` program at `key_holder` (an absolute path, checked as `runtime.module_host` is); `process-copy` is refused except by a logosd built for tests. `listeners` and `exports`: this Runtime's served listeners and provider exports. `nodes`: `lcn_call`'s configured remote nodes (`[a-z][a-z0-9-]*`, never `"local"`, unique names, lowercase UUIDv4 `runtime_instance_id` other than this Runtime's, `tls-tcp` address); provisioned into `lcn_call.settings` at start (G418). A node naming an unenrolled Runtime loads with a start warning and fails `NOT_AUTHORISED` at use. |
 | `permissions` | `profile`: absent selects the reference profile `logos-core-nim.permission-profile.v1`, since logosd always selects one; `initial`: the operator instances' settings. An entry naming a system instance or module is refused: logosd provisions those itself (§5). |
 | `state_transfers` | As in the host configuration: an operator instance's replacement continues from its state, applied once at the next start (§11, "Replacing an instance"). Neither side may be a system instance. |
 | `ctl` | The socket (§7): `socket_dir` (absolute; default `<session>/run`), `workers` (1–32, default 4), `idle_timeout_ms` (100–600000, default 30000). |
@@ -944,7 +955,7 @@ change applies at the next start of logosd (B3), and the command says so.
 | `remote trust anchor remove --id HEX` | a withdrawal (l.2677). Records that name the anchor stay, and fail closed |
 | `remote trust enroll add @RECORD` | one record, `.cbor` or `.diag`, in the published schema: a new key, or a higher revision than the record held. The same record changes nothing; a lower revision, or another record at the same revision, is refused, so no command makes a stale record or a conflict |
 | `remote trust enroll revoke RUNTIME [--profile tls-tcp\|quic]` | a `revoked` record one revision above the record held; it adds that the restart is what closes that Runtime's connections |
-| `remote trust import @PEER` | a peer file's anchor and record as one change; the record must name that anchor. `--node` and `--address`, which add the peer to `lcn_call`'s nodes, come with the nodes (5-7a-4) |
+| `remote trust import @PEER [--node NAME --address ADDR]` | a peer file's anchor and record as one change; the record must name that anchor. With `--node NAME --address HOST:PORT` (both together; G418), performs a second offline write under the session lock adding `NAME` to `daemon-config`'s `remote.nodes`; if the second write fails, the trust import stays committed and the error names the missing node entry and how to add it with `daemon config set` |
 
 - **Every writer** builds the next file with one edit and checks it as a start would, against the mark
   when there is one, so it never writes a file logosd refuses. It writes revision + 1, or nothing when the
@@ -1324,9 +1335,9 @@ logosctl events --for 30s
   live `lcn_call` socket. The next start empties `run/` and restores `lcn_call` as `error`
   `host-terminated` (R l.3634) with its requested intent: the orchestrator's first pass resumes it, as it
   does any such instance (G289), and a command that comes first recovers it itself (Activation, below).
-- **Configuration.** `lcn_call.settings`, provisioned by logosd at every start from `cli` and the trust
-  file (socket, workers, streams, idle timeouts, deployment). The logosctl instance may not stage, apply
-  or retire it (S8, §5).
+- **Configuration.** `lcn_call.settings`, provisioned by logosd at every start from `cli`, `remote.nodes`
+  (G418) and the trust file (socket, workers, streams, idle timeouts, deployment, configured remote nodes).
+  The logosctl instance may not stage, apply or retire it (S8, §5).
 
 ### Activation (BCP l.389)
 
@@ -1530,12 +1541,14 @@ lcn.cli_refused = {
 
 
 - The launcher sends one `lcn.cli_message`: `protocol`, an optional `target` node (absent: `local`, this
-  Runtime), `output` (`json` or `text`), `fds` naming each descriptor's role (`stdout`, `stderr`, then one
+  Runtime; or a name from `remote.nodes`, lazily bound with `connect_remote` and released before destroy),
+  `output` (`json` or `text`), `fds` naming each descriptor's role (`stdout`, `stderr`, then one
   `file` per `@FILE`), an optional `deadline_ms`, and the `command`: `call` (provider, method, `args` or
-  `json`), `describe` (provider), `subscribe` and `events` (Streams, below), or `rc` (reserved for
-  remote nodes, refused). A provider is a module, an optional instance, and an optional `contract` root
-  that selects any of its exact contract views (primary, implemented interface or extended view;
-  absent: primary).
+  `json`), `describe` (provider), `subscribe` and `events` (Streams, below), or `rc` (enabled on configured
+  remote node bindings; refused on `local`). A provider is a module, an optional instance, and an optional
+  `contract` root that selects any of its exact contract views (primary, implemented interface or extended
+  view; absent: primary). On a remote node, continuations from `establish_route` are followed through
+  `hops.nim` over configured node addresses only (at most 4 hops, cycle-checked, own Runtime refused).
 - The descriptors travel as `SCM_RIGHTS` on the frame's first byte, at most 16. `lcn_call` makes them
   close-on-exec at once, closes every one it received when it refuses a frame, and closes them all when
   the command ends, before it answers, so a reader of a pipe sees its end.
@@ -1564,13 +1577,15 @@ lcn.cli_refused = {
   a provider supplied (an error message or detail) is labelled "(declared)" and has control characters
   replaced. Every output carries the `NON-PRODUCTION deployment` line when the switch is on.
 - **Marked methods** (a request or response with a marked field; G349's N-2d amendment, INTERFACE §1.4.1)
-  are called on the local node only. A marked request takes each field from a file, `NAME=@FILE` or
+  are called on the local node only: a call to a marked method through a remote node is refused locally
+  (exit 1 naming the method) before any file is read. A marked request takes each field from a file, `NAME=@FILE` or
   `NAME=@-`: a `NAME=VALUE` or `--request` for one is refused before anything is read (exit 1), since a
   value on the command line is in the shell's history and in the process's arguments, which nothing
   erases; do not type a secret there even so. A structured field of a marked request cannot be given
   yet (there is no `--request @FILE`). A marked response is written to stdout only, as any response, and
   never to a failure or the log. The launcher and `lcn_call` erase every copy they make of a marked
-  request or response, whatever the outcome: a refusal, a provider's failure, a cancel, a reader that
+  request, response, or provider-supplied failure message and detail (`present.failed` marked-aware),
+  whatever the outcome: a refusal, a provider's failure, a cancel, a reader that
   closed stdout. Their messages name the field and the request's fields, never a value: a type error
   says the file does not read as the field's type, and a size error states the length. A marked method
   is refused (exit 1) on another node (a remote path has no erasure promise, INTERFACE l.373) and by a
@@ -1965,8 +1980,16 @@ included), and a lock another process holds refuses the start, naming the pid wr
   at a listener by its cause and the TLS verifier's step, never the peer (RUN-0587: `remote listener
   <host:port>: <n> TLS handshake(s) failed (<cause>[, step <s>])`, folded per cause and step); and the
   enrollment-start events (§6a). No ticket, channel binding or key material is in any of them.
-- **Not yet:** this Runtime as a source, its consumers' routes to another Runtime's providers (step
-  5-7a-4).
+- **Source side — outbound Runtime Control and remote routes** (G416, G418, G572–G575, step 5-7a-4):
+  a module authorized by a `runtime-control` policy rule naming `runtimes` (G574) may call
+  `connect_remote` toward an actively enrolled target Runtime. logosd spawns one `logos_remote target`
+  process per target Runtime (supervised with restart lock `work/remote/target-<hash>.lock`, stopped after
+  an idle grace once its bindings and sessions end, G572). Remote Runtime Control calls travel over the
+  control channel; materialized remote routes connect the consumer's Module Host directly to the target
+  process's local leg (`consumer host <-> target process <-> TLS <-> listener process <-> provider host`),
+  never routing module payloads through logosd (G573). `lcn_call` exposes configured `remote.nodes` via
+  `--node NAME` and `{op: "rc"}`, follows continuations through `hops.nim`, refuses marked methods on
+  remote nodes locally, and releases its remote bindings before destroy (G418).
 
 ## 11. State protection
 
