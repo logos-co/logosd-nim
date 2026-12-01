@@ -23,7 +23,8 @@ import logos_core/runtime/authz
 from logos_core/runtime/store import openStore, close
 from logos_core/runtime/authscopes import evaluateRequest, AuthorityModule
 from logos_core/authority/scopes import caContractInfo
-from logos_core/authority/facts import InstanceFacts, putInstance, putProvider
+from logos_core/authority/facts import
+  InstanceFacts, putInstance, putProvider, putFacade
 from logos_sdk_common/contracts/rc_types import LogosNSRuntimeControlRouteAccess, encode
 from logos_sdk_common/cbor/encode import cmpBytes
 import logos_sdk_common/contracts/generated/lcn_storage_fetch_root
@@ -3335,6 +3336,206 @@ suite "dc.pkg: package-backed modules/declarations, PM-first ordering, allow_run
       # Other instances never get S15.
       check not e.allows(caReq(aaCall, "issue_grant", "a", decl = issueRoot))
       e.close()
+
+suite "dc.facades: remote.facades, facade_freshness_ms, max_continuation_hops and composition [5-7b]":
+  const
+    LocalRtId = "11111111-1111-4111-8111-111111111111"
+    PeerRtId = "22222222-2222-4222-8222-222222222222"
+    TestCommit =
+      "{\"commitment_model\": \"logos.commitment-model.2026-10\", " & "\"schema_root\": " &
+      Zero32 & ", " & "\"hash_profile\": \"logos.hash-profile.2026-08.choice-index\", " &
+      "\"hash_suite\": \"logos.hash-suite.blake3-256\"}"
+
+  proc facadeJson(
+      provider = "fac-meter",
+      module = "meter_module",
+      targetRt = PeerRtId,
+      targetProv = Opt.some("p-remote"),
+      targetMod = Opt.none(string),
+      started = false,
+  ): string =
+    var tgt =
+      "\"runtime_instance_id\": \"" & targetRt &
+      "\", \"address\": {\"transport\": \"tls-tcp\", \"host\": \"127.0.0.1\", \"port\": 9443}"
+    if targetProv.isSome:
+      tgt.add(", \"provider\": \"" & targetProv.get & "\"")
+    if targetMod.isSome:
+      tgt.add(", \"module\": \"" & targetMod.get & "\"")
+    result =
+      "{\"provider\": \"" & provider & "\", \"module\": \"" & module &
+      "\", \"primary_contract\": " & TestCommit & ", \"target\": {" & tgt & "}"
+    if started:
+      result.add(", \"started\": true")
+    result.add("}")
+
+  proc remoteDcText(remoteBody: string, extra = ""): string =
+    "{\"format\": \"logos-core-nim.daemon-config.v1\", " &
+      "\"runtime\": {\"runtime_instance_id\": \"" & LocalRtId & "\"}, " & "\"policy\": " &
+      CaPolicy & ", \"remote\": {" & remoteBody & "}" &
+      (if extra.len > 0: ", " & extra else: "") & "}"
+
+  test "valid remote.facades, facade_freshness_ms and max_continuation_hops compose into LcnAppRemote":
+    let diag = remoteDcText(
+      "\"enabled\": true, \"facade_freshness_ms\": 500, \"max_continuation_hops\": 6, " &
+        "\"facades\": [" & facadeJson() & "]"
+    )
+    let c = checked(diag).expect("valid facade daemon-config")
+    check c.remote.enabled
+    check c.remote.facadeFreshnessMs == 500'u32
+    check c.remote.maxContinuationHops == 6'u8
+    check c.remote.facades.len == 1
+    check c.remote.facades[0].provider == "fac-meter"
+    check c.remote.facades[0].module == "meter_module"
+    check "meter_module" in configuredModuleNames(c.value)
+    # Boundaries 100..3600000 and 1..16 are accepted; defaults are 30000 and 4.
+    let def = checked(remoteDcText("\"enabled\": true")).expect("defaults")
+    check def.remote.facadeFreshnessMs == DefaultFacadeFreshnessMs
+    check def.remote.maxContinuationHops == DefaultMaxContinuationHops
+    check checked(
+      remoteDcText(
+        "\"enabled\": true, \"facade_freshness_ms\": 100, \"max_continuation_hops\": 1"
+      )
+    ).isOk
+    check checked(
+      remoteDcText(
+        "\"enabled\": true, \"facade_freshness_ms\": 3600000, \"max_continuation_hops\": 16"
+      )
+    ).isOk
+    when defined(posix):
+      let s = freshSession()
+      let prep =
+        prepareDaemon(s, dcBytes(diag), prod).expect("prepareDaemon with facade")
+      check prep.composition.appConfig.remote.isSome
+      let appRem = prep.composition.appConfig.remote.get
+      check appRem.facade_freshness_ms == Opt.some(500'u32)
+      check appRem.max_continuation_hops == Opt.some(6'u8)
+      check appRem.facades.isSome and appRem.facades.get.len == 1
+      check appRem.facades.get[0].provider == "fac-meter"
+
+  test "remote.facades, facade_freshness_ms and max_continuation_hops are refused when remote.enabled is false":
+    check "need remote.enabled" in
+      refusal(remoteDcText("\"enabled\": false, \"facades\": [" & facadeJson() & "]"))
+    check "need remote.enabled" in
+      refusal(remoteDcText("\"enabled\": false, \"facade_freshness_ms\": 500"))
+    check "need remote.enabled" in
+      refusal(remoteDcText("\"enabled\": false, \"max_continuation_hops\": 4"))
+
+  test "facade_freshness_ms and max_continuation_hops out-of-range values are refused":
+    check "remote.facade_freshness_ms" in
+      refusal(remoteDcText("\"enabled\": true, \"facade_freshness_ms\": 99"))
+    check "remote.facade_freshness_ms" in
+      refusal(remoteDcText("\"enabled\": true, \"facade_freshness_ms\": 3600001"))
+    check "remote.max_continuation_hops" in
+      refusal(remoteDcText("\"enabled\": true, \"max_continuation_hops\": 0"))
+    check "remote.max_continuation_hops" in
+      refusal(remoteDcText("\"enabled\": true, \"max_continuation_hops\": 17"))
+
+  test "facade validation refuses empty list, reserved names, collisions, duplicates and bad targets":
+    check "empty" in refusal(remoteDcText("\"enabled\": true, \"facades\": []"))
+    check "reserved instance id" in
+      refusal(
+        remoteDcText(
+          "\"enabled\": true, \"facades\": [" & facadeJson("orchestrator") & "]"
+        )
+      )
+    check "reserved prefix" in
+      refusal(
+        remoteDcText(
+          "\"enabled\": true, \"facades\": [" & facadeJson("logos_fac") & "]"
+        )
+      )
+    check "collides with an operator instance" in
+      refusal(
+        remoteDcText(
+          "\"enabled\": true, \"facades\": [" & facadeJson("svc-1") & "]",
+          extra = "\"modules\": [" & hostedModule("svc-1", "svc_mod") & "]",
+        )
+      )
+    check "duplicate facade provider id" in
+      refusal(
+        remoteDcText(
+          "\"enabled\": true, \"facades\": [" & facadeJson("fac-a") & ", " &
+            facadeJson("fac-a", "other_mod") & "]"
+        )
+      )
+    check "reserved module name" in
+      refusal(
+        remoteDcText(
+          "\"enabled\": true, \"facades\": [" & facadeJson("fac-a", CtlModule) & "]"
+        )
+      )
+    check "reserved module-name prefix" in
+      refusal(
+        remoteDcText(
+          "\"enabled\": true, \"facades\": [" & facadeJson("fac-a", "logos_custom") & "]"
+        )
+      )
+    check "UUID version 4" in
+      refusal(
+        remoteDcText(
+          "\"enabled\": true, \"facades\": [" &
+            facadeJson(targetRt = "11111111-1111-1111-8111-111111111111") & "]"
+        )
+      )
+    check "names this Runtime" in
+      refusal(
+        remoteDcText(
+          "\"enabled\": true, \"facades\": [" & facadeJson(targetRt = LocalRtId) & "]"
+        )
+      )
+    check "target.module uses the reserved" in
+      refusal(
+        remoteDcText(
+          "\"enabled\": true, \"facades\": [" &
+            facadeJson(targetMod = Opt.some("logos_hidden")) & "]"
+        )
+      )
+
+  test "S3 allows logosctl facade lifecycle/observation and S6 allows lcn_call RC calls on facades":
+    var e = openPolicy(cliPolicyText(), cli = true)
+    check e.facts.putInstance(CtlInstance, InstanceFacts(module: CtlModule)).isOk
+    check e.facts.putInstance(CliInstance, InstanceFacts(module: CliModule)).isOk
+    check e.facts.putFacade("fac-meter", "meter_module").isOk
+    for op in ["start_module", "stop_module"]:
+      check e.allows(
+        AuthzRequest(
+          action: aaLifecycle,
+          operation: op,
+          consumer: CtlInstance,
+          target: "fac-meter",
+          provider: "fac-meter",
+          providerSelector: true,
+          module: "meter_module",
+        )
+      )
+    check e.allows(
+      AuthzRequest(
+        action: aaObserve,
+        operation: "get_readiness",
+        consumer: CtlInstance,
+        target: "fac-meter",
+        provider: "fac-meter",
+        providerSelector: true,
+        module: "meter_module",
+      )
+    )
+    check e.allows(
+      AuthzRequest(
+        action: aaObserve,
+        operation: "describe_provider",
+        consumer: CliInstance,
+        target: "fac-meter",
+        provider: "fac-meter",
+        providerSelector: true,
+        module: "meter_module",
+      )
+    )
+    check e.allows(
+      AuthzRequest(
+        action: aaRuntimeControl, operation: "establish_route", consumer: CliInstance
+      )
+    )
+    e.close()
 
 suite "dc.docs: docs/DAEMON.md carries the schemas and the system rules verbatim":
   test "[PKG-0474] [IMPL-DECISION G503] every daemon CDDL file, the package trust file's and the launcher's, S1-S15 and logosd's preset of the resolver limits, word for word":

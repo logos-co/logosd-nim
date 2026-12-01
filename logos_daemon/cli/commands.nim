@@ -281,9 +281,15 @@ proc argInputs(
 # The provider ----------------------------------------------------------------------------
 
 proc findRecord(
-    c: Ctx, module: string, instance: Opt[string]
+    c: Ctx, module: string, instance, provider: Opt[string]
 ): Result[LogosNSRuntimeControlModuleRecord, Stop] =
-  ## [SPEC RUNTIME list_modules] The one record `module` (and `instance`) name.
+  ## [SPEC RUNTIME list_modules; 5-7b] The one record `module` (and optional
+  ## `instance` or `provider`) name. For a `remote-transport` facade record,
+  ## does not preemptively fail `NOT_READY` on `state != ready` (a newly
+  ## started or stale facade starts in `error`/`remote-state-unknown` until
+  ## consumer-attributed `establish_route` refreshes it).
+  if instance.isSome and provider.isSome:
+    return err(refused("--instance and --provider exclude each other"))
   var found: seq[LogosNSRuntimeControlModuleRecord] = @[]
   var cursor = Opt.none(string)
   for _ in 0 ..< MaxListPages:
@@ -295,19 +301,41 @@ proc findRecord(
     ).valueOr:
       return err(c.rcStop(error))
     for m in r.modules:
-      if m.module == module and (instance.isNone or m.instance == instance):
-        found.add(m)
+      if m.module != module:
+        continue
+      if instance.isSome and m.instance != instance:
+        continue
+      if provider.isSome:
+        if m.provider.isNone or m.provider.get.provider != provider.get:
+          continue
+      found.add(m)
     if r.next_cursor.isNone:
       break
     cursor = r.next_cursor
   if found.len == 0:
+    if provider.isSome:
+      return err(refused("no provider " & provider.get & " of module " & module))
     if instance.isSome:
       return err(refused("no instance " & instance.get & " of module " & module))
     return err(refused("no module " & module))
   if found.len > 1:
     var names: seq[string] = @[]
+    var hasFacade = false
     for m in found:
-      names.add(m.instance.get("(no instance)"))
+      if m.instance.isSome:
+        names.add(m.instance.get)
+      elif m.provider.isSome:
+        hasFacade = true
+        names.add("provider:" & m.provider.get.provider)
+      else:
+        names.add("(no instance)")
+    if hasFacade:
+      return err(
+        refused(
+          module & " has several providers (" & names.join(", ") &
+            "): name one with --instance or --provider"
+        )
+      )
     return err(
       refused(
         module & " has several instances (" & names.join(", ") &
@@ -315,28 +343,39 @@ proc findRecord(
       )
     )
   let rec = found[0]
-  if rec.state.kind != LogosNSRuntimeControlStateKind.Ready:
+  if rec.provider.isNone:
+    return err(refused(module & " has no provider"))
+  let isFacade = rec.mode.kind == LogosNSRuntimeControlModeKind.Remote_transport
+  if isFacade:
+    if rec.state.kind == LogosNSRuntimeControlStateKind.Unloaded:
+      return
+        err(Stop(exit: ExitRc, code: $ecNotReady, message: module & " is unloaded"))
+  elif rec.state.kind != LogosNSRuntimeControlStateKind.Ready:
     var msg = module & " is " & rec.state.stateText
     if rec.failure.isSome:
       msg.add(" (" & rec.failure.get & ")")
     if rec.reason.isSome:
       msg.add(": " & rec.reason.get)
     return err(Stop(exit: ExitRc, code: $ecNotReady, message: msg))
-  if rec.provider.isNone:
-    return err(refused(module & " has no provider"))
   ok(rec)
 
-proc describe(
-    c: Ctx, address: LogosNSRuntimeModuleProviderAddress, module: string
+proc describeOn(
+    rc: ptr LogosRuntimeControlBinding,
+    address: LogosNSRuntimeModuleProviderAddress,
+    module: string,
+    cancelFd: cint,
+    dropFlag: ptr bool = nil,
 ): Result[ModuleBinding, Stop] =
   ## [SPEC RUNTIME describe_provider; INTERFACE §2.6] The provider's validated
-  ## call surface. [IMPL] A `logos_` module name is a Logos system module.
+  ## call surface over `rc`.
   let req = LogosNSRuntimeControlDescribeProviderRequest(provider: address)
   let r = rcCall(
-    c.rc, "describe_provider", req, LogosNSRuntimeControlDescribeProviderResponse,
-    c.cancelFd,
+    rc, "describe_provider", req, LogosNSRuntimeControlDescribeProviderResponse,
+    cancelFd,
   ).valueOr:
-    return err(c.rcStop(error))
+    if error.code == ecTransport and dropFlag != nil:
+      dropFlag[] = true
+    return err(rcStop(error))
   let b = acceptCallSurfaceDescriptor(
     r.surface, module, AcceptOptions(system: module.startsWith("logos_"))
   ).valueOr:
@@ -348,6 +387,131 @@ proc describe(
       )
     )
   ok(b)
+
+proc describe(
+    c: Ctx, address: LogosNSRuntimeModuleProviderAddress, module: string
+): Result[ModuleBinding, Stop] =
+  ## [SPEC RUNTIME describe_provider; INTERFACE §2.6] The provider's validated
+  ## call surface. [IMPL] A `logos_` module name is a Logos system module.
+  describeOn(c.rc, address, module, c.cancelFd, c.dropNode)
+
+proc closeProbeRoutes(
+    rc: ptr LogosRuntimeControlBinding,
+    routes: openArray[LogosNSRuntimeControlRouteRecord],
+    cancelFd: cint,
+) =
+  for r in routes:
+    let req =
+      LogosNSRuntimeControlCloseRouteRequest(route: r.route, reason: Opt.some("probe"))
+    discard
+      rcCall(rc, "close_route", req, LogosNSRuntimeControlCloseRouteResponse, cancelFd)
+
+proc describeFacade(
+    c: Ctx, rec: LogosNSRuntimeControlModuleRecord, sel: LcnCliProvider
+): Result[ModuleBinding, Stop] =
+  ## [5-7b] Obtains a validated call surface for a `remote-transport` facade
+  ## record. If `describe_provider` answers `NOT_READY` (newly started or stale
+  ## facade without a fresh reflected surface, or an exported facade on a remote
+  ## node that returns a continuation), probes `establish_route` with empty
+  ## route access to trigger consumer-attributed facade refresh (local) or
+  ## resolve continuations through configured nodes (remote).
+  let first = c.describe(rec.provider.get, sel.module)
+  if first.isOk or first.error.code != $ecNotReady:
+    return first
+  var probeRoot: Digest
+  if sel.contract.isSome:
+    probeRoot = digestOf(sel.contract.get).valueOr:
+      return err(refused("--contract is 32 bytes"))
+  elif rec.primary_contract.isSome:
+    probeRoot = digestOf(rec.primary_contract.get.schema_root).valueOr:
+      return first
+  else:
+    return first
+  let emptyAccess = LogosNSRuntimeControlRouteAccess(
+    methods: Opt.some(newSeq[seq[byte]]()),
+    publish_events: Opt.some(newSeq[seq[byte]]()),
+    subscribe_events: Opt.some(newSeq[seq[byte]]()),
+  )
+  if not c.isRemote:
+    let key = requestKey().valueOr:
+      return err(rcStop(error))
+    let req = LogosNSRuntimeControlEstablishRouteRequest(
+      request_key: key,
+      contract: SchemaCommitment(schema_root: @probeRoot),
+      cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+        kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+      ),
+      provider: rec.provider,
+      access: emptyAccess,
+    )
+    let resp = rcCall(
+      c.rc, "establish_route", req, LogosNSRuntimeControlEstablishRouteResponse,
+      c.cancelFd,
+    ).valueOr:
+      return err(c.rcStop(error))
+    closeProbeRoutes(c.rc, resp.routes, c.cancelFd)
+    return c.describe(rec.provider.get, sel.module)
+  # Remote node (`--node`): follow continuations via configured nodes (`hops.nim`).
+  if c.env.nodes == nil:
+    return first
+  var curProvider = rec.provider.get
+  var hasHopLease = false
+  var hopLease: NodeLease
+  defer:
+    if hasHopLease:
+      releaseLease(hopLease)
+  var path: seq[HopStep] =
+    @[HopStep(runtimeId: c.remoteRuntimeId, provider: curProvider.provider)]
+  while true:
+    let curRc = if hasHopLease: hopLease.rc else: c.rc
+    let curDrop =
+      if hasHopLease:
+        addr hopLease.dropOnRelease
+      else:
+        c.dropNode
+    let key = requestKey().valueOr:
+      return err(rcStop(error))
+    let req = LogosNSRuntimeControlEstablishRouteRequest(
+      request_key: key,
+      contract: SchemaCommitment(schema_root: @probeRoot),
+      cardinality: LogosNSRuntimeControlProviderRequirementCardinality(
+        kind: LogosNSRuntimeControlProviderRequirementCardinalityKind.Single
+      ),
+      provider: Opt.some(curProvider),
+      access: emptyAccess,
+    )
+    let resp = rcCall(
+      curRc, "establish_route", req, LogosNSRuntimeControlEstablishRouteResponse,
+      c.cancelFd,
+    ).valueOr:
+      if error.code == ecTransport and curDrop != nil:
+        curDrop[] = true
+      return err(rcStop(error))
+    if resp.routes.len > 0:
+      closeProbeRoutes(curRc, resp.routes, c.cancelFd)
+      return describeOn(curRc, curProvider, sel.module, c.cancelFd, curDrop)
+    if resp.continuations.len == 0:
+      return first
+    if hasHopLease:
+      releaseLease(hopLease)
+      hasHopLease = false
+    let ownId = c.env.nodes.ownRuntimeId(c.cancelFd).valueOr:
+      return err(rcStop(error))
+    let nh = nextHop(c.env.nodes.configuredNodes(), ownId, path, resp.continuations[0]).valueOr:
+      return err(Stop(exit: error.exit, code: error.code, message: error.message))
+    path.add(nh.step)
+    let nl = acquireNode(c.env.nodes, nh.node).valueOr:
+      return err(rcStop(error))
+    hopLease = nl
+    hasHopLease = true
+    curProvider = LogosNSRuntimeModuleProviderAddress(
+      runtime_instance_id: Opt.some(nh.step.runtimeId), provider: nh.provider
+    )
+    let d = describeOn(
+      hopLease.rc, curProvider, sel.module, c.cancelFd, addr hopLease.dropOnRelease
+    )
+    if d.isOk or d.error.code != $ecNotReady:
+      return d
 
 func contractViews*(b: ModuleBinding): seq[Digest] =
   ## [SPEC RUNTIME l.90-91] Every exact contract view: the primary, the
@@ -389,8 +553,12 @@ proc project(p: var Provider, selected: Digest): Result[void, Stop] =
   ok()
 
 proc provider(c: Ctx, sel: LcnCliProvider): Result[Provider, Stop] =
-  let rec = ?c.findRecord(sel.module, sel.instance)
-  let binding = ?c.describe(rec.provider.get, sel.module)
+  let rec = ?c.findRecord(sel.module, sel.instance, sel.provider)
+  let binding =
+    if rec.mode.kind == LogosNSRuntimeControlModeKind.Remote_transport:
+      ?c.describeFacade(rec, sel)
+    else:
+      ?c.describe(rec.provider.get, sel.module)
   var p = Provider(
     module: sel.module,
     instance: rec.instance.get(""),
@@ -517,6 +685,8 @@ proc runDescribe(c: Ctx, sel: LcnCliProvider): Result[void, Stop] =
     "methods": methods,
     "events": events,
   }
+  if p.record.mode.kind == LogosNSRuntimeControlModeKind.Remote_transport:
+    result0["mode"] = %"remote-transport"
   if lines.len > 0:
     text.add("\n" & lines.join("\n"))
   c.pres.done(result0, text).isOkOr:
@@ -756,9 +926,10 @@ proc runCall(c: Ctx, cmd: LcnCliCallCommand): Result[void, Stop] =
     )
   let marked = m.sensitiveRequest or m.sensitiveResponse
   if marked:
-    if c.target != LocalNode:
-      # [SPEC INTERFACE l.373; G347, G418] A remote node must not carry a
-      # marked payload.
+    if c.target != LocalNode or
+        p.record.mode.kind == LogosNSRuntimeControlModeKind.Remote_transport:
+      # [SPEC INTERFACE l.373; G347, G418] A remote node or remote-transport
+      # facade must not carry a marked payload.
       return err(
         refused(
           m.bare &

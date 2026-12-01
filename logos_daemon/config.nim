@@ -88,6 +88,12 @@ const
   DefaultStoreQueue* = 4096 ## [U6]
   MinStoreQueue* = 16
   MaxStoreQueue* = 1_048_576
+  DefaultFacadeFreshnessMs* = 30_000'u32 ## [5-7b; G355] reflected facade state TTL
+  MinFacadeFreshnessMs* = 100'u32
+  MaxFacadeFreshnessMs* = 3_600_000'u32
+  DefaultMaxContinuationHops* = 4'u8 ## [5-7b; G356] continuation resolution bound
+  MinContinuationHops* = 1'u8
+  MaxContinuationHops* = 16'u8
 
 type
   CtlSettings* = object ## [G296] the logosctl instance's socket
@@ -117,11 +123,14 @@ type
     host*: string
     port*: uint16
 
-  RemoteSettings* = object ## [G407, G410, G418] `remote`
+  RemoteSettings* = object ## [G407, G410, G418, G355] `remote`
     enabled*: bool
     signing*: RemoteSigning
     keyHolder*: string ## `rsKeyHolder`: the program's absolute path
     nodes*: seq[RemoteNode]
+    facades*: seq[LcnAppRemoteFacade]
+    facadeFreshnessMs*: uint32
+    maxContinuationHops*: uint8
 
   HookSelection* = object ## [G300] what `test_hooks` selects, in a hook build
     ctlCommandDelayMs*: Opt[uint32]
@@ -225,11 +234,15 @@ func hasPackageBacked*(dc: LcnDaemonConfig): bool =
   false
 
 func configuredModuleNames*(dc: LcnDaemonConfig): HashSet[string] =
-  ## [5-8] Every module name configured in `modules` or `declarations`.
+  ## [5-8; 5-7b] Every module name configured in `modules`, `declarations`, or
+  ## `remote.facades`.
   for m in dc.modules.get(@[]):
     result.incl(m.module)
   for d in dc.declarations.get(@[]):
     result.incl(d.module)
+  if dc.remote.isSome:
+    for f in dc.remote.get.facades.get(@[]):
+      result.incl(f.module)
 
 func addSubjectModules(s: LcnApSubject, dst: var HashSet[string]) =
   for m in s.modules.get(@[]):
@@ -805,12 +818,17 @@ proc withRemoteNode*(
 proc checkRemote*(
     dc: LcnDaemonConfig, testSigningBuild = TestSigningBuild
 ): Result[RemoteSettings, string] =
-  ## [IMPL-DECISION G407, G410, G412, G415, G418] `remote`: who signs, and with
-  ## `enabled` the Runtime id the remote profiles require, a policy other than
-  ## `allow-all`, the deployment's listener and export records, and `nodes`.
+  ## [IMPL-DECISION G407, G410, G412, G415, G418, G355] `remote`: who signs,
+  ## and with `enabled` the Runtime id the remote profiles require, a policy
+  ## other than `allow-all`, the deployment's listener, export and facade
+  ## records, `facade_freshness_ms`, `max_continuation_hops`, and `nodes`.
   ## `testSigningBuild` is this build's: a test passes `false` to check a
   ## packaged logosd's refusal.
-  var r = RemoteSettings(signing: rsLogosd)
+  var r = RemoteSettings(
+    signing: rsLogosd,
+    facadeFreshnessMs: DefaultFacadeFreshnessMs,
+    maxContinuationHops: DefaultMaxContinuationHops,
+  )
   if dc.remote.isNone:
     return ok(r)
   let x = dc.remote.get
@@ -846,6 +864,64 @@ proc checkRemote*(
     return err("remote.listeners and remote.exports need remote.enabled")
   if not r.enabled and x.nodes.isSome:
     return err("remote.nodes needs remote.enabled")
+  if not r.enabled and (
+    x.facades.isSome or x.facade_freshness_ms.isSome or x.max_continuation_hops.isSome
+  ):
+    return err(
+      "remote.facades, remote.facade_freshness_ms and remote.max_continuation_hops need remote.enabled"
+    )
+  if x.facade_freshness_ms.isSome:
+    let ms = x.facade_freshness_ms.get
+    if ms < MinFacadeFreshnessMs or ms > MaxFacadeFreshnessMs:
+      return err(
+        "remote.facade_freshness_ms must be " & $MinFacadeFreshnessMs & " to " &
+          $MaxFacadeFreshnessMs & " milliseconds"
+      )
+    r.facadeFreshnessMs = ms
+  if x.max_continuation_hops.isSome:
+    let hops = x.max_continuation_hops.get
+    if hops < MinContinuationHops or hops > MaxContinuationHops:
+      return err(
+        "remote.max_continuation_hops must be " & $MinContinuationHops & " to " &
+          $MaxContinuationHops
+      )
+    r.maxContinuationHops = hops
+  if x.facades.isSome:
+    let facades = x.facades.get
+    if facades.len == 0:
+      return err("remote.facades is present but empty")
+    var operatorInstances = initHashSet[string]()
+    for m in dc.modules.get(@[]):
+      operatorInstances.incl(m.instance)
+    var seenProviders = initHashSet[string]()
+    for f in facades:
+      let what = "remote.facades (" & f.provider & ")"
+      if f.provider.isReservedInstance:
+        return err(what & ": provider id uses a reserved instance id")
+      if f.provider.startsWith(SystemPrefix):
+        return err(what & ": provider id uses the reserved prefix " & SystemPrefix)
+      if f.provider in operatorInstances:
+        return err(what & ": provider id collides with an operator instance in modules")
+      if seenProviders.containsOrIncl(f.provider):
+        return err(what & ": duplicate facade provider id")
+      if f.module.isReservedModule:
+        return err(what & ": uses the reserved module name " & f.module)
+      if f.module.startsWith(SystemPrefix):
+        return err(what & ": uses the reserved module-name prefix " & SystemPrefix)
+      if not isUuidV4(f.target.runtime_instance_id):
+        return
+          err(what & ": target.runtime_instance_id must be a lowercase UUID version 4")
+      if f.target.runtime_instance_id == dc.runtime.runtime_instance_id:
+        return err(what & ": target.runtime_instance_id names this Runtime")
+      if f.target.module.isSome:
+        let tm = f.target.module.get
+        if tm.isReservedModule:
+          return err(what & ": target.module uses the reserved module name " & tm)
+        if tm.startsWith(SystemPrefix):
+          return err(
+            what & ": target.module uses the reserved module-name prefix " & SystemPrefix
+          )
+    r.facades = facades
   if x.nodes.isSome:
     var seen: HashSet[string]
     for n in x.nodes.get:

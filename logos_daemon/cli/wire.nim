@@ -276,6 +276,8 @@ func checkMessage*(m: LcnCliMessage, received: int): Result[void, string] =
     template call(): untyped =
       c.arm_lcn_Cli_call_command
 
+    if call.provider.instance.isSome and call.provider.provider.isSome:
+      return err("provider selector: instance and provider are exclusive")
     if call.args.isSome and call.json.isSome:
       return err("args and json are exclusive")
     var used: seq[bool] = newSeq[bool](m.fds.len)
@@ -301,9 +303,19 @@ func checkMessage*(m: LcnCliMessage, received: int): Result[void, string] =
       return err("names lists 1 to " & $MaxEventNames & " events")
     if m.fds.len != 2:
       return err("events takes no file")
-  of LcnCliCommandKind.lcn_Cli_describe_command,
-      LcnCliCommandKind.lcn_Cli_subscribe_command, LcnCliCommandKind.lcn_Cli_rc_command,
-      LcnCliCommandKind.lcn_Cli_package_command,
+  of LcnCliCommandKind.lcn_Cli_describe_command:
+    let d = c.arm_lcn_Cli_describe_command
+    if d.provider.instance.isSome and d.provider.provider.isSome:
+      return err("provider selector: instance and provider are exclusive")
+    if m.fds.len != 2:
+      return err(c.opName & " takes no file")
+  of LcnCliCommandKind.lcn_Cli_subscribe_command:
+    let s = c.arm_lcn_Cli_subscribe_command
+    if s.provider.instance.isSome and s.provider.provider.isSome:
+      return err("provider selector: instance and provider are exclusive")
+    if m.fds.len != 2:
+      return err(c.opName & " takes no file")
+  of LcnCliCommandKind.lcn_Cli_rc_command, LcnCliCommandKind.lcn_Cli_package_command,
       LcnCliCommandKind.lcn_Cli_catalog_command, LcnCliCommandKind.lcn_Cli_grant_command:
     if m.fds.len != 2:
       return err(c.opName & " takes no file")

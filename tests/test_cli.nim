@@ -252,6 +252,89 @@ when defined(posix):
       m.command.arm_lcn_Cli_call_command.json = Opt.some("{}")
       check checkMessage(m, 2).isErr
 
+    test "provider selector accepts provider id and refuses instance + provider together":
+      var m = callMessage(StdRoles, @[])
+      m.command.arm_lcn_Cli_call_command.provider.provider = Opt.some("fac-meter")
+      check checkMessage(m, 2).isOk
+      let dec = decodeMessage(m.encode.get)
+      check dec.isOk
+      check dec.get.command.arm_lcn_Cli_call_command.provider.provider ==
+        Opt.some("fac-meter")
+      m.command.arm_lcn_Cli_call_command.provider.instance = Opt.some("m1")
+      check checkMessage(m, 2).isErr
+      var d = callMessage(StdRoles, @[])
+      d.command = LcnCliCommand(
+        kind: LcnCliCommandKind.lcn_Cli_describe_command,
+        arm_lcn_Cli_describe_command: LcnCliDescribeCommand(
+          provider: LcnCliProvider(
+            module: "m", instance: Opt.some("i"), provider: Opt.some("p")
+          )
+        ),
+      )
+      check checkMessage(d, 2).isErr
+      var s = callMessage(StdRoles, @[])
+      s.command = LcnCliCommand(
+        kind: LcnCliCommandKind.lcn_Cli_subscribe_command,
+        arm_lcn_Cli_subscribe_command: LcnCliSubscribeCommand(
+          provider: LcnCliProvider(
+            module: "m", instance: Opt.some("i"), provider: Opt.some("p")
+          ),
+          event: "ev",
+        ),
+      )
+      check checkMessage(s, 2).isErr
+
+    test "render.moduleTable and readinessText format remote-transport facades cleanly":
+      let facRec = LogosNSRuntimeControlModuleRecord(
+        module: "meter_module",
+        provider: Opt.some(
+          LogosNSRuntimeModuleProviderAddress(
+            runtime_instance_id: Opt.some("11111111-1111-4111-8111-111111111111"),
+            provider: "fac-meter",
+          )
+        ),
+        mode: LogosNSRuntimeControlMode(
+          kind: LogosNSRuntimeControlModeKind.Remote_transport
+        ),
+        remote: Opt.some(
+          LogosNSRuntimeControlRemoteProviderTarget(
+            runtime: LogosNSRuntimeControlRuntimeEndpoint(
+              runtime_instance_id: Opt.some("22222222-2222-4222-8222-222222222222"),
+              address: LogosNSRuntimeControlRuntimeAddress(
+                kind:
+                  LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
+                arm_logos_NS_runtime_control_Tls_tcp_runtime_address: LogosNSRuntimeControlTlsTcpRuntimeAddress(
+                  host: "127.0.0.1", port: 9443
+                ),
+              ),
+            ),
+            provider: Opt.some("p-remote"),
+          )
+        ),
+        state: LogosNSRuntimeControlState(kind: LogosNSRuntimeControlStateKind.Error),
+        failure: Opt.some("remote-state-unknown"),
+      )
+      let tbl = moduleTable([facRec])
+      check "MODE" in tbl and "PROVIDER" in tbl and "REMOTE" in tbl
+      check "remote-transport" in tbl
+      check "fac-meter" in tbl
+      check "22222222-2222-4222-8222-222222222222@127.0.0.1:9443/p-remote" in tbl
+      check "remote-state-unknown" in tbl
+      let rd = LogosNSRuntimeControlGetReadinessResponse(
+        module: "meter_module",
+        provider: facRec.provider,
+        state: LogosNSRuntimeControlState(kind: LogosNSRuntimeControlStateKind.Error),
+        failure: Opt.some("remote-state-unknown"),
+        reason: Opt.some("not yet established"),
+      )
+      let rdTxt = readinessText(rd, rd.encode.get)
+      check "remote-transport" in rdTxt
+      check "fac-meter" in rdTxt
+      check "remote-state-unknown" in rdTxt
+      check "(declared)" in rdTxt
+      check "instance" notin rdTxt
+      check "execution" notin rdTxt
+
     test "the target is optional and kept as named; the rc op is reserved, with no file":
       var m = callMessage(StdRoles, @[])
       check decodeMessage(m.encode.get).get.target.isNone

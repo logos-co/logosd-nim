@@ -1036,7 +1036,14 @@ proc remoteValue*(
   ok(
     (
       Opt.some(
-        LcnAppRemote(snapshot: snapshot, listeners: x.listeners, exports: x.exports)
+        LcnAppRemote(
+          snapshot: snapshot,
+          listeners: x.listeners,
+          exports: x.exports,
+          facades: x.facades,
+          facade_freshness_ms: x.facade_freshness_ms,
+          max_continuation_hops: x.max_continuation_hops,
+        )
       ),
       retained,
     )

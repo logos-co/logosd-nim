@@ -94,12 +94,12 @@ starting logosd (detached; its log in <session>/logs/logosd.log):
 
 online (through logosd's socket):
   status
-  module ls [--module M]
-  module status MODULE [--instance I]
-  module wait MODULE [--instance I] [--state unloaded|loaded|ready|stopping]
+  module ls|list [--module M]
+  module status|readiness MODULE [--instance I | --provider P]
+  module wait MODULE [--instance I | --provider P] [--state unloaded|loaded|ready|stopping]
   module summary INSTANCE
   module create MODULE [--package NAME@VERSION] [--request-key K]
-  module start|stop MODULE [--instance I] [--if-revision N]
+  module start|stop MODULE [--instance I | --provider P] [--if-revision N]
   module recover|retire INSTANCE [--revision N]
   route ls [--module M]
   permissions get INSTANCE
@@ -111,10 +111,10 @@ online (through logosd's socket):
 
 online, through the lcn_call instance (it writes the result itself):
   call MODULE METHOD [NAME=VALUE | NAME=@FILE | NAME=@-]... [--request JSON]
-       [--instance I] [--contract ROOT] [--node NAME]
-  describe MODULE [--instance I] [--contract ROOT] [--node NAME]
+       [--instance I | --provider P] [--contract ROOT] [--node NAME]
+  describe MODULE [--instance I | --provider P] [--contract ROOT] [--node NAME]
   subscribe MODULE EVENT [--count N] [--for DURATION]
-       [--instance I] [--contract ROOT] [--node NAME]
+       [--instance I | --provider P] [--contract ROOT] [--node NAME]
   events [NAME]... [--count N] [--for DURATION] [--node NAME]
   package list [PACKAGE]
   package inspect PACKAGE [VERSION]
@@ -581,24 +581,21 @@ fields); --provider names an export of that listener."""
     ($s.kind).toLowerAscii
 
   proc moduleRows(xs: seq[LogosNSRuntimeControlModuleRecord]): string =
-    var rows: seq[seq[string]]
-    for x in xs:
-      let v = x.toCbor
-      var failure = v.textField("failure", "")
-      if x.reason.isSome:
-        failure.add(
-          (if failure.len > 0: " " else: "") & declaredText(v.textField("reason"))
-        )
-      rows.add(
-        @[
-          x.instance.get("-"),
-          x.module,
-          stateText(x.state),
-          (if x.execution.isSome: $x.execution.get.revision else: "-"),
-          failure,
-        ]
-      )
-    table(["INSTANCE", "MODULE", "STATE", "REVISION", "FAILURE"], rows)
+    moduleTable(xs)
+
+  proc providerTargetOpt(
+      c: Cli
+  ): Result[(Opt[string], Opt[LogosNSRuntimeModuleProviderAddress]), Fail] =
+    let inst = c.opt("instance")
+    let prov = c.opt("provider")
+    if inst.isSome and prov.isSome:
+      return err(usage("--instance and --provider exclude each other"))
+    let pAddr =
+      if prov.isSome:
+        Opt.some(LogosNSRuntimeModuleProviderAddress(provider: prov.get))
+      else:
+        Opt.none(LogosNSRuntimeModuleProviderAddress)
+    ok((inst, pAddr))
 
   # Online commands ------------------------------------------------------------------
 
@@ -650,6 +647,7 @@ fields); --provider names an export of that listener."""
     ## reached (0), the instance is in `error` (4) or the timeout (2). It polls
     ## every 100 ms, backing off to 1 s.
     let module = ?c.arg(2, "MODULE")
+    let (inst, prov) = ?c.providerTargetOpt()
     let wanted = c.opt("state").get("ready")
     var want = LogosNSRuntimeControlStateKind.Ready
     block found:
@@ -663,7 +661,7 @@ fields); --provider names an export of that listener."""
       let (r, bytes) = ?cl.callTyped(
         LcnCtlMethodKind.Get_readiness,
         LogosNSRuntimeControlGetReadinessRequest(
-          module: module, instance: c.opt("instance")
+          module: module, instance: inst, provider: prov
         ),
         LogosNSRuntimeControlGetReadinessResponse,
       )
@@ -695,18 +693,19 @@ fields); --provider names an export of that listener."""
     case sub
     of "wait":
       cl.cmdWait(c)
-    of "ls":
+    of "ls", "list":
       let xs = ?cl.listModules(c.opt("module"), Opt.none(string))
-      ok(cl.done("module ls", %*{"modules": recordsJson(xs)}, moduleRows(xs)))
-    of "status":
+      ok(cl.done("module " & sub, %*{"modules": recordsJson(xs)}, moduleRows(xs)))
+    of "status", "readiness":
       let module = ?c.arg(2, "MODULE")
+      let (inst, prov) = ?c.providerTargetOpt()
       let req = LogosNSRuntimeControlGetReadinessRequest(
-        module: module, instance: c.opt("instance")
+        module: module, instance: inst, provider: prov
       )
-      let (_, bytes) = ?cl.callTyped(
+      let (r, bytes) = ?cl.callTyped(
         LcnCtlMethodKind.Get_readiness, req, LogosNSRuntimeControlGetReadinessResponse
       )
-      ok(cl.done("module status", jsonOfBytes(bytes), diagOf(bytes)))
+      ok(cl.done("module " & sub, jsonOfBytes(bytes), readinessText(r, bytes)))
     of "summary":
       let instance = ?c.arg(2, "INSTANCE")
       let target = ?cl.target(instance)
@@ -793,37 +792,50 @@ fields); --provider names an export of that listener."""
       ok(d)
     of "start", "stop":
       let module = ?c.arg(2, "MODULE")
+      let (inst, prov) = ?c.providerTargetOpt()
       let rev = ?c.uintOpt("if-revision")
       if sub == "start":
         let req = LogosNSRuntimeControlStartModuleRequest(
-          module: module, instance: c.opt("instance"), expected_execution_revision: rev
+          module: module,
+          instance: inst,
+          provider: prov,
+          expected_execution_revision: rev,
         )
         let (r, bytes) = ?cl.callArm(
           LcnCtlMethodKind.Start_module, req, LogosNSRuntimeControlStartModuleResponse
         )
         let x = r.accepted.get
+        let label =
+          if x.instance.isSome:
+            x.instance.get
+          elif x.provider.isSome:
+            x.provider.get.provider
+          else:
+            module
         ok(
-          cl.done(
-            "module start",
-            jsonOfBytes(bytes),
-            x.instance.get(module) & ": " & stateText(x.state),
-          )
+          cl.done("module start", jsonOfBytes(bytes), label & ": " & stateText(x.state))
         )
       else:
         let req = LogosNSRuntimeControlStopModuleRequest(
-          module: module, instance: c.opt("instance"), expected_execution_revision: rev
+          module: module,
+          instance: inst,
+          provider: prov,
+          expected_execution_revision: rev,
         )
         cl.extraMs = preparationMs(s, shutdown = false)
         let (r, bytes) = ?cl.callArm(
           LcnCtlMethodKind.Stop_module, req, LogosNSRuntimeControlStopModuleResponse
         )
         let x = r.accepted.get
+        let label =
+          if x.instance.isSome:
+            x.instance.get
+          elif x.provider.isSome:
+            x.provider.get.provider
+          else:
+            module
         ok(
-          cl.done(
-            "module stop",
-            jsonOfBytes(bytes),
-            x.instance.get(module) & ": " & stateText(x.state),
-          )
+          cl.done("module stop", jsonOfBytes(bytes), label & ": " & stateText(x.state))
         )
     of "recover", "retire":
       let instance = ?c.arg(2, "INSTANCE")
@@ -1432,7 +1444,11 @@ fields); --provider names an export of that listener."""
     cliSocketPath(s, dir)
 
   proc providerOf(c: Cli, module: string): Result[LcnCliProvider, Fail] =
-    var p = LcnCliProvider(module: module, instance: c.opt("instance"))
+    let inst = c.opt("instance")
+    let prov = c.opt("provider")
+    if inst.isSome and prov.isSome:
+      return err(usage("--instance and --provider exclude each other"))
+    var p = LcnCliProvider(module: module, instance: inst, provider: prov)
     let root = c.opt("contract")
     if root.isSome:
       let b = hex.fromHex(root.get)

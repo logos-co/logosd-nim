@@ -19,6 +19,7 @@ import std/[json, strutils]
 import results
 import logos_sdk_common/cbor
 import logos_sdk_common/base/hex
+import logos_sdk_common/contracts/rc_types
 import logos_core/package/trustdoc
 
 export json
@@ -263,5 +264,108 @@ func textField*(v: CborValue, key: string, absent = "-"): string =
       toDiag(x)
   else:
     toDiag(x)
+
+func rcStateText*(s: LogosNSRuntimeControlState): string =
+  ($s.kind).toLowerAscii
+
+func rcModeText*(m: LogosNSRuntimeControlMode): string =
+  case m.kind
+  of LogosNSRuntimeControlModeKind.Direct: "direct"
+  of LogosNSRuntimeControlModeKind.Local_transport: "local-transport"
+  of LogosNSRuntimeControlModeKind.Remote_transport: "remote-transport"
+
+func rcRemoteTargetText*(t: LogosNSRuntimeControlRemoteProviderTarget): string =
+  ## Human-readable remote target summary for a facade record.
+  let rt = t.runtime.runtime_instance_id.get("-")
+  let where =
+    case t.runtime.address.kind
+    of LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address:
+      let a = t.runtime.address.arm_logos_NS_runtime_control_Tls_tcp_runtime_address
+      a.host & ":" & $a.port
+    of LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Quic_runtime_address:
+      let a = t.runtime.address.arm_logos_NS_runtime_control_Quic_runtime_address
+      "quic://" & a.host & ":" & $a.port
+    of LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Unix_stream_runtime_address:
+      let a = t.runtime.address.arm_logos_NS_runtime_control_Unix_stream_runtime_address
+      "unix://" & a.path
+  result = rt & "@" & where
+  if t.provider.isSome:
+    result.add("/" & t.provider.get)
+
+proc moduleTable*(xs: openArray[LogosNSRuntimeControlModuleRecord]): string =
+  ## Renders `list_modules` records, expanding to include MODE, PROVIDER and
+  ## REMOTE columns when any remote-transport facade record is present.
+  var hasFacade = false
+  for x in xs:
+    if x.mode.kind == LogosNSRuntimeControlModeKind.Remote_transport or x.remote.isSome:
+      hasFacade = true
+      break
+  var rows: seq[seq[string]]
+  for x in xs:
+    let v = x.toCbor
+    var failure = v.textField("failure", "")
+    if x.reason.isSome:
+      failure.add(
+        (if failure.len > 0: " " else: "") & declaredText(v.textField("reason"))
+      )
+    if hasFacade:
+      let prov = if x.provider.isSome: x.provider.get.provider else: "-"
+      let rem =
+        if x.remote.isSome:
+          rcRemoteTargetText(x.remote.get)
+        else:
+          "-"
+      rows.add(
+        @[
+          x.instance.get("-"),
+          x.module,
+          rcModeText(x.mode),
+          prov,
+          rcStateText(x.state),
+          (if x.execution.isSome: $x.execution.get.revision else: "-"),
+          rem,
+          failure,
+        ]
+      )
+    else:
+      rows.add(
+        @[
+          x.instance.get("-"),
+          x.module,
+          rcStateText(x.state),
+          (if x.execution.isSome: $x.execution.get.revision else: "-"),
+          failure,
+        ]
+      )
+  if hasFacade:
+    table(
+      [
+        "INSTANCE", "MODULE", "MODE", "PROVIDER", "STATE", "REVISION", "REMOTE",
+        "FAILURE",
+      ],
+      rows,
+    )
+  else:
+    table(["INSTANCE", "MODULE", "STATE", "REVISION", "FAILURE"], rows)
+
+proc readinessText*(
+    r: LogosNSRuntimeControlGetReadinessResponse, rawBytes: openArray[byte]
+): string =
+  ## Renders `get_readiness` in text mode: for a remote-transport facade
+  ## (`instance` and `execution` absent), formats a clean field table without
+  ## `instance`/`execution`; for local instances, keeps diagnostic CBOR.
+  if r.instance.isNone and r.execution.isNone:
+    var rows = @[
+      @["module", r.module],
+      @["mode", "remote-transport"],
+      @["provider", (if r.provider.isSome: r.provider.get.provider else: "-")],
+      @["state", rcStateText(r.state)],
+    ]
+    if r.failure.isSome:
+      rows.add(@["failure", r.failure.get])
+    if r.reason.isSome:
+      rows.add(@["reason", declaredText(r.reason.get)])
+    return table(["FIELD", "VALUE"], rows)
+  diagOf(rawBytes)
 
 {.pop.}

@@ -42,11 +42,13 @@ lcn.cli_command =
   lcn.cli_subscribe_command / lcn.cli_events_command / lcn.cli_rc_command /
   lcn.cli_package_command / lcn.cli_catalog_command / lcn.cli_grant_command
 
-; A provider: the instance of a module, and the contract to use, an
-; implemented interface by its root; absent, the primary contract.
+; A provider: the instance or provider id of a module (instance and provider
+; are exclusive), and the contract to use, an implemented interface or earlier
+; contract by its root; absent, the primary contract.
 lcn.cli_provider = {
   module: tstr .size (1..64),
   ? instance: tstr .size (1..128),
+  ? provider: tstr .size (1..128),
   ? contract: bstr .size 32,
 }
 

@@ -350,9 +350,12 @@ lcn.dc_test_diagnostics = {
 ; TLS handshakes with the Runtime's key; absent is "logosd". key-holder needs
 ; key_holder, the logos_keyholder program, and key_holder needs key-holder;
 ; "process-copy" is accepted only by a logosd built with -d:logosTestSigning.
-; listeners, exports and nodes (G412, G418; RUNTIME §9.3.9): the deployment's
-; remote listener and provider export records, and lcn_call's configured remote
-; nodes, only with enabled.
+; listeners, exports, nodes, facades, facade_freshness_ms and
+; max_continuation_hops (G412, G418, G355; RUNTIME §9.3.9, §9.3.10): the
+; deployment's remote listener, provider export and remote-module facade
+; records, lcn_call's configured remote nodes, the facade reflected-state TTL
+; (100-3600000 ms, default 30000) and continuation hop bound (1-16, default 4),
+; only with enabled.
 lcn.dc_remote = {
   enabled: bool,
   ? signing: lcn.dc_remote_signing,
@@ -360,6 +363,9 @@ lcn.dc_remote = {
   ? listeners: [* lcn.rc_remote_listener_record],
   ? exports: [* lcn.rc_provider_export_record],
   ? nodes: [* lcn.dc_remote_node],
+  ? facades: [* lcn.app_remote_facade],
+  ? facade_freshness_ms: uint32,
+  ? max_continuation_hops: uint8,
 }
 
 lcn.dc_remote_endpoint = {
@@ -1495,11 +1501,13 @@ lcn.cli_command =
   lcn.cli_subscribe_command / lcn.cli_events_command / lcn.cli_rc_command /
   lcn.cli_package_command / lcn.cli_catalog_command / lcn.cli_grant_command
 
-; A provider: the instance of a module, and the contract to use, an
-; implemented interface by its root; absent, the primary contract.
+; A provider: the instance or provider id of a module (instance and provider
+; are exclusive), and the contract to use, an implemented interface or earlier
+; contract by its root; absent, the primary contract.
 lcn.cli_provider = {
   module: tstr .size (1..64),
   ? instance: tstr .size (1..128),
+  ? provider: tstr .size (1..128),
   ? contract: bstr .size 32,
 }
 
