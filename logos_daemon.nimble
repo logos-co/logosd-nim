@@ -1,7 +1,7 @@
 # Package
 
-version = "0.3.0"
-author = "Dario Gabriel Lipicar"
+version = "0.3.1"
+author = "Logos Core Team"
 description = "The Logos Core daemon and its shell: logosd, logosctl and the key holder"
 license = "MIT OR Apache-2.0"
 # [IMPL] No repository installs the daemon (stepW2-X-plan §3.3): the list is for uniformity. No
