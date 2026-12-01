@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; logos-core-nim.ctl.v1: the protocol between the logosctl shell and the\x0A; logosctl instance\'s socket (Tier 4b step 4b-6; DECISIONS G296; BOOTSTRAP\x0A; l.389-395). BOOTSTRAP assigns no interoperable encoding, so this one is the\x0A; implementation\'s own; docs/DAEMON.md \xC2\xA77 documents it.\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; value of at most 33554432 bytes. One connection carries any number of\x0A; request and response pairs, in sequence: an lcn.ctl_message from the shell,\x0A; then an lcn.ctl_reply from the module. (Names ending in _request or\x0A; _response are callable rules, INTERFACE \xC2\xA71.3, so these are not.)\x0A\x0Alcn.ctl_message = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  command: lcn.ctl_command,\x0A}\x0A\x0A; daemon-info: the presentation logosd handed to the module, and the Runtime\'s\x0A; id. rc: one Runtime Control call by the logosctl instance, with these\x0A; request bytes; the response bytes come back verbatim. set-package-pin:\x0A; records a durable runtime package pin before a subsequent create_module\x0A; (Step 5-8; RUNTIME l.3483-3490).\x0Alcn.ctl_command = lcn.ctl_info_command / lcn.ctl_rc_command / lcn.ctl_pin_command\x0A\x0Alcn.ctl_info_command = { op: \"daemon-info\" }\x0A\x0Alcn.ctl_pin_command = {\x0A  op: \"set-package-pin\",\x0A  module: tstr .size (1..64),\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_rc_command = {\x0A  op: \"rc\",\x0A  method: lcn.ctl_method,\x0A  params: bstr .size (0..33554432),\x0A  ? deadline_ms: uint32,\x0A}\x0A\x0Alcn.ctl_method = \"get_self\" / \"list_modules\" / \"list_routes\" / \"get_readiness\" /\x0A  \"get_execution_summary\" / \"get_permission_settings\" /\x0A  \"get_configuration_schema\" / \"get_configuration_summary\" /\x0A  \"get_configuration\" / \"update_configuration\" / \"apply_configuration\" /\x0A  \"create_module\" / \"start_module\" / \"stop_module\" / \"recover_module\" /\x0A  \"retire_module\" / \"shutdown_runtime\"\x0A\x0Alcn.ctl_reply = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  deployment: lcn.ctl_deployment,\x0A  outcome: lcn.ctl_outcome,\x0A}\x0A\x0Alcn.ctl_deployment = \"production\" / \"non-production\"\x0A\x0Alcn.ctl_outcome = lcn.ctl_ok / lcn.ctl_rc_error / lcn.ctl_refused\x0A\x0A; result: the Runtime Control response, or for daemon-info an\x0A; lcn.ctl_daemon_info value.\x0Alcn.ctl_ok = { status: \"ok\", ? result: bstr }\x0A\x0A; The shared error channel\'s values (INTERFACE \xC2\xA75.1, \xC2\xA75.2): the code, and\x0A; the message and detail the Runtime forwarded.\x0Alcn.ctl_rc_error = {\x0A  status: \"rc-error\",\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A  ? detail: bstr .size (0..4096),\x0A}\x0A\x0A; A frame or a command the module refuses; the connection is closed after it.\x0Alcn.ctl_refused = {\x0A  status: \"refused\",\x0A  reason: \"protocol\" / \"command\" / \"too-large\" / \"busy\" / \"closing\",\x0A  ? message: tstr,\x0A}\x0A\x0Alcn.ctl_daemon_info = {\x0A  version: tstr,\x0A  runtime_instance_id: tstr,\x0A  trust_revision: uint64,\x0A  started_at_ms: uint64,\x0A  socket: tstr,\x0A}\x0A"
+  primaryDocument = "; logos-core-nim.ctl.v1: the protocol between the logosctl shell and the\x0A; logosctl instance\'s socket (Tier 4b step 4b-6; DECISIONS G296; BOOTSTRAP\x0A; l.389-395). BOOTSTRAP assigns no interoperable encoding, so this one is the\x0A; implementation\'s own; docs/DAEMON.md \xC2\xA77 documents it.\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; value of at most 33554432 bytes. One connection carries any number of\x0A; request and response pairs, in sequence: an lcn.ctl_message from the shell,\x0A; then an lcn.ctl_reply from the module. (Names ending in _request or\x0A; _response are callable rules, INTERFACE \xC2\xA71.3, so these are not.)\x0A\x0Alcn.ctl_message = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  command: lcn.ctl_command,\x0A}\x0A\x0A; daemon-info: the presentation logosd handed to the module, and the Runtime\'s\x0A; id. rc: one Runtime Control call by the logosctl instance, with these\x0A; request bytes; the response bytes come back verbatim. set-package-pin:\x0A; records a durable runtime package pin before a subsequent create_module\x0A; (Step 5-8; RUNTIME l.3483-3490).\x0Alcn.ctl_command = lcn.ctl_info_command / lcn.ctl_rc_command / lcn.ctl_pin_command\x0A\x0Alcn.ctl_info_command = { op: \"daemon-info\" }\x0A\x0Alcn.ctl_pin_command = {\x0A  op: \"set-package-pin\",\x0A  module: tstr .size (1..64),\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_rc_command = {\x0A  op: \"rc\",\x0A  method: lcn.ctl_method,\x0A  params: bstr .size (0..33554432),\x0A  ? deadline_ms: uint32,\x0A}\x0A\x0Alcn.ctl_method = \"get_self\" / \"list_modules\" / \"list_routes\" / \"get_readiness\" /\x0A  \"get_execution_summary\" / \"get_permission_settings\" /\x0A  \"update_permission_settings\" / \"get_configuration_schema\" /\x0A  \"get_configuration_summary\" / \"get_configuration\" / \"update_configuration\" /\x0A  \"apply_configuration\" / \"create_module\" / \"start_module\" / \"stop_module\" /\x0A  \"recover_module\" / \"retire_module\" / \"shutdown_runtime\"\x0A\x0Alcn.ctl_reply = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  deployment: lcn.ctl_deployment,\x0A  outcome: lcn.ctl_outcome,\x0A}\x0A\x0Alcn.ctl_deployment = \"production\" / \"non-production\"\x0A\x0Alcn.ctl_outcome = lcn.ctl_ok / lcn.ctl_rc_error / lcn.ctl_refused\x0A\x0A; result: the Runtime Control response, or for daemon-info an\x0A; lcn.ctl_daemon_info value.\x0Alcn.ctl_ok = { status: \"ok\", ? result: bstr }\x0A\x0A; The shared error channel\'s values (INTERFACE \xC2\xA75.1, \xC2\xA75.2): the code, and\x0A; the message and detail the Runtime forwarded.\x0Alcn.ctl_rc_error = {\x0A  status: \"rc-error\",\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A  ? detail: bstr .size (0..4096),\x0A}\x0A\x0A; A frame or a command the module refuses; the connection is closed after it.\x0Alcn.ctl_refused = {\x0A  status: \"refused\",\x0A  reason: \"protocol\" / \"command\" / \"too-large\" / \"busy\" / \"closing\",\x0A  ? message: tstr,\x0A}\x0A\x0Alcn.ctl_daemon_info = {\x0A  version: tstr,\x0A  runtime_instance_id: tstr,\x0A  trust_revision: uint64,\x0A  started_at_ms: uint64,\x0A  socket: tstr,\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -88,6 +88,7 @@ type
     Start_module
     Stop_module
     Update_configuration
+    Update_permission_settings
 
   LcnCtlMethod* = object
     case kind*: LcnCtlMethodKind
@@ -124,6 +125,8 @@ type
     of LcnCtlMethodKind.Stop_module:
       discard
     of LcnCtlMethodKind.Update_configuration:
+      discard
+    of LcnCtlMethodKind.Update_permission_settings:
       discard
 
   LcnCtlOk* = object
@@ -430,6 +433,8 @@ proc stepEncLcnCtlMethod*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     dst[] = cbor("stop_module")
   of LcnCtlMethodKind.Update_configuration:
     dst[] = cbor("update_configuration")
+  of LcnCtlMethodKind.Update_permission_settings:
+    dst[] = cbor("update_permission_settings")
 
 proc stepDecLcnCtlMethod*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlMethod](dst)
@@ -468,6 +473,8 @@ proc stepDecLcnCtlMethod*(w: var DecWork, v: CborValue, dst: pointer) =
     r[] = LcnCtlMethod(kind: LcnCtlMethodKind.Get_configuration_schema)
   of 16:
     r[] = LcnCtlMethod(kind: LcnCtlMethodKind.Get_configuration_summary)
+  of 17:
+    r[] = LcnCtlMethod(kind: LcnCtlMethodKind.Update_permission_settings)
   else:
     raiseAssert "a checked value selects a known arm"
 

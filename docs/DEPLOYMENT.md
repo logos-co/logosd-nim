@@ -802,7 +802,9 @@ Items 18a–18c and 19.
   never reach a Runtime Control request or stand for the consumer.
 - **Activation** (19): the `logosctl` socket and instance, with BCP l.389's five items, are documented
   in [DAEMON.md](DAEMON.md) §7, "Activation": mechanism, admission (peer uid), selection (one instance,
-  seventeen methods), presentation handoff (socket path, worker count, idle timeout, deployment, trust
+  eighteen methods, including live operator permission updates via `logosctl permissions set`, while
+  system instances are denied by S4, S5, S8 and S12), presentation handoff (socket path, worker count,
+  idle timeout, deployment, trust
   revision, version, start time; nothing that authenticates), failure behaviour. The CLI module's socket
   is a second activation surface, documented with the same five items in [DAEMON.md](DAEMON.md) §7a:
   `lcn_call`'s socket, which the launcher activates through the logosctl instance (`start_module` or

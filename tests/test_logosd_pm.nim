@@ -1158,6 +1158,9 @@ when defined(posix):
       check c.ctl("config", "apply", PmInstance, "--revision", "1").refusedWith(
         "NOT_AUTHORISED"
       )
+      check c.ctl("permissions", "set", PmInstance, "--clear").refusedWith(
+        "NOT_AUTHORISED"
+      )
       check c.stateOf(PmInstance) == "ready"
       # [S12] The shell may stop and start it; the ordering holds for it: with the fake
       # stopped, its start waits for a prerequisite.

@@ -887,7 +887,11 @@ when defined(posix):
         check driveConsumer(p.sA, p.base, 4)[0] == 0
 
     test "NL-07 state transitions, staleness TTL, target stop/restart, target crash and facade stop":
-      let ttlMs = uint32(3_000 * Slow * Load)
+      let ttlMs =
+        when defined(msan):
+          30_000'u32
+        else:
+          uint32(3_000 * Slow * Load)
       let expireWaitMs = int(ttlMs) + 500 * Slow
       var p = buildTwoNode(
         facadeId = "fac-ttl", facadeStarted = true, freshnessMs = Opt.some(ttlMs)

@@ -525,6 +525,13 @@ when defined(posix):
           ),
         )
         check upd.rcCode == ecNotAuthorised
+        let perm = fd.rc(
+          LcnCtlMethodKind.Update_permission_settings,
+          LogosNSRuntimeControlUpdatePermissionSettingsRequest(
+            target: l.target(instance), expected_revision: 1, permissions: @[]
+          ),
+        )
+        check perm.rcCode == ecNotAuthorised
       let e = engineOf(l.d.rt)
       let v = e.view("orchestrator").expect("a view")
       check e.reportFailure("orchestrator", v.attempt, "test").isOk
@@ -562,6 +569,93 @@ when defined(posix):
         .expect("routes").routes
       for x in routes:
         check x.invocation.isNone
+
+    test "update_permission_settings wire round-trip on an operator instance":
+      check methodName(LcnCtlMethodKind.Update_permission_settings) ==
+        "update_permission_settings"
+      check methodOf("update_permission_settings") ==
+        Opt.some(LcnCtlMethodKind.Update_permission_settings)
+      let msg = rcMessage(LcnCtlMethodKind.Update_permission_settings, @[0xA0'u8])
+      let decoded = decodeMessage(msg.encode.expect("encode")).expect("decode")
+      check decoded.command.kind == LcnCtlCommandKind.lcn_Ctl_rc_command
+      check decoded.command.arm_lcn_Ctl_rc_command.`method`.kind ==
+        LcnCtlMethodKind.Update_permission_settings
+
+      l = boot(newSession())
+      let fd = l.client
+      defer:
+        closeFd(fd)
+      let created = LogosNSRuntimeControlCreateModuleResponse
+        .decode(l.createKeyed("lcli-perm-rt").okBytes)
+        .expect("created").accepted.get
+      let t = l.target(created.instance)
+      let got0 = LogosNSRuntimeControlGetPermissionSettingsResponse
+        .decode(
+          fd.rc(
+            LcnCtlMethodKind.Get_permission_settings,
+            LogosNSRuntimeControlGetPermissionSettingsRequest(target: t),
+          ).okBytes
+        )
+        .expect("get0")
+      check got0.state.revision == 1
+      check got0.state.permissions.len == 1
+      check got0.state.permissions[0].permission == "logos-core-nim.host-ambient"
+
+      let cleared = LogosNSRuntimeControlUpdatePermissionSettingsResponse
+        .decode(
+          fd.rc(
+            LcnCtlMethodKind.Update_permission_settings,
+            LogosNSRuntimeControlUpdatePermissionSettingsRequest(
+              target: t, expected_revision: got0.state.revision, permissions: @[]
+            ),
+          ).okBytes
+        )
+        .expect("cleared")
+      check cleared.accepted.isSome
+      check cleared.accepted.get.state.revision == 2
+      check cleared.accepted.get.state.permissions.len == 0
+
+      let stale = LogosNSRuntimeControlUpdatePermissionSettingsResponse
+        .decode(
+          fd.rc(
+            LcnCtlMethodKind.Update_permission_settings,
+            LogosNSRuntimeControlUpdatePermissionSettingsRequest(
+              target: t,
+              expected_revision: 1,
+              permissions: @[
+                LogosNSRuntimeControlPermissionSetting(
+                  permission: "logos-core-nim.host-ambient", constraints: @[0xA0'u8]
+                )
+              ],
+            ),
+          ).okBytes
+        )
+        .expect("stale")
+      check stale.refusal.isSome
+      check stale.refusal.get.codeText == "stale-revision"
+      check stale.refusal.get.current_revision == Opt.some(2'u64)
+
+      let restored = LogosNSRuntimeControlUpdatePermissionSettingsResponse
+        .decode(
+          fd.rc(
+            LcnCtlMethodKind.Update_permission_settings,
+            LogosNSRuntimeControlUpdatePermissionSettingsRequest(
+              target: t,
+              expected_revision: 2,
+              permissions: @[
+                LogosNSRuntimeControlPermissionSetting(
+                  permission: "logos-core-nim.host-ambient", constraints: @[0xA0'u8]
+                )
+              ],
+            ),
+          ).okBytes
+        )
+        .expect("restored")
+      check restored.accepted.isSome
+      check restored.accepted.get.state.revision == 3
+      check restored.accepted.get.state.permissions.len == 1
+      check restored.accepted.get.state.permissions[0].permission ==
+        "logos-core-nim.host-ambient"
 
     test "shutdown_runtime through the socket is answered, then the wait returns":
       l = boot(newSession())

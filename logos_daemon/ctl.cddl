@@ -39,10 +39,10 @@ lcn.ctl_rc_command = {
 
 lcn.ctl_method = "get_self" / "list_modules" / "list_routes" / "get_readiness" /
   "get_execution_summary" / "get_permission_settings" /
-  "get_configuration_schema" / "get_configuration_summary" /
-  "get_configuration" / "update_configuration" / "apply_configuration" /
-  "create_module" / "start_module" / "stop_module" / "recover_module" /
-  "retire_module" / "shutdown_runtime"
+  "update_permission_settings" / "get_configuration_schema" /
+  "get_configuration_summary" / "get_configuration" / "update_configuration" /
+  "apply_configuration" / "create_module" / "start_module" / "stop_module" /
+  "recover_module" / "retire_module" / "shutdown_runtime"
 
 lcn.ctl_reply = {
   protocol: "logos-core-nim.ctl.v1",

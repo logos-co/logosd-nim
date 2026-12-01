@@ -423,7 +423,7 @@ proc systemRules*(
     rcScope(
       [
         "start_module", "stop_module", "recover_module", "retire_module",
-        "update_configuration", "apply_configuration",
+        "update_configuration", "apply_configuration", "update_permission_settings",
       ],
       Opt.none(seq[string]),
       Opt.some(systemModules),
@@ -439,7 +439,7 @@ proc systemRules*(
     rcScope(
       [
         "start_module", "stop_module", "retire_module", "update_configuration",
-        "apply_configuration",
+        "apply_configuration", "update_permission_settings",
       ],
       Opt.none(seq[string]),
       Opt.some(subjectOf("modules", [OrchestratorModule])),
@@ -465,13 +465,16 @@ proc systemRules*(
     rules.add denyRule(
       "consumer-denied", cliSubject, execScope(cborMap(), ["start", "stop"])
     )
-    # S8: the shell cannot reconfigure or retire lcn_call; it may start, stop
-    # and recover it (the activation, DAEMON.md §7a).
+    # S8: the shell cannot reconfigure, change permissions of, or retire
+    # lcn_call; it may start, stop and recover it (the activation, DAEMON.md §7a).
     rules.add denyRule(
       "target-denied",
       ctlSubject,
       rcScope(
-        ["retire_module", "update_configuration", "apply_configuration"],
+        [
+          "retire_module", "update_configuration", "apply_configuration",
+          "update_permission_settings",
+        ],
         Opt.none(seq[string]),
         Opt.some(subjectOf("modules", [CliModule])),
       ),
@@ -577,12 +580,16 @@ proc systemRules*(
       ),
     )
     # S12 [G491]: as S8 for lcn_call, the shell may start, stop and recover the
-    # composed Package Manager, and cannot retire or reconfigure it.
+    # composed Package Manager, and cannot retire, reconfigure or change its
+    # permissions.
     rules.add denyRule(
       "target-denied",
       ctlSubject,
       rcScope(
-        ["retire_module", "update_configuration", "apply_configuration"],
+        [
+          "retire_module", "update_configuration", "apply_configuration",
+          "update_permission_settings",
+        ],
         Opt.none(seq[string]),
         Opt.some(subjectOf("modules", [PmModule])),
       ),

@@ -1917,6 +1917,145 @@ when defined(posix):
       )
       check "orchestrator: lcn_orchestrator: preparation" notin log
       check hostsGone()
+
+    test "permissions set: live clear/re-grant, @FILE, stale revision, system protection, and restart persistence":
+      let c = newCase()
+      check c.initHosted(start = true).code == 0
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          dc.cli = Opt.some(LcnDcCli(artifact: Opt.some(cliArt)))
+      )
+      let d = c.start()
+      c.expectReady(d)
+      check c.reaches(ChatterInstance, "ready")
+
+      # Initial state: revision 1, host-ambient
+      let (g0Code, g0) = c.ctlJson("permissions", "get", ChatterInstance)
+      check g0Code == 0
+      check g0{"result", "state", "revision"}.getBiggestInt == 1
+      check g0{"result", "state", "permissions"}.len == 1
+      check g0{"result", "state", "permissions"}[0]{"permission"}.getStr ==
+        "logos-core-nim.host-ambient"
+
+      # Usage validation: empty, mutually exclusive, duplicate --permission
+      check c.ctl("permissions", "set", ChatterInstance).code == 1
+      check c.ctl(
+        "permissions", "set", ChatterInstance, "--clear", "--permission",
+        "logos-core-nim.host-ambient",
+      ).code == 1
+      check c.ctl(
+        "permissions", "set", ChatterInstance, "--permission",
+        "logos-core-nim.host-ambient", "--permission", "logos-core-nim.host-ambient",
+      ).code == 1
+
+      # --clear stops the running instance (pending -> applied) and blocks subsequent start
+      let (clrCode, clr) = c.ctlJson("permissions", "set", ChatterInstance, "--clear")
+      check clrCode == 0
+      check clr{"result", "state", "revision"}.getBiggestInt == 2
+      check clr{"result", "state", "application"}.getStr in ["pending", "applied"]
+      check clr{"result", "state", "permissions"}.len == 0
+      check c.reaches(ChatterInstance, "unloaded")
+      let (g1Code, g1) = c.ctlJson("permissions", "get", ChatterInstance)
+      check g1Code == 0
+      check g1{"result", "state", "revision"}.getBiggestInt == 2
+      check g1{"result", "state", "application"}.getStr == "applied"
+      check g1{"result", "state", "permissions"}.len == 0
+      let (stDenyCode, stDeny) =
+        c.ctlJson("module", "start", "beacon_module", "--instance", ChatterInstance)
+      check stDenyCode == 4
+      check stDeny{"code"}.getStr == "NOT_AUTHORISED"
+
+      # Stale revision returns exit 4 with typed stale-revision error
+      let (staleCode, stale) = c.ctlJson(
+        "permissions", "set", ChatterInstance, "--permission",
+        "logos-core-nim.host-ambient", "--revision", "1",
+      )
+      check staleCode == 4
+      check stale{"code"}.getStr == "stale-revision"
+      check stale{"result", "error", "current_revision"}.getBiggestInt == 2
+
+      # --permission re-grants host-ambient (auto-fetching revision 2) and allows start
+      let grantText = c.ctl(
+        "permissions", "set", ChatterInstance, "--permission",
+        "logos-core-nim.host-ambient",
+      )
+      check grantText.code == 0
+      check "chatter-1: revision 3 (applied): logos-core-nim.host-ambient" in
+        grantText.stdout
+      check c.startChatter().code == 0
+      check c.reaches(ChatterInstance, "ready")
+
+      # @FILE (.diag empty array to clear, .cbor array to restore)
+      let emptyDiag = c.dir / "perms-empty.diag"
+      writeFile(emptyDiag, "[]\n")
+      let (fClrCode, fClr) =
+        c.ctlJson("permissions", "set", ChatterInstance, "@" & emptyDiag)
+      check fClrCode == 0
+      check fClr{"result", "state", "revision"}.getBiggestInt == 4
+      check c.reaches(ChatterInstance, "unloaded")
+
+      let ambientCbor = c.dir / "perms-ambient.cbor"
+      let ambientVal = cborArray(
+        [
+          cborMap(
+            (cbor("permission"), cbor("logos-core-nim.host-ambient")),
+            (cbor("constraints"), cbor(@[0xA0'u8])),
+          )
+        ]
+      )
+      writeFile(ambientCbor, cast[string](encodeCbor(ambientVal)))
+      let (fSetCode, fSet) =
+        c.ctlJson("permissions", "set", ChatterInstance, "@" & ambientCbor)
+      check fSetCode == 0
+      check fSet{"result", "state", "revision"}.getBiggestInt == 5
+      check fSet{"result", "state", "permissions"}.len == 1
+      check c.startChatter().code == 0
+      check c.reaches(ChatterInstance, "ready")
+
+      # System instances are protected by S4, S5, S8 (NOT_AUTHORISED, exit 4)
+      for sysInst in [
+        "logos_module_loader", AuthorityInstance, OrchestratorInstance, CtlInstance,
+        CliInstance,
+      ]:
+        checkpoint sysInst
+        let (sysCode, sysJson) = c.ctlJson("permissions", "set", sysInst, "--clear")
+        check sysCode == 4
+        check sysJson{"code"}.getStr == "NOT_AUTHORISED"
+
+      # Clear again (revision 6) and verify persistence across logosd restart
+      let (clr2Code, clr2) = c.ctlJson("permissions", "set", ChatterInstance, "--clear")
+      check clr2Code == 0
+      check clr2{"result", "state", "revision"}.getBiggestInt == 6
+      check c.reaches(ChatterInstance, "unloaded")
+
+      check c.ctl("daemon", "stop", "--wait").code == 0
+      check d.stopped == 0
+      check hostsGone()
+
+      let d2 = c.start("logosd-2")
+      c.expectReady(d2)
+      let (gAfterCode, gAfter) = c.ctlJson("permissions", "get", ChatterInstance)
+      check gAfterCode == 0
+      check gAfter{"result", "state", "revision"}.getBiggestInt == 6
+      check gAfter{"result", "state", "application"}.getStr == "applied"
+      check gAfter{"result", "state", "permissions"}.len == 0
+      let (stAfterCode, stAfter) =
+        c.ctlJson("module", "start", "beacon_module", "--instance", ChatterInstance)
+      check stAfterCode == 4
+      check stAfter{"code"}.getStr == "NOT_AUTHORISED"
+
+      # Re-grant after restart works too
+      let (reCode, reJson) = c.ctlJson(
+        "permissions", "set", ChatterInstance, "--permission",
+        "logos-core-nim.host-ambient",
+      )
+      check reCode == 0
+      check reJson{"result", "state", "revision"}.getBiggestInt == 7
+      check c.startChatter().code == 0
+      check c.reaches(ChatterInstance, "ready")
+
+      check d2.stopped == 0
+      check hostsGone()
 else:
   import unittest2
 

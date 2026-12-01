@@ -66,9 +66,10 @@ const
     ## [G490] the reserved module-name prefix: only logosd composes such a module
   CtlMethods* = [
     "get_self", "list_modules", "list_routes", "get_readiness", "get_execution_summary",
-    "get_permission_settings", "get_configuration_schema", "get_configuration_summary",
-    "get_configuration", "update_configuration", "apply_configuration", "create_module",
-    "start_module", "stop_module", "recover_module", "retire_module", "shutdown_runtime",
+    "get_permission_settings", "update_permission_settings", "get_configuration_schema",
+    "get_configuration_summary", "get_configuration", "update_configuration",
+    "apply_configuration", "create_module", "start_module", "stop_module",
+    "recover_module", "retire_module", "shutdown_runtime",
   ] ## [D13(a); decision 9; G296] what the logosctl instance may call
   DefaultWorkers* = 4
   MaxWorkers* = 32

@@ -1115,7 +1115,7 @@ proc rcReq(consumer, operation: string, target = ""): AuthzRequest =
   const
     lifecycle = [
       "start_module", "stop_module", "recover_module", "retire_module",
-      "update_configuration", "apply_configuration",
+      "update_configuration", "apply_configuration", "update_permission_settings",
     ]
     lists = ["list_modules", "list_routes", "list_remote_listeners"]
     runtimeWide = ["shutdown_runtime"]
@@ -1243,7 +1243,7 @@ suite "dc.policy: the system rules S1 to S5, decided by the Capability Authority
     check e.allows(rcReq(CtlInstance, "shutdown_runtime"))
     for m in [
       "start_module", "stop_module", "recover_module", "retire_module",
-      "update_configuration", "apply_configuration",
+      "update_configuration", "apply_configuration", "update_permission_settings",
     ]:
       checkpoint m
       check e.allows(rcReq(CtlInstance, m, "a"))
@@ -1268,7 +1268,7 @@ suite "dc.policy: the system rules S1 to S5, decided by the Capability Authority
     check e.allows(rcReq(CtlInstance, "get_configuration", OrchestratorInstance))
     for m in [
       "start_module", "stop_module", "retire_module", "update_configuration",
-      "apply_configuration",
+      "apply_configuration", "update_permission_settings",
     ]:
       checkpoint m
       check not e.allows(rcReq(CtlInstance, m, OrchestratorInstance))
@@ -1320,9 +1320,14 @@ suite "dc.policy: the system rules S1 to S5, decided by the Capability Authority
       checkpoint target
       check e.denial(rcReq(CtlInstance, "stop_module", target)) ==
         DenialKind.Target_denied
+      check e.denial(rcReq(CtlInstance, "update_permission_settings", target)) ==
+        DenialKind.Target_denied
       check e.denial(execReq(CtlInstance, target)) == DenialKind.Target_denied
     check e.denial(rcReq(CtlInstance, "retire_module", OrchestratorInstance)) ==
       DenialKind.Target_denied
+    check e.denial(
+      rcReq(CtlInstance, "update_permission_settings", OrchestratorInstance)
+    ) == DenialKind.Target_denied
     check e.denial(execReq(CtlInstance, OrchestratorInstance, stop = true)) ==
       DenialKind.Target_denied
     e.close()
@@ -1358,6 +1363,7 @@ suite "dc.policy.cli: lcn_call's system rules S6 to S8 and the events rule [IMPL
     for m in [
       "get_configuration", "start_module", "stop_module", "recover_module",
       "retire_module", "update_configuration", "apply_configuration",
+      "update_permission_settings",
     ]:
       checkpoint m
       check not e.allows(rcReq(CliInstance, m, "a"))
@@ -1407,7 +1413,10 @@ suite "dc.policy.cli: lcn_call's system rules S6 to S8 and the events rule [IMPL
       check e.allows(rcReq(CtlInstance, m, CliInstance))
     check e.allows(execReq(CtlInstance, CliInstance, hosted = true))
     check e.allows(execReq(CtlInstance, CliInstance, stop = true))
-    for m in ["retire_module", "update_configuration", "apply_configuration"]:
+    for m in [
+      "retire_module", "update_configuration", "apply_configuration",
+      "update_permission_settings",
+    ]:
       checkpoint m
       check e.denial(rcReq(CtlInstance, m, CliInstance)) == DenialKind.Target_denied
       check e.allows(rcReq(CtlInstance, m, "a"))
@@ -2176,7 +2185,10 @@ suite "dc.package_manager: the Package Manager's section, its input and S9 to S1
       check e.allows(rcReq(CtlInstance, m, PmInstance))
     check e.allows(execReq(CtlInstance, PmInstance, hosted = true))
     check e.allows(execReq(CtlInstance, PmInstance, stop = true))
-    for m in ["retire_module", "update_configuration", "apply_configuration"]:
+    for m in [
+      "retire_module", "update_configuration", "apply_configuration",
+      "update_permission_settings",
+    ]:
       checkpoint m
       check e.denial(rcReq(CtlInstance, m, PmInstance)) == DenialKind.Target_denied
       check e.allows(rcReq(CtlInstance, m, "a"))

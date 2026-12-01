@@ -46,7 +46,7 @@
 
 {.push raises: [].}
 
-import std/[json, os, parseopt, sets, strutils, sysrand, tables]
+import std/[algorithm, json, os, parseopt, sets, strutils, sysrand, tables]
 import results
 import logos_sdk_common/base/entrymarks
 import ./logos_daemon/version
@@ -103,6 +103,7 @@ online (through logosd's socket):
   module recover|retire INSTANCE [--revision N]
   route ls [--module M]
   permissions get INSTANCE
+  permissions set INSTANCE (@FILE | --permission NAME[=@FILE]... | --clear) [--revision N]
   config schema|summary|get INSTANCE
   config stage INSTANCE @VALUE [--revision N --schema HEX]
   config discard INSTANCE [--revision N --schema HEX]
@@ -197,7 +198,7 @@ fields); --provider names an export of that listener."""
     MaxFileArgs = 14 ## [G344] 16 descriptors, stdout and stderr included
     NoValue = [
       "json", "text", "wait", "development", "remove", "print-template", "help",
-      "version", "yes", "all", "progress", "wait-ready",
+      "version", "yes", "all", "progress", "wait-ready", "clear",
     ]
 
   type
@@ -1062,6 +1063,142 @@ fields); --provider names an export of that listener."""
       text = "stopped"
     ok(cl.done("daemon stop", jsonOfBytes(bytes), text))
 
+  func permApplicationText(
+      a: LogosNSRuntimeControlPermissionSettingsStateApplicationChoice
+  ): string =
+    case a.kind
+    of LogosNSRuntimeControlPermissionSettingsStateApplicationChoiceKind.Applied:
+      "applied"
+    of LogosNSRuntimeControlPermissionSettingsStateApplicationChoiceKind.Pending:
+      "pending"
+    of LogosNSRuntimeControlPermissionSettingsStateApplicationChoiceKind.Failed:
+      "failed"
+
+  proc parsePermissionsFile(
+      spec: string
+  ): Result[seq[LogosNSRuntimeControlPermissionSetting], Fail] =
+    ## Reads `@FILE` (`.cbor` or `.diag`) as a CBOR array of
+    ## `logos.runtime_control.permission_setting` maps, preserving wire order.
+    let bytes = ?readValue(spec)
+    let v = decodeCbor(bytes).valueOr:
+      return err(fail(ExitUsage, spec[1 .. ^1] & ": " & error.msg))
+    if v.kind != ckArray:
+      return err(
+        fail(
+          ExitUsage,
+          spec[1 .. ^1] & ": expected a CBOR array of {permission, constraints} maps",
+        )
+      )
+    var perms: seq[LogosNSRuntimeControlPermissionSetting]
+    for i, item in v.items:
+      let ps = LogosNSRuntimeControlPermissionSetting.fromCbor(item).valueOr:
+        return err(fail(ExitUsage, spec[1 .. ^1] & "[" & $i & "]: " & error))
+      perms.add(ps)
+    ok(perms)
+
+  proc parsePermissionSpecs(
+      specs: seq[string]
+  ): Result[seq[LogosNSRuntimeControlPermissionSetting], Fail] =
+    ## Parses repeatable `--permission NAME[=@FILE]` options, sorts strictly
+    ## ascending by UTF-8 `permission` bytes, and refuses duplicate names.
+    var perms: seq[LogosNSRuntimeControlPermissionSetting]
+    var seen = initHashSet[string]()
+    for spec in specs:
+      let eq = spec.find('=')
+      var name: string
+      var constraints: seq[byte]
+      if eq < 0:
+        name = spec
+        constraints = @AmbientConstraints
+      else:
+        name = spec[0 ..< eq]
+        let fileSpec = spec[eq + 1 .. ^1]
+        if not fileSpec.startsWith("@"):
+          return err(
+            usage("--permission constraints must be given as NAME=@FILE, got " & spec)
+          )
+        constraints = ?readValue(fileSpec)
+      if name.len == 0:
+        return err(usage("--permission requires a non-empty permission name"))
+      if seen.containsOrIncl(name):
+        return err(usage("duplicate --permission " & name))
+      perms.add(
+        LogosNSRuntimeControlPermissionSetting(
+          permission: name, constraints: constraints
+        )
+      )
+    perms.sort(
+      proc(a, b: LogosNSRuntimeControlPermissionSetting): int =
+        cmp(a.permission, b.permission)
+    )
+    ok(perms)
+
+  proc cmdPermissions(cl: var Client, c: Cli): Result[Done, Fail] =
+    let sub = ?c.arg(1, "a permissions command")
+    case sub
+    of "get":
+      let instance = ?c.arg(2, "INSTANCE")
+      let t = ?cl.target(instance)
+      let (_, bytes) = ?cl.callTyped(
+        LcnCtlMethodKind.Get_permission_settings,
+        LogosNSRuntimeControlGetPermissionSettingsRequest(target: t),
+        LogosNSRuntimeControlGetPermissionSettingsResponse,
+      )
+      ok(cl.done("permissions get", jsonOfBytes(bytes), diagOf(bytes)))
+    of "set":
+      let instance = ?c.arg(2, "INSTANCE")
+      if c.args.len > 4:
+        return err(usage("unexpected argument " & c.args[4]))
+      let hasFile = c.args.len == 4
+      let permSpecs = c.optAll("permission")
+      let hasPerm = permSpecs.len > 0
+      let hasClear = "clear" in c.flags
+      let modes = ord(hasFile) + ord(hasPerm) + ord(hasClear)
+      if modes == 0:
+        return err(usage("permissions set requires @FILE, --permission, or --clear"))
+      if modes > 1:
+        return err(usage("@FILE, --permission, and --clear exclude each other"))
+      let perms =
+        if hasFile:
+          ?parsePermissionsFile(c.args[3])
+        elif hasPerm:
+          ?parsePermissionSpecs(permSpecs)
+        else:
+          @[]
+      var rev = ?c.uintOpt("revision")
+      let t = ?cl.target(instance)
+      if rev.isNone:
+        let (s, _) = ?cl.callTyped(
+          LcnCtlMethodKind.Get_permission_settings,
+          LogosNSRuntimeControlGetPermissionSettingsRequest(target: t),
+          LogosNSRuntimeControlGetPermissionSettingsResponse,
+        )
+        rev = Opt.some(s.state.revision)
+      let (r, bytes) = ?cl.callArm(
+        LcnCtlMethodKind.Update_permission_settings,
+        LogosNSRuntimeControlUpdatePermissionSettingsRequest(
+          target: t, expected_revision: rev.get, permissions: perms
+        ),
+        LogosNSRuntimeControlUpdatePermissionSettingsResponse,
+      )
+      let x = r.accepted.get
+      var names: seq[string]
+      for p in x.state.permissions:
+        names.add(p.permission)
+      let permSummary =
+        if names.len == 0:
+          "none"
+        else:
+          names.join(", ")
+      var text =
+        instance & ": revision " & $x.state.revision & " (" &
+        permApplicationText(x.state.application) & "): " & permSummary
+      if x.state.failure.isSome:
+        text.add(" [" & x.state.failure.get & "]")
+      ok(cl.done("permissions set", jsonOfBytes(bytes), text))
+    else:
+      err(usage("unknown permissions command " & sub))
+
   proc online(c: Cli, s: Session): Result[Done, Fail] =
     var cl = ?connect(s, c)
     defer:
@@ -1074,16 +1211,7 @@ fields); --provider names an export of that listener."""
     of "route":
       cl.cmdRoute(c)
     of "permissions":
-      let sub = ?c.arg(1, "a permissions command")
-      if sub != "get":
-        return err(usage("unknown permissions command " & sub))
-      let t = ?cl.target(?c.arg(2, "INSTANCE"))
-      let (_, bytes) = ?cl.callTyped(
-        LcnCtlMethodKind.Get_permission_settings,
-        LogosNSRuntimeControlGetPermissionSettingsRequest(target: t),
-        LogosNSRuntimeControlGetPermissionSettingsResponse,
-      )
-      ok(cl.done("permissions get", jsonOfBytes(bytes), diagOf(bytes)))
+      cl.cmdPermissions(c)
     of "config":
       cl.cmdConfig(c)
     of "daemon":

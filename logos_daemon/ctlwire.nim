@@ -188,6 +188,7 @@ func methodName*(m: LcnCtlMethodKind): string =
   of LcnCtlMethodKind.Start_module: "start_module"
   of LcnCtlMethodKind.Stop_module: "stop_module"
   of LcnCtlMethodKind.Update_configuration: "update_configuration"
+  of LcnCtlMethodKind.Update_permission_settings: "update_permission_settings"
 
 func methodOf*(name: string): Opt[LcnCtlMethodKind] =
   for m in LcnCtlMethodKind:

@@ -493,11 +493,11 @@ default configuration they are, one per line (S1–S5; S6–S8 below come with `
 {"kind": "allow", "subject": {"instances": ["orchestrator"]}, "scopes": [{"kind": "runtime-control", "methods": ["get_self", "list_modules", "get_readiness", "recover_module", "start_module"]}]}
 {"kind": "deny", "subject": {"instances": ["orchestrator"]}, "scopes": [{"kind": "runtime-control", "methods": [], "events": ["route_state_changed"]}], "code": "consumer-denied"}
 {"kind": "allow", "subject": {"instances": ["orchestrator"]}, "scopes": [{"kind": "module-execution", "targets": {"instances": ["authority", "logosctl"]}, "actions": ["start"]}, {"kind": "permission", "permission": "logos-core-nim.host-ambient"}]}
-{"kind": "allow", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["get_self", "list_modules", "list_routes", "get_readiness", "get_execution_summary", "get_permission_settings", "get_configuration_schema", "get_configuration_summary", "get_configuration", "update_configuration", "apply_configuration", "create_module", "start_module", "stop_module", "recover_module", "retire_module", "shutdown_runtime"]}]}
+{"kind": "allow", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["get_self", "list_modules", "list_routes", "get_readiness", "get_execution_summary", "get_permission_settings", "update_permission_settings", "get_configuration_schema", "get_configuration_summary", "get_configuration", "update_configuration", "apply_configuration", "create_module", "start_module", "stop_module", "recover_module", "retire_module", "shutdown_runtime"]}]}
 {"kind": "deny", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": []}], "code": "consumer-denied"}
 {"kind": "allow", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "module-execution", "targets": {}, "actions": ["start", "stop"]}, {"kind": "permission", "permission": "logos-core-nim.host-ambient"}]}
-{"kind": "deny", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["start_module", "stop_module", "recover_module", "retire_module", "update_configuration", "apply_configuration"], "targets": {"modules": ["logos_module_loader", "logos_capability_authority", "logosctl"]}}, {"kind": "module-execution", "targets": {"instances": ["logos_module_loader", "authority", "logosctl"]}, "actions": ["start", "stop"]}], "code": "target-denied"}
-{"kind": "deny", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["start_module", "stop_module", "retire_module", "update_configuration", "apply_configuration"], "targets": {"modules": ["lcn_orchestrator"]}}, {"kind": "module-execution", "targets": {"instances": ["orchestrator"]}, "actions": ["stop"]}], "code": "target-denied"}
+{"kind": "deny", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["start_module", "stop_module", "recover_module", "retire_module", "update_configuration", "apply_configuration", "update_permission_settings"], "targets": {"modules": ["logos_module_loader", "logos_capability_authority", "logosctl"]}}, {"kind": "module-execution", "targets": {"instances": ["logos_module_loader", "authority", "logosctl"]}, "actions": ["start", "stop"]}], "code": "target-denied"}
+{"kind": "deny", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["start_module", "stop_module", "retire_module", "update_configuration", "apply_configuration", "update_permission_settings"], "targets": {"modules": ["lcn_orchestrator"]}}, {"kind": "module-execution", "targets": {"instances": ["orchestrator"]}, "actions": ["stop"]}], "code": "target-denied"}
 ```
 
 - **S1** (the first rule): the Capability Authority may publish its `observed_change` event.
@@ -518,12 +518,13 @@ default configuration they are, one per line (S1–S5; S6–S8 below come with `
   and the call reach only the entry's instance (`{"instances": [I]}`) or module (`{"modules": [M]}`).
   A policy names no method with a schema commitment, so the grant is the whole contract at those
   providers. Under `allow-all` there are no system rules.
-- **S3** (the next three): the `logosctl` instance may call its seventeen Runtime Control methods (§7),
+- **S3** (the next three): the `logosctl` instance may call its eighteen Runtime Control methods (§7),
   subscribes to no event, and may start and stop instances, with `host-ambient`.
-- **S4**: `logosctl` may not start, stop, recover, retire or reconfigure the Module Loader, the
-  Capability Authority or itself.
+- **S4**: `logosctl` may not start, stop, recover, retire, reconfigure or change the permission settings
+  of the Module Loader, the Capability Authority or itself.
 - **S5**: `logosctl` may restore the orchestrator only with `recover_module` (R l.3669-3670); it may not
-  stop, retire or reconfigure it. The orchestrator is configured only by daemon-config.
+  stop, retire, reconfigure or change the permission settings of it. The orchestrator is configured only
+  by daemon-config.
 - **Codes** (CA l.783-784; DECISIONS G377): the event denials of S2 and S3 deny the consumer an action,
   so they answer `consumer-denied`; S4 and S5 protect the targets they name, so they answer
   `target-denied`.
@@ -534,7 +535,7 @@ When logosd composes the CLI module `lcn_call` (§7a), it adds five more:
 {"kind": "allow", "subject": {"instances": ["lcn_call"]}, "scopes": [{"kind": "runtime-control", "methods": ["get_self", "list_modules", "describe_provider", "establish_route", "renew_route", "close_route"]}]}
 {"kind": "deny", "subject": {"instances": ["lcn_call"]}, "scopes": [{"kind": "runtime-control", "methods": [], "events": ["configuration_state_changed", "permission_settings_changed", "route_state_changed"]}], "code": "consumer-denied"}
 {"kind": "deny", "subject": {"instances": ["lcn_call"]}, "scopes": [{"kind": "module-execution", "targets": {}, "actions": ["start", "stop"]}], "code": "consumer-denied"}
-{"kind": "deny", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["retire_module", "update_configuration", "apply_configuration"], "targets": {"modules": ["lcn_call"]}}], "code": "target-denied"}
+{"kind": "deny", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["retire_module", "update_configuration", "apply_configuration", "update_permission_settings"], "targets": {"modules": ["lcn_call"]}}], "code": "target-denied"}
 {"kind": "allow", "subject": {"instances": ["lcn_call"]}, "scopes": [{"kind": "provider-access", "contract": "capability-authority", "actions": ["discover"]}, {"kind": "provider-access", "contract": "capability-authority", "actions": ["call", "establish-route", "renew-route"], "providers": {"instances": ["authority"]}, "access": {"methods": ["issue_grant"]}}]}
 ```
 
@@ -546,8 +547,9 @@ When logosd composes the CLI module `lcn_call` (§7a), it adds five more:
   three `logosctl events` follows; each is checked per observed instance before delivery (R l.3362).
   S7's event deny is needed because S6, a method list with no event list, would otherwise allow every
   subscription. It may originate no execution, start or stop, on any target.
-- **S8**: `logosctl` may not retire or reconfigure `lcn_call`, whose configuration is daemon-config's; it
-  may start, stop and recover it, which is the launcher's activation (§7a).
+- **S8**: `logosctl` may not retire, reconfigure or change the permission settings of `lcn_call`, whose
+  configuration is daemon-config's; it may start, stop and recover it, which is the launcher's activation
+  (§7a).
 - **S15** (Step 5-8 Option 2): `lcn_call` may discover the Capability Authority, establish/renew a route
   to `authority`, and call `issue_grant` (`logosctl grant issue`). Actual grant issuance stays strictly
   gated by the operator's offline `issue` policy rules (CA §4).
@@ -563,7 +565,7 @@ When logosd composes the CLI module `lcn_call` (§7a), it adds five more:
   calls it. A deny over every other method cannot be written: in this policy language a deny that
   covers a method request covers every event subscription too, which would remove the events rule.
   S3 has the same shape: an operator rule may grant the `logosctl` instance methods beyond its
-  seventeen, and only S3's event deny keeps it from every subscription. These limits bind under the
+  eighteen, and only S3's event deny keeps it from every subscription. These limits bind under the
   `capability-authority` policy; under the development switch (allow-all) nothing is denied to any
   module, and neither `lcn_call` nor the `logosctl` instance calls a method outside its list.
 - **Codes:** S7 denies the consumer (`consumer-denied`), S8 protects its target (`target-denied`).
@@ -578,7 +580,7 @@ G491, G503):
 {"kind": "allow", "subject": {"instances": ["package_manager"]}, "scopes": [{"kind": "provider-access", "contract": {"commitment_model": "logos.commitment-model.2026-10", "schema_root": h'09f784c92559ee90dcbf3a47248fdaaf64abbfc29b766dc511edbd9587e72429', "hash_profile": "logos.hash-profile.2026-08.choice-index", "hash_suite": "logos.hash-suite.blake3-256"}, "actions": ["call", "establish-route", "renew-route"], "providers": {"instances": ["storage"]}, "access": {"methods": [h'418d34e832ad67e1cd8d7005849c23c7d999bbe7fed23bcb21699af2f5eea306', h'57c99cdac774cfd30bdd6b4b660accab99880c88f92cadbcbfeabd176ae117bc', h'cc09befbc412829dec5ec07657e71a51de1cf8497daafb99bec73568550d95b6']}}]}
 {"kind": "allow", "subject": {"instances": ["package_manager"]}, "scopes": [{"kind": "provider-access", "contract": {"commitment_model": "logos.commitment-model.2026-10", "schema_root": h'09f784c92559ee90dcbf3a47248fdaaf64abbfc29b766dc511edbd9587e72429', "hash_profile": "logos.hash-profile.2026-08.choice-index", "hash_suite": "logos.hash-suite.blake3-256"}, "actions": ["subscribe-event"], "providers": {"instances": ["storage"]}, "access": {"subscribe_events": [h'41073cd8d01b1dc9f3a6eca873f2b9e41969984b89163e2f5761d538435f3389']}}]}
 {"kind": "allow", "subject": {"instances": ["storage"]}, "scopes": [{"kind": "provider-access", "contract": {"commitment_model": "logos.commitment-model.2026-10", "schema_root": h'09f784c92559ee90dcbf3a47248fdaaf64abbfc29b766dc511edbd9587e72429', "hash_profile": "logos.hash-profile.2026-08.choice-index", "hash_suite": "logos.hash-suite.blake3-256"}, "actions": ["publish-event"], "access": {"publish_events": [h'41073cd8d01b1dc9f3a6eca873f2b9e41969984b89163e2f5761d538435f3389']}}]}
-{"kind": "deny", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["retire_module", "update_configuration", "apply_configuration"], "targets": {"modules": ["logos_package_manager"]}}], "code": "target-denied"}
+{"kind": "deny", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["retire_module", "update_configuration", "apply_configuration", "update_permission_settings"], "targets": {"modules": ["logos_package_manager"]}}], "code": "target-denied"}
 {"kind": "allow", "subject": {"instances": ["package_manager"]}, "scopes": [{"kind": "provider-access", "contract": {"commitment_model": "logos.commitment-model.2026-10", "schema_root": h'be31982cba095863d44f541b2aa44869a34029f9d8a8c89244998a9176fca922', "hash_profile": "logos.hash-profile.2026-08.choice-index", "hash_suite": "logos.hash-suite.blake3-256"}, "actions": ["publish-event"]}]}
 {"kind": "allow", "subject": {"instances": ["lcn_call"]}, "scopes": [{"kind": "provider-access", "contract": {"commitment_model": "logos.commitment-model.2026-10", "schema_root": h'be31982cba095863d44f541b2aa44869a34029f9d8a8c89244998a9176fca922', "hash_profile": "logos.hash-profile.2026-08.choice-index", "hash_suite": "logos.hash-suite.blake3-256"}, "actions": ["discover"]}, {"kind": "provider-access", "contract": {"commitment_model": "logos.commitment-model.2026-10", "schema_root": h'be31982cba095863d44f541b2aa44869a34029f9d8a8c89244998a9176fca922', "hash_profile": "logos.hash-profile.2026-08.choice-index", "hash_suite": "logos.hash-suite.blake3-256"}, "actions": ["call", "establish-route", "renew-route", "subscribe-event"], "providers": {"instances": ["package_manager"]}}]}
 ```
@@ -598,8 +600,9 @@ G491, G503):
   grants no authority to call it (RUNTIME l.3217); the provider-access rule names the providers.
 - **S10**: it may subscribe to `fetch_readiness_changed` on those routes.
 - **S11**: the providers may publish that event (STORAGE-FETCH §8).
-- **S12** (G491): as S8 for `lcn_call`, `logosctl` may not retire or reconfigure the Package Manager,
-  whose instance and configuration are logosd's composition; it may start, stop and recover it.
+- **S12** (G491): as S8 for `lcn_call`, `logosctl` may not retire, reconfigure or change the permission
+  settings of the Package Manager, whose instance and configuration are logosd's composition; it may
+  start, stop and recover it.
 - **S13** (G503): the Package Manager may publish its own contract's events: `installed_packages_changed`
   to a watch and `operation_progress` to an operation, each in that call's own scope (PM §15; CA
   l.244-247). Without it every hint and every progress publication would be skipped.
@@ -621,10 +624,11 @@ more to operator instances, and may grant the `logosctl` instance access to oper
 cannot undo a system deny, since a deny wins ([AUTHORITY-POLICY.md](../../docs/AUTHORITY-POLICY.md)).
 
 **Permission settings.** The reference profile is always selected. logosd writes `host-ambient` (empty
-constraints) for `orchestrator`, `logosctl`, `authority` and, when composed, `lcn_call`, and the module entry `host-ambient` for each
-operator module the operator gave no module entry: the minimum each realization needs. No module
-administers the system instances' settings: `update_permission_settings` is not among `logosctl`'s
-methods, and no system rule grants it (BCP l.369).
+constraints) for `orchestrator`, `logosctl`, `authority` and, when composed, `lcn_call` and
+`package_manager`, and the module entry `host-ambient` for each operator module the operator gave no
+module entry: the minimum each realization needs. `logosctl permissions set` updates operator instances'
+permission settings live through `update_permission_settings` (S3); no module administers the system
+instances' settings, which S4, S5, S8 and S12 deny (`target-denied`, BCP l.369).
 
 **allow-all** gives every operation to everyone (RUNTIME l.1547). logosd accepts it only with the
 development switch on (§6).
@@ -1092,7 +1096,7 @@ The socket is external application activation, documented by the five items BCP 
    own uid, and refuses otherwise ("nothing was sent").
 3. **Selection.** The socket reaches exactly one instance, `logosctl`, accepted and realized by the
    Loader. No command selects an artifact, chooses an instance id, grants anything or bypasses a
-   realization constraint (BCP l.391-392): the commands are the seventeen methods below, with the
+   realization constraint (BCP l.391-392): the commands are the eighteen methods below, with the
    Runtime's own checks.
 4. **Presentation handoff.** At initialization logosd hands the instance, in process: the socket path,
    the worker count and idle timeout, the deployment, the trust revision, logosd's version and start
@@ -1118,7 +1122,8 @@ its own where that matters. The peer's uid and pid are kept with each command as
 the instance's log lines; they never reach a Runtime Control request and never stand for the consumer
 (BCP l.387).
 
-**No payload is relayed.** The seventeen methods are reads, lifecycle, configuration and shutdown. No
+**No payload is relayed.** The eighteen methods are reads, lifecycle, permissions, configuration and
+shutdown. No
 method payload of any operator module, and no event, crosses the socket or passes through the instance.
 Calls to providers from the command line go through the CLI module `lcn_call` (§7a), a module instance
 of its own whose routes carry the payloads between module processes; neither this instance nor logosd
@@ -1128,10 +1133,21 @@ relays them. The shell never holds a route, ticket or endpoint: for `call` and `
 ### The methods
 
 `get_self`, `list_modules`, `list_routes`, `get_readiness`, `get_execution_summary`,
-`get_permission_settings`, `get_configuration_schema`, `get_configuration_summary`, `get_configuration`,
-`update_configuration`, `apply_configuration`, `create_module`, `start_module`, `stop_module`,
-`recover_module`, `retire_module`, `shutdown_runtime`. Nothing else (`evaluate`, the permission and remote
-methods) can be encoded. `list_routes` returns no invocation in any record (R l.3223).
+`get_permission_settings`, `update_permission_settings`, `get_configuration_schema`,
+`get_configuration_summary`, `get_configuration`, `update_configuration`, `apply_configuration`,
+`create_module`, `start_module`, `stop_module`, `recover_module`, `retire_module`,
+`shutdown_runtime`. Nothing else (`evaluate` and the remote methods) can be encoded. `list_routes`
+returns no invocation in any record (R l.3223).
+
+`permissions set INSTANCE (@FILE | --permission NAME[=@FILE]... | --clear) [--revision N]` updates an
+operator instance's permission settings live (`update_permission_settings`). When `--revision` is
+omitted, the shell reads the current revision via `get_permission_settings` first. `@FILE` (`.cbor` or
+`.diag`) supplies a CBOR array of `{permission, constraints}` maps in wire order; repeatable
+`--permission NAME[=@FILE]` entries default `constraints` to empty map `{}` (`h'a0'`, for
+`logos-core-nim.host-ambient`) and are sorted strictly ascending by UTF-8 permission bytes; `--clear`
+sends an empty array (stopping a running instance and refusing subsequent starts until permissions are
+restored). System instances are protected by S4, S5, S8 and S12 (`NOT_AUTHORISED`, exit 4); a stale
+revision returns the typed `stale-revision` refusal (exit 4).
 
 `module create` carries a request key: `lcli-` and 32 random hex digits, generated by the shell for each
 command and printed with the result. `--request-key K` repeats an earlier key, so a create whose answer
@@ -1293,10 +1309,10 @@ lcn.ctl_rc_command = {
 
 lcn.ctl_method = "get_self" / "list_modules" / "list_routes" / "get_readiness" /
   "get_execution_summary" / "get_permission_settings" /
-  "get_configuration_schema" / "get_configuration_summary" /
-  "get_configuration" / "update_configuration" / "apply_configuration" /
-  "create_module" / "start_module" / "stop_module" / "recover_module" /
-  "retire_module" / "shutdown_runtime"
+  "update_permission_settings" / "get_configuration_schema" /
+  "get_configuration_summary" / "get_configuration" / "update_configuration" /
+  "apply_configuration" / "create_module" / "start_module" / "stop_module" /
+  "recover_module" / "retire_module" / "shutdown_runtime"
 
 lcn.ctl_reply = {
   protocol: "logos-core-nim.ctl.v1",
@@ -1419,7 +1435,7 @@ logosctl events --for 30s
   does any such instance (G289), and a command that comes first recovers it itself (Activation, below).
 - **Configuration.** `lcn_call.settings`, provisioned by logosd at every start from `cli`, `remote.nodes`
   (G418) and the trust file (socket, workers, streams, idle timeouts, deployment, configured remote nodes).
-  The logosctl instance may not stage, apply or retire it (S8, §5).
+  The logosctl instance may not stage, apply, change permissions of, or retire it (S8, §5).
 
 ### Activation (BCP l.389)
 
