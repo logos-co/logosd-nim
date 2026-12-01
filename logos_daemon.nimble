@@ -1,6 +1,6 @@
 # Package
 
-version = "0.2.3"
+version = "0.3.0"
 author = "Dario Gabriel Lipicar"
 description = "The Logos Core daemon and its shell: logosd, logosctl and the key holder"
 license = "MIT OR Apache-2.0"
@@ -30,7 +30,7 @@ requires "nim >= 2.2.14 & < 2.3.0"
 requires "results >= 0.5.0 & < 0.6.0"
 requires "https://github.com/logos-co/logos-sdk-common >= 0.1.3 & < 0.2.0"
 requires "https://github.com/logos-co/logos-sdk-nim >= 0.2.4 & < 0.3.0"
-requires "https://github.com/logos-co/logos-core-nim >= 0.2.3 & < 0.3.0"
+requires "https://github.com/logos-co/logos-core-nim >= 0.3.0 & < 0.4.0"
 
 import std/[algorithm, os, strutils]
 
