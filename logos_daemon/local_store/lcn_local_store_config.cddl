@@ -1,0 +1,8 @@
+; lcn_local_store configuration: read-only content-addressed objects directory.
+; A supporting schema, resolved against itself and the common schema only.
+; The instance reads it once, at initialization (startup-only).
+
+lcn_local_store.configuration = {
+  ; Absolute path to the read-only content-addressed objects directory.
+  root: tstr .size (1..4096),
+}

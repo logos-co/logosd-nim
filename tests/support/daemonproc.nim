@@ -18,14 +18,19 @@ type
     code*: int
     stdout*, stderr*: string
 
-var running: seq[Pid]
+const MaxTrackedPids = 128
+
+var running: array[MaxTrackedPids, Pid]
+var runningLen: int
 
 proc killAll*() =
-  for pid in running:
-    discard signalPid(pid, SIGKILL)
-    var status: cint
-    discard waitpid(pid, status, 0)
-  running = @[]
+  for i in 0 ..< runningLen:
+    let pid = running[i]
+    if pid > 0:
+      discard signalPid(pid, SIGKILL)
+      var status: cint
+      discard waitpid(pid, status, 0)
+  runningLen = 0
 
 addExitProc(killAll)
 
@@ -93,7 +98,9 @@ proc spawnChild*(
   if src >= 0 and src != channel:
     discard posix.close(src)
   doAssert r == 0, "posix_spawn " & exe & ": " & $strerror(r)
-  running.add(result.pid)
+  doAssert runningLen < MaxTrackedPids, "too many tracked child processes"
+  running[runningLen] = result.pid
+  inc runningLen
 
 func exitOf(status: cint): int =
   if WIFEXITED(status):
@@ -104,9 +111,12 @@ func exitOf(status: cint): int =
     -1
 
 proc forget(pid: Pid) =
-  let i = running.find(pid)
-  if i >= 0:
-    running.del(i)
+  for i in 0 ..< runningLen:
+    if running[i] == pid:
+      dec runningLen
+      running[i] = running[runningLen]
+      running[runningLen] = 0
+      return
 
 proc waitExit*(c: Child, timeoutMs: int): int =
   ## The exit code, or -1 if the child still runs at the deadline.

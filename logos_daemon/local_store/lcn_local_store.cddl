@@ -1,0 +1,17 @@
+; -- metadata --
+_module = "lcn_local_store"
+_implements = [
+  h'09f784c92559ee90dcbf3a47248fdaaf64abbfc29b766dc511edbd9587e72429',
+]
+
+; Read-only local-directory provider of `lcn.storage_fetch`.
+; Serves content-addressed objects from `<root>/<64-char-lowercase-hex-blake3>`,
+; keyed by a 32-byte BLAKE3-256 digest locator. No external dependencies, no
+; network, strictly read-only.
+
+lcn_local_store.status_request = {}
+
+lcn_local_store.status_response = {
+  root: tstr .size (1..4096),
+  objects: uint64,
+}

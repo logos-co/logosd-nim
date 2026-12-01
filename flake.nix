@@ -66,6 +66,7 @@
             "logosd.nim"
             "logosctl.nim"
             "lcn_call.nim"
+            "lcn_local_store.nim"
             "logos_keyholder.nim"
           ];
           tests = "tests";

@@ -25,6 +25,14 @@ suite "daemon.nim-types: the daemon's generated modules (D29)":
     for kind in ExportListKind:
       checkpoint lcnCallExportsPath(kind)
       check generatedLcnCallExports(kind).get == readFile(lcnCallExportsPath(kind))
+    check generatedLocalStoreTypes().get == readFile(localStoreTypesPath)
+    check generatedLocalStoreConfigTypes().get == readFile(localStoreConfigTypesPath)
+    check generatedLocalStoreKit().get == readFile(localStoreKitPath)
+    for kind in ExportListKind:
+      checkpoint localStoreExportsPath(kind)
+      check generatedLocalStoreExports(kind).get == readFile(
+        localStoreExportsPath(kind)
+      )
 
   test "every generated module carries the provisional stamp of the pinned spec":
     let stamp = "PROVISIONAL (spec " & SpecRevision[0 .. 7] & ")"
@@ -32,7 +40,8 @@ suite "daemon.nim-types: the daemon's generated modules (D29)":
       daemonConfigTypesPath, trustTypesPath, remoteTrustTypesPath,
       remoteExposureTypesPath, packagePinsTypesPath, evstoreTypesPath, ctlTypesPath,
       logosctlTypesPath, logosctlKitPath, cliTypesPath, lcnCallTypesPath,
-      lcnCallConfigTypesPath, lcnCallKitPath,
+      lcnCallConfigTypesPath, lcnCallKitPath, localStoreTypesPath,
+      localStoreConfigTypesPath, localStoreKitPath,
     ]:
       checkpoint path
       check stamp in readFile(path)

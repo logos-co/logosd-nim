@@ -887,8 +887,8 @@ when defined(posix):
         check driveConsumer(p.sA, p.base, 4)[0] == 0
 
     test "NL-07 state transitions, staleness TTL, target stop/restart, target crash and facade stop":
-      let ttlMs = uint32(3_000 * Load)
-      let expireWaitMs = int(ttlMs) + 500
+      let ttlMs = uint32(3_000 * Slow * Load)
+      let expireWaitMs = int(ttlMs) + 500 * Slow
       var p = buildTwoNode(
         facadeId = "fac-ttl", facadeStarted = true, freshnessMs = Opt.some(ttlMs)
       )
@@ -1398,7 +1398,7 @@ when defined(posix):
         p.base,
         "remote-rc-events",
       )
-      sleep(1_000 * Load)
+      sleep(1_000 * Slow * Load)
 
       # Stop and restart UNEXPORTED beacon_module on B -> MUST NOT deliver events to A
       check ctl(

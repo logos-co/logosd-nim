@@ -36,5 +36,14 @@ proc main() =
   for kind in ExportListKind:
     writeFile(lcnCallExportsPath(kind), generatedLcnCallExports(kind).get)
     echo lcnCallExportsPath(kind)
+  writeFile(localStoreTypesPath, generatedLocalStoreTypes().get)
+  echo localStoreTypesPath
+  writeFile(localStoreConfigTypesPath, generatedLocalStoreConfigTypes().get)
+  echo localStoreConfigTypesPath
+  writeFile(localStoreKitPath, generatedLocalStoreKit().get)
+  echo localStoreKitPath
+  for kind in ExportListKind:
+    writeFile(localStoreExportsPath(kind), generatedLocalStoreExports(kind).get)
+    echo localStoreExportsPath(kind)
 
 main()

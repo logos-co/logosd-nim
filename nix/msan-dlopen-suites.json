@@ -5,6 +5,7 @@
   "test_daemon_start",
   "test_deployment",
   "test_lcn_call",
+  "test_local_store",
   "test_logosd",
   "test_logosd_pkg_selection",
   "test_logosd_pm",

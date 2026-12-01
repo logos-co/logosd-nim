@@ -140,6 +140,52 @@ let
           '';
         };
 
+      # Read-only local-directory provider of `lcn.storage_fetch` (`lcn_local_store`):
+      # zero external dependencies, bundled alongside `liblcn_call` and
+      # `liblogos_package_manager` together with its contract, configuration
+      # declaration, and binding description metadata.
+      lcnLocalStoreLib =
+        let
+          commonSrc = "${common.tree.nimSources}/${common.tree.src}";
+          lcnGen = lib.getExe t.lcnGen;
+        in
+        nimDerivation {
+          pname = "liblcn_local_store";
+          version = daemonVersion;
+          src = tree.nimSources;
+          buildPhase = ''
+            runHook preBuild
+            nim c --mm:orc -d:release -d:noSignalHandler --app:lib \
+              --nimMainPrefix:liblcn_local_store ${
+                if pkgs.stdenv.hostPlatform.isDarwin then
+                  "--passL:-Wl,-exported_symbols_list,${tree.src}/logos_daemon/local_store/lcn_local_store_kit.exports"
+                  + " --passL:-Wl,-install_name,@rpath/liblcn_local_store${sharedLib}"
+                else
+                  "--passL:-Wl,--version-script=${tree.src}/logos_daemon/local_store/lcn_local_store_kit.map"
+              } -o:build/lib/liblcn_local_store${sharedLib} ${tree.src}/lcn_local_store.nim
+            nim c -d:release --outdir:build/bin ${tree.tools}/local_store_decl.nim
+            mkdir -p build/meta
+            build/bin/local_store_decl build/meta/configuration-declaration.cbor
+            ${lcnGen} describe \
+              --interface:${commonSrc}/logos_sdk_common/contracts/lcn_storage_fetch.cddl \
+              --configuration:${tree.src}/logos_daemon/local_store/lcn_local_store_config.cddl \
+              --configuration-root:lcn_local_store.configuration \
+              --out:build/meta \
+              ${tree.src}/logos_daemon/local_store/lcn_local_store.cddl
+            runHook postBuild
+          '';
+          installPhase = ''
+            install -Dm444 build/lib/liblcn_local_store${sharedLib} \
+              $out/lib/logos-core/liblcn_local_store${sharedLib}
+            install -Dm444 ${tree.src}/logos_daemon/local_store/lcn_local_store.cddl \
+              $out/share/logos-core/lcn_local_store/lcn_local_store.cddl
+            install -Dm444 build/meta/configuration-declaration.cbor \
+              $out/share/logos-core/lcn_local_store/configuration-declaration.cbor
+            install -Dm444 build/meta/lcn_local_store.lcnbd \
+              $out/share/logos-core/lcn_local_store/lcn_local_store.lcnbd
+          '';
+        };
+
       # logosd and logosctl (Tier 4b step 4b-6; DECISIONS I95; daemon/docs/DAEMON.md): orc
       # release builds without test hooks (R5, D27). logosd finds the Module Host, the key
       # holder and the remote program at ../libexec/logos-core and liblcn_call at
@@ -178,6 +224,14 @@ let
             $out/lib/logos-core/liblcn_call${sharedLib}
           install -Dm444 ${pmLib}/lib/logos-core/liblogos_package_manager${sharedLib} \
             $out/lib/logos-core/liblogos_package_manager${sharedLib}
+          install -Dm444 ${lcnLocalStoreLib}/lib/logos-core/liblcn_local_store${sharedLib} \
+            $out/lib/logos-core/liblcn_local_store${sharedLib}
+          install -Dm444 ${lcnLocalStoreLib}/share/logos-core/lcn_local_store/lcn_local_store.cddl \
+            $out/share/logos-core/lcn_local_store/lcn_local_store.cddl
+          install -Dm444 ${lcnLocalStoreLib}/share/logos-core/lcn_local_store/configuration-declaration.cbor \
+            $out/share/logos-core/lcn_local_store/configuration-declaration.cbor
+          install -Dm444 ${lcnLocalStoreLib}/share/logos-core/lcn_local_store/lcn_local_store.lcnbd \
+            $out/share/logos-core/lcn_local_store/lcn_local_store.lcnbd
         '';
         meta.mainProgram = "logosd";
       };
@@ -254,6 +308,11 @@ let
             # [G491] The companion Package Manager library, composed only with a
             # `package_manager` section (none here).
             test -f ${logosd}/lib/logos-core/liblogos_package_manager${sharedLib}
+            # Read-only local-directory storage provider and its metadata.
+            test -f ${logosd}/lib/logos-core/liblcn_local_store${sharedLib}
+            test -f ${logosd}/share/logos-core/lcn_local_store/lcn_local_store.cddl
+            test -f ${logosd}/share/logos-core/lcn_local_store/configuration-declaration.cbor
+            test -f ${logosd}/share/logos-core/lcn_local_store/lcn_local_store.lcnbd
             ctl --json describe logos_capability_authority > describe.json \
               || { echo "describe failed"; cat describe.json logosd.err; exit 1; }
             grep -q '"status":"ok"' describe.json
@@ -335,7 +394,7 @@ let
       # own unless its link gives one, so the check is macOS's alone.
       logosdInstallNames = pkgs.runCommandCC "logosd-install-names" { } ''
         set -eu
-        for f in liblcn_call liblogos_package_manager; do
+        for f in liblcn_call liblogos_package_manager liblcn_local_store; do
           p=${logosd}/lib/logos-core/$f${sharedLib}
           id=$(otool -D "$p" | sed -n 2p)
           if [ "$id" != "@rpath/$f${sharedLib}" ]; then

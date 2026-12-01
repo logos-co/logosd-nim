@@ -8,7 +8,10 @@ license = "MIT OR Apache-2.0"
 # srcDir (option (c)): the sources sit at the root, so the list names the package and the
 # programs.
 installDirs = @["logos_daemon"]
-installFiles = @["logosd.nim", "logosctl.nim", "lcn_call.nim", "logos_keyholder.nim"]
+installFiles = @[
+  "logosd.nim", "logosctl.nim", "lcn_call.nim", "lcn_local_store.nim",
+  "logos_keyholder.nim",
+]
 # logosd and logosctl need unix-stream sockets, peer credentials and signals: POSIX hosts
 # only (DECISIONS I95; docs/DAEMON.md). The Module Host lands beside logosd, where its
 # default lookup finds it, and so does the key holder (DECISIONS G410), which
@@ -116,6 +119,27 @@ task build_lcn_call, "Build liblcn_call under build/lib/ (stepW2-X-plan §3.3)":
     " --nimMainPrefix:liblcn_call" & (if defined(release): " -d:release" else: "") &
     linkFlags & " --nimcache:" & dir & "/nimcache-lcn_call -o:" & dir & "/" & lib & " " &
     srcRoot & "/lcn_call.nim"
+
+task build_lcn_local_store, "Build liblcn_local_store under build/lib/":
+  checkInstalls()
+  let dir = "build/lib/orc" & (if defined(release): "-release" else: "")
+  mkDir(dir)
+  let lib =
+    when defined(macosx): "liblcn_local_store.dylib" else: "liblcn_local_store.so"
+  let srcRoot = if fileExists("lcn_local_store.nim"): "." else: "src"
+  let linkFlags =
+    when defined(macosx):
+      " --passL:-Wl,-exported_symbols_list," & srcRoot &
+        "/logos_daemon/local_store/lcn_local_store_kit.exports --passL:-Wl,-install_name,@rpath/" &
+        lib
+    else:
+      " --passL:-Wl,--version-script=" & srcRoot &
+        "/logos_daemon/local_store/lcn_local_store_kit.map"
+  exec "nim c --hints:off --mm:orc -d:noSignalHandler --app:lib" &
+    " --nimMainPrefix:liblcn_local_store" & (
+    if defined(release): " -d:release" else: ""
+  ) & linkFlags & " --nimcache:" & dir & "/nimcache-lcn_local_store -o:" & dir & "/" &
+    lib & " " & srcRoot & "/lcn_local_store.nim"
 
 task regen, "Rewrite the committed daemon lcn-gen outputs":
   exec "nim r --hints:off --outdir:build/tools tools/regen_daemon.nim"

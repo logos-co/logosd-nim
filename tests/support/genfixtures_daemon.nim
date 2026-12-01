@@ -5,12 +5,12 @@
 ## configuration and Package Manager input, read only through `logos_core/testing/coredocs` (X0.5),
 ## which an installed core serves too.
 
-import std/strutils
+import std/[os, strutils]
 import results
 import logos_sdk_common/iface/accept
 import logos_sdk_common/codegen/sdkroot, logos_sdk/codegen/[kitgen, nimgen]
 import logos_core/testing/coredocs
-import logos_sdk_common/testing/specdata
+import logos_sdk_common/testing/[specdata, testdirs]
 
 const
   daemonConfigTypesPath* = "logos_daemon/daemon_config_types.nim"
@@ -264,5 +264,61 @@ proc generatedLcnCallExports*(kind: ExportListKind): Result[string, string] =
   let (set, opts) = ?lcnCallKitParts()
   let name = exportListName(set, kind)
   if lcnCallExportsDir & "/" & name != lcnCallExportsPath(kind):
+    return err("lcn-gen names it " & name)
+  ok(exportList(name, ?kitSymbols(set, opts, false), kind))
+
+const
+  localStorePrimary* = "logos_daemon/local_store/lcn_local_store.cddl"
+  localStoreConfig* = "logos_daemon/local_store/lcn_local_store_config.cddl"
+  localStoreConfigRoot* = "lcn_local_store.configuration"
+  localStoreTypesPath* = "logos_daemon/local_store/lcn_local_store_types.nim"
+  localStoreKitPath* = "logos_daemon/local_store/lcn_local_store_kit.nim"
+  localStoreConfigTypesPath* =
+    "logos_daemon/local_store/lcn_local_store_configuration_types.nim"
+  localStoreExportsDir* = "logos_daemon/local_store"
+
+proc localStoreKitParts(): Result[(ContractSet, KitOptions), string] =
+  try:
+    let iface = readFile(sdkContractDir / "lcn_storage_fetch.cddl")
+    let set =
+      ?acceptContractSet(readFile(localStorePrimary), [iface], [], AcceptOptions())
+    let cfg = ?configurationSet(readFile(localStoreConfig))
+    ok(
+      (
+        set,
+        KitOptions(
+          importPrefix: SdkImportRoot,
+          configuration: Opt.some(
+            KitConfiguration(set: cfg, root: localStoreConfigRoot, live: false)
+          ),
+        ),
+      )
+    )
+  except IOError as e:
+    err(e.msg)
+
+proc generatedLocalStoreTypes*(): Result[string, string] =
+  let (set, _) = ?localStoreKitParts()
+  nimModule(set, NimOptions(importPrefix: CommonImportRoot), false)
+
+proc generatedLocalStoreConfigTypes*(): Result[string, string] =
+  let (set, opts) = ?localStoreKitParts()
+  configurationTypesModule(set, opts.configuration.get, opts)
+
+proc generatedLocalStoreKit*(): Result[string, string] =
+  let (set, opts) = ?localStoreKitParts()
+  kitModule(set, opts, false)
+
+func localStoreExportsPath*(kind: ExportListKind): string =
+  localStoreExportsDir & "/lcn_local_store_kit." & (
+    case kind
+    of elDarwin: "exports"
+    of elGnu: "map"
+  )
+
+proc generatedLocalStoreExports*(kind: ExportListKind): Result[string, string] =
+  let (set, opts) = ?localStoreKitParts()
+  let name = exportListName(set, kind)
+  if localStoreExportsDir & "/" & name != localStoreExportsPath(kind):
     return err("lcn-gen names it " & name)
   ok(exportList(name, ?kitSymbols(set, opts, false), kind))
