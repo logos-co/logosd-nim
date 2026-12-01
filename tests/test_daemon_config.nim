@@ -11,7 +11,7 @@
 ## (G343-G346). No logosd process and no Runtime: those are `test_logosd`
 ## (6b) and `test_lcn_call`.
 
-import std/[algorithm, os, sequtils, strutils]
+import std/[algorithm, os, sequtils, sets, strutils, tables]
 import unittest2
 import logos_sdk_common/cbor
 import logos_sdk_common/base/hex
@@ -22,6 +22,7 @@ import
 import logos_core/runtime/authz
 from logos_core/runtime/store import openStore, close
 from logos_core/runtime/authscopes import evaluateRequest, AuthorityModule
+from logos_core/authority/scopes import caContractInfo
 from logos_core/authority/facts import InstanceFacts, putInstance, putProvider
 from logos_sdk_common/contracts/rc_types import LogosNSRuntimeControlRouteAccess, encode
 from logos_sdk_common/cbor/encode import cmpBytes
@@ -3151,8 +3152,192 @@ suite "dc.prep: stop_deadlines and the preparations, W3-S.3 [IMPL-DECISION G568]
       )
       e.close()
 
+suite "dc.pkg: package-backed modules/declarations, PM-first ordering, allow_runtime_pins and S15 [5-8]":
+  const
+    PkgMod =
+      """{"instance": "pkg-1", "module": "meter_mod", "implementation": {"strategy": "package", "placement": "process", "package": {"package": "logos.meter", "version": "1.0.0"}}}"""
+    PkgDecl =
+      """{"module": "dyn_mod", "implementation": {"strategy": "package", "placement": "process", "package": {"package": "logos.dyn", "version": "2.3.4"}}, "persistent_state": true}"""
+
+  proc pmWithExtra(
+      extra = "", section = pmSection(), modules = @[hostedModule("st", "storesvc")]
+  ): string =
+    let base = pmText(section = section, modules = modules)
+    if extra.len == 0:
+      return base
+    base[0 .. ^2] & ", " & extra & "}"
+
+  posixTest "package-backed modules and declarations require package_manager and reject reserved/logos_ names":
+    let withoutPm =
+      """{"format": "logos-core-nim.daemon-config.v1", "runtime": {"runtime_instance_id": "rt-1"}, "policy": """ &
+      CaPolicy & """, "modules": [""" & PkgMod & "]}"
+    check "requires a package_manager section" in checked(withoutPm).error
+
+    let declWithoutPm =
+      """{"format": "logos-core-nim.daemon-config.v1", "runtime": {"runtime_instance_id": "rt-1"}, "policy": """ &
+      CaPolicy & """, "declarations": [""" & PkgDecl & "]}"
+    check "requires a package_manager section" in checked(declWithoutPm).error
+
+    let reservedPkg = pmText(
+      modules = @[
+        hostedModule("st", "storesvc"), PkgMod.replace("\"meter_mod\"", "\"logos_bad\"")
+      ]
+    )
+    check "reserved module-name prefix" in checked(reservedPkg).error
+
+    # A package-backed module cannot be a PM storage binding (must be hosted_dynamic).
+    let pkgAsStorage =
+      """{"format": "logos-core-nim.daemon-config.v1", "runtime": {"runtime_instance_id": "rt-1"}, "policy": """ &
+      CaPolicy & """, "modules": [""" & PkgMod &
+      """], "package_manager": {"state": "pm", "storage": [{"binding": "main", "instance": "pkg-1"}], "catalog": {"storage": "main", "object": h'01', "digest": """ &
+      Zero32 & "}}}"
+    check "is not hosted_dynamic" in checked(pkgAsStorage).error
+
+  posixTest "PM-first ordering in defaults and app/orch ordering, deduplicated and cycle-checked":
+    let cfg = pmWithExtra(
+      extra =
+        """"orchestration": {"start": ["pkg-1", "st"]}, "declarations": [""" & PkgDecl &
+        "]",
+      modules = @[hostedModule("st", "storesvc"), PkgMod],
+    )
+    let s = Session(dir: freshDir())
+    let prep = prepareDaemon(s, dcBytes(withHost(cfg)), prod, pmCompanion = true).get
+    let defs = prep.composition.orchestrator.defaults.get
+    # logosctl, non-pkg operator ("st"), package_manager, pkg operator ("pkg-1")
+    let ids = defs.mapIt(it.instance)
+    check ids == @[CtlInstance, "st", PmInstance, "pkg-1"]
+    # Automatic (package_manager -> pkg-1) in both appConfig and orchestrator ordering.
+    let appOrd = prep.composition.appConfig.ordering.get
+    check appOrd.len == 1
+    check appOrd[0].prerequisite == PmInstance and appOrd[0].dependent == "pkg-1"
+    let orchOrd = prep.composition.orchestrator.ordering.get
+    check orchOrd.len == 1
+    check orchOrd[0].prerequisite == PmInstance and orchOrd[0].dependent == "pkg-1"
+
+    # Explicit duplicate (package_manager -> pkg-1) is deduplicated.
+    let dupCfg = pmWithExtra(
+      extra =
+        """"ordering": [{"prerequisite": "package_manager", "dependent": "pkg-1"}]""",
+      modules = @[hostedModule("st", "storesvc"), PkgMod],
+    )
+    let dupPrep =
+      prepareDaemon(s, dcBytes(withHost(dupCfg)), prod, pmCompanion = true).get
+    check dupPrep.composition.appConfig.ordering.get.len == 1
+
+    # Reverse ordering (pkg-1 -> package_manager) creates a cycle and is refused!
+    let cycCfg = pmWithExtra(
+      extra =
+        """"ordering": [{"prerequisite": "pkg-1", "dependent": "package_manager"}]""",
+      modules = @[hostedModule("st", "storesvc"), PkgMod],
+    )
+    check prepareDaemon(s, dcBytes(withHost(cycCfg)), prod, pmCompanion = true).isErr
+
+  posixTest "default_package_permissions populated for package-backed entries or allow_runtime_pins":
+    let s = Session(dir: freshDir())
+    # Neither package-backed nor allow_runtime_pins: default_package_permissions absent.
+    let plain = pmText()
+    let plainPrep =
+      prepareDaemon(s, dcBytes(withHost(plain)), prod, pmCompanion = true).get
+    check plainPrep.composition.appConfig.permissions.get.default_package_permissions.isNone
+    check not plainPrep.config.pm.get.allowRuntimePins
+
+    # allow_runtime_pins: true sets default_package_permissions = [host-ambient].
+    let withPins = pmText(pmSection(extra = "\"allow_runtime_pins\": true"))
+    let pinsPrep =
+      prepareDaemon(s, dcBytes(withHost(withPins)), prod, pmCompanion = true).get
+    check pinsPrep.config.pm.get.allowRuntimePins
+    let dp1 = pinsPrep.composition.appConfig.permissions.get.default_package_permissions
+    check dp1.isSome
+    check dp1.get.len == 1 and dp1.get[0].permission == HostAmbient
+
+    # Configured package-backed module sets default_package_permissions even with allow_runtime_pins off.
+    let withPkg = pmText(modules = @[hostedModule("st", "storesvc"), PkgMod])
+    let pkgPrep =
+      prepareDaemon(s, dcBytes(withHost(withPkg)), prod, pmCompanion = true).get
+    let dp2 = pkgPrep.composition.appConfig.permissions.get.default_package_permissions
+    check dp2.isSome
+    check dp2.get.len == 1 and dp2.get[0].permission == HostAmbient
+
+  test "configuredModuleNames and policyNamedModules collect all module selectors":
+    let declArt =
+      """{"id": "decl_m", "local_path": "/opt/libdecl.so", "hash": """ & Zero32 &
+      """, "hash_suite": "logos.hash-suite.blake3-256"}"""
+    let text =
+      """{"format": "logos-core-nim.daemon-config.v1", "runtime": {"runtime_instance_id": "rt-1"}, """ &
+      """"policy": {"kind": "capability-authority", "source": "test", "rules": [""" &
+      """{"kind": "allow", "subject": {"modules": ["sub_m"]}, "scopes": [""" &
+      """{"kind": "provider-access", "contract": "capability-authority", "actions": ["call"], "providers": {"modules": ["prov_m"]}}, """ &
+      """{"kind": "runtime-control", "methods": ["list_modules"], "targets": {"modules": ["rc_m"]}}, """ &
+      """{"kind": "module-execution", "targets": {"modules": ["exec_m"]}, "actions": ["start"]}]}, """ &
+      """{"kind": "issue", "subject": {"instances": ["lcn_call"]}, "targets": {"modules": ["iss_t"]}, "scopes": [{"kind": "provider-access", "contract": "capability-authority", "actions": ["discover"]}]}, """ &
+      """{"kind": "revoke", "subject": {"instances": ["lcn_call"]}, "targets": {"modules": ["rev_t"]}}, """ &
+      """{"kind": "inspect", "subject": {"instances": ["lcn_call"]}, "grants": {"modules": ["gr_t"]}, "audit": {"modules": ["au_t"]}}""" &
+      """]}, "modules": [""" & hostedModule("st", "storesvc") &
+      """], "declarations": [{"module": "decl_m", "implementation": {"strategy": "hosted_dynamic", "placement": "process", "artifact": """ &
+      declArt & """}}]}"""
+    let dc = dcOf(text)
+    check configuredModuleNames(dc) == toHashSet(["storesvc", "decl_m"])
+    check policyNamedModules(dc) ==
+      toHashSet(["sub_m", "prov_m", "rc_m", "exec_m", "iss_t", "rev_t", "gr_t", "au_t"])
+
+  test "[5-8] S15, decided by the Capability Authority: lcn_call discovers authority and calls issue_grant only; no other method or caller":
+    let caInfo = caContractInfo()
+    let caRoot = caInfo.commitment.schema_root
+    let issueRoot = caInfo.methods["issue_grant"]
+    let revokeRoot = caInfo.methods["revoke_grant"]
+    let evalRoot = caInfo.methods["evaluate"]
+    let accessIssue =
+      LogosNSRuntimeControlRouteAccess(methods: Opt.some(@[issueRoot])).encode.get
+    let accessRevoke =
+      LogosNSRuntimeControlRouteAccess(methods: Opt.some(@[revokeRoot])).encode.get
+    proc caReq(
+        action: AuthzAction,
+        operation, consumer: string,
+        decl: seq[byte] = @[],
+        access: seq[byte] = @[],
+    ): AuthzRequest =
+      AuthzRequest(
+        action: action,
+        operation: operation,
+        consumer: consumer,
+        target: "p-ca",
+        provider: "p-ca",
+        route: "route-ca",
+        module: AuthorityModule,
+        contract: caRoot,
+        declaration: decl,
+        access: access,
+      )
+
+    for cli in [true, false]:
+      checkpoint "lcn_call composed: " & $cli
+      var e = openPolicy(cliPolicyText(), cli = cli)
+      check e.facts.putInstance(
+        AuthorityInstance, InstanceFacts(module: AuthorityModule)
+      ).isOk
+      check e.facts.putInstance(CliInstance, InstanceFacts(module: CliModule)).isOk
+      check e.facts.putInstance("a", InstanceFacts(module: "svc")).isOk
+      check e.facts.putProvider("p-ca", AuthorityInstance).isOk
+      check e.allows(caReq(aaDiscover, "describe_provider", CliInstance)) == cli
+      check not e.allows(caReq(aaDiscover, "describe_provider", "a"))
+      check e.allows(
+        caReq(aaRoute, "establish_route", CliInstance, access = accessIssue)
+      ) == cli
+      check e.allows(caReq(aaRoute, "renew_route", CliInstance, access = accessIssue)) ==
+        cli
+      check e.allows(caReq(aaCall, "issue_grant", CliInstance, decl = issueRoot)) == cli
+      # Other CA methods remain denied even with cli = true.
+      check not e.allows(
+        caReq(aaRoute, "establish_route", CliInstance, access = accessRevoke)
+      )
+      check not e.allows(caReq(aaCall, "revoke_grant", CliInstance, decl = revokeRoot))
+      check not e.allows(caReq(aaCall, "evaluate", CliInstance, decl = evalRoot))
+      # Other instances never get S15.
+      check not e.allows(caReq(aaCall, "issue_grant", "a", decl = issueRoot))
+      e.close()
+
 suite "dc.docs: docs/DAEMON.md carries the schemas and the system rules verbatim":
-  test "[PKG-0474] [IMPL-DECISION G503] every daemon CDDL file, the package trust file's and the launcher's, S1-S14 and logosd's preset of the resolver limits, word for word":
+  test "[PKG-0474] [IMPL-DECISION G503] every daemon CDDL file, the package trust file's and the launcher's, S1-S15 and logosd's preset of the resolver limits, word for word":
     let doc = readFile(daemonDir / "docs" / "DAEMON.md")
     # The daemon's schemas, and core's package trust file's from core's sources
     # (`coreSrcDir`, the installed core outside this repository).

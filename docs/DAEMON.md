@@ -315,6 +315,9 @@ lcn.dc_package_manager = {
   ; observe the installed set and the catalog. Absent: lcn_call when logosd
   ; composes it, else none. Empty: none.
   ? readers: [* tstr .size (1..128)],
+  ; [5-8] Offline opt-in for runtime package pins (`logosctl module create --package`).
+  ; Absent or false: runtime package pinning is refused (RUNTIME l.3483-3490).
+  ? allow_runtime_pins: bool,
 }
 
 ; Accepted only by a logosd built with lcnTestHooks, with the development
@@ -518,13 +521,14 @@ default configuration they are, one per line (S1–S5; S6–S8 below come with `
   so they answer `consumer-denied`; S4 and S5 protect the targets they name, so they answer
   `target-denied`.
 
-When logosd composes the CLI module `lcn_call` (§7a), it adds four more:
+When logosd composes the CLI module `lcn_call` (§7a), it adds five more:
 
 ```text
 {"kind": "allow", "subject": {"instances": ["lcn_call"]}, "scopes": [{"kind": "runtime-control", "methods": ["get_self", "list_modules", "describe_provider", "establish_route", "renew_route", "close_route"]}]}
 {"kind": "deny", "subject": {"instances": ["lcn_call"]}, "scopes": [{"kind": "runtime-control", "methods": [], "events": ["configuration_state_changed", "permission_settings_changed", "route_state_changed"]}], "code": "consumer-denied"}
 {"kind": "deny", "subject": {"instances": ["lcn_call"]}, "scopes": [{"kind": "module-execution", "targets": {}, "actions": ["start", "stop"]}], "code": "consumer-denied"}
 {"kind": "deny", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["retire_module", "update_configuration", "apply_configuration"], "targets": {"modules": ["lcn_call"]}}], "code": "target-denied"}
+{"kind": "allow", "subject": {"instances": ["lcn_call"]}, "scopes": [{"kind": "provider-access", "contract": "capability-authority", "actions": ["discover"]}, {"kind": "provider-access", "contract": "capability-authority", "actions": ["call", "establish-route", "renew-route"], "providers": {"instances": ["authority"]}, "access": {"methods": ["issue_grant"]}}]}
 ```
 
 - **S6**: `lcn_call` may call the six Runtime Control methods a consumer needs to discover providers
@@ -537,8 +541,12 @@ When logosd composes the CLI module `lcn_call` (§7a), it adds four more:
   subscription. It may originate no execution, start or stop, on any target.
 - **S8**: `logosctl` may not retire or reconfigure `lcn_call`, whose configuration is daemon-config's; it
   may start, stop and recover it, which is the launcher's activation (§7a).
-- **What an operator rule can add.** The system rules give `lcn_call` no provider access but S14's, to
-  the Package Manager: operator rules grant it the rest, provider by provider (§7a, "Grants"). An operator rule may also grant it more Runtime Control
+- **S15** (Step 5-8 Option 2): `lcn_call` may discover the Capability Authority, establish/renew a route
+  to `authority`, and call `issue_grant` (`logosctl grant issue`). Actual grant issuance stays strictly
+  gated by the operator's offline `issue` policy rules (CA §4).
+- **What an operator rule can add.** The system rules give `lcn_call` no provider access besides S14's
+  (the Package Manager) and S15's (`authority.issue_grant`): operator rules grant it the rest, provider by
+  provider (§7a, "Grants"), or protected auto-grants cover runtime-created package instances. An operator rule may also grant it more Runtime Control
   methods, but no rule can let it start or stop an instance, itself included: a start or stop also needs
   an execution decision for the requester, which S7 denies (so `lcn_call` never stops itself, G350). Nor
   can a rule give it another Runtime Control event: S7 denies `configuration_state_changed`,

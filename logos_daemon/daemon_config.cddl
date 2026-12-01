@@ -198,6 +198,9 @@ lcn.dc_package_manager = {
   ; observe the installed set and the catalog. Absent: lcn_call when logosd
   ; composes it, else none. Empty: none.
   ? readers: [* tstr .size (1..128)],
+  ; [5-8] Offline opt-in for runtime package pins (`logosctl module create --package`).
+  ; Absent or false: runtime package pinning is refused (RUNTIME l.3483-3490).
+  ? allow_runtime_pins: bool,
 }
 
 ; Accepted only by a logosd built with lcnTestHooks, with the development

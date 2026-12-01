@@ -462,6 +462,26 @@ proc systemRules*(
         Opt.some(subjectOf("modules", [CliModule])),
       ),
     )
+    # S15 [5-8 Option 2]: lcn_call discovers the Capability Authority, holds a
+    # route to it, and calls `issue_grant` (`logosctl grant issue`). Actual
+    # grant issuance stays strictly gated by the operator's offline `issue`
+    # policy rules (CA §4).
+    rules.add rule(
+      "allow",
+      cliSubject,
+      cborMap(
+        (t("kind"), t("provider-access")),
+        (t("contract"), t("capability-authority")),
+        (t("actions"), texts(["discover"])),
+      ),
+      cborMap(
+        (t("kind"), t("provider-access")),
+        (t("contract"), t("capability-authority")),
+        (t("actions"), texts(["call", "establish-route", "renew-route"])),
+        (t("providers"), subjectOf("instances", [AuthorityInstance])),
+        (t("access"), cborMap((t("methods"), texts(["issue_grant"])))),
+      ),
+    )
   if pm.isSome:
     # [G402] The Package Manager's routes to its Storage providers, which are
     # ordinary module routes: logosd issues each and decides its Hello.
@@ -624,31 +644,62 @@ proc mergedPolicy*(
 
 # The orchestration module's value ---------------------------------------------------
 
+func effectiveOrdering*(dc: LcnDaemonConfig): Opt[seq[LcnAppOrdering]] =
+  ## [5-8] The operator's ordering plus `(package_manager, m.instance)` for every
+  ## configured package-backed module `m` (deduplicated; cycles are refused by
+  ## `validateSettings` and `parseHostConfig`).
+  var pairs = dc.ordering.get(@[])
+  var seen = initHashSet[(string, string)]()
+  for o in pairs:
+    seen.incl((o.prerequisite, o.dependent))
+  if dc.package_manager.isSome:
+    for m in dc.modules.get(@[]):
+      if m.implementation.isPackageBacked:
+        let edge = (PmInstance, m.instance)
+        if not seen.containsOrIncl(edge):
+          pairs.add(LcnAppOrdering(prerequisite: PmInstance, dependent: m.instance))
+  if pairs.len > 0:
+    Opt.some(pairs)
+  else:
+    Opt.none(seq[LcnAppOrdering])
+
 proc orchestratorValue*(dc: LcnDaemonConfig): Result[OrchestratorSettings, string] =
-  ## [decision 8; G294] The authority (under capability-authority), logosctl
-  ## and the operator's start list as `defaults`; the operator's ordering, the
-  ## same pairs as the host configuration's (G287); the restart policy.
+  ## [decision 8; G294; 5-8] The authority (under capability-authority), logosctl
+  ## and the operator's start list as `defaults` (with `package_manager` ahead of
+  ## configured package-backed entries); the effective ordering (G287); the
+  ## restart policy.
   var s = OrchestratorSettings()
   if dc.policy.kind == LcnDcPolicyKind.Capability_authority:
     s.authority = Opt.some(
       LcnOrchestratorTarget(module: AuthorityModule, instance: AuthorityInstance)
     )
   var defaults = @[LcnOrchestratorDefault(module: CtlModule, instance: CtlInstance)]
+  var pkgDefaults: seq[LcnOrchestratorDefault]
   if dc.orchestration.isSome:
     for id in dc.orchestration.get.start.get(@[]):
       var module = ""
+      var pkgBacked = false
       for m in dc.modules.get(@[]):
         if m.instance == id:
           module = m.module
-      defaults.add(LcnOrchestratorDefault(module: module, instance: id))
+          pkgBacked = m.implementation.isPackageBacked
+      let entry = LcnOrchestratorDefault(module: module, instance: id)
+      if pkgBacked:
+        pkgDefaults.add(entry)
+      else:
+        defaults.add(entry)
   if dc.package_manager.isSome:
-    # [G491] The composed Package Manager starts with no operator entry, after
-    # the operator's list; S2 derives its start's authorization from this value.
+    # [G491; 5-8] The composed Package Manager starts with no operator entry,
+    # after non-package-backed entries and before configured package-backed
+    # entries; S2 derives its start's authorization from this value.
     defaults.add(LcnOrchestratorDefault(module: PmModule, instance: PmInstance))
+  for entry in pkgDefaults:
+    defaults.add(entry)
   s.defaults = Opt.some(defaults)
-  if dc.ordering.isSome:
+  let ord = effectiveOrdering(dc)
+  if ord.isSome:
     var pairs: seq[LcnOrchestratorOrder]
-    for o in dc.ordering.get:
+    for o in ord.get:
       pairs.add(
         LcnOrchestratorOrder(prerequisite: o.prerequisite, dependent: o.dependent)
       )
@@ -735,7 +786,18 @@ func permissionsOf(dc: LcnDaemonConfig, cli: bool): LcnAppPermissions =
   for m in modules:
     if not named.containsOrIncl(m):
       initial.add(LcnAppInitialSettings(module: m, permissions: @[ambient()]))
-  LcnAppPermissions(profile: PermissionProfileId, initial: Opt.some(initial))
+  let allowPins =
+    dc.package_manager.isSome and dc.package_manager.get.allow_runtime_pins.get(false)
+  let defaultPkgPerms =
+    if allowPins or hasPackageBacked(dc):
+      Opt.some(@[ambient()])
+    else:
+      Opt.none(seq[LcnAppPermissionSetting])
+  LcnAppPermissions(
+    profile: PermissionProfileId,
+    initial: Opt.some(initial),
+    default_package_permissions: defaultPkgPerms,
+  )
 
 # The host program -------------------------------------------------------------------
 
@@ -1075,7 +1137,7 @@ proc compose*(
     orchestration: OrchestratorInstance,
     modules: modules,
     protected_inputs: protectedInputs,
-    ordering: dc.ordering,
+    ordering: effectiveOrdering(dc),
     # [IMPL-DECISION G568] As the operator wrote them; the host checks them
     # (DECISIONS G561), and `checkDaemonConfig` refused system names.
     stop_deadlines: dc.stop_deadlines,

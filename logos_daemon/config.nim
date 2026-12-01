@@ -152,6 +152,8 @@ type
     providers*: seq[string] ## each binding's provider instance, in binding order
     resolverLimits*: ResolverLimits
     limitsOrigin*: LimitsOrigin
+    allowRuntimePins*: bool
+      ## [5-8] offline opt-in for runtime package pins (`package_manager.allow_runtime_pins`)
 
   PrepSettings* = object
     ## [IMPL-DECISION G568] The checked preparations (DECISIONS G562): P7's
@@ -208,8 +210,83 @@ proc readDaemonConfig*(s: Session): Result[(LcnDaemonConfig, seq[byte]), string]
 func isStatic(i: LcnAppImplementation): bool =
   i.kind == LcnAppImplementationKind.Direct_static
 
+func isPackageBacked*(i: LcnAppImplementation): bool =
+  ## [5-8] Package-backed hosted_dynamic selection (`strategy: "package"`).
+  i.kind == LcnAppImplementationKind.Process_package
+
+func hasPackageBacked*(dc: LcnDaemonConfig): bool =
+  ## [5-8] Whether any configured module or declaration uses package selection.
+  for m in dc.modules.get(@[]):
+    if m.implementation.isPackageBacked:
+      return true
+  for d in dc.declarations.get(@[]):
+    if d.implementation.isPackageBacked:
+      return true
+  false
+
+func configuredModuleNames*(dc: LcnDaemonConfig): HashSet[string] =
+  ## [5-8] Every module name configured in `modules` or `declarations`.
+  for m in dc.modules.get(@[]):
+    result.incl(m.module)
+  for d in dc.declarations.get(@[]):
+    result.incl(d.module)
+
+func addSubjectModules(s: LcnApSubject, dst: var HashSet[string]) =
+  for m in s.modules.get(@[]):
+    dst.incl(m)
+
+func addSelectorModules(s: LcnApSelector, dst: var HashSet[string]) =
+  for m in s.modules.get(@[]):
+    dst.incl(m)
+
+func addTargetModules(t: LcnApTarget, dst: var HashSet[string]) =
+  if t.kind == LcnApTargetKind.lcn_Ap_subject:
+    addSubjectModules(t.arm_lcn_Ap_subject, dst)
+
+func addScopesModules(scopes: openArray[LcnApScope], dst: var HashSet[string]) =
+  for sc in scopes:
+    case sc.kind
+    of LcnApScopeKind.lcn_Ap_provider_access:
+      if sc.arm_lcn_Ap_provider_access.providers.isSome:
+        addSelectorModules(sc.arm_lcn_Ap_provider_access.providers.get, dst)
+    of LcnApScopeKind.lcn_Ap_runtime_control:
+      if sc.arm_lcn_Ap_runtime_control.targets.isSome:
+        addSelectorModules(sc.arm_lcn_Ap_runtime_control.targets.get, dst)
+    of LcnApScopeKind.lcn_Ap_module_execution:
+      addSelectorModules(sc.arm_lcn_Ap_module_execution.targets, dst)
+    of LcnApScopeKind.lcn_Ap_permission:
+      discard
+
+func policyNamedModules*(dc: LcnDaemonConfig): HashSet[string] =
+  ## [5-8; RUNTIME l.1367] Every module name referenced by any `modules` selector
+  ## in `policy.rules` (`subject`, `targets`, `providers`, `grants`, `audit`).
+  if dc.policy.kind != LcnDcPolicyKind.Capability_authority:
+    return
+  for r in dc.policy.arm_Capability_authority.rules:
+    case r.kind
+    of LcnApRuleKind.lcn_Ap_allow:
+      addSubjectModules(r.arm_lcn_Ap_allow.subject, result)
+      addScopesModules(r.arm_lcn_Ap_allow.scopes, result)
+    of LcnApRuleKind.lcn_Ap_deny:
+      addSubjectModules(r.arm_lcn_Ap_deny.subject, result)
+      addScopesModules(r.arm_lcn_Ap_deny.scopes, result)
+    of LcnApRuleKind.lcn_Ap_issue:
+      addSubjectModules(r.arm_lcn_Ap_issue.subject, result)
+      addTargetModules(r.arm_lcn_Ap_issue.targets, result)
+      addScopesModules(r.arm_lcn_Ap_issue.scopes, result)
+    of LcnApRuleKind.lcn_Ap_revoke:
+      addSubjectModules(r.arm_lcn_Ap_revoke.subject, result)
+      addTargetModules(r.arm_lcn_Ap_revoke.targets, result)
+    of LcnApRuleKind.lcn_Ap_inspect:
+      addSubjectModules(r.arm_lcn_Ap_inspect.subject, result)
+      if r.arm_lcn_Ap_inspect.grants.isSome:
+        addTargetModules(r.arm_lcn_Ap_inspect.grants.get, result)
+      if r.arm_lcn_Ap_inspect.audit.isSome:
+        addTargetModules(r.arm_lcn_Ap_inspect.audit.get, result)
+
 proc checkNames(dc: LcnDaemonConfig): Result[void, string] =
   ## Check 2: reserved names and strategies.
+  let pm = dc.package_manager.isSome
   var operator = initHashSet[string]()
   for m in dc.modules.get(@[]):
     let what = "modules: instance " & m.instance
@@ -223,9 +300,12 @@ proc checkNames(dc: LcnDaemonConfig): Result[void, string] =
     if m.implementation.isStatic:
       # [G293] logosd registers no operator binding.
       return err(
-        what &
-          " is direct_static; logosd hosts operator modules as direct_dynamic or hosted_dynamic"
+        what & " is direct_static; logosd hosts operator modules as direct_dynamic, " &
+          "hosted_dynamic or package"
       )
+    if m.implementation.isPackageBacked and not pm:
+      return
+        err(what & " uses package selection, which requires a package_manager section")
     operator.incl(m.instance)
   for d in dc.declarations.get(@[]):
     let what = "declarations: module " & d.module
@@ -236,12 +316,14 @@ proc checkNames(dc: LcnDaemonConfig): Result[void, string] =
       return err(what & " uses the reserved module-name prefix " & SystemPrefix)
     if d.implementation.isStatic:
       return err(
-        what &
-          " is direct_static; logosd hosts operator modules as direct_dynamic or hosted_dynamic"
+        what & " is direct_static; logosd hosts operator modules as direct_dynamic, " &
+          "hosted_dynamic or package"
       )
+    if d.implementation.isPackageBacked and not pm:
+      return
+        err(what & " uses package selection, which requires a package_manager section")
   # [G491] The composed Package Manager may be ordered against: an operator
   # module can then be started after it.
-  let pm = dc.package_manager.isSome
   for o in dc.ordering.get(@[]):
     for id in [o.prerequisite, o.dependent]:
       if id notin operator and not (pm and id == PmInstance):
@@ -480,6 +562,7 @@ proc checkPackageManager(
         providers: providers,
         resolverLimits: checked.resolverLimits,
         limitsOrigin: origin,
+        allowRuntimePins: p.allow_runtime_pins.get(false),
       )
     )
   )
