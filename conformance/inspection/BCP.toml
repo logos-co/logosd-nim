@@ -17,10 +17,10 @@ reason = "What the switch gates, found by a grep for `development` over src/: lo
 # them. `spectrace deploydoc` (flake check spec-deploydoc) keeps the rows, the claims and these reasons
 # in step; tests/test_deployment.nim keeps the facts block in step with the code.
 
-# bcp-deploy-doc (DECISIONS I97, G309, G310)
+# bcp-deploy-doc (DECISIONS I97, G309, G310; updated at Step 5-13 E1)
 [[item]]
 ids = ["BCP-0038", "BCP-0039"]
-reason = "docs/DEPLOYMENT.md is logosd's §5.4 document (G310: logosd claims no complete system, owner decision 10 (a), and publishes the document as a deployment that owes it would). Its item table has one row per §5.4 item (rows 0 to 25, split where a part is supported and another is not) and indexes every applicable choice. Its second table is the sweep BCP l.360 needs: a search of the pinned specifications (6cac8335) for 'MUST document', 'MUST be documented', 'documentation MUST', 'MUST identify', 'MUST state', 'MUST describe' and 'documented', read hit by hit, whose hits that assign a choice to a deployment are rows: R l.178, R l.1317, R l.2946, R l.3252, R l.3632, R l.3900, IF l.853, IF l.1473, IF l.3104, CA l.104-106, CA l.404-405, CA l.406, CA l.752, CA l.1207-1208, CA l.1364, T l.803-804, T l.1329-1331, CFG l.134, CFG l.266, PM l.408, PM l.926-931, PM l.950, PM l.1181-1183, PM l.1252, PM l.1721-1727. At 6cac8335 the search was run again over the lines that revision changed; it added IF l.1473, PM l.1727, the Credential Store's duties and BCP l.374 and l.383 (rows 24 and 25). The Package Manager's catalogs and bindings (PM l.834, l.857) are documented in docs/PACKAGE-MANAGER.md §3 and §4; its installation duties (PM l.926-931, l.950, l.1181-1183, l.1721-1727) are rows since step 5-5-4, which installs; the retention policy of its installed-state snapshots (PM l.1731) is step 5-6b's (Tier 5); and the Credential Store's (CS l.319, l.370, l.476) to a Credential Store, which is not deployed either (row 24); the document says so. The other hits are duties of a specification, a record or a message. The items answered None or Not supported are listed under their own units below."
+reason = "docs/DEPLOYMENT.md is logosd's §5.4 document. Since Tier 5 Step 5-13 (Batch E decision E1 / TF-43), logosd on Linux and macOS claims conformance as a complete Logos module system with member set Runtime (logos-core-nim engine + lcn_orchestrator as instance orchestrator), Module Loader (direct_static, bound first), Capability Authority, and Package Manager (logos_package_manager, composed hosted with a package_manager section, with hosted Storage providers realized through the Loader), and no Credential Store (optional per BCP l.287-290; row 24). Its item table has one row per §5.4 item (rows 0 to 25, split where a part is supported and another is not) and indexes every applicable choice. Its second table is the sweep BCP l.360 needs: a search of the pinned specifications (6cac8335) for 'MUST document', 'MUST be documented', 'documentation MUST', 'MUST identify', 'MUST state', 'MUST describe' and 'documented', read hit by hit, whose hits that assign a choice to a deployment are rows: R l.178, R l.1317, R l.2946, R l.3252, R l.3632, R l.3900, IF l.853, IF l.1473, IF l.3104, CA l.104-106, CA l.404-405, CA l.406, CA l.752, CA l.1207-1208, CA l.1364, T l.803-804, T l.1329-1331, CFG l.134, CFG l.266, PM l.408, PM l.926-931, PM l.950, PM l.1181-1183, PM l.1252, PM l.1721-1727, PM l.1731. At 6cac8335 the search was run again over the lines that revision changed; it added IF l.1473, PM l.1727, the Credential Store's duties and BCP l.374 and l.383 (rows 24 and 25). The Package Manager's catalogs and bindings (PM l.834, l.857) are documented in docs/PACKAGE-MANAGER.md §3 and §4; its installation duties (PM l.926-931, l.950, l.1181-1183, l.1721-1727) and installed-state snapshot/cursor retention policy (PM l.1731, built in step 5-6b) are indexed in the duty table; and the Credential Store's (CS l.319, l.370, l.476) belong to a Credential Store, which is not deployed (row 24). The other hits are duties of a specification, a record or a message. The items answered None or Not supported are listed under their own units below."
 
 # bcp-deploy-duty-r2946 (DECISIONS I97)
 [[item]]
@@ -72,10 +72,10 @@ reason = "IF l.1473 (IFC-0964): the bound on a subscription's pending deliveries
 ids = ["BCP-0038"]
 reason = "PM l.1252 (PKG-0597): the maximum value supported for each resolver limit (partial-closure names 4,096, dependency depth 4,095, candidates per name 4,096, assignment attempts 1,048,576) is documented in docs/CONFORMANCE.md, Resolver limits, and indexed by docs/DEPLOYMENT.md's duty table and §12. A configuration above a maximum is refused before any root operation (resolverLimits, decodeResolverLimits)."
 
-# bcp-deploy-pm-sources (DECISIONS I97, G309)
+# bcp-deploy-pm-sources (DECISIONS I97, G309, G491; updated at Step 5-13 E1/E2)
 [[item]]
 ids = ["BCP-0040"]
-reason = "docs/DEPLOYMENT.md row 1 and §1: no Package Manager is packaged (a test build until step 5-6a), so a deployment has no source kind and no package-provenance profile. The hosted test build realizes lgx sources and answers nix unsupported-source (G449; tests [BCP-0033] and [PKG-0190] in tests/test_pm_install.nim); lcn-pkg, the LGX parser and the resolver are tools (I49, I69). Answered None; Tier 5 (step 5-6a) is expected to change it."
+reason = "docs/DEPLOYMENT.md rows 1a and 1b and §1: the packaged Package Manager (logos_package_manager, composed hosted with a package_manager section since step 5-6a-1, G491) realizes lgx sources (row 1a Supported; tests [BCP-0033] and [PKG-0190] in core tests/test_pm_install.nim and [BCP-0040] in tests/test_deployment.nim) and answers nix unsupported-source (step 5-10 dropped under E2). Package-provenance profiles (row 1b) are answered None with no planned change: baseline package-signature verification is claimed, and any provenance profile selection is refused (step 5-11 dropped under E2; G398)."
 
 # bcp-deploy-protected-inputs (DECISIONS I97, G309)
 [[item]]
@@ -87,15 +87,15 @@ reason = "docs/DEPLOYMENT.md row 2 and §2: each protected input (daemon-config 
 ids = ["BCP-0075"]
 reason = "docs/DEPLOYMENT.md row 3 and §3: the format (authority-policy.v1, docs/AUTHORITY-POLICY.md), its administration (offline, §17), the system rules S1 to S5 (docs/DAEMON.md §5) and host-ambient for the bootstrap and system instances (docs/PERMISSIONS.md). Every part Supported."
 
-# bcp-deploy-transport (DECISIONS I97, G309)
+# bcp-deploy-transport (DECISIONS I97, G309; updated at Step 5-7b & Step 5-13 E2)
 [[item]]
 ids = ["BCP-0041"]
-reason = "docs/DEPLOYMENT.md rows 4a, 4b and 4c and §4: the local profile logos.local.unix-stream (Supported); the remote profile logos.remote.tls-tcp, its target side (Supported, step 5-7a-3: listeners, exports and remote routes to this Runtime's providers) and its source side (Supported, step 5-7a-4: connect_remote, outbound RC and remote routes through supervised logos_remote target processes and lcn_call remote.nodes, with payloads off logosd; G416, G418, G572-G575); test [BCP-0041] in tests/test_deployment.nim compares the advertised profiles with the facts block, and tests/test_remote_e2e.nim exercises two logosd sessions end to end. Every part Supported."
+reason = "docs/DEPLOYMENT.md rows 4a to 4d and §4: the local profile logos.local.unix-stream (row 4a Supported); the remote profile logos.remote.tls-tcp, its target side (row 4b Supported, steps 5-7a-3 and 5-7b: listeners, exports, remote RC event subscriptions, and remote routes/continuations for exported providers and exported facades) and its source side (row 4c Supported, steps 5-7a-4 and 5-7b: connect_remote, outbound RC, remote-module facades with freshness TTL and transparent continuation resolution through supervised logos_remote target processes and lcn_call remote.nodes, with payloads off logosd; G416, G418, G572-G575). Row 4d (logos.remote.quic) is Not supported with no planned change: enabling a quic listener is refused with MODULE_ERROR (step 5-12 dropped under E2). Test [BCP-0041] in tests/test_deployment.nim compares the advertised profiles and facade/continuation bounds with the facts block, and tests/test_remote_e2e.nim + tests/test_remote_facades_e2e.nim exercise multi-daemon sessions end to end."
 
-# bcp-deploy-trust (DECISIONS I97, G309)
+# bcp-deploy-trust (DECISIONS I97, G309; updated at Step 5-13 E2)
 [[item]]
 ids = ["BCP-0042"]
-reason = "docs/DEPLOYMENT.md rows 5a to 5d and §5: call-evidence signing is Supported (one key per session bound to the Runtime, rotated offline; G149). Package-signing trust is Supported since step 5-3a-2: the package trust file holds the anchors, each kid's key and exact names and its development marker under one revision, administered offline by logosctl trust (G396, G397; tests tagged PKG-0418 to PKG-0421 in tests/test_daemon_config.nim and tests/test_logosd.nim). Package provenance and source evidence: None, nothing selected and a selection refused until step 5-11 (G398); Tier 5 is expected to change it. Remote Runtime enrollment is Supported since step 5-7a-1: the remote trust input holds the anchors and the enrollment records in RUNTIME's published schema under one revision with its own mark, administered offline by logosctl remote trust and applied at the next start (G408; tests tagged RUN-0493 to RUN-0500 in tests/test_remote_trust.nim)."
+reason = "docs/DEPLOYMENT.md rows 5a to 5d and §5: call-evidence signing is Supported (one key per session bound to the Runtime, rotated offline; G149). Package-signing trust is Supported since step 5-3a-2: the package trust file holds the anchors, each kid's key and exact names and its development marker under one revision, administered offline by logosctl trust (G396, G397; tests tagged PKG-0418 to PKG-0421 in tests/test_daemon_config.nim and tests/test_logosd.nim). Package provenance and source evidence (row 5c): None with no planned change — baseline package-signature verification is claimed, no provenance profile is selected, and any selection is refused (G398; step 5-11 dropped under E2). Remote Runtime enrollment is Supported since step 5-7a-1: the remote trust input holds the anchors and the enrollment records in RUNTIME's published schema under one revision with its own mark, administered offline by logosctl remote trust and applied at the next start (G408; tests tagged RUN-0493 to RUN-0500 in tests/test_remote_trust.nim)."
 
 # bcp-deploy-loader (DECISIONS I97, G309, G312)
 [[item]]
@@ -152,10 +152,15 @@ reason = "PM l.1181-1183 (PKG-0498): how a module reaches its packaged resources
 ids = ["BCP-0038"]
 reason = "PM l.1721-1727 (PKG-0610): the storage failure model under which installed state is committed is documented in docs/DEPLOYMENT.md §19, The storage failure model (a write is complete once synced: syncfs on Linux ext4 from 5.8, fsync of each file and directory elsewhere, F_FULLFSYNC on Darwin; the index replaced by one atomic rename), indexed by the duty table since step 5-5-4 (G445)."
 
-# bcp-deploy-bounds (DECISIONS I97, G309)
+# bcp-duty-pm-retention (step 5-6b-1, DECISIONS G499, I143; indexed at Step 5-13)
+[[item]]
+ids = ["BCP-0038"]
+reason = "PM l.1731 (PKG-0538 to PKG-0541): the retention policy, reclamation and overload behaviour of installed-state snapshots and listing cursors are documented in docs/PACKAGE-MANAGER.md §15 and indexed by docs/DEPLOYMENT.md's duty table (8 cursors per origin, 256 aggregate; 60 s idle / 10 min absolute expiry; reclaimed on query and every 1 s; per-origin LRU eviction; aggregate overload MODULE_ERROR; superseded snapshots never retained for a cursor)."
+
+# bcp-deploy-bounds (DECISIONS I97, G309, G491; updated at Step 5-13)
 [[item]]
 ids = ["BCP-0047"]
-reason = "docs/DEPLOYMENT.md rows 12a and 12b and §12: the Runtime's, the Transport's, the Module Loader's and schema processing's bounds are Supported and linked (docs/HOST-CONFIG.md Runtime limits; docs/CONFORMANCE.md Transport limits; max_payload_depth, G241). Package Manager bounds and dependency-resolution limits are None: no Package Manager is packaged (a test build until step 5-6a), though the hosted one's bounds, resolver limits, queues, operation deadline and budget are listed in §12 (G446, G447, G449, G477). Tier 5 (step 5-6a) is expected to change it."
+reason = "docs/DEPLOYMENT.md rows 12a and 12b and §12: the Runtime's, the Transport's, the Module Loader's and schema processing's bounds are Supported and linked (docs/HOST-CONFIG.md Runtime limits; docs/CONFORMANCE.md Transport limits; max_payload_depth, G241). Package Manager bounds, dependency-resolution limits, queues, cursor/snapshot retention limits, operation deadline and budget (row 12b) are Supported with the packaged Package Manager (logos_package_manager, composed hosted with a package_manager section; G446, G447, G449, G477, G491, G499) and checked against the facts block in tests/test_deployment.nim."
 
 # bcp-deploy-deadlines (DECISIONS I97, G309, G61, G269)
 [[item]]
@@ -172,10 +177,10 @@ reason = "docs/DEPLOYMENT.md row 14 and §14: the configuration-preserving upgra
 ids = ["BCP-0048"]
 reason = "docs/DEPLOYMENT.md row 15 and §15: no presentation profile is selected, and none is assigned (BCP l.346). Answered None, with no tier expected to change it."
 
-# bcp-deploy-installation (DECISIONS I97, G309, G146)
+# bcp-deploy-installation (DECISIONS I97, G309, G146, G491; updated at Step 5-13)
 [[item]]
 ids = ["BCP-0080"]
-reason = "docs/DEPLOYMENT.md rows 16a and 16b and §16: Package Manager installation and inventory scope and shared-state coordination are None (no packaged Package Manager, a test build until step 5-6a; Tier 5 is expected to change it); §1 states the hosted one's: its own instance's install/ root, one inventory per instance, never shared (G444). The protected administration of the operating-system integration material is Supported: a systemd user unit and a launchd agent, installed by the owner, never as root (G146)."
+reason = "docs/DEPLOYMENT.md rows 16a and 16b and §1 / §16: Package Manager installation, inventory scope and shared-state coordination (row 16a) are Supported with the packaged Package Manager (logos_package_manager, composed hosted with a package_manager section): it installs into its own instance's install/ root, one inventory per instance, never shared, locked against a second writer (G444, G491; verified against the facts block in tests/test_deployment.nim [BCP-0080]). The protected administration of the operating-system integration material (row 16b) is Supported: a systemd user unit and a launchd agent, installed by the owner, never as root (G146)."
 
 # bcp-deploy-admin-path (DECISIONS I97, G309)
 [[item]]

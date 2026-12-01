@@ -40,10 +40,18 @@ when defined(posix):
     acceptContractSet, acceptBinding, AcceptOptions
   from logos_sdk_common/iface/provider import callSurfaceDescriptor
   from logos_core/durable import DurableLock, release
+  from logos_core/package/records import SourceKind
+  from logos_core/pm/listing import ListedSources
+  from logos_core/pm/cursors import PerOrigin, Aggregate, IdleMs, LifeMs
+  from logos_core/pm/input import decodePmInput, names, depth, candidates, attempts
+  from logos_sdk_common/contracts/generated/lcn_storage_fetch_root import
+    LcnStorageFetchRoot
   from ../logos_daemon/config import
     DefaultStoreQueue, DefaultStoreRecords, DefaultStoreAgeDays, OrchestratorInstance,
     CliInstance, CliModule, DefaultCliWorkers, DefaultCliStreams, DefaultIdleTimeoutMs,
-    DefaultRouteIdleMs
+    DefaultRouteIdleMs, PmInstance, PmModule, presetResolverLimits,
+    DefaultFacadeFreshnessMs, MinFacadeFreshnessMs, MaxFacadeFreshnessMs,
+    DefaultMaxContinuationHops, MinContinuationHops, MaxContinuationHops
   from ../logos_daemon/cli/hops import MaxHops
   from logos_core/orchestration/settings import OrchestratorModule
   from logos_core/orchestration/prepare import DefaultPrepareGraceMs, HandoffMs
@@ -458,7 +466,17 @@ when defined(posix):
       # [G414] The target side of `logos.remote.tls-tcp`: the one remote
       # profile a remote route's descriptor names; `quic` is not enabled.
       check f["remote_profiles"] == %*[RemoteTlsTcp]
+      check f["unsupported_remote_profiles"] == %*[RemoteQuic]
       check RemoteQuic notin f["remote_profiles"].to(seq[string])
+      let freshness = f["facade_freshness_ms"]
+      check freshness["default"].getInt == int(config.DefaultFacadeFreshnessMs)
+      check freshness["min"].getInt == int(config.MinFacadeFreshnessMs)
+      check freshness["max"].getInt == int(config.MaxFacadeFreshnessMs)
+      let hops = f["max_continuation_hops"]
+      check hops["default"].getInt == int(config.DefaultMaxContinuationHops)
+      check hops["min"].getInt == int(config.MinContinuationHops)
+      check hops["max"].getInt == int(config.MaxContinuationHops)
+      check defaultDaemonConfig("assigned-by-init").remote.isNone
       let listener = LogosNSRuntimeControlRemoteListenerAddress(
         kind:
           LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
@@ -835,6 +853,147 @@ when defined(posix):
       if q.isErr:
         check "declarations: module logos_credential_store uses the reserved module-name prefix logos_" in
           q.error
+
+    test "[BCP-0040] [BCP-0047] [BCP-0080] the Package Manager facts match logosd's composed Package Manager: hosted lgx realization, no provenance profile, per-instance install root, resolver preset and cursor retention bounds":
+      let f = facts["package_manager"]
+      check facts["complete_system_claim"].getBool == true
+      check f["instance"].getStr == PmInstance
+      check f["module"].getStr == PmModule
+      check f["placement"].getStr == "process"
+      check f["sources"].strings == @["lgx"]
+      check f["unsupported_sources"].strings == @["nix"]
+      check ListedSources == {skLgx}
+      check f["provenance_profiles"].len == 0
+      check floorTrust().provenance.selected.isNone
+      check f["install_root"].getStr == "install"
+      check f["shared_inventory"].getBool == false
+      let preset = presetResolverLimits()
+      let fp = f["resolver_preset"]
+      check fp["names"].getInt == int(preset.partial_closure_names)
+      check fp["depth"].getInt == int(preset.dependency_depth)
+      check fp["candidates"].getInt == int(preset.candidates_per_name)
+      check fp["attempts"].getInt == int(preset.assignment_attempts)
+      let fc = f["cursor_retention"]
+      check fc["per_origin"].getInt == PerOrigin
+      check fc["aggregate"].getInt == Aggregate
+      check fc["idle_ms"].getInt == int(IdleMs)
+      check fc["life_ms"].getInt == int(LifeMs)
+      # Compose a session with a hosted Storage provider and a `package_manager`
+      # section and confirm logosd composes `package_manager` hosted with its own
+      # state assignment and protected `lcn.pm_input`.
+      let s = Session(dir: makeShortBase("dplpm", perCase = true) / "s")
+      var dc = defaultDaemonConfig("assigned-by-init")
+      dc.runtime.module_host = Opt.some(hostExe)
+      var storage = chatterModule()
+      storage.instance = "pm-storage"
+      storage.state_assignment = Opt.some("pm-storage")
+      storage.implements =
+        Opt.some(@[SchemaCommitment(schema_root: @LcnStorageFetchRoot)])
+      dc.modules = Opt.some(@[storage])
+      dc.package_manager = Opt.some(
+        LcnDcPackageManager(
+          state: "pm-state",
+          artifact: Opt.some(
+            LcnAppArtifact(
+              id: PmModule,
+              local_path: "/opt/lib/liblogos_package_manager.so",
+              hash: newSeq[byte](32),
+            )
+          ),
+          storage: @[LcnPmBinding(binding: "main", instance: "pm-storage")],
+          catalog: LcnPmCatalogRef(
+            storage: "main", `object`: @[byte 1], digest: newSeq[byte](32)
+          ),
+        )
+      )
+      let p = prepareDaemon(s, dc.encode.get, TrustFileState(file: floorTrust()))
+      check p.isOk
+      if p.isOk:
+        let comp = p.get.composition
+        check comp.appConfig.package_manager == Opt.some(PmInstance)
+        let pmMods = comp.appConfig.modules.filterIt(it.instance == PmInstance)
+        check pmMods.len == 1
+        if pmMods.len == 1:
+          check pmMods[0].module == PmModule
+          check pmMods[0].state_assignment == Opt.some("pm-state")
+          check pmMods[0].implementation.kind ==
+            LcnAppImplementationKind.Process_hosted_dynamic
+        let pmInputs =
+          comp.appConfig.protected_inputs.get(@[]).filterIt(it.instance == PmInstance)
+        check pmInputs.len == 1
+        if pmInputs.len == 1:
+          let decoded = decodePmInput(pmInputs[0].input)
+          check decoded.isOk
+          if decoded.isOk:
+            let lim = decoded.get.resolverLimits
+            check uint64(lim.names) == preset.partial_closure_names
+            check uint64(lim.depth) == preset.dependency_depth
+            check uint64(lim.candidates) == preset.candidates_per_name
+            check uint64(lim.attempts) == preset.assignment_attempts
+
+    test "[BCP-0076] package-backed declaration selection composes configured package modules and declarations with PM-first ordering, host-ambient package defaults, and runtime pins off by default":
+      let f = facts["package_manager"]
+      check f["runtime_pins_default"].getBool == false
+      check f["default_package_permissions"].strings == @[HostAmbient]
+      let s = Session(dir: makeShortBase("dplpkg", perCase = true) / "s")
+      var dc = defaultDaemonConfig("assigned-by-init")
+      dc.runtime.module_host = Opt.some(hostExe)
+      var storage = chatterModule()
+      storage.instance = "pm-storage"
+      storage.state_assignment = Opt.some("pm-storage")
+      storage.implements =
+        Opt.some(@[SchemaCommitment(schema_root: @LcnStorageFetchRoot)])
+      let pkgImpl = LcnAppImplementation(
+        kind: LcnAppImplementationKind.Process_package,
+        arm_Process_package: LcnAppImplementationARProcessPackageMap(
+          package: LcnAppPackagePin(package: "demo-pkg", version: "1.0.0")
+        ),
+      )
+      let pkgMod = LcnAppModule(
+        instance: "pkg-inst", module: "demo_module", implementation: pkgImpl
+      )
+      let pkgDecl =
+        LcnAppDeclaration(module: "demo_decl_module", implementation: pkgImpl)
+      dc.modules = Opt.some(@[storage, pkgMod])
+      dc.declarations = Opt.some(@[pkgDecl])
+      dc.package_manager = Opt.some(
+        LcnDcPackageManager(
+          state: "pm-state",
+          artifact: Opt.some(
+            LcnAppArtifact(
+              id: PmModule,
+              local_path: "/opt/lib/liblogos_package_manager.so",
+              hash: newSeq[byte](32),
+            )
+          ),
+          storage: @[LcnPmBinding(binding: "main", instance: "pm-storage")],
+          catalog: LcnPmCatalogRef(
+            storage: "main", `object`: @[byte 1], digest: newSeq[byte](32)
+          ),
+        )
+      )
+      let p = prepareDaemon(s, dc.encode.get, TrustFileState(file: floorTrust()))
+      check p.isOk
+      if p.isOk:
+        check p.get.config.pm.isSome
+        if p.get.config.pm.isSome:
+          check p.get.config.pm.get.allowRuntimePins == f["runtime_pins_default"].getBool
+        let app = p.get.composition.appConfig
+        check app.modules.anyIt(
+          it.instance == "pkg-inst" and it.module == "demo_module" and
+            it.implementation.kind == LcnAppImplementationKind.Process_package
+        )
+        check app.declarations.get(@[]).anyIt(
+          it.module == "demo_decl_module" and
+            it.implementation.kind == LcnAppImplementationKind.Process_package
+        )
+        check app.ordering.get(@[]).anyIt(
+          it.prerequisite == PmInstance and it.dependent == "pkg-inst"
+        )
+        check app.permissions.isSome
+        if app.permissions.isSome:
+          let dpp = app.permissions.get.default_package_permissions.get(@[])
+          check dpp.mapIt(it.permission) == @[HostAmbient]
 
     test "[PKG-0422] a non-package hosted instance's execution summary names its implementation and no signer or package":
       l = hostedBoot()

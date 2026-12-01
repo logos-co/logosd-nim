@@ -14,15 +14,19 @@ CONFORMANCE and `conformance/`.
 
 ## 0. This document
 
-- **What logosd claims.** logosd follows BCP §5.1's bootstrap: it binds a Module Loader first and
-  realizes every other instance through it (BCP l.292-296). It claims no complete Logos module system
-  (owner decision 10 (a); DECISIONS G310; CONFORMANCE, "Properties not claimed"): with a
-  `package_manager` section it runs the hosted Package Manager and supports exact package-backed
-  selection (configured entries and opt-in runtime pins, Step 5-8), while provenance profiles and
-  sandbox/container placements are not selected. It still answers every §5.4 item, as a deployment that owes this document would. Its
-  RUNTIME claim covers its Runtime instance, the engine with the reference orchestration module
-  `lcn_orchestrator` as instance `orchestrator` (BCP l.286; CONFORMANCE, "Claims"; facts
-  `runtime_claim`).
+- **What logosd claims.** logosd on Linux and macOS claims conformance as a **complete Logos module
+  system** (Tier 5 Step 5-13; Batch E decision E1 / TF-43; BCP §5.1 l.283-296; CONFORMANCE,
+  "Claims"). It follows BCP §5.1's bootstrap: it binds a Module Loader first (`direct_static`) and
+  realizes every other instance through it (BCP l.292-296), including the hosted Package Manager and
+  its Storage providers. Its member set is: the Runtime (`logos-core-nim` engine with the reference
+  orchestration module `lcn_orchestrator` as instance `orchestrator`; BCP l.286; facts
+  `runtime_claim`), the Module Loader (`logos_module_loader`), the Capability Authority
+  (`logos_capability_authority`), and the Package Manager (`logos_package_manager`, composed hosted
+  when `package_manager` is configured, realizing `lgx` sources and exact package-backed selection —
+  configured entries and opt-in runtime pins, Step 5-8). No Credential Store is deployed or claimed
+  (optional per BCP l.287-290; §25). Optional profiles not selected (`logos.remote.quic`, `nix`
+  realization, package provenance profiles, and `sandbox`/`container` placements; Batch E decision
+  E2) are refused fail-closed (§1, §4, §5, §6, §8). This document answers every BCP §5.4 item.
 - **The item table** has one row per §5.4 item, split where one part is supported and another is not.
   *Verdict* says what this deployment does: `Supported` (it makes the choice and implements it), `None`
   (it has no subject for the item), `Not supported` (it offers nothing, and an operation that needs it
@@ -44,15 +48,17 @@ CONFORMANCE and `conformance/`.
 | Item | BCP | Part | Verdict | Changes in | Answer | Section | Units |
 |---|---|---|---|---|---|---|---|
 | 0 | l.360-361 | this document, its two tables, every applicable choice indexed | Supported | — | this page; the second table sweeps the other specifications | [§0](#0-this-document) | BCP-0038, BCP-0039 |
-| 1 | l.363 | Package Manager source kinds; provenance profiles | None | Tier 5 | the Package Manager logosd composes with a `package_manager` section (step 5-6a-1) runs hosted; it realizes `lgx` sources (including for package-backed selection, Step 5-8) and answers `nix` `unsupported-source`; no provenance profile (step 5-11) | [§1](#1-package-manager) | BCP-0040 |
+| 1a | l.363 | Package Manager source kinds | Supported | — | the packaged Package Manager (`logos_package_manager`, composed hosted with a `package_manager` section) realizes `lgx` sources (including package-backed selection, Step 5-8) and answers `nix` `unsupported-source` (dropped 5-10 under E2) | [§1](#1-package-manager) | BCP-0040 |
+| 1b | l.363 | package-provenance profiles | None | — | none selected; baseline package-signature verification is claimed, and a provenance profile selection is refused (dropped 5-11 under E2) | [§1](#1-package-manager) | BCP-0040 |
 | 2 | l.364 | protected inputs: representations, provisioning, validation, replacement, revocation | Supported | — | owner-only session files, checked at start, replaced offline for the next start | [§2](#2-protected-inputs) | BCP-0074 |
 | 3 | l.365 | authority-policy format, administration, permissions of bootstrap and system instances | Supported | — | `authority-policy.v1` in daemon-config; system rules S1–S5, S6–S8 & S15 with the CLI module, S9–S14 with `package_manager`; Option 2 auto-grants for runtime package creations; host-ambient for system instances and `default_package_permissions` | [§3](#3-authority-policy) | BCP-0075 |
 | 4a | l.366 | local transport profile | Supported | — | `logos.local.unix-stream` | [§4](#4-transport) | BCP-0041 |
-| 4b | l.366 | remote transport profile, this Runtime's providers served to enrolled Runtimes (the target side) | Supported | — | `logos.remote.tls-tcp` with `remote.enabled`; listeners and exports disabled by default; remote RC calls and event subscriptions (`G413` lifted) for exported providers and exported facades (emitting continuations); `logos.remote.quic` not enabled | [§4](#4-transport) | BCP-0041 |
+| 4b | l.366 | remote transport profile, this Runtime's providers served to enrolled Runtimes (the target side) | Supported | — | `logos.remote.tls-tcp` with `remote.enabled`; listeners and exports disabled by default; remote RC calls and event subscriptions (`G413` lifted) for exported providers and exported facades (emitting continuations) | [§4](#4-transport) | BCP-0041 |
 | 4c | l.366 | remote transport profile, this Runtime's consumers routed to another Runtime's providers (the source side) | Supported | — | `logos.remote.tls-tcp` with `remote.enabled`, `runtime.remote_program` (`logos_remote target`), active target enrollment, and a `runtime-control` policy rule naming `runtimes`; remote-module facades (`remote.facades`), reflected-state freshness TTL (`remote.facade_freshness_ms`) and transparent continuation resolution (`remote.max_continuation_hops`); `lcn_call` nodes in `remote.nodes` and `--provider` facade support; payloads stay off logosd | [§4](#4-transport) | BCP-0041 |
+| 4d | l.366 | remote transport profile: QUIC | Not supported | — | `logos.remote.quic` is not enabled; enabling a `quic` listener is refused with `MODULE_ERROR` (dropped 5-12 under E2) | [§4](#4-transport) | BCP-0041 |
 | 5a | l.367 | call-evidence signing trust | Supported | — | one evidence key per session, bound to the Runtime, rotated offline | [§5](#5-trust-inputs) | BCP-0042 |
 | 5b | l.367 | package-signing trust | Supported | — | the package trust file: anchors with exact names under one revision, administered offline by `logosctl trust` | [§5](#5-trust-inputs) | BCP-0042 |
-| 5c | l.367 | package-provenance and source-evidence requirements | None | Tier 5 | none selected; a selection is refused until step 5-11 | [§5](#5-trust-inputs) | BCP-0042 |
+| 5c | l.367 | package-provenance and source-evidence requirements | None | — | none selected; baseline package-signature verification is claimed, and a provenance profile selection is refused (dropped 5-11 under E2) | [§5](#5-trust-inputs) | BCP-0042 |
 | 5d | l.367 | remote Runtime enrollment | Supported | — | the remote trust input: anchors and enrollment records under one revision with its mark, administered offline by `logosctl remote trust`, applied at the next start | [§5](#5-trust-inputs) | BCP-0042 |
 | 6a | l.368 | Module Loader mappings; the `process` mechanism | Supported | — | `direct_static`, `direct_dynamic`, `hosted_dynamic` with placement `process`; the CLI module `lcn_call` hosted | [§6](#6-module-loader-mappings) | BCP-0043 |
 | 6b | l.368 | `sandbox` and `container` mechanisms | Not supported | — | not advertised; a request for one is `unsupported-strategy`; outside Tier 5 (D16) | [§6](#6-module-loader-mappings) | BCP-0043 |
@@ -65,11 +71,11 @@ CONFORMANCE and `conformance/`.
 | 11 | l.373 | attribute-source integration | Supported | — | the Runtime's registry, in process: instance id, module name, and `selection.package` for package-backed instances (`selection.signer` stays none, D8) | [§11](#11-the-attribute-source) | BCP-0077 |
 | 24 | l.374 | Credential Store: credential, format and sealing profiles; backend durability and recovery; operation-record retention; protected delivery and activation | None | — | no Credential Store is deployed or claimed | [§25](#25-credential-store) | BCP-0101 |
 | 12a | l.375 | bounds of the Runtime, Transport, Module Loader and schema processing | Supported | — | finite, listed with their scope and exhaustion behaviour; the CLI module's in DAEMON.md §7a | [§12](#12-resource-bounds) | BCP-0047 |
-| 12b | l.375 | Package Manager bounds, dependency resolution | None | Tier 5 | the Package Manager logosd composes with a `package_manager` section (step 5-6a-1) runs hosted; its bounds, resolver limits, queues, operation deadline and budget are listed | [§12](#12-resource-bounds) | BCP-0047 |
+| 12b | l.375 | Package Manager bounds, dependency resolution | Supported | — | the packaged Package Manager (`logos_package_manager`, composed hosted with a `package_manager` section) enforces finite bounds, resolver limits, queues, cursor/snapshot retention limits, operation deadline and budget | [§12](#12-resource-bounds) | BCP-0047 |
 | 13 | l.376 | deadlines: start points, phases, effects, escalation, shared-process limits | Supported | — | five deadlines; a Module Host may be ended by force; a direct realization never | [§13](#13-deadlines) | BCP-0078 |
 | 14 | l.377 | configuration-preserving upgrade; verified defaults | Supported | — | the operator carries configuration; defaults come from accepted declarations | [§14](#14-upgrade-and-verified-defaults) | BCP-0079 |
 | 15 | l.378 | presentation profile | None | — | none selected (BCP l.346); the CLI writes to the launcher's terminal, which is not a presentation profile | [§15](#15-presentation) | BCP-0048 |
-| 16a | l.380 | Package Manager installation, inventory, shared state | None | Tier 5 | the Package Manager logosd composes with a `package_manager` section (step 5-6a-1) runs hosted; it installs into its own instance's state directory, one inventory per instance, never shared | [§1](#1-package-manager) | BCP-0080 |
+| 16a | l.380 | Package Manager installation, inventory, shared state | Supported | — | the packaged Package Manager (`logos_package_manager`, composed hosted with a `package_manager` section) installs into its own instance's `install/` state directory, one inventory per instance, never shared | [§1](#1-package-manager) | BCP-0080 |
 | 16b | l.380 | operating-system integration material | Supported | — | a systemd user unit and a launchd agent, owner-installed | [§16](#16-facilities-that-cannot-be-supplied) | BCP-0080 |
 | 17 | l.380-382 | a facility or constraint that cannot be supplied fails | Supported | — | the dependent realization fails; nothing falls back | [§16](#16-facilities-that-cannot-be-supplied) | BCP-0081 |
 | 25 | l.383 | each finite admission pool shared by consumers or providers: whether a per-consumer or per-provider limit applies | Supported | — | each pool with its total and its per-consumer or per-provider limit, or none | [§12](#admission-pools) | BCP-0102 |
@@ -119,13 +125,14 @@ over the lines the revision changed: it added IF l.1473 and PM l.1727, the Crede
 | PM | l.950 | the supported `os`, `architecture` and `abi` values and their matching rules | the host's platform, G73's values and rules ([§1](#1-package-manager)) | PKG-0493 |
 | PM | l.1181-1183 | how a module reaches its packaged resources and data | through its schema-typed configuration only ([§1](#1-package-manager)) | PKG-0498 |
 | PM | l.1721-1727 | the storage failure model under which installed state is committed | a write is complete once synced; the index replaced atomically ([§19](#19-state-at-rest)) | PKG-0610 |
+| PM | l.1731 | the retention policy, reclamation and overload behaviour of installed-state snapshots and cursors | 8 cursors per origin, 256 aggregate; idle 60 s / max 10 min; per-origin LRU eviction; aggregate overload `MODULE_ERROR`; superseded snapshots not retained ([PACKAGE-MANAGER.md](../../docs/PACKAGE-MANAGER.md) §15; [§12](#12-resource-bounds)) | PKG-0538, PKG-0539, PKG-0540, PKG-0541 |
 
 The Package Manager's catalogs (PM l.834) and its bindings' retrieval and locators (PM l.854-857) are
 documented in [PACKAGE-MANAGER.md](../../docs/PACKAGE-MANAGER.md) §3 and §4, with the locator encodings in
 `sdk/docs/STORAGE-FETCH.md` §5. Its duties of l.926-931 (installation scope), l.950 (the platform profile),
-l.1183 (resource access) and l.1727 (the storage failure model) are rows of this table since step 5-5-4,
-when installation runs. l.1731 (the retention policy of installed-state snapshots) comes with step 5-6b. The Credential
-Store's (CS l.319, l.370, l.476) belong to a Credential Store, which it does not have either (§25).
+l.1183 (resource access), l.1727 (the storage failure model) and l.1731 (the retention policy of
+installed-state snapshots and cursors, built in step 5-6b) are rows of this table. The Credential
+Store's (CS l.319, l.370, l.476) belong to a Credential Store, which it does not deploy (§25).
 The other hits of the search are duties of a specification, a record or a message (for example HASH
 l.35, R l.3265, T l.564), not choices of a deployment.
 
@@ -275,7 +282,7 @@ Items 4a, 4b and 4c.
   `runtime_control_enabled`, or an export's `enabled`, turned off through Runtime Control stays off
   across restarts and crashes until its configuration entry changes, Runtime Control enables it, or
   `logosctl remote exposure reset` removes it; an enable through Runtime Control lasts for the run
-  ([DAEMON.md](DAEMON.md) §6c). `quic` records are kept, and enabling one is MODULE_ERROR (step 5-12).
+  ([DAEMON.md](DAEMON.md) §6c). `quic` records are kept, and enabling one is `MODULE_ERROR` (not supported; dropped 5-12 under E2).
 - **The target side** (item 4b; steps 5-7a-3, 5-7b): an enabled export through an enabled listener serves
   its provider's sessions to an enrolled Runtime's consumer, and Runtime Control event subscriptions
   (`subscribe`/`unsubscribe`; G413 interim lifted) deliver events for exported providers while hiding
@@ -316,7 +323,8 @@ Items 5a–5d.
   start. No anchor may use a call-evidence key. The Package Manager receives a copy at every start (§1;
   [DAEMON.md](DAEMON.md) §6), so a change applies to it at the next start.
 - **Package provenance and source evidence** (5c): none selected. The trust file's `provenance` section
-  is empty, and a file that selects a profile is refused until step 5-11 (DECISIONS G398). Tier 5.
+  is empty, baseline package-signature verification is claimed, and a file that selects a provenance
+  profile is refused (DECISIONS G398; dropped 5-11 under E2).
 - **Remote Runtime enrollment** (5d): the remote trust input, `<session>/remote/trust.cbor`
   (`lcn.remote_trust`; [DAEMON.md](DAEMON.md) §6a; DECISIONS G408): the complete remote trust-anchor set
   and the enrollment records in RUNTIME's published schema, under one revision of its own with its own
@@ -746,10 +754,10 @@ Item 14 (CFG l.134, l.266).
   schema, and name the replacement in daemon-config ([DAEMON.md](DAEMON.md) §11, step 1). The state
   transfer moves state only; configuration and authority never follow a module name.
 - **Package defaults are accepted.** A declaration's `default_value` (in daemon-config's `modules` or
-  `declarations`) is staged for a new instance that has no provisioned value, after the Runtime
-  checked it as a complete value of the accepted schema ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "Module
-  configuration"; DECISIONS I87). With no Package Manager, "the package's default" is the
-  declaration's own.
+  `declarations`, or from a verified installed package's configuration declaration) is staged for a
+  new instance that has no provisioned value, after the Runtime checked it as a complete value of the
+  accepted schema ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "Module configuration"; DECISIONS
+  I87). For non-package declarations, "the package's default" is the declaration's own.
 - **A verified complete default for a reset.** No Runtime Control method returns the default. An
   application offering a reset takes it from the same declaration, checks its `schema_commitment`
   against the one `get_configuration_schema` reports for the instance, and stages it with
@@ -1105,7 +1113,10 @@ The values `tests/test_deployment.nim` checks against the code. Times are millis
   },
   "transport": {
     "local_profile": "logos.local.unix-stream",
-    "remote_profiles": ["logos.remote.tls-tcp"]
+    "remote_profiles": ["logos.remote.tls-tcp"],
+    "unsupported_remote_profiles": ["logos.remote.quic"],
+    "facade_freshness_ms": {"default": 30000, "min": 100, "max": 3600000},
+    "max_continuation_hops": {"default": 4, "min": 1, "max": 16}
   },
   "permissions": {
     "profile": "logos-core-nim.permission-profile.v1",
@@ -1162,7 +1173,22 @@ The values `tests/test_deployment.nim` checks against the code. Times are millis
   },
   "authority_audit": {"acknowledged": "append", "unwritten_bound": 4096, "retained_records": 65536},
   "credential_store": "none",
+  "complete_system_claim": true,
   "runtime_claim": {"orchestration_module": "lcn_orchestrator", "orchestration_instance": "orchestrator"},
+  "package_manager": {
+    "instance": "package_manager",
+    "module": "logos_package_manager",
+    "placement": "process",
+    "sources": ["lgx"],
+    "unsupported_sources": ["nix"],
+    "provenance_profiles": [],
+    "install_root": "install",
+    "shared_inventory": false,
+    "resolver_preset": {"names": 256, "depth": 32, "candidates": 256, "attempts": 1024},
+    "cursor_retention": {"per_origin": 8, "aggregate": 256, "idle_ms": 60000, "life_ms": 600000},
+    "runtime_pins_default": false,
+    "default_package_permissions": ["logos-core-nim.host-ambient"]
+  },
   "cli": {
     "instance": "lcn_call",
     "placement": "process",
