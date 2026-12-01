@@ -401,7 +401,7 @@ them ([PACKAGE-MANAGER.md](../../docs/PACKAGE-MANAGER.md) for the last).
 | `orchestration` | `start`: the operator instances the orchestrator starts, in order; `restart`, `overrides`, `resync_ms`: its restart policy ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "The reference orchestration module"). An override may name `logosctl` or `authority`, and with a `package_manager` section `package_manager`. `start` may not name `package_manager`: logosd starts it itself, after the operator's list (G491). `preparations` and `prepare_grace_ms` are not part of the orchestrator's value: logosd passes them with each preparation request it makes (§7, §13; DECISIONS G562, G568). `preparations`: the calls the orchestrator makes before an operator instance is stopped or the Runtime shut down, each `lcn.dc_preparation`, checked by core's `validatePreparations` and logosd's rules: operator modules only, an `instance` in `modules`, and under `capability-authority` a contract, the entry's own or its module's `primary_contract`, for the grant logosd writes (S2). `prepare_grace_ms`: the bound of a shutdown's preparation phase, 1 to 600000, default 30000, before and outside `shutdown_grace_ms` (G563). |
 | `call_audit` | `call_records` and `evidence` as in the host configuration; `store` (§9) needs `evidence`. |
 | `routing`, `transport` | As in the host configuration. |
-| `remote` | The remote profile `logos.remote.tls-tcp` ([REMOTE.md](../../docs/REMOTE.md); DECISIONS G407-G410, G412, G416, G418). `enabled`: logosd starts its remote side, which reads the remote trust input (§6a) and needs `runtime.runtime_instance_id` to be a lowercase UUID version 4 (RUNTIME l.2592-2593). `signing`: what signs the TLS handshakes with the Runtime's key, `logosd` (the default) or `key-holder`, the `logos_keyholder` program at `key_holder` (an absolute path, checked as `runtime.module_host` is); `process-copy` is refused except by a logosd built for tests. `listeners` and `exports`: this Runtime's served listeners and provider exports. `nodes`: `lcn_call`'s configured remote nodes (`[a-z][a-z0-9-]*`, never `"local"`, unique names, lowercase UUIDv4 `runtime_instance_id` other than this Runtime's, `tls-tcp` address); provisioned into `lcn_call.settings` at start (G418). A node naming an unenrolled Runtime loads with a start warning and fails `NOT_AUTHORISED` at use. |
+| `remote` | The remote profile `logos.remote.tls-tcp` ([REMOTE.md](../../docs/REMOTE.md); DECISIONS G355, G356, G407-G410, G412, G416, G418). `enabled`: logosd starts its remote side, which reads the remote trust input (§6a) and needs `runtime.runtime_instance_id` to be a lowercase UUID version 4 (RUNTIME l.2592-2593). `signing`: what signs the TLS handshakes with the Runtime's key, `logosd` (the default) or `key-holder`, the `logos_keyholder` program at `key_holder` (an absolute path, checked as `runtime.module_host` is); `process-copy` is refused except by a logosd built for tests. `listeners` and `exports`: this Runtime's served listeners and provider exports. `nodes`: `lcn_call`'s configured remote nodes (`[a-z][a-z0-9-]*`, never `"local"`, unique names, lowercase UUIDv4 `runtime_instance_id` other than this Runtime's, `tls-tcp` address); provisioned into `lcn_call.settings` at start (G418). A node naming an unenrolled Runtime loads with a start warning and fails `NOT_AUTHORISED` at use. `facades` (`[* lcn.app_remote_facade]`): remote-module facade provider records (`provider`, `module`, `primary_contract`, optional `implements`/`extends`, `target`, optional `started`; no local realization fields, `RUN-0286`). Provider ids must be unique, not reserved, not `logos_*`, and not collide with any operator instance; module names must not be reserved or `logos_*`, and are included in `configuredModuleNames` so runtime package pins cannot hijack them; `target.runtime_instance_id` must be a lowercase UUIDv4 distinct from this Runtime's. `facade_freshness_ms`: TTL for reflected facade state, `100`–`3600000` ms (default `30000`). `max_continuation_hops`: transparent continuation hop bound for local consumers, `1`–`16` (default `4`). `listeners`, `exports`, `nodes`, `facades`, `facade_freshness_ms` and `max_continuation_hops` are all refused when `remote.enabled` is false. |
 | `permissions` | `profile`: absent selects the reference profile `logos-core-nim.permission-profile.v1`, since logosd always selects one; `initial`: the operator instances' settings. An entry naming a system instance or module is refused: logosd provisions those itself (§5). |
 | `state_transfers` | As in the host configuration: an operator instance's replacement continues from its state, applied once at the next start (§11, "Replacing an instance"). Neither side may be a system instance. |
 | `ctl` | The socket (§7): `socket_dir` (absolute; default `<session>/run`), `workers` (1–32, default 4), `idle_timeout_ms` (100–600000, default 30000). |
@@ -1650,11 +1650,17 @@ lcn.cli_refused = {
   Runtime; or a name from `remote.nodes`, lazily bound with `connect_remote` and released before destroy),
   `output` (`json` or `text`), `fds` naming each descriptor's role (`stdout`, `stderr`, then one
   `file` per `@FILE`), an optional `deadline_ms`, and the `command`: `call` (provider, method, `args` or
-  `json`), `describe` (provider), `subscribe` and `events` (Streams, below), or `rc` (enabled on configured
-  remote node bindings; refused on `local`). A provider is a module, an optional instance, and an optional
-  `contract` root that selects any of its exact contract views (primary, implemented interface or extended
-  view; absent: primary). On a remote node, continuations from `establish_route` are followed through
-  `hops.nim` over configured node addresses only (at most 4 hops, cycle-checked, own Runtime refused).
+  `json`), `describe` (provider), `subscribe` and `events` (Streams, below; `events --node NAME` subscribes
+  to remote Runtime Control events over `connect_remote`, G413 lifted), or `rc` (enabled on configured
+  remote node bindings; refused on `local`). A provider is a module, an optional `instance` or `provider`
+  selector (mutually exclusive; `--provider P` targets a remote-module facade or disambiguates when multiple
+  records share a module name), and an optional `contract` root that selects any of its exact contract views
+  (primary, implemented interface or extended view; absent: primary). For a `remote-transport` facade record
+  that is started but not yet refreshed (or whose reflected state exceeded `facade_freshness_ms`), `lcn_call`
+  does not abort early on `state != ready` and triggers consumer-attributed facade refresh via `establish_route`
+  (or follows continuations via `hops.nim` on `--node NAME`) before reading the call surface. On a remote
+  node, continuations from `establish_route` are followed through `hops.nim` over configured node addresses
+  only (at most 4 hops, cycle-checked, own Runtime refused) for both `call` and `subscribe`.
 - The descriptors travel as `SCM_RIGHTS` on the frame's first byte, at most 16. `lcn_call` makes them
   close-on-exec at once, closes every one it received when it refuses a frame, and closes them all when
   the command ends, before it answers, so a reader of a pipe sees its end.
@@ -1683,8 +1689,8 @@ lcn.cli_refused = {
   a provider supplied (an error message or detail) is labelled "(declared)" and has control characters
   replaced. Every output carries the `NON-PRODUCTION deployment` line when the switch is on.
 - **Marked methods** (a request or response with a marked field; G349's N-2d amendment, INTERFACE §1.4.1)
-  are called on the local node only: a call to a marked method through a remote node is refused locally
-  (exit 1 naming the method) before any file is read. A marked request takes each field from a file, `NAME=@FILE` or
+  are called on a local non-facade provider only: a call to a marked method through a remote node or a
+  `remote-transport` facade is refused locally (exit 1 naming the method) before any file is read. A marked request takes each field from a file, `NAME=@FILE` or
   `NAME=@-`: a `NAME=VALUE` or `--request` for one is refused before anything is read (exit 1), since a
   value on the command line is in the shell's history and in the process's arguments, which nothing
   erases; do not type a secret there even so. A structured field of a marked request cannot be given
@@ -1702,9 +1708,12 @@ lcn.cli_refused = {
 - **`describe`** lists the provider's contract views (primary, interfaces, extended views) with their
   roots, the roots its module record carries, and the selected contract's methods (request fields and
   response rule) and events.
-- **`module wait MODULE [--instance I] [--state S]`** is a logosctl instance command: it polls
+- **`module wait MODULE [--instance I | --provider P] [--state S]`** is a logosctl instance command: it polls
   `get_readiness` (100 ms, backing off to 1 s) until the state is `S` (default `ready`; exit 0), the
-  instance is in `error` (exit 4, with its failure), or `--timeout` (exit 2, naming the last state).
+  target is in `error` (exit 4, with its failure), or `--timeout` (exit 2, naming the last state).
+  `module ls|list`, `module status|readiness`, and `module start|stop` likewise accept `--provider P` for
+  remote-module facades and render facade records without `instance` or `execution` (showing `mode:
+  remote-transport`, `provider`, `remote`, `state` and NL-07 `failure`).
 
 ### Exit codes
 
@@ -2076,10 +2085,12 @@ needs to logosd: no module payload crosses logosd. It ends with logosd however l
 included), and a lock another process holds refuses the start, naming the pid written in it.
 
 - **Runtime Control to another Runtime** (G413): a listener with `runtime_control_enabled` serves the
-  `logos_runtime_control` endpoint to enrolled Runtimes' consumers. Each call is judged by the
-  capability-authority policy for that forwarded consumer, which only a subject naming its Runtime
-  matches ([AUTHORITY-POLICY.md](../../docs/AUTHORITY-POLICY.md), subjects; G415); `policy: allow-all` with
-  `remote.enabled` refuses the start.
+  `logos_runtime_control` endpoint to enrolled Runtimes' consumers, including Runtime Control event
+  subscriptions (`subscribe`/`unsubscribe`, e.g. `logosctl events module_state_changed --node NAME`;
+  G413 interim lifted, delivering events for exported providers only and hiding unexported ones,
+  `RUN-0676`/`RUN-0677`). Each call and subscription is judged by the capability-authority policy for that
+  forwarded consumer, which only a subject naming its Runtime matches ([AUTHORITY-POLICY.md](../../docs/AUTHORITY-POLICY.md),
+  subjects; G415); `policy: allow-all` with `remote.enabled` refuses the start.
 - **Records:** the four methods hold real records (G412): a disabled record for any valid address,
   enabling a `quic` one or any one without `runtime.remote_program` MODULE_ERROR, a bind failure
   TRANSPORT_ERROR. The disables they make last (§6c). `logosctl` calls none of them.
@@ -2105,8 +2116,17 @@ included), and a lock another process holds refuses the start, naming the pid wr
   control channel; materialized remote routes connect the consumer's Module Host directly to the target
   process's local leg (`consumer host <-> target process <-> TLS <-> listener process <-> provider host`),
   never routing module payloads through logosd (G573). `lcn_call` exposes configured `remote.nodes` via
-  `--node NAME` and `{op: "rc"}`, follows continuations through `hops.nim`, refuses marked methods on
-  remote nodes locally, and releases its remote bindings before destroy (G418).
+  `--node NAME` and `{op: "rc"}`, follows continuations through `hops.nim` for both `call` and `subscribe`,
+  refuses marked methods on remote nodes and `remote-transport` facades locally, and releases its remote
+  bindings before destroy (G418).
+- **Remote-module facades and continuations** (G355, G356, G697, G698, step 5-7b): `remote.facades` entries
+  configure local `remote-transport` provider records pointing to remote Runtimes (never local instances,
+  never persisted as local execution intent). Starting a facade activates its dedicated `logos_remote target`
+  process without background polling (initial NL-07 state `error`/`remote-state-unknown`); consumer-attributed
+  `establish_route` refreshes reflected state within `remote.facade_freshness_ms` (default 30 s) and resolves
+  continuations transparently within `remote.max_continuation_hops` (default 4). Materialized continuation-resolved
+  routes connect directly to the final target Runtime and survive stopping intermediate facades (`TXT-0187`),
+  while forwarded consumers targeting an exported facade receive a `route_continuation` (`TXT-0188`).
 
 ## 11. State protection
 

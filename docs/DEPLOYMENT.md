@@ -48,8 +48,8 @@ CONFORMANCE and `conformance/`.
 | 2 | l.364 | protected inputs: representations, provisioning, validation, replacement, revocation | Supported | — | owner-only session files, checked at start, replaced offline for the next start | [§2](#2-protected-inputs) | BCP-0074 |
 | 3 | l.365 | authority-policy format, administration, permissions of bootstrap and system instances | Supported | — | `authority-policy.v1` in daemon-config; system rules S1–S5, S6–S8 & S15 with the CLI module, S9–S14 with `package_manager`; Option 2 auto-grants for runtime package creations; host-ambient for system instances and `default_package_permissions` | [§3](#3-authority-policy) | BCP-0075 |
 | 4a | l.366 | local transport profile | Supported | — | `logos.local.unix-stream` | [§4](#4-transport) | BCP-0041 |
-| 4b | l.366 | remote transport profile, this Runtime's providers served to enrolled Runtimes (the target side) | Supported | — | `logos.remote.tls-tcp` with `remote.enabled`; listeners and exports disabled by default; `logos.remote.quic` not enabled | [§4](#4-transport) | BCP-0041 |
-| 4c | l.366 | remote transport profile, this Runtime's consumers routed to another Runtime's providers (the source side) | Supported | — | `logos.remote.tls-tcp` with `remote.enabled`, `runtime.remote_program` (`logos_remote target`), active target enrollment, and a `runtime-control` policy rule naming `runtimes`; `lcn_call` nodes in `remote.nodes`; payloads stay off logosd | [§4](#4-transport) | BCP-0041 |
+| 4b | l.366 | remote transport profile, this Runtime's providers served to enrolled Runtimes (the target side) | Supported | — | `logos.remote.tls-tcp` with `remote.enabled`; listeners and exports disabled by default; remote RC calls and event subscriptions (`G413` lifted) for exported providers and exported facades (emitting continuations); `logos.remote.quic` not enabled | [§4](#4-transport) | BCP-0041 |
+| 4c | l.366 | remote transport profile, this Runtime's consumers routed to another Runtime's providers (the source side) | Supported | — | `logos.remote.tls-tcp` with `remote.enabled`, `runtime.remote_program` (`logos_remote target`), active target enrollment, and a `runtime-control` policy rule naming `runtimes`; remote-module facades (`remote.facades`), reflected-state freshness TTL (`remote.facade_freshness_ms`) and transparent continuation resolution (`remote.max_continuation_hops`); `lcn_call` nodes in `remote.nodes` and `--provider` facade support; payloads stay off logosd | [§4](#4-transport) | BCP-0041 |
 | 5a | l.367 | call-evidence signing trust | Supported | — | one evidence key per session, bound to the Runtime, rotated offline | [§5](#5-trust-inputs) | BCP-0042 |
 | 5b | l.367 | package-signing trust | Supported | — | the package trust file: anchors with exact names under one revision, administered offline by `logosctl trust` | [§5](#5-trust-inputs) | BCP-0042 |
 | 5c | l.367 | package-provenance and source-evidence requirements | None | Tier 5 | none selected; a selection is refused until step 5-11 | [§5](#5-trust-inputs) | BCP-0042 |
@@ -276,22 +276,30 @@ Items 4a, 4b and 4c.
   across restarts and crashes until its configuration entry changes, Runtime Control enables it, or
   `logosctl remote exposure reset` removes it; an enable through Runtime Control lasts for the run
   ([DAEMON.md](DAEMON.md) §6c). `quic` records are kept, and enabling one is MODULE_ERROR (step 5-12).
-- **The target side** (item 4b; step 5-7a-3): an enabled export through an enabled listener serves
-  its provider's sessions to an enrolled Runtime's consumer. That forwarded consumer's
-  `establish_route` or `renew_route` makes a `remote-transport` route, whose one-time ticket is bound
-  to the listener and the consumer's Runtime, and the session is admitted on the same authenticated
-  connection (RUNTIME §9.3.8; DECISIONS G414; [REMOTE.md](../../docs/REMOTE.md), "Remote routes to
-  this Runtime's providers"). logosd's diagnostics record each admission, refusal and end, and each
-  failed handshake at a listener (G417, G570, G571; [DAEMON.md](DAEMON.md) §10).
-- **The source side** (item 4c; step 5-7a-4): with `remote.enabled` and `runtime.remote_program`,
+- **The target side** (item 4b; steps 5-7a-3, 5-7b): an enabled export through an enabled listener serves
+  its provider's sessions to an enrolled Runtime's consumer, and Runtime Control event subscriptions
+  (`subscribe`/`unsubscribe`; G413 interim lifted) deliver events for exported providers while hiding
+  unexported ones (`RUN-0676`/`RUN-0677`). A forwarded consumer's `establish_route` or `renew_route` makes
+  a `remote-transport` route for an exported local provider (whose one-time ticket is bound to the listener
+  and the consumer's Runtime, admitted on the same authenticated connection; RUNTIME §9.3.8; DECISIONS G414;
+  [REMOTE.md](../../docs/REMOTE.md), "Remote routes to this Runtime's providers"), or returns a
+  `route_continuation` for an exported remote-module facade (`TXT-0188`). logosd's diagnostics record each
+  admission, refusal and end, and each failed handshake at a listener (G417, G570, G571; [DAEMON.md](DAEMON.md) §10).
+- **The source side** (item 4c; steps 5-7a-4, 5-7b): with `remote.enabled` and `runtime.remote_program`,
   consumers authorized by a `runtime-control` rule naming `runtimes` (G574) acquire bindings to actively
   enrolled Runtimes with `connect_remote` through one supervised `logos_remote target` process per target
-  Runtime (G416, G572, G575). Materialized remote routes connect a hosted consumer directly to the target
-  process's unix-stream local leg (`consumer host <-> target process <-> TLS <-> listener process <->
-  provider host`), never routing module payloads through logosd (G573). `lcn_call` receives configured
-  remote nodes from `remote.nodes` (G418), refuses marked methods on remote nodes locally, follows
-  continuations only over configured node addresses (`hops.nim`), and releases its remote bindings before
-  destroy.
+  Runtime (G416, G572, G575). `remote.facades` configures local `remote-transport` facade provider records
+  (routing state only, never local instances or execution intent; `RUN-0286`) with consumer-attributed
+  refresh bounded by `remote.facade_freshness_ms` (100–3,600,000 ms, default 30,000 ms; NL-07 states) and
+  transparent continuation resolution bounded by `remote.max_continuation_hops` (1–16, default 4; resolved
+  routes connect directly to the final target Runtime and survive stopping intermediate facades, `TXT-0187`).
+  Materialized remote routes connect a hosted consumer directly to the target process's unix-stream local leg
+  (`consumer host <-> target process <-> TLS <-> listener process <-> provider host`), never routing module
+  payloads through logosd (G573). `lcn_call` receives configured remote nodes from `remote.nodes` (G418),
+  supports `--provider` facade selection and consumer-attributed refresh, refuses marked methods on remote
+  nodes and `remote-transport` facades locally, follows continuations only over configured node addresses
+  (`hops.nim`) for both `call` and `subscribe`, supports remote RC event subscriptions (`events --node`),
+  and releases its remote bindings before destroy.
 
 ## 5. Trust inputs
 
@@ -955,12 +963,12 @@ SECURITY §13 (l.517-533) lists defaults a production deployment should begin fr
 | Default | logosd |
 |---|---|
 | unverified dynamic code and unregistered static binding refused | a `direct_dynamic` or `hosted_dynamic` artifact is loaded only with its daemon-config digest; static bindings are logosd's two and the authority's |
-| trust configured separately by purpose | evidence key and package trust file apart, and no anchor's key an evidence key; no enrollment trust yet |
+| trust configured separately by purpose | evidence key, package trust file (`trust.cbor`) and remote enrollment trust (`remote/trust.cbor`) kept apart, with separate keys and continuity marks (§5) |
 | direct loading only for trusted code | `init` writes `hosted_dynamic`; `direct_dynamic` is the operator's explicit choice (§8) |
 | third-party native code behind a process or application isolation profile | `process` only, not a sandbox (§8); no profile with stronger controls yet |
 | permissions denied unless allowed and enforceable | host-ambient only, enforced at admission; the policy decides (§7) |
-| remote surfaces disabled | none exists (§4) |
-| no fallback from a remote profile | no remote profile |
+| remote surfaces disabled | `remote.enabled` is false by default, and listeners and exports are disabled by default (§4) |
+| no fallback from a remote profile | `logos.remote.tls-tcp` fails closed on handshake, enrollment or unsupported-profile errors (`quic` is refused, never downgraded) |
 | only what the consumer may see is exposed | the Runtime's visibility rules |
 | tickets, keys and credentials out of logs and messages | the logging rule (§23) |
 | a launch fails rather than weaken isolation | §16 |
