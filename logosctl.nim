@@ -67,6 +67,7 @@ when defined(posix):
   import std/[monotimes, posix, times]
   import logos_sdk_common/base/hex
   import logos_sdk_common/cbor
+  import logos_sdk_common/crypto/blake3
   import logos_core/durable
   import logos_sdk_common/iface/outcome
   import
@@ -75,8 +76,8 @@ when defined(posix):
     logos_core/runtime/stateadmin
   import
     ./logos_daemon/[
-      compose, credential, ctlwire, evexport, evkey, evstore, remoteexposure,
-      remotetrust, render, session, sessioninit, signsvc, trustfile,
+      compose, credential, ctlwire, evexport, evkey, evstore, packagepins,
+      remoteexposure, remotetrust, render, session, sessioninit, signsvc, trustfile,
     ]
   import ./logos_daemon/cli/[cli_types, daemonstart, launcher, startwait]
   from logos_core/transport/io/peercred import peerCred
@@ -97,7 +98,7 @@ online (through logosd's socket):
   module status MODULE [--instance I]
   module wait MODULE [--instance I] [--state unloaded|loaded|ready|stopping]
   module summary INSTANCE
-  module create MODULE [--request-key K]
+  module create MODULE [--package NAME@VERSION] [--request-key K]
   module start|stop MODULE [--instance I] [--if-revision N]
   module recover|retire INSTANCE [--revision N]
   route ls [--module M]
@@ -156,6 +157,8 @@ offline (the session's files; writers hold its lock):
   state list
   state purge INSTANCE [--yes]
   state purge --assignment A [--yes]
+  pin list
+  pin remove MODULE
   version
 
 KID is text, or hex: and hex digits, as lcn-pkg sign --kid takes it; HEX is the
@@ -713,6 +716,17 @@ fields); --provider names an export of that listener."""
     of "create":
       let module = ?c.arg(2, "MODULE")
       let key = ?keyOf(c)
+      let pkgFlag = c.opt("package")
+      if pkgFlag.isSome:
+        let spec = pkgFlag.get
+        let atPos = spec.rfind('@')
+        if atPos <= 0 or atPos >= spec.len - 1 or spec.find('@') != atPos:
+          return err(usage("--package expects NAME@VERSION (exact SemVer 2.0.0)"))
+        let pkgName = spec[0 ..< atPos]
+        let pkgVer = spec[atPos + 1 .. ^1]
+        let pr = cl.exchange(pinMessage(module, pkgName, pkgVer)).valueOr:
+          return err(error[0])
+        discard ?outcomeOf(pr)
       let req =
         LogosNSRuntimeControlCreateModuleRequest(module: module, request_key: key)
       let params = req.encode.valueOr:
@@ -736,11 +750,42 @@ fields); --provider names an export of that listener."""
         f.requestKey = key
         return err(f)
       let x = made.accepted.get
-      var d = cl.done(
-        "module create",
-        jsonOfBytes(bytes),
-        "created " & x.instance & " (" & x.module & ")\nrequest key " & key,
-      )
+      var jsonOut = jsonOfBytes(bytes)
+      var textOut = "created " & x.instance & " (" & x.module & ")\nrequest key " & key
+      # [BCP l.386; 5-8] Query Runtime's verified execution summary to print
+      # verified package, version, and signer key id/fingerprint clearly apart
+      # from manifest metadata.
+      let targetRes = cl.target(x.instance)
+      if targetRes.isOk:
+        let sumReq =
+          LogosNSRuntimeControlGetExecutionSummaryRequest(target: targetRes.get)
+        let sumRes = cl.callTyped(
+          LcnCtlMethodKind.Get_execution_summary, sumReq,
+          LogosNSRuntimeControlGetExecutionSummaryResponse,
+        )
+        if sumRes.isOk and sumRes.get[0].selection.isSome:
+          let sel = sumRes.get[0].selection.get
+          if sel.package.isSome or sel.signer.isSome:
+            var vs = newJObject()
+            if sel.package.isSome:
+              let p = sel.package.get
+              vs["package"] = %p.package
+              vs["version"] = %p.version
+              textOut.add("\nverified package: " & p.package & "@" & p.version)
+            if sel.signer.isSome:
+              let sig = sel.signer.get
+              let pubHex = toHex(sig.public_key).toLowerAscii
+              let fp = toHex(blake3(sig.public_key)).toLowerAscii
+              vs["signer"] = %*{
+                "profile": sig.profile, "public_key": pubHex, "fingerprint_blake3": fp
+              }
+              textOut.add(
+                "\nverified signer: " & sig.profile & " key " & pubHex & " (blake3 " & fp &
+                  ")"
+              )
+            if jsonOut.kind == JObject:
+              jsonOut["verified_selection"] = vs
+      var d = cl.done("module create", jsonOut, textOut)
       d.requestKey = key
       ok(d)
     of "start", "stop":
@@ -2986,6 +3031,65 @@ fields); --provider names an export of that listener."""
     else:
       err(usage("unknown state command " & sub))
 
+  proc pinJson(e: LcnPackagePinEntry): JsonNode =
+    %*{
+      "module": e.module,
+      "package": e.package,
+      "version": e.version,
+      "requested_by": {"uid": e.requested_by.uid, "pid": e.requested_by.pid},
+      "recorded_at_ms": e.recorded_at_ms,
+    }
+
+  proc pinRow(e: LcnPackagePinEntry): seq[string] =
+    @[
+      e.module,
+      e.package,
+      e.version,
+      $e.requested_by.uid,
+      $e.requested_by.pid,
+      $fromUnix(int64(e.recorded_at_ms div 1000)).utc,
+    ]
+
+  proc cmdPin(c: Cli, s: Session): Result[Done, Fail] =
+    ## [5-8; RUNTIME l.3490] Offline runtime package pin administration under
+    ## the session lock; edits `state/package-pins.cbor` and never touches
+    ## existing Runtime instances.
+    let sub = ?c.arg(1, "list or remove")
+    case sub
+    of "list":
+      var lock = ?locked(s)
+      defer:
+        lock.release()
+      let doc = readPackagePins(s).valueOr:
+        return err(fail(ExitUsage, error))
+      var a = newJArray()
+      var rows: seq[seq[string]]
+      for e in doc.pins:
+        a.add(pinJson(e))
+        rows.add(pinRow(e))
+      let text =
+        if rows.len == 0:
+          "no runtime package pins (revision " & $doc.revision & ")"
+        else:
+          table(["MODULE", "PACKAGE", "VERSION", "UID", "PID", "RECORDED"], rows)
+      ok(s.offline("pin list", %*{"revision": doc.revision, "pins": a}, text))
+    of "remove":
+      let module = ?c.arg(2, "MODULE")
+      var lock = ?locked(s)
+      defer:
+        lock.release()
+      let removed = removePackagePin(s, module).valueOr:
+        return err(fail(ExitUsage, error))
+      if removed.isNone:
+        return err(fail(ExitUsage, "no runtime package pin for module " & module))
+      let e = removed.get
+      let text =
+        "removed runtime package pin for " & e.module & " (" & e.package & "@" &
+        e.version & "); existing instances are unchanged; " & AppliesAtNextStart
+      ok(s.offline("pin remove", %*{"removed": pinJson(e)}, text))
+    else:
+      err(usage("unknown pin command " & sub))
+
   # Main --------------------------------------------------------------------------------
 
   proc parse(): Result[Cli, Fail] =
@@ -3076,6 +3180,8 @@ fields); --provider names an export of that listener."""
         cmdAudit(c, s)
       of "state":
         cmdState(c, s)
+      of "pin":
+        cmdPin(c, s)
       of "daemon":
         if c.args.len > 1 and c.args[1] == "config":
           cmdDaemonConfig(c, s)
@@ -3089,7 +3195,7 @@ fields); --provider names an export of that listener."""
         online(c, s)
     if r.isErr:
       let deployment =
-        if c.args[0] in ["init", "trust", "remote", "audit", "state"] or
+        if c.args[0] in ["init", "trust", "remote", "audit", "state", "pin"] or
             (c.args[0] == "daemon" and c.args.len > 1 and c.args[1] == "start"):
           # [G560; D27] A failed start names the session's deployment too.
           offlineDeployment(s)

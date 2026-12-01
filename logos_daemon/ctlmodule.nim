@@ -58,7 +58,7 @@ import logos_core/runtime/bell, logos_sdk_common/contracts/rc_types
 import logos_core/transport/io/[peercred, sock]
 from logos_core/orchestration import
   prepareForStop, prepareForShutdown, undoPreparation, endPreparation
-import ./[ctlwire, logging, logosctl_kit, preparing]
+import ./[ctlwire, logging, logosctl_kit, packagepins, preparing]
 
 when defined(posix):
   import std/posix except Stat
@@ -134,8 +134,19 @@ type Handoff = object
 var
   handoffLock: Lock
   handoff: Handoff
+  pinManagerRef: Atomic[pointer]
 
 initLock(handoffLock)
+
+proc setPinManager*(mgr: PinManager) =
+  ## [5-8] logosd's pin & auto-grant manager handoff, before `runtimeStart`.
+  pinManagerRef.store(cast[pointer](mgr))
+
+proc clearPinManager*() =
+  pinManagerRef.store(nil)
+
+proc currentPinManager(): PinManager =
+  cast[PinManager](pinManagerRef.load)
 
 proc clearPresentation*() =
   withLock handoffLock:
@@ -516,12 +527,27 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
   of LcnCtlCommandKind.lcn_Ctl_info_command:
     what = "daemon-info"
     (result, outcome) = daemonInfo(s)
+  of LcnCtlCommandKind.lcn_Ctl_pin_command:
+    let pin = m.command.arm_lcn_Ctl_pin_command
+    what = "set-package-pin"
+    let mgr = currentPinManager()
+    let pr = setRuntimePin(mgr, pin.module, pin.package, pin.version, c.uid, c.pid)
+    if pr.isOk:
+      result = okReply(s.production, Opt.none(seq[byte]))
+      outcome = "ok"
+    else:
+      let (code, msg) = pr.error
+      result =
+        rcErrorReply(s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte]))
+      outcome = $code
   of LcnCtlCommandKind.lcn_Ctl_rc_command:
     let rc = m.command.arm_lcn_Ctl_rc_command
     let kind = rc.`method`.kind
     what = methodName(kind)
     let deadline =
       clamp(int(rc.deadline_ms.get(uint32(MaxDeadlineMs))), 1, MaxDeadlineMs)
+    if kind == LcnCtlMethodKind.Create_module:
+      ensureReplayed(currentPinManager())
     let prep = preparing()
     var target = Opt.none((string, string))
     var report = PreparationReport()
@@ -547,6 +573,14 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
       deadline,
       cancelAtClose = kind != LcnCtlMethodKind.Shutdown_runtime,
     )
+    if kind == LcnCtlMethodKind.Create_module and o.code == ecOk:
+      let made = LogosNSRuntimeControlCreateModuleResponse.decode(o.response)
+      if made.isOk and
+          made.get.kind ==
+          LogosNSRuntimeControlCreateModuleResponseKind.Map_instance_module:
+        onInstanceCreated(
+          currentPinManager(), made.get.arm_Map_instance_module.instance
+        )
     if target.isSome and report.undoable and not stopAccepted(o):
       # [IMPL-DECISION G564] Refused or unanswered after a preparation.
       let (module, instance) = target.get

@@ -1,0 +1,23 @@
+; logos-core-nim.package-pins.v1: logosd's durable runtime package pins (Tier 5
+; step 5-8; RUNTIME l.3483-3490; BCP l.387). One Logos deterministic-CBOR
+; lcn.package_pins value in <session>/state/package-pins.cbor (mode 0600).
+; docs/DAEMON.md documents each field.
+
+lcn.package_pins = {
+  format: "logos-core-nim.package-pins.v1",
+  revision: uint64,
+  pins: [* lcn.package_pin_entry],
+}
+
+lcn.package_pin_entry = {
+  module: tstr .size (1..64),
+  package: tstr .size (1..128),
+  version: tstr .size (1..128),
+  requested_by: lcn.package_pin_peer,
+  recorded_at_ms: uint64,
+}
+
+lcn.package_pin_peer = {
+  uid: uint32,
+  pid: int32,
+}

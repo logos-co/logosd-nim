@@ -42,6 +42,7 @@ daemon_allowlist = [
   "runtime/host_config",
   "runtime/hostsup",
   "runtime/plumbing",
+  "runtime/records",
   "runtime/sanitizervars",
   "runtime/stateadmin",
   "runtime/store",

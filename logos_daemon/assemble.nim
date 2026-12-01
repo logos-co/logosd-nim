@@ -28,7 +28,7 @@ from logos_core/transport/io/sock import fitsSunPath, sunPathMax
 from logos_core/durable import ensurePrivateDir
 import
   ./[
-    compose, credential, ctlmodule, diagdrain, evstore, logging, preparing,
+    compose, credential, ctlmodule, diagdrain, evstore, logging, packagepins, preparing,
     remoteexposure, remoteside, remotetrust, session, signsvc, supervise, trustfile,
   ]
 
@@ -84,6 +84,9 @@ type
       ## [G410; G411] with `remote.enabled`: what answers the remote
       ## processes' sign requests (the key holder, in that mode) and takes
       ## their log lines; freed once the Runtime is destroyed
+    pinManager*: PinManager
+      ## [5-8] durable runtime package pins, Option 2 auto-grants, and
+      ## background retire revocation worker
 
 func startError(exit: int, message: string): StartError =
   StartError(exit: exit, message: message)
@@ -248,6 +251,8 @@ proc assembleDaemon*(
         Opt.none(RemoteSeen),
   ).valueOr:
     return err(startError(ExitRefused, error))
+  validatePinStore(s).isOkOr:
+    return err(startError(ExitRefused, "the package pins store: " & error))
   let evidenceKeys = startEvidenceKeys(s, prepared.config, seen).valueOr:
     return err(startError(ExitRefused, "the evidence keys: " & error))
   # [G409; G410] The TLS credential: a pending rotation taken up, then the key
@@ -439,6 +444,27 @@ proc assembleDaemon*(
       if signer != nil:
         signer.close()
       return err(startError(ExitStartFailed, failure))
+  # [5-8] Durable runtime package pins, Option 2 auto-grants, and async
+  # retire-revocation hook (NEVER calls CA synchronously on Runtime thread).
+  let pinMgr = newPinManager(s, rt, c.value, cliArt.isSome).valueOr:
+    discard runtimeDestroy(rt)
+    closeRemoteSide(side)
+    closeStore(store)
+    freeSupervisor(sv)
+    if signer != nil:
+      signer.close()
+    return err(startError(ExitRefused, "the package pins store: " & error))
+  let retireHooked = runtimeSetOnRetire(rt, onRetireHook, pinMgr)
+  if not retireHooked.ok:
+    freePinManager(pinMgr)
+    discard runtimeDestroy(rt)
+    closeRemoteSide(side)
+    closeStore(store)
+    freeSupervisor(sv)
+    if signer != nil:
+      signer.close()
+    return err(startError(ExitStartFailed, "the retire hook: " & retireHooked.text))
+  setPinManager(pinMgr)
   let started = uint64(toUnix(getTime()) * 1000 + getTime().nanosecond div 1_000_000)
   setPresentation(
     Presentation(
@@ -479,6 +505,7 @@ proc assembleDaemon*(
       remote: remote,
       signer: signer,
       remoteSide: side,
+      pinManager: pinMgr,
       graceMs:
         if grace.isSome:
           int(grace.get)
@@ -490,6 +517,7 @@ proc assembleDaemon*(
 proc destroyRuntime*(d: var Daemon): Result[void, string] =
   ## [RUN-0761] Destroy, retried with backoff while module code is still
   ## running, for at most the grace plus `DestroyExtraMs`.
+  stopPinManager(d.pinManager)
   if d.rt == nil:
     return ok()
   let until = getMonoTime() + initDuration(milliseconds = d.graceMs + DestroyExtraMs)
@@ -513,8 +541,11 @@ proc release*(d: var Daemon) =
   ## remote side and the signing service are kept, for its sign thread.
   clearPresentation()
   clearPrepInput()
+  clearPinManager()
   setOrchestratorDiagnostics(nil)
   if d.rt == nil:
+    freePinManager(d.pinManager)
+    d.pinManager = nil
     closeRemoteSide(d.remoteSide)
     d.remoteSide = nil
     if d.signer != nil:
@@ -525,6 +556,7 @@ proc release*(d: var Daemon) =
     closeStore(d.store)
     d.store = nil
   else:
+    stopPinManager(d.pinManager)
     stop(d.store)
 
 proc startDaemon*(
@@ -538,6 +570,7 @@ proc startDaemon*(
   ## may still be waiting, W3-S.3).
   let r = runtimeStart(d.rt)
   if r.ok:
+    ensureReplayed(d.pinManager)
     logInfo(
       "ready: runtime " & d.prepared.config.value.runtime.runtime_instance_id &
         ", socket " & d.socketPath & ", trust revision " & $d.trust.file.revision & ", " &

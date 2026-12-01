@@ -203,6 +203,17 @@ func infoMessage*(): LcnCtlMessage =
     )
   )
 
+func pinMessage*(module, package, version: string): LcnCtlMessage =
+  ## [5-8] `set-package-pin`: records a durable runtime package pin before a
+  ## subsequent `create_module`.
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_pin_command,
+      arm_lcn_Ctl_pin_command:
+        LcnCtlPinCommand(module: module, package: package, version: version),
+    )
+  )
+
 func rcMessage*(
     m: LcnCtlMethodKind, params: seq[byte], deadlineMs = Opt.none(uint32)
 ): LcnCtlMessage =

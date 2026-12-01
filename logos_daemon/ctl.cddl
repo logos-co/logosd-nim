@@ -16,10 +16,19 @@ lcn.ctl_message = {
 
 ; daemon-info: the presentation logosd handed to the module, and the Runtime's
 ; id. rc: one Runtime Control call by the logosctl instance, with these
-; request bytes; the response bytes come back verbatim.
-lcn.ctl_command = lcn.ctl_info_command / lcn.ctl_rc_command
+; request bytes; the response bytes come back verbatim. set-package-pin:
+; records a durable runtime package pin before a subsequent create_module
+; (Step 5-8; RUNTIME l.3483-3490).
+lcn.ctl_command = lcn.ctl_info_command / lcn.ctl_rc_command / lcn.ctl_pin_command
 
 lcn.ctl_info_command = { op: "daemon-info" }
+
+lcn.ctl_pin_command = {
+  op: "set-package-pin",
+  module: tstr .size (1..64),
+  package: tstr .size (1..128),
+  version: tstr .size (1..128),
+}
 
 lcn.ctl_rc_command = {
   op: "rc",

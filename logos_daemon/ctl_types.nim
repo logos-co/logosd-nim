@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; logos-core-nim.ctl.v1: the protocol between the logosctl shell and the\x0A; logosctl instance\'s socket (Tier 4b step 4b-6; DECISIONS G296; BOOTSTRAP\x0A; l.389-395). BOOTSTRAP assigns no interoperable encoding, so this one is the\x0A; implementation\'s own; docs/DAEMON.md \xC2\xA77 documents it.\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; value of at most 33554432 bytes. One connection carries any number of\x0A; request and response pairs, in sequence: an lcn.ctl_message from the shell,\x0A; then an lcn.ctl_reply from the module. (Names ending in _request or\x0A; _response are callable rules, INTERFACE \xC2\xA71.3, so these are not.)\x0A\x0Alcn.ctl_message = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  command: lcn.ctl_command,\x0A}\x0A\x0A; daemon-info: the presentation logosd handed to the module, and the Runtime\'s\x0A; id. rc: one Runtime Control call by the logosctl instance, with these\x0A; request bytes; the response bytes come back verbatim.\x0Alcn.ctl_command = lcn.ctl_info_command / lcn.ctl_rc_command\x0A\x0Alcn.ctl_info_command = { op: \"daemon-info\" }\x0A\x0Alcn.ctl_rc_command = {\x0A  op: \"rc\",\x0A  method: lcn.ctl_method,\x0A  params: bstr .size (0..33554432),\x0A  ? deadline_ms: uint32,\x0A}\x0A\x0Alcn.ctl_method = \"get_self\" / \"list_modules\" / \"list_routes\" / \"get_readiness\" /\x0A  \"get_execution_summary\" / \"get_permission_settings\" /\x0A  \"get_configuration_schema\" / \"get_configuration_summary\" /\x0A  \"get_configuration\" / \"update_configuration\" / \"apply_configuration\" /\x0A  \"create_module\" / \"start_module\" / \"stop_module\" / \"recover_module\" /\x0A  \"retire_module\" / \"shutdown_runtime\"\x0A\x0Alcn.ctl_reply = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  deployment: lcn.ctl_deployment,\x0A  outcome: lcn.ctl_outcome,\x0A}\x0A\x0Alcn.ctl_deployment = \"production\" / \"non-production\"\x0A\x0Alcn.ctl_outcome = lcn.ctl_ok / lcn.ctl_rc_error / lcn.ctl_refused\x0A\x0A; result: the Runtime Control response, or for daemon-info an\x0A; lcn.ctl_daemon_info value.\x0Alcn.ctl_ok = { status: \"ok\", ? result: bstr }\x0A\x0A; The shared error channel\'s values (INTERFACE \xC2\xA75.1, \xC2\xA75.2): the code, and\x0A; the message and detail the Runtime forwarded.\x0Alcn.ctl_rc_error = {\x0A  status: \"rc-error\",\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A  ? detail: bstr .size (0..4096),\x0A}\x0A\x0A; A frame or a command the module refuses; the connection is closed after it.\x0Alcn.ctl_refused = {\x0A  status: \"refused\",\x0A  reason: \"protocol\" / \"command\" / \"too-large\" / \"busy\" / \"closing\",\x0A  ? message: tstr,\x0A}\x0A\x0Alcn.ctl_daemon_info = {\x0A  version: tstr,\x0A  runtime_instance_id: tstr,\x0A  trust_revision: uint64,\x0A  started_at_ms: uint64,\x0A  socket: tstr,\x0A}\x0A"
+  primaryDocument = "; logos-core-nim.ctl.v1: the protocol between the logosctl shell and the\x0A; logosctl instance\'s socket (Tier 4b step 4b-6; DECISIONS G296; BOOTSTRAP\x0A; l.389-395). BOOTSTRAP assigns no interoperable encoding, so this one is the\x0A; implementation\'s own; docs/DAEMON.md \xC2\xA77 documents it.\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; value of at most 33554432 bytes. One connection carries any number of\x0A; request and response pairs, in sequence: an lcn.ctl_message from the shell,\x0A; then an lcn.ctl_reply from the module. (Names ending in _request or\x0A; _response are callable rules, INTERFACE \xC2\xA71.3, so these are not.)\x0A\x0Alcn.ctl_message = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  command: lcn.ctl_command,\x0A}\x0A\x0A; daemon-info: the presentation logosd handed to the module, and the Runtime\'s\x0A; id. rc: one Runtime Control call by the logosctl instance, with these\x0A; request bytes; the response bytes come back verbatim. set-package-pin:\x0A; records a durable runtime package pin before a subsequent create_module\x0A; (Step 5-8; RUNTIME l.3483-3490).\x0Alcn.ctl_command = lcn.ctl_info_command / lcn.ctl_rc_command / lcn.ctl_pin_command\x0A\x0Alcn.ctl_info_command = { op: \"daemon-info\" }\x0A\x0Alcn.ctl_pin_command = {\x0A  op: \"set-package-pin\",\x0A  module: tstr .size (1..64),\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_rc_command = {\x0A  op: \"rc\",\x0A  method: lcn.ctl_method,\x0A  params: bstr .size (0..33554432),\x0A  ? deadline_ms: uint32,\x0A}\x0A\x0Alcn.ctl_method = \"get_self\" / \"list_modules\" / \"list_routes\" / \"get_readiness\" /\x0A  \"get_execution_summary\" / \"get_permission_settings\" /\x0A  \"get_configuration_schema\" / \"get_configuration_summary\" /\x0A  \"get_configuration\" / \"update_configuration\" / \"apply_configuration\" /\x0A  \"create_module\" / \"start_module\" / \"stop_module\" / \"recover_module\" /\x0A  \"retire_module\" / \"shutdown_runtime\"\x0A\x0Alcn.ctl_reply = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  deployment: lcn.ctl_deployment,\x0A  outcome: lcn.ctl_outcome,\x0A}\x0A\x0Alcn.ctl_deployment = \"production\" / \"non-production\"\x0A\x0Alcn.ctl_outcome = lcn.ctl_ok / lcn.ctl_rc_error / lcn.ctl_refused\x0A\x0A; result: the Runtime Control response, or for daemon-info an\x0A; lcn.ctl_daemon_info value.\x0Alcn.ctl_ok = { status: \"ok\", ? result: bstr }\x0A\x0A; The shared error channel\'s values (INTERFACE \xC2\xA75.1, \xC2\xA75.2): the code, and\x0A; the message and detail the Runtime forwarded.\x0Alcn.ctl_rc_error = {\x0A  status: \"rc-error\",\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A  ? detail: bstr .size (0..4096),\x0A}\x0A\x0A; A frame or a command the module refuses; the connection is closed after it.\x0Alcn.ctl_refused = {\x0A  status: \"refused\",\x0A  reason: \"protocol\" / \"command\" / \"too-large\" / \"busy\" / \"closing\",\x0A  ? message: tstr,\x0A}\x0A\x0Alcn.ctl_daemon_info = {\x0A  version: tstr,\x0A  runtime_instance_id: tstr,\x0A  trust_revision: uint64,\x0A  started_at_ms: uint64,\x0A  socket: tstr,\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -33,12 +33,15 @@ template ctlDocuments*(): (string, seq[string], seq[string]) =
 type
   LcnCtlCommandKind* {.pure.} = enum
     lcn_Ctl_info_command
+    lcn_Ctl_pin_command
     lcn_Ctl_rc_command
 
   LcnCtlCommand* = object
     case kind*: LcnCtlCommandKind
     of LcnCtlCommandKind.lcn_Ctl_info_command:
       arm_lcn_Ctl_info_command*: LcnCtlInfoCommand
+    of LcnCtlCommandKind.lcn_Ctl_pin_command:
+      arm_lcn_Ctl_pin_command*: LcnCtlPinCommand
     of LcnCtlCommandKind.lcn_Ctl_rc_command:
       arm_lcn_Ctl_rc_command*: LcnCtlRcCommand
 
@@ -141,6 +144,12 @@ type
     of LcnCtlOutcomeKind.lcn_Ctl_refused:
       arm_lcn_Ctl_refused*: LcnCtlRefused
 
+  LcnCtlPinCommand* = object
+    module*: string
+    op*: string = "set-package-pin"
+    package*: string
+    version*: string
+
   LcnCtlRcCommand* = object
     deadline_ms*: Opt[uint32]
     `method`*: LcnCtlMethod
@@ -215,6 +224,10 @@ proc toCbor*(x: LcnCtlOutcome): CborValue
 proc fromChecked*(T: type LcnCtlOutcome, v: CborValue): LcnCtlOutcome
 proc stepEncLcnCtlOutcome*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnCtlOutcome*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnCtlPinCommand): CborValue
+proc fromChecked*(T: type LcnCtlPinCommand, v: CborValue): LcnCtlPinCommand
+proc stepEncLcnCtlPinCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCtlPinCommand*(w: var DecWork, v: CborValue, dst: pointer)
 proc toCbor*(x: LcnCtlRcCommand): CborValue
 proc fromChecked*(T: type LcnCtlRcCommand, v: CborValue): LcnCtlRcCommand
 proc stepEncLcnCtlRcCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
@@ -241,6 +254,8 @@ proc stepEncLcnCtlCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   case x.kind
   of LcnCtlCommandKind.lcn_Ctl_info_command:
     w.later(stepEncLcnCtlInfoCommand, addr x.arm_lcn_Ctl_info_command, addr dst[])
+  of LcnCtlCommandKind.lcn_Ctl_pin_command:
+    w.later(stepEncLcnCtlPinCommand, addr x.arm_lcn_Ctl_pin_command, addr dst[])
   of LcnCtlCommandKind.lcn_Ctl_rc_command:
     w.later(stepEncLcnCtlRcCommand, addr x.arm_lcn_Ctl_rc_command, addr dst[])
 
@@ -251,6 +266,9 @@ proc stepDecLcnCtlCommand*(w: var DecWork, v: CborValue, dst: pointer) =
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_rc_command)
     w.later(stepDecLcnCtlRcCommand, v, addr r.arm_lcn_Ctl_rc_command)
   of 1:
+    r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_pin_command)
+    w.later(stepDecLcnCtlPinCommand, v, addr r.arm_lcn_Ctl_pin_command)
+  of 2:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_info_command)
     w.later(stepDecLcnCtlInfoCommand, v, addr r.arm_lcn_Ctl_info_command)
   else:
@@ -523,6 +541,39 @@ proc toCbor*(x: LcnCtlOutcome): CborValue =
 proc fromChecked*(T: type LcnCtlOutcome, v: CborValue): LcnCtlOutcome =
   var r: LcnCtlOutcome
   runDec(stepDecLcnCtlOutcome, v, addr r)
+  r
+
+proc stepEncLcnCtlPinCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCtlPinCommand](src)
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](4))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("module")
+  node.entries[k].value = cbor(x.module)
+  inc k
+  node.entries[k].key = cbor("op")
+  node.entries[k].value = cbor("set-package-pin")
+  inc k
+  node.entries[k].key = cbor("package")
+  node.entries[k].value = cbor(x.package)
+  inc k
+  node.entries[k].key = cbor("version")
+  node.entries[k].value = cbor(x.version)
+  inc k
+
+proc stepDecLcnCtlPinCommand*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCtlPinCommand](dst)
+  r[] = LcnCtlPinCommand()
+  r.module = v.lookup("module").get.text
+  r.package = v.lookup("package").get.text
+  r.version = v.lookup("version").get.text
+
+proc toCbor*(x: LcnCtlPinCommand): CborValue =
+  runEnc(stepEncLcnCtlPinCommand, addr x)
+
+proc fromChecked*(T: type LcnCtlPinCommand, v: CborValue): LcnCtlPinCommand =
+  var r: LcnCtlPinCommand
+  runDec(stepDecLcnCtlPinCommand, v, addr r)
   r
 
 proc stepEncLcnCtlRcCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
@@ -824,6 +875,20 @@ proc encode*(x: LcnCtlOutcome): Result[seq[byte], string] =
 proc decode*(T: type LcnCtlOutcome, data: openArray[byte]): Result[LcnCtlOutcome, string] =
   ## One deterministic-CBOR `lcn.ctl_outcome` value.
   let v = ?generatedSchema().decodeChecked("lcn.ctl_outcome", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnCtlPinCommand, v: CborValue): Result[LcnCtlPinCommand, string] =
+  ## A value checked against `lcn.ctl_pin_command`.
+  ?generatedSchema().check("lcn.ctl_pin_command", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnCtlPinCommand): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.ctl_pin_command`.
+  generatedSchema().encodeChecked("lcn.ctl_pin_command", toCbor(x))
+
+proc decode*(T: type LcnCtlPinCommand, data: openArray[byte]): Result[LcnCtlPinCommand, string] =
+  ## One deterministic-CBOR `lcn.ctl_pin_command` value.
+  let v = ?generatedSchema().decodeChecked("lcn.ctl_pin_command", data)
   ok(fromChecked(T, v))
 
 proc fromCbor*(T: type LcnCtlRcCommand, v: CborValue): Result[LcnCtlRcCommand, string] =

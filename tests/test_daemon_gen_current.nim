@@ -13,6 +13,7 @@ suite "daemon.nim-types: the daemon's generated modules (D29)":
     check generatedTrustTypes().get == readFile(trustTypesPath)
     check generatedRemoteTrustTypes().get == readFile(remoteTrustTypesPath)
     check generatedRemoteExposureTypes().get == readFile(remoteExposureTypesPath)
+    check generatedPackagePinsTypes().get == readFile(packagePinsTypesPath)
     check generatedEvstoreTypes().get == readFile(evstoreTypesPath)
     check generatedCtlTypes().get == readFile(ctlTypesPath)
     check generatedLogosctlTypes().get == readFile(logosctlTypesPath)
@@ -29,9 +30,9 @@ suite "daemon.nim-types: the daemon's generated modules (D29)":
     let stamp = "PROVISIONAL (spec " & SpecRevision[0 .. 7] & ")"
     for path in [
       daemonConfigTypesPath, trustTypesPath, remoteTrustTypesPath,
-      remoteExposureTypesPath, evstoreTypesPath, ctlTypesPath, logosctlTypesPath,
-      logosctlKitPath, cliTypesPath, lcnCallTypesPath, lcnCallConfigTypesPath,
-      lcnCallKitPath,
+      remoteExposureTypesPath, packagePinsTypesPath, evstoreTypesPath, ctlTypesPath,
+      logosctlTypesPath, logosctlKitPath, cliTypesPath, lcnCallTypesPath,
+      lcnCallConfigTypesPath, lcnCallKitPath,
     ]:
       checkpoint path
       check stamp in readFile(path)

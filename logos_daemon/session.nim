@@ -48,6 +48,10 @@ const
   EndpointName* = "ep"
   RemoteName* = "remote" ## [G408] Tier 5 step 5-7a
   RemoteTrustMarkName* = "remote-trust-mark.cbor" ## [G408] under `state/`
+  PackagePinsName* = "package-pins.cbor"
+    ## [5-8] durable runtime package pins under `state/`
+  PackageAutoGrantsName* = "package-auto-grants.cbor"
+    ## [5-8] durable auto-grant index for package-backed instances under `state/`
   LogsName* = "logs" ## [G560] `logosctl daemon start`'s logs
   LogName* = "logosd.log" ## [G560] under `logs/`, the current start's
   OldLogs* = 3 ## [G560] earlier starts' logs kept: logosd.log.1 (the last) to .3
@@ -98,6 +102,14 @@ func remoteTrustPath*(s: Session): string =
 
 func remoteTrustMarkPath*(s: Session): string =
   s.dir / StateName / RemoteTrustMarkName
+
+func packagePinsPath*(s: Session): string =
+  ## [5-8] `state/package-pins.cbor`, durable runtime package pins (0600).
+  s.dir / StateName / PackagePinsName
+
+func packageAutoGrantsPath*(s: Session): string =
+  ## [5-8] `state/package-auto-grants.cbor`, durable Option 2 auto-grant index (0600).
+  s.dir / StateName / PackageAutoGrantsName
 
 func logsDir*(s: Session): string =
   ## [G560] `logs/`, made by `logosctl daemon start`.

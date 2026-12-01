@@ -15,6 +15,8 @@ proc main() =
   echo remoteTrustTypesPath
   writeFile(remoteExposureTypesPath, generatedRemoteExposureTypes().get)
   echo remoteExposureTypesPath
+  writeFile(packagePinsTypesPath, generatedPackagePinsTypes().get)
+  echo packagePinsTypesPath
   writeFile(evstoreTypesPath, generatedEvstoreTypes().get)
   echo evstoreTypesPath
   writeFile(ctlTypesPath, generatedCtlTypes().get)

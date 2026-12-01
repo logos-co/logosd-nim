@@ -103,6 +103,8 @@ proc generatedRemoteTrustTypes*(): Result[string, string] =
 const
   remoteExposureTypesPath* = "logos_daemon/remote_exposure_types.nim"
   remoteExposurePrimary* = "logos_daemon/remote_exposure.cddl"
+  packagePinsTypesPath* = "logos_daemon/package_pins_types.nim"
+  packagePinsPrimary* = "logos_daemon/package_pins.cddl"
 
 proc generatedRemoteExposureTypes*(): Result[string, string] =
   ## The durable remote disables (G412, Q4), for `logos_daemon/remoteexposure.nim`.
@@ -112,6 +114,18 @@ proc generatedRemoteExposureTypes*(): Result[string, string] =
     nimModule(
       set,
       NimOptions(importPrefix: CommonImportRoot, schemaAccessor: "remoteExposureSchema"),
+      false,
+    )
+  except IOError as e:
+    err(e.msg)
+
+proc generatedPackagePinsTypes*(): Result[string, string] =
+  ## Durable runtime package pins (Step 5-8), for `logos_daemon/packagepins.nim`.
+  try:
+    let set = ?acceptContractSet(readFile(packagePinsPrimary), [], [], AcceptOptions())
+    nimModule(
+      set,
+      NimOptions(importPrefix: CommonImportRoot, schemaAccessor: "packagePinsSchema"),
       false,
     )
   except IOError as e:
