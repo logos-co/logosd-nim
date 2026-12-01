@@ -100,7 +100,7 @@
     "logos_sdk_common": {
       "version": "0.1.3",
       "vcsRevision": "f99f545d8ac485f69cb35db4285f9a51cb19c073",
-      "url": "https://github.com/dlipicar/logos-sdk-common",
+      "url": "https://github.com/logos-co/logos-sdk-common",
       "downloadMethod": "git",
       "dependencies": [
         "nim",
@@ -112,9 +112,9 @@
       }
     },
     "logos_sdk": {
-      "version": "0.2.3",
-      "vcsRevision": "43d30bd58f3ae9f546167b0ef36a54f9cec466e3",
-      "url": "https://github.com/dlipicar/logos-sdk-nim",
+      "version": "0.2.4",
+      "vcsRevision": "bd6c67f7a2ca3abf1c07b9e3be0fbad65a466ed7",
+      "url": "https://github.com/logos-co/logos-sdk-nim",
       "downloadMethod": "git",
       "dependencies": [
         "nim",
@@ -123,7 +123,7 @@
         "logos_sdk_common"
       ],
       "checksums": {
-        "sha1": "48494b9769f6b1b189bcb856eb31ca4e564ebddd"
+        "sha1": "84f2dc1f36632439b96c1b0fa58cdbe93471fbec"
       }
     },
     "boringssl": {
@@ -139,9 +139,9 @@
       }
     },
     "logos_core": {
-      "version": "0.2.2",
-      "vcsRevision": "a245b45c9976d8a049abdeb54dfc69b93eb4cddd",
-      "url": "https://github.com/dlipicar/logos-core-nim",
+      "version": "0.2.3",
+      "vcsRevision": "a7060d1bd98f87bedf5c58b0581e021935e74f38",
+      "url": "https://github.com/logos-co/logos-core-nim",
       "downloadMethod": "git",
       "dependencies": [
         "nim",
@@ -157,7 +157,7 @@
         "logos_sdk"
       ],
       "checksums": {
-        "sha1": "f4295bb2164f5e2d51e7f7586ab97b02fa250358"
+        "sha1": "ad8405afa1757090c7219efafb84a0c269694ce8"
       }
     }
   },

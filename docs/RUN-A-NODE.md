@@ -41,10 +41,10 @@ Create a working directory and build every component with `--out-link` (`-o`) so
 mkdir -p ~/logos-node/out ~/logos-node/cfg && cd ~/logos-node
 
 # 1. Daemon, CLI shell, Module Host, and companion lcn_call / Package Manager libraries
-nix build 'github:dlipicar/logosd-nim#logosctl' -o out/logosctl
+nix build 'github:logos-co/logosd-nim#logosctl' -o out/logosctl
 
 # 2. Language-neutral SDK tools (for reading schema roots & building config declarations)
-nix build 'github:dlipicar/logos-sdk-common#lcn-common' -o out/lcn-common
+nix build 'github:logos-co/logos-sdk-common#lcn-common' -o out/lcn-common
 
 # 3. Storage module (liblogos_storage_module + configuration-declaration.cbor)
 nix build 'github:dlipicar/logos-storage-nim/logos-core-module?dir=logos_module' -o out/storage
@@ -76,7 +76,7 @@ To pin all node components in one `flake.nix` and build them with a single `nix 
   description = "Logos node (logosd + storage + lez_rln + rln + delivery + blockchain)";
 
   inputs = {
-    logosd-nim.url = "github:dlipicar/logosd-nim";
+    logosd-nim.url = "github:logos-co/logosd-nim";
     logos-sdk-common.follows = "logosd-nim/logos-sdk-common";
     logos-sdk-nim.follows = "logosd-nim/logos-sdk-nim";
     nixpkgs.follows = "logos-sdk-common/nixpkgs";

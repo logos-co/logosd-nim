@@ -15,15 +15,15 @@
         ]
       },
       "locked": {
-        "lastModified": 1796073851,
-        "narHash": "sha256-tqMd9NzVCrnW+G+fkjUj1udEyziIbcjoh/9OoB/IN+8=",
-        "owner": "dlipicar",
+        "lastModified": 1796086258,
+        "narHash": "sha256-LmYfeZoB7CznfgKJJRNX7G39dYHHTrWemANayDwtkgk=",
+        "owner": "logos-co",
         "repo": "logos-core-nim",
-        "rev": "a245b45c9976d8a049abdeb54dfc69b93eb4cddd",
+        "rev": "a7060d1bd98f87bedf5c58b0581e021935e74f38",
         "type": "github"
       },
       "original": {
-        "owner": "dlipicar",
+        "owner": "logos-co",
         "repo": "logos-core-nim",
         "type": "github"
       }
@@ -73,13 +73,13 @@
       "locked": {
         "lastModified": 1796037027,
         "narHash": "sha256-b8ARM0PVpbuypb4+buq9lEDW7Mh0akNExgam3fL543s=",
-        "owner": "dlipicar",
+        "owner": "logos-co",
         "repo": "logos-sdk-common",
         "rev": "f99f545d8ac485f69cb35db4285f9a51cb19c073",
         "type": "github"
       },
       "original": {
-        "owner": "dlipicar",
+        "owner": "logos-co",
         "repo": "logos-sdk-common",
         "type": "github"
       }
@@ -94,15 +94,15 @@
         "nixpkgs-nph": "nixpkgs-nph_2"
       },
       "locked": {
-        "lastModified": 1796052036,
-        "narHash": "sha256-wMlmL26Lixg4d7kOxwtZ6glw3wwWrBeYflZdHc9L8fU=",
-        "owner": "dlipicar",
+        "lastModified": 1796086120,
+        "narHash": "sha256-AxYtxbUXSkXndzR6YRgIzZsE4wb+WMwzLscKU8sGFwU=",
+        "owner": "logos-co",
         "repo": "logos-sdk-nim",
-        "rev": "43d30bd58f3ae9f546167b0ef36a54f9cec466e3",
+        "rev": "bd6c67f7a2ca3abf1c07b9e3be0fbad65a466ed7",
         "type": "github"
       },
       "original": {
-        "owner": "dlipicar",
+        "owner": "logos-co",
         "repo": "logos-sdk-nim",
         "type": "github"
       }

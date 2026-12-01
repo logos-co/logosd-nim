@@ -6,13 +6,13 @@
     # pushes: every local command overrides them. SDK's common and core's common/SDK follow this
     # one, so each is built once, at the daemon's lock's revision, and disagreeing locks fail
     # evaluation.
-    logos-sdk-common.url = "github:dlipicar/logos-sdk-common";
+    logos-sdk-common.url = "github:logos-co/logos-sdk-common";
     logos-sdk-nim = {
-      url = "github:dlipicar/logos-sdk-nim";
+      url = "github:logos-co/logos-sdk-nim";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
     };
     logos-core-nim = {
-      url = "github:dlipicar/logos-core-nim";
+      url = "github:logos-co/logos-core-nim";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
       inputs.logos-sdk-nim.follows = "logos-sdk-nim";
     };

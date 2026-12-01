@@ -15,7 +15,7 @@ Build `logosctl` (which bundles links to its companion `logosd`, `logos-module-h
 ```sh
 mkdir -p ~/logos-tutorial && cd ~/logos-tutorial
 
-nix build 'github:dlipicar/logosd-nim#logosctl' -o out/logosctl
+nix build 'github:logos-co/logosd-nim#logosctl' -o out/logosctl
 export PATH="$PWD/out/logosctl/bin:$PATH"
 
 logosctl version
@@ -120,7 +120,7 @@ relay.bump_twice_response = {
 Compile both CDDL contracts into language-neutral binary descriptions (`.lcnbd`) using `lcn-common`:
 
 ```sh
-nix build 'github:dlipicar/logos-sdk-common#lcn-common' -o out/lcn-common
+nix build 'github:logos-co/logos-sdk-common#lcn-common' -o out/lcn-common
 mkdir -p generated
 ./out/lcn-common/bin/lcn-common describe --out:generated contracts/counter_module.cddl
 ./out/lcn-common/bin/lcn-common describe --out:generated contracts/relay_module.cddl
@@ -130,12 +130,12 @@ mkdir -p generated
 
 ### 3.2 Rust Provider (`counter_module`)
 
-The Rust SDK (`github:dlipicar/logos-sdk-rust`) generates typed bindings from `.lcnbd`, keeps author code 100% safe (`#![deny(unsafe_code)]`), and packages `.so`/`.dylib` artifacts via `lib.mkLogosRustModule`.
+The Rust SDK (`github:logos-co/logos-sdk-rust`) generates typed bindings from `.lcnbd`, keeps author code 100% safe (`#![deny(unsafe_code)]`), and packages `.so`/`.dylib` artifacts via `lib.mkLogosRustModule`.
 
 1. Generate Rust bindings and canonical export lists:
 
    ```sh
-   nix build 'github:dlipicar/logos-sdk-rust#logos-sdk-gen' -o out/logos-sdk-gen
+   nix build 'github:logos-co/logos-sdk-rust#logos-sdk-gen' -o out/logos-sdk-gen
    ./out/logos-sdk-gen/bin/logos-sdk-gen \
      render --out rust-counter/src/generated generated/counter_module.lcnbd
    ```
@@ -153,7 +153,7 @@ The Rust SDK (`github:dlipicar/logos-sdk-rust`) generates typed bindings from `.
    crate-type = ["cdylib"]
 
    [dependencies]
-   logos-sdk = { git = "https://github.com/dlipicar/logos-sdk-rust", tag = "v0.1.2" }
+   logos-sdk = { git = "https://github.com/logos-co/logos-sdk-rust", tag = "v0.1.3" }
    ```
 
    *(Run `cargo generate-lockfile` once inside `rust-counter/` so `Cargo.lock` is committed for offline Nix builds.)*
@@ -230,7 +230,7 @@ The Rust SDK (`github:dlipicar/logos-sdk-rust`) generates typed bindings from `.
    ```nix
    {
      inputs = {
-       logos-sdk-rust.url = "github:dlipicar/logos-sdk-rust";
+       logos-sdk-rust.url = "github:logos-co/logos-sdk-rust";
        nixpkgs.follows = "logos-sdk-rust/nixpkgs";
      };
 
@@ -268,12 +268,12 @@ The Rust SDK (`github:dlipicar/logos-sdk-rust`) generates typed bindings from `.
 
 ### 3.3 Nim Consumer + Provider (`relay_module` calling `counter_module`)
 
-The Nim SDK (`github:dlipicar/logos-sdk-nim`) generates both provider kits (`lcn-gen kit`) and typed consumer clients (`lcn-gen calls`).
+The Nim SDK (`github:logos-co/logos-sdk-nim`) generates both provider kits (`lcn-gen kit`) and typed consumer clients (`lcn-gen calls`).
 
 1. Generate Nim provider kit for `relay_module` and typed client calls for `counter_module`:
 
    ```sh
-   nix build 'github:dlipicar/logos-sdk-nim#lcn-gen' -o out/lcn-gen
+   nix build 'github:logos-co/logos-sdk-nim#lcn-gen' -o out/lcn-gen
    mkdir -p nim-relay/generated
    ./out/lcn-gen/bin/lcn-gen kit   --out:nim-relay/generated contracts/relay_module.cddl
    ./out/lcn-gen/bin/lcn-gen calls --out:nim-relay/generated contracts/counter_module.cddl
@@ -341,9 +341,9 @@ The Nim SDK (`github:dlipicar/logos-sdk-nim`) generates both provider kits (`lcn
    ```nix
    {
      inputs = {
-       logos-sdk-common.url = "github:dlipicar/logos-sdk-common";
+       logos-sdk-common.url = "github:logos-co/logos-sdk-common";
        logos-sdk-nim = {
-         url = "github:dlipicar/logos-sdk-nim";
+         url = "github:logos-co/logos-sdk-nim";
          inputs.logos-sdk-common.follows = "logos-sdk-common";
        };
        nixpkgs.follows = "logos-sdk-common/nixpkgs";
@@ -395,13 +395,13 @@ The Nim SDK (`github:dlipicar/logos-sdk-nim`) generates both provider kits (`lcn
 
 ### 3.4 C++20 Consumer + Provider (`relay_module` calling `counter_module`)
 
-The C++ SDK (`github:dlipicar/logos-sdk-cpp`) generates header-only C++20 provider bases, consumer clients, and export lists, and packages modules via `lib.mkLogosCppModule` (statically linking `libstdc++`/`libgcc` on Linux by default).
+The C++ SDK (`github:logos-co/logos-sdk-cpp`) generates header-only C++20 provider bases, consumer clients, and export lists, and packages modules via `lib.mkLogosCppModule` (statically linking `libstdc++`/`libgcc` on Linux by default).
 
 1. Generate the `relay_module` provider, `counter_module` client headers, and a tiny `counter_contract.hpp` header carrying `counter_module`'s contract root and `logos.schema_response` CBOR:
 
    ```sh
    mkdir -p cpp-relay/generated
-   nix build 'github:dlipicar/logos-sdk-cpp#logos-sdk-cpp' -o out/logos-sdk-cpp
+   nix build 'github:logos-co/logos-sdk-cpp#logos-sdk-cpp' -o out/logos-sdk-cpp
    ./out/logos-sdk-cpp/bin/logos-cpp-gen render generated/relay_module.lcnbd   --out:cpp-relay/generated
    ./out/logos-sdk-cpp/bin/logos-cpp-gen client generated/counter_module.lcnbd --out:cpp-relay/generated
 
@@ -532,7 +532,7 @@ The C++ SDK (`github:dlipicar/logos-sdk-cpp`) generates header-only C++20 provid
    ```nix
    {
      inputs = {
-       logos-sdk-cpp.url = "github:dlipicar/logos-sdk-cpp";
+       logos-sdk-cpp.url = "github:logos-co/logos-sdk-cpp";
        nixpkgs.follows = "logos-sdk-cpp/nixpkgs";
      };
 
@@ -785,7 +785,7 @@ EXPORT logos_result_t logos_counter_module_CALL_counter_get(
 ```nix
 {
   inputs = {
-    logos-sdk-common.url = "github:dlipicar/logos-sdk-common";
+    logos-sdk-common.url = "github:logos-co/logos-sdk-common";
     nixpkgs.follows = "logos-sdk-common/nixpkgs";
   };
 
