@@ -244,9 +244,11 @@ func commitmentValue(root: openArray[byte]): CborValue =
 
 type PrepGrant* = object
   ## [IMPL-DECISION G568] One preparation entry's grant to the orchestrator
-  ## (P5's `preparationNeeds`, DECISIONS G562): its contract root, and the
-  ## module or instance whose providers it reaches.
+  ## (P5's `preparationNeeds`, DECISIONS G562): its contract root, any extra
+  ## `implements`/`extends` contract roots needed for `describe_provider`, and
+  ## the module or instance whose providers it reaches.
   root*: seq[byte]
+  extraRoots*: seq[seq[byte]]
   module*, instance*: string ## exactly one, as the entry names it
 
 proc preparationGrants*(c: DaemonConfig): seq[PrepGrant] =
@@ -258,7 +260,12 @@ proc preparationGrants*(c: DaemonConfig): seq[PrepGrant] =
   for i, n in needs:
     let root = preparationContract(c.value, c.prep.entries[i])
     if root.isSome:
-      result.add(PrepGrant(root: root.get, module: n.module, instance: n.instance))
+      let extras = preparationExtraContracts(c.value, c.prep.entries[i], root.get)
+      result.add(
+        PrepGrant(
+          root: root.get, extraRoots: extras, module: n.module, instance: n.instance
+        )
+      )
 
 proc pmContract(): Result[CborValue, string] =
   ## [G503] The composed Package Manager's primary contract, as a policy names it.
@@ -367,9 +374,7 @@ proc systemRules*(
         subjectOf("instances", [g.instance])
       else:
         subjectOf("modules", [g.module])
-    rules.add rule(
-      "allow",
-      orchSubject,
+    var patterns = @[
       cborMap(
         (t("kind"), t("provider-access")),
         (t("contract"), contract),
@@ -381,7 +386,16 @@ proc systemRules*(
         (t("actions"), texts(["call", "establish-route"])),
         (t("providers"), providers),
       ),
-    )
+    ]
+    for er in g.extraRoots:
+      patterns.add(
+        cborMap(
+          (t("kind"), t("provider-access")),
+          (t("contract"), commitmentValue(er)),
+          (t("actions"), texts(["discover"])),
+        )
+      )
+    rules.add rule("allow", orchSubject, patterns)
   # S3: logosctl's Runtime Control (decision 9; G82, without `evaluate`), no
   # event subscription (denied, as for S2), and the executions it originates,
   # with host-ambient.

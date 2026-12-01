@@ -434,6 +434,35 @@ proc preparationContract*(dc: LcnDaemonConfig, e: Preparation): Opt[seq[byte]] =
       return Opt.some(d.primary_contract.get.schema_root)
   Opt.none(seq[byte])
 
+proc preparationExtraContracts*(
+    dc: LcnDaemonConfig, e: Preparation, primaryRoot: seq[byte]
+): seq[seq[byte]] =
+  ## Additional contract roots (`implements` and `extends`) declared by the
+  ## prepared module/instance, deduplicated against `primaryRoot`. `describe_provider`
+  ## requires `discover` on every contract a provider declares (e.g. `storage_module`
+  ## implementing `lcn.storage_fetch`), so S2 grants `discover` on these too.
+  proc collect(
+      dst: var seq[seq[byte]], impls, exts: Opt[seq[SchemaCommitment]], skip: seq[byte]
+  ) =
+    for list in [impls, exts]:
+      for c in list.get(@[]):
+        if c.schema_root != skip and c.schema_root notin dst:
+          dst.add(c.schema_root)
+
+  var module = e.module
+  for m in dc.modules.get(@[]):
+    if e.instance.len > 0 and m.instance == e.instance:
+      collect(result, m.implements, m.extends, primaryRoot)
+      return
+  if module.len == 0:
+    return
+  for m in dc.modules.get(@[]):
+    if m.module == module:
+      collect(result, m.implements, m.extends, primaryRoot)
+  for d in dc.declarations.get(@[]):
+    if d.module == module:
+      collect(result, d.implements, d.extends, primaryRoot)
+
 proc checkPreparations(dc: LcnDaemonConfig): Result[PrepSettings, string] =
   ## [IMPL-DECISION G568] `stop_deadlines`' system names (the host checks the
   ## rest when the composed configuration is parsed), and

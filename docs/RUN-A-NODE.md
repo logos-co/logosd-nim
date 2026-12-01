@@ -348,8 +348,7 @@ cat > cfg/delivery.diag <<EOF
     "registry_id": "$RLN_REGISTRY_ID",
     "rln_identifier": "$RLN_RELAY_ID",
     "epoch_size_sec": 10,
-    "max_epoch_gap": 1,
-    "provider_instance": "rln"
+    "max_epoch_gap": 1
   },
   "mix_rln": {
     "registry_id": "$RLN_REGISTRY_ID",
@@ -361,7 +360,7 @@ cat > cfg/delivery.diag <<EOF
 EOF
 ```
 
-> **Local / loopback Delivery testing:** Omit `"preset"`, set `"listen_ip": "127.0.0.1"`, `"tcp_port": 0`, `"discv5": false`, `"discovery": "none"`, `"mix": false` (omitting `"mix_rln"`), and `"dns_name_servers": ["127.0.0.1"]` while keeping the `"rln"` block pointing at `"provider_instance": "rln"`. Never select `"preset": "twn"` or `"cluster_id": 1` (refused as embedded on-chain EVM RLN).
+> **Local / loopback Delivery testing:** Omit `"preset"`, set `"listen_ip": "127.0.0.1"`, `"tcp_port": 0`, `"discv5": false`, `"discovery": "none"`, `"mix": false` (omitting `"mix_rln"`), and `"dns_name_servers": ["127.0.0.1"]` while keeping the `"rln"` block (bound to the `"rln"` instance via Capability Authority policy below). Never select `"preset": "twn"` or `"cluster_id": 1` (refused as embedded on-chain EVM RLN).
 
 ### 4.5 Blockchain (`cfg/blockchain.diag`)
 
@@ -594,7 +593,7 @@ EOF
 
 Grant:
 1. **`rln` -> `lez_rln`**: `discover` + `call`, `renew-route`, `establish-route` (and Runtime Control route management methods for `rln` and `delivery`).
-2. **`delivery` -> `rln`**: `discover` + `call`, `renew-route`, `establish-route` (bound specifically to instance `"rln"`, matching `provider_instance: "rln"`).
+2. **`delivery` -> `rln`**: `discover` + `call`, `renew-route`, `establish-route`, `subscribe-event` (bound specifically to instance `"rln"` via policy; `subscribe-event` is required because `rln_module.cddl` declares `membership_state_changed_event` and `delivery` requests unconstrained route access).
 3. **`lcn_call` -> all 5 modules**: `discover`, `call`, `renew-route`, `establish-route`, `subscribe-event` (including `discover` on `storage_module`'s `lcn.storage_fetch` and `blockchain_module`'s extended `v1` contract—required for `describe_provider` to succeed).
 4. **`publish-event`**: for `storage`, `rln` (`membership_state_changed_event`), `delivery`, and `blockchain` on their own primary contracts.
 
@@ -658,7 +657,7 @@ cat > cfg/policy.diag <<EOF
           "hash_suite": "logos.hash-suite.blake3-256",
           "schema_root": h'$RLN_ROOT'
         },
-        "actions": ["call", "renew-route", "establish-route"],
+        "actions": ["call", "renew-route", "establish-route", "subscribe-event"],
         "providers": {"instances": ["rln"]}
       }
     ]
