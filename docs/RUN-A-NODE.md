@@ -79,6 +79,13 @@ To pin all node components in one `flake.nix` and build them with a single `nix 
     logosd-nim.url = "github:logos-co/logosd-nim";
     logos-sdk-common.follows = "logosd-nim/logos-sdk-common";
     logos-sdk-nim.follows = "logosd-nim/logos-sdk-nim";
+    logos-core-nim.follows = "logosd-nim/logos-core-nim";
+    logos-sdk-rust = {
+      url = "github:logos-co/logos-sdk-rust";
+      inputs.logos-sdk-common.follows = "logos-sdk-common";
+      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
+      inputs.logosd-nim.follows = "logosd-nim";
+    };
     nixpkgs.follows = "logos-sdk-common/nixpkgs";
 
     logos-storage = {
@@ -90,18 +97,27 @@ To pin all node components in one `flake.nix` and build them with a single `nix 
       url = "github:dlipicar/logos-rln-modules/logos-core-module?dir=logos-lez-rln-module/logos_module";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
       inputs.logos-sdk-nim.follows = "logos-sdk-nim";
+      inputs.logos-sdk-rust.follows = "logos-sdk-rust";
     };
     logos-rln = {
       url = "github:dlipicar/logos-rln-modules/logos-core-module?dir=logos-rln-module/logos_module";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
       inputs.logos-sdk-nim.follows = "logos-sdk-nim";
+      inputs.logos-sdk-rust.follows = "logos-sdk-rust";
     };
     logos-delivery = {
       url = "github:dlipicar/logos-delivery/logos-core-module?dir=logos_module";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
       inputs.logos-sdk-nim.follows = "logos-sdk-nim";
     };
-    logos-blockchain.url = "github:dlipicar/logos-blockchain/lcn/blockchain-module";
+    logos-blockchain = {
+      url = "github:dlipicar/logos-blockchain/lcn/blockchain-module";
+      inputs.logos-sdk-common.follows = "logos-sdk-common";
+      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
+      inputs.logos-core-nim.follows = "logos-core-nim";
+      inputs.logosd-nim.follows = "logosd-nim";
+      inputs.logos-sdk-rust.follows = "logos-sdk-rust";
+    };
   };
 
   outputs = {
@@ -377,6 +393,8 @@ cat > cfg/blockchain.diag <<'EOF'
 EOF
 ```
 
+> **Built-in deployment note:** `"deployment": "built-in"` has zero genesis stake (so it starts and serves RPCs, but will not produce blocks on its own). For local block production / `chain_progress`, pass a `standalone-deployment-flat.yaml` deployment and a matching devnet keystore, or join a live testnet/devnet below.
+
 > **Joining a live Blockchain testnet/devnet:**
 > - Point `"deployment": {"file": "/abs/path/to/deployment.yaml", "sha256": h'<64-hex>'}` at the network's deployment file (or keep `"built-in"` if matching).
 > - Set `"network": { "listen_host": "0.0.0.0", "port": 30000, "nat": "traversal", "initial_peers": ["/ip4/.../udp/.../quic-v1"] }`.
@@ -546,6 +564,20 @@ cat > cfg/daemon-config.diag <<EOF
   ],
   "orchestration": {
     "start": ["storage", "lez_rln", "rln", "delivery", "blockchain"],
+    "preparations": [
+      {
+        "instance": "storage",
+        "method": "stop",
+        "deadline_ms": 15000,
+        "undo": {"method": "start", "deadline_ms": 15000}
+      },
+      {
+        "instance": "delivery",
+        "method": "stop",
+        "deadline_ms": 15000,
+        "undo": {"method": "start", "deadline_ms": 15000}
+      }
+    ],
     "restart": {
       "kind": "backoff",
       "initial_delay_ms": 1000,
@@ -861,7 +893,7 @@ logosctl module ls
 logosctl route ls
 ```
 
-Expected: `storage`, `lez_rln`, `rln`, `delivery`, and `blockchain` all appear in state `ready`, with active routes from `rln` -> `lez_rln` and `delivery` -> `rln`. If anything fails to start, inspect `$LOGOSCTL_SESSION_DIR/logs/logosd.log`.
+Expected: `storage`, `lez_rln`, `rln`, `delivery`, and `blockchain` all appear in state `ready`, with an active route from `rln` -> `lez_rln` opened during startup (`delivery` -> `rln` is established lazily on the first RLN operation, such as `send`). If anything fails to start, inspect `$LOGOSCTL_SESSION_DIR/logs/logosd.log`.
 
 ---
 

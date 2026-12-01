@@ -63,6 +63,7 @@ marked field, as the library does (G277).
     credential-next/       0700  a rotation not yet taken up (§6b)
     keyholder.count        0600  the key holder's own count (§6b; key-holder mode)
   state/                   0700  trust-mark.cbor, remote-trust-mark.cbor, remote-exposure.cbor (§6c),
+                                 package-pins.cbor, package-auto-grants.cbor (§7),
                                  store/, modules/, evidence/
   work/                    0700  runtime.work_dir; never emptied (restart locks; remote/ the
                                  listener processes' locks, §10)
@@ -76,8 +77,8 @@ marked field, as the library does (G277).
 - `lock` is an advisory lock (`flock`). logosd holds it for its whole life. Every offline `logosctl`
   command that writes (`init`, `daemon config set`, `trust anchor …`, `trust development`,
   `trust reestablish`, `trust evidence-keys rotate`, `remote trust …` and `remote credential …` except
-  `show`, `remote exposure reset`, `state purge`), and
-  `state list`, which reads the
+  `show`, `remote exposure reset`, `state purge`, `pin remove`), and
+  `state list` and `pin list`, which read the
   Runtime's store under the store's own lock, takes it, and is refused while logosd runs: "another logosd
   or an offline logosctl command holds this session" (exit 1). Other offline reads take no lock. Each
   holder writes `<pid> <program>` into `lock` once it has it, through the lock's own descriptor (the
@@ -1130,6 +1131,64 @@ methods) can be encoded. `list_routes` returns no invocation in any record (R l.
 command and printed with the result. `--request-key K` repeats an earlier key, so a create whose answer
 was lost can be retried, across a daemon restart too, and returns the same instance.
 
+### Package-backed selection, runtime pins, and Option 2 auto-grants (Step 5-8)
+
+With a `package_manager` section (§3), operator `modules` and `declarations` may use package-backed
+selection (`implementation: { strategy: "package", placement: "process", package: { package, version } }`).
+logosd automatically places `package_manager` ahead of configured package-backed entries in the
+orchestrator's start list and appends `(package_manager, <instance>)` to `ordering` (deduplicated and
+cycle-checked), and sets `permissions.default_package_permissions` to `[host-ambient]` whenever
+package-backed entries or `package_manager.allow_runtime_pins = true` are configured.
+
+- **Runtime package pins (`logosctl module create MODULE --package NAME@VERSION`).** Disabled by default;
+  enable offline via `package_manager.allow_runtime_pins = true`. The shell first sends `set-package-pin`
+  over `logosctl.sock`, then sends standard `create_module` (no package selector crosses the Runtime
+  Control wire). logosd validates every pin both online and on startup replay: (1) `allow_runtime_pins`
+  enabled; (2) `module` is a valid flat name, not reserved, not `logos_*`, and not in `daemon-config`
+  `modules` or `declarations`; (3) `module` is not named by any `modules` selector in `policy.rules`
+  (R l.1367); (4) an existing pin for `module` must name the same `package` (another exact SemVer 2.0.0
+  `version` is allowed); (5) atomic durable write (`fsync` + rename, mode `0600`, revision incremented)
+  to `<session>/state/package-pins.cbor` with requester `uid`/`pid` provenance (BCP l.387) before
+  `create_module`. After `create_module` succeeds, `logosctl` queries `get_execution_summary` and prints
+  verified `package`, `version`, and `signer` key id/fingerprint clearly apart from manifest metadata
+  (BCP l.386).
+- **Offline pin administration (`logosctl pin list`, `logosctl pin remove MODULE`).** Runs under the
+  session lock against `state/package-pins.cbor` and never alters existing Runtime instances (R l.3490).
+- **Option 2 protected auto-grants.** Under `capability-authority`, when `create_module` succeeds for a
+  package-backed instance, logosd inspects `runtimeInstanceHandoff` and issues protected grants
+  (source `"logosd.runtime-package-grants"`, CA l.688): Grant 1 to the new instance (`provider-access`
+  `publish-event` on its declared contracts), and Grant 2 to `lcn_call` when composed (`discover` on
+  those contracts plus `establish-route`, `renew-route`, `call`, and `subscribe-event` scoped to that
+  instance's provider address). Grant IDs are tracked durably in `<session>/state/package-auto-grants.cbor`
+  (0600) and revoked asynchronously on a dedicated background worker thread when `onRetire` fires (never
+  calling Runtime or Capability Authority synchronously on the Runtime thread).
+
+```cddl
+; logos-core-nim.package-pins.v1: logosd's durable runtime package pins (Tier 5
+; step 5-8; RUNTIME l.3483-3490; BCP l.387). One Logos deterministic-CBOR
+; lcn.package_pins value in <session>/state/package-pins.cbor (mode 0600).
+; docs/DAEMON.md documents each field.
+
+lcn.package_pins = {
+  format: "logos-core-nim.package-pins.v1",
+  revision: uint64,
+  pins: [* lcn.package_pin_entry],
+}
+
+lcn.package_pin_entry = {
+  module: tstr .size (1..64),
+  package: tstr .size (1..128),
+  version: tstr .size (1..128),
+  requested_by: lcn.package_pin_peer,
+  recorded_at_ms: uint64,
+}
+
+lcn.package_pin_peer = {
+  uid: uint32,
+  pid: int32,
+}
+```
+
 ### Preparations before a stop or a shutdown (W3-S.3)
 
 With `orchestration.preparations` (§3), two commands ask the reference orchestrator to prepare first,
@@ -1831,6 +1890,17 @@ items. `package watch` writes `{"installed": [{"package": NAME, "version": VERSI
 - **Who can.** S14 includes the operations: every process of logosd's user can install, update and
   remove packages through `lcn_call`, as it can stop modules through the logosctl instance (§7). Keep
   the session directory to the users who may.
+
+### Grant issuance (`logosctl grant issue`, Step 5-8 Option 2)
+
+`logosctl grant issue --target INSTANCE --contract ROOT --action ACTION... [--provider ID]... [--method ROOT]... [--publish-event ROOT]... [--subscribe-event ROOT]... [--expires-in DURATION]`
+routes through `lcn_call` to `logos_capability_authority.issue_grant` on `authority`, permitted by
+system rule S15 (§5). `--provider` accepts either a local instance id (resolved to its provider record
+via `list_modules`) or a raw provider id; when `--action discover` is combined with `--provider` and
+other actions, `lcn_call` emits `discover` on the contract alone and the remaining actions on the named
+providers. Actual grant issuance remains strictly gated by the operator's offline `issue` policy rules
+(target selector such as `packages: [...]`, contract/actions, and `max_validity_ms`). A denial or error
+arm exits 5 with the Capability Authority's code.
 
 ### Limits
 

@@ -836,7 +836,7 @@ when defined(posix):
         check "declarations: module logos_credential_store uses the reserved module-name prefix logos_" in
           q.error
 
-    test "[PKG-0422] a hosted instance's execution summary names its implementation and no signer or package: no execution depends on package-signing trust":
+    test "[PKG-0422] a non-package hosted instance's execution summary names its implementation and no signer or package":
       l = hostedBoot()
       let s = l.summary(ChatterInstance)
       check s.selection.isSome

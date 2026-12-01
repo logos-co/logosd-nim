@@ -117,15 +117,15 @@ reason = "docs/DEPLOYMENT.md rows 8a and 8b and §8: isolation and process behav
 ids = ["BCP-0046"]
 reason = "docs/DEPLOYMENT.md row 9 and §9: the session's directories and modes, state realization by assignment (G143), retention after retirement, cleanup at start, recovery (resumption, the restart lock and unknown, G275; Loader loss) and migration (state_transfers, I96). Supported; test [BCP-0046] in tests/test_deployment.nim checks the modes and that retirement keeps the state directory."
 
-# bcp-deploy-declarations (DECISIONS I97, G309, G311)
+# bcp-deploy-declarations (DECISIONS I97, G309, G311; updated at Step 5-8)
 [[item]]
 ids = ["BCP-0076"]
-reason = "docs/DEPLOYMENT.md rows 10a and 10b and §10: accepted-declaration selection is Supported (daemon-config modules and declarations, one per module name; G55). Exact package/version pinning is None: nothing creates a package-backed module (G311). Tier 5 is expected to change it."
+reason = "docs/DEPLOYMENT.md rows 10a and 10b and §10: both accepted-declaration selection (daemon-config modules and declarations, one per module name; G55) and exact package/version pinning (configured package-backed modules and declarations, plus opt-in durable runtime pins via package_manager.allow_runtime_pins, state/package-pins.cbor, logosctl module create --package, and offline logosctl pin list/remove; Step 5-8) are Supported."
 
-# bcp-deploy-attributes (DECISIONS I97, G309, G47)
+# bcp-deploy-attributes (DECISIONS I97, G309, G47; updated at Step 5-8)
 [[item]]
 ids = ["BCP-0077"]
-reason = "docs/DEPLOYMENT.md row 11 and §11: the attribute-source integration of G47 (CA l.104-106): the Runtime's registry as the source, instance id and module name bound to the consumer and target, fixed for an instance's life, a missing fact an evaluation failure, disclosed to the authority only. Supported: a mechanism is described, not a none (G309)."
+reason = "docs/DEPLOYMENT.md row 11 and §11: the attribute-source integration of G47 (CA l.104-106): the Runtime's registry as the source, instance id, module name, and (for package-backed instances, Step 5-8) selection.package bound to the consumer and target (selection.signer remains none per D8), fixed for an instance's life, a missing fact an evaluation failure, disclosed to the authority only. Supported: a mechanism is described, not a none (G309)."
 
 # bcp-deploy-credential-store (DECISIONS G309, G159)
 [[item]]

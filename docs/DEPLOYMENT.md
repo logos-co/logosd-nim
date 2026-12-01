@@ -17,8 +17,9 @@ CONFORMANCE and `conformance/`.
 - **What logosd claims.** logosd follows BCP §5.1's bootstrap: it binds a Module Loader first and
   realizes every other instance through it (BCP l.292-296). It claims no complete Logos module system
   (owner decision 10 (a); DECISIONS G310; CONFORMANCE, "Properties not claimed"): with a
-  `package_manager` section it runs the Package Manager, which installs packages, but nothing selects
-  an installed package for execution. It still answers every §5.4 item, as a deployment that owes this document would. Its
+  `package_manager` section it runs the hosted Package Manager and supports exact package-backed
+  selection (configured entries and opt-in runtime pins, Step 5-8), while provenance profiles and
+  sandbox/container placements are not selected. It still answers every §5.4 item, as a deployment that owes this document would. Its
   RUNTIME claim covers its Runtime instance, the engine with the reference orchestration module
   `lcn_orchestrator` as instance `orchestrator` (BCP l.286; CONFORMANCE, "Claims"; facts
   `runtime_claim`).
@@ -43,9 +44,9 @@ CONFORMANCE and `conformance/`.
 | Item | BCP | Part | Verdict | Changes in | Answer | Section | Units |
 |---|---|---|---|---|---|---|---|
 | 0 | l.360-361 | this document, its two tables, every applicable choice indexed | Supported | — | this page; the second table sweeps the other specifications | [§0](#0-this-document) | BCP-0038, BCP-0039 |
-| 1 | l.363 | Package Manager source kinds; provenance profiles | None | Tier 5 | the Package Manager logosd composes with a `package_manager` section (step 5-6a-1) runs hosted; it realizes `lgx` sources and answers `nix` `unsupported-source`; no source kind for package-backed creation, no provenance profile | [§1](#1-package-manager) | BCP-0040 |
+| 1 | l.363 | Package Manager source kinds; provenance profiles | None | Tier 5 | the Package Manager logosd composes with a `package_manager` section (step 5-6a-1) runs hosted; it realizes `lgx` sources (including for package-backed selection, Step 5-8) and answers `nix` `unsupported-source`; no provenance profile (step 5-11) | [§1](#1-package-manager) | BCP-0040 |
 | 2 | l.364 | protected inputs: representations, provisioning, validation, replacement, revocation | Supported | — | owner-only session files, checked at start, replaced offline for the next start | [§2](#2-protected-inputs) | BCP-0074 |
-| 3 | l.365 | authority-policy format, administration, permissions of bootstrap and system instances | Supported | — | `authority-policy.v1` in daemon-config; system rules S1–S5, and S6–S8 with the CLI module; host-ambient for system instances | [§3](#3-authority-policy) | BCP-0075 |
+| 3 | l.365 | authority-policy format, administration, permissions of bootstrap and system instances | Supported | — | `authority-policy.v1` in daemon-config; system rules S1–S5, S6–S8 & S15 with the CLI module, S9–S14 with `package_manager`; Option 2 auto-grants for runtime package creations; host-ambient for system instances and `default_package_permissions` | [§3](#3-authority-policy) | BCP-0075 |
 | 4a | l.366 | local transport profile | Supported | — | `logos.local.unix-stream` | [§4](#4-transport) | BCP-0041 |
 | 4b | l.366 | remote transport profile, this Runtime's providers served to enrolled Runtimes (the target side) | Supported | — | `logos.remote.tls-tcp` with `remote.enabled`; listeners and exports disabled by default; `logos.remote.quic` not enabled | [§4](#4-transport) | BCP-0041 |
 | 4c | l.366 | remote transport profile, this Runtime's consumers routed to another Runtime's providers (the source side) | Supported | — | `logos.remote.tls-tcp` with `remote.enabled`, `runtime.remote_program` (`logos_remote target`), active target enrollment, and a `runtime-control` policy rule naming `runtimes`; `lcn_call` nodes in `remote.nodes`; payloads stay off logosd | [§4](#4-transport) | BCP-0041 |
@@ -60,8 +61,8 @@ CONFORMANCE and `conformance/`.
 | 8b | l.370 | filesystem, network, device, credential and resource controls | Not supported | — | none: a module has its OS user's access; outside Tier 5 (D16) | [§8](#8-isolation-and-the-data-path) | BCP-0045 |
 | 9 | l.371 | directories, state, retention, cleanup, recovery, migration | Supported | — | the session tree (`run/lcn_call.sock` included); state kept after retirement; restart lock; `state_transfers` | [§9](#9-directories-and-state) | BCP-0046 |
 | 10a | l.372 | accepted-declaration selection | Supported | — | daemon-config `modules` and `declarations`, one declaration per module name | [§10](#10-declaration-selection) | BCP-0076 |
-| 10b | l.372 | exact package/version pinning | None | Tier 5 | no package-backed creation | [§10](#10-declaration-selection) | BCP-0076 |
-| 11 | l.373 | attribute-source integration | Supported | — | the Runtime's registry, in process: instance id and module name | [§11](#11-the-attribute-source) | BCP-0077 |
+| 10b | l.372 | exact package/version pinning | Supported | — | configured package-backed `modules` & `declarations` (`strategy: "package"`), plus opt-in runtime pins (`allow_runtime_pins`, `state/package-pins.cbor`, `logosctl module create --package`, offline `logosctl pin`) | [§10](#10-declaration-selection) | BCP-0076 |
+| 11 | l.373 | attribute-source integration | Supported | — | the Runtime's registry, in process: instance id, module name, and `selection.package` for package-backed instances (`selection.signer` stays none, D8) | [§11](#11-the-attribute-source) | BCP-0077 |
 | 24 | l.374 | Credential Store: credential, format and sealing profiles; backend durability and recovery; operation-record retention; protected delivery and activation | None | — | no Credential Store is deployed or claimed | [§25](#25-credential-store) | BCP-0101 |
 | 12a | l.375 | bounds of the Runtime, Transport, Module Loader and schema processing | Supported | — | finite, listed with their scope and exhaustion behaviour; the CLI module's in DAEMON.md §7a | [§12](#12-resource-bounds) | BCP-0047 |
 | 12b | l.375 | Package Manager bounds, dependency resolution | None | Tier 5 | the Package Manager logosd composes with a `package_manager` section (step 5-6a-1) runs hosted; its bounds, resolver limits, queues, operation deadline and budget are listed | [§12](#12-resource-bounds) | BCP-0047 |
@@ -113,7 +114,7 @@ over the lines the revision changed: it added IF l.1473 and PM l.1727, the Crede
 | CFG | l.134 | whether package defaults are accepted; a verified default for reset | [§14](#14-upgrade-and-verified-defaults) | CFG-0129 |
 | PM | l.1252 | the maximum value supported for each resolver limit | [CONFORMANCE.md](../../docs/CONFORMANCE.md), "Resolver limits" | PKG-0597 |
 | CFG | l.266 | the configuration-preserving upgrade workflow | [§14](#14-upgrade-and-verified-defaults) | CFG-0134, CFG-0135 |
-| PM | l.408 | whether continued execution depends on current package-signing trust | no ([§1](#1-package-manager)) | PKG-0422 |
+| PM | l.408 | whether continued execution depends on current package-signing trust | running realizations: no; subsequent starts/restarts/recoveries of package-backed instances: yes, via fresh PM handoff ([§1](#1-package-manager)) | PKG-0422 |
 | PM | l.926-931 | the installation and inventory scope, shared state, and the root's path-comparison rules | the instance's own `install/`, never shared, its rules found at each start ([§1](#1-package-manager)) | PKG-0487, PKG-0488, PKG-0489 |
 | PM | l.950 | the supported `os`, `architecture` and `abi` values and their matching rules | the host's platform, G73's values and rules ([§1](#1-package-manager)) | PKG-0493 |
 | PM | l.1181-1183 | how a module reaches its packaged resources and data | through its schema-typed configuration only ([§1](#1-package-manager)) | PKG-0498 |
@@ -137,10 +138,10 @@ Items 1, 5b, 5c, 10b, 12b and 16a.
   `logos_package_manager`, `hosted_dynamic`, from the library installed beside it (or
   `package_manager.artifact`), and hands it its `lcn.pm_input` as protected realization input (G400):
   the bindings to its Storage providers, the protected catalog, the resolver limits and a copy of the
-  trust file the start accepted. It acquires the catalog over its own routes (G401, G402) and inspects,
+  trust file the start accepted. It acquires the catalog over its own routes (G401, G402), inspects,
   installs, removes and updates packages against it ([PACKAGE-MANAGER.md](../../docs/PACKAGE-MANAGER.md) §11, §14;
-  DECISIONS G449). No package is selected for execution: there is no package-backed creation, and
-  nothing reads the inventory but the Package Manager.
+  DECISIONS G449), and serves authenticated Runtime handoffs (`get_runtime_handoff`, PM §12) for
+  package-backed module selection (Step 5-8; §10).
 - **Moving from an operator entry** (5-6a-1). Before 5-6a-1 the section named an operator instance
   (`package_manager.instance`); that field is now refused, naming `state` and `artifact`. The old
   installed state is not carried: the old instance's record (live, or a tombstone once it is removed from
@@ -207,18 +208,21 @@ Items 1, 5b, 5c, 10b, 12b and 16a.
   artifact-verification baseline (PM §4.1, §4.3, §4.4) and selects no catalog or provenance profile: it
   provides no authenticated catalog ordering, freshness or external anchoring, and claims no package
   provenance ([PACKAGE-MANAGER.md](../../docs/PACKAGE-MANAGER.md) §6).
-- **Does continued execution depend on current package-signing trust acceptance** (PM l.408)? **No.**
-  1. No instance runs from a package. The trust file's anchors ([DAEMON.md](DAEMON.md) §6; DECISIONS
-     G396) are used by the Package Manager to verify the packages it inspects, and by nothing that
-     decides whether a module runs.
-  2. No instance has a signer or package fact, direct or hosted: the Runtime's registry, the only
-     source of the facts the authority reads, records an instance's id and module name and no
-     selection (§11). A policy rule naming a signer or package matches nothing, and no execution
-     decision depends on one.
-  3. A change of the trust file takes effect only at the next start ([DAEMON.md](DAEMON.md) §6), the
-     Package Manager's copy included, so nothing running is affected by one.
-  4. Package-backed selection (Tier 5) is expected to change this answer (DECISIONS G137, amended
-     2026-11-16).
+- **Does continued execution depend on current package-signing trust acceptance** (PM l.408; re-read at Step 5-8)?
+  1. **Already-running realizations: no.** Trust-file changes (`<session>/trust.cbor`, [DAEMON.md](DAEMON.md) §6)
+     take effect only at the next start of logosd, and no running realization is re-verified while it runs.
+  2. **Subsequent starts, restarts, and recoveries of package-backed instances: yes.** Every start, restart,
+     or recovery of a package-backed instance requests a fresh authenticated Package Manager handoff
+     (`get_runtime_handoff`, D2 / TF-44), which verifies the installed package against the current start's
+     accepted trust. Removing the package or revoking its trust anchor (without a currently trusted
+     replacement signer under an equal `manifest_commitment`) refuses the next start, restart, or recovery.
+     Under signer rotation with an equal `manifest_commitment` signed by a currently trusted anchor, recovery
+     succeeds and retains the originally accepted signer in the execution summary.
+  3. **Ongoing Capability Authority policy decisions: no (D8).** The attribute source (§11) records
+     `selection.package` for package-backed instances (matching `packages` selectors) and leaves
+     `selection.signer` empty (`none`), so signer-based policy rules match nothing.
+  4. **Non-package instances: no.** `direct_static`, `direct_dynamic`, and explicit-artifact `hosted_dynamic`
+     instances never consult package-signing trust and carry neither package nor signer in their selection.
 
 ## 2. Protected inputs
 
@@ -445,7 +449,18 @@ Items 10a and 10b (DECISIONS G55, G311).
   protected input. `create_module` for a name with no declaration is refused as a denied request; a
   created instance keeps the declaration it was created from. logosd links two bindings and keeps no
   signed package declaration for them (R l.1317).
-- **10b.** No exact package/version pinning: nothing creates a package-backed module. Tier 5.
+- **10b.** Exact package/version pinning is supported (Step 5-8):
+  - **Configured entries** (forms `(a)` and `(a2)`): `modules` and `declarations` entries with
+    `implementation: { strategy: "package", placement: "process", package: { package, version } }`,
+    requiring a `package_manager` section; logosd automatically orders `package_manager` ahead of
+    configured package-backed entries and sets `permissions.default_package_permissions` to `[host-ambient]`.
+  - **Opt-in runtime pins** (form `(b)`): enabled offline via `package_manager.allow_runtime_pins = true`,
+    stored durably in `<session>/state/package-pins.cbor` (0600, `logos-core-nim.package-pins.v1`) with
+    requester uid/pid provenance, administered via `logosctl module create MODULE --package NAME@VERSION`
+    (never sending a package selector on the Runtime Control wire) and offline `logosctl pin list` /
+    `logosctl pin remove MODULE` (under the session lock; never altering existing instances, R l.3490).
+    Runtime pins are refused for reserved/`logos_*` modules, configured `modules`/`declarations`, modules
+    named in `policy.rules` (R l.1367), or a different package for an already-pinned module.
 
 ## 11. The attribute source
 
@@ -453,9 +468,10 @@ Item 11 (CA l.104-106; DECISIONS G47).
 
 - **Source.** The Runtime's own registry, read by the in-process Capability Authority over a protected
   in-process path; not Runtime Control, not `evaluate`, not deployment input.
-- **Facts and binding.** For the consumer and the target: the instance id and the module name. No
-  instance has a signer or package fact, direct or hosted; a rule naming one matches nothing.
-- **Freshness.** Both facts are fixed for an instance's life; the only transition is retirement.
+- **Facts and binding.** For the consumer and the target: the instance id, the module name, and (for
+  package-backed instances, Step 5-8) `selection.package` (so CA policy `packages: [...]` selectors match).
+  `selection.signer` remains `none` for all instances (D8); signer-based policy rules match nothing.
+- **Freshness.** All recorded facts are fixed for an instance's life; the only transition is retirement.
 - **Failure.** A fact that is missing is an evaluation failure, never an allow or an invented deny.
 - **Disclosure.** The facts go to the authority only.
 
@@ -755,15 +771,19 @@ Items 16b and 17.
 Items 18a–18c and 19.
 
 - **The administrative path** (18a): there is no approval path and no client command that changes
-  authority. The policy (its `issue` rules included), the trust file and the evidence key change only
-  through the owner-only files, offline, applying at the next start; the operating system
-  authenticates the owner ([DAEMON.md](DAEMON.md) §8). Whoever can write the session can change
-  everything logosd does. Under an `issue` rule a module may issue grants while logosd runs, within
-  what the rule allows: the only change of authority at run time.
-- **Approval presentation** (18b): none; nothing asks a user to approve anything.
+  offline policy. The policy (its `issue` rules included), `package_manager.allow_runtime_pins`, the
+  trust file and the evidence key change only through the owner-only files, offline, applying at the next
+  start; the operating system authenticates the owner ([DAEMON.md](DAEMON.md) §8). Whoever can write the
+  session can change everything logosd does. Under an offline `issue` rule naming `lcn_call`,
+  `logosctl grant issue` invokes `logos_capability_authority.issue_grant` via S15 within what the rule
+  allows (Step 5-8 Option 2); runtime-created package-backed instances also receive protected auto-grants
+  (source `logosd.runtime-package-grants`, revoked automatically on retirement).
+- **Approval presentation** (18b): none; nothing asks a user to approve anything (`logosctl module create`
+  prints verified `package`, `version`, and `signer` key id/fingerprint from Runtime's execution summary
+  clearly apart from manifest metadata, BCP l.386).
 - **Requester provenance** (18c): the peer uid and pid of each socket command, on the logosctl socket
-  and on `lcn_call`'s, are logged with it and never reach a Runtime Control request or stand for the
-  consumer.
+  and on `lcn_call`'s, are logged with it (and recorded in `state/package-pins.cbor` for runtime pins) and
+  never reach a Runtime Control request or stand for the consumer.
 - **Activation** (19): the `logosctl` socket and instance, with BCP l.389's five items, are documented
   in [DAEMON.md](DAEMON.md) §7, "Activation": mechanism, admission (peer uid), selection (one instance,
   seventeen methods), presentation handoff (socket path, worker count, idle timeout, deployment, trust

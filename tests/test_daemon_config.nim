@@ -3348,6 +3348,7 @@ suite "dc.docs: docs/DAEMON.md carries the schemas and the system rules verbatim
       coreSrcDir / "logos_core" / "package" / "trustdoc.cddl",
       own / "ctl.cddl",
       own / "logosctl.cddl",
+      own / "package_pins.cddl",
       own / "evstore.cddl",
       own / "cli" / "cli.cddl",
       own / "remote_trust.cddl",
