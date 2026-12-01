@@ -16,8 +16,9 @@
 ## - the listener and export records over remote Runtime Control, and Q4's
 ##   durable disables across restarts, a SIGKILL, a changed configuration
 ##   entry, `remote exposure reset` and a failing write;
-## - the methods' errors (l.3292-3307), the interim of G413 left (Runtime
-##   Control event subscriptions) and a forwarded `establish_route` (G414).
+## - the methods' errors (l.3292-3307), remote Runtime Control event
+##   subscriptions (G413 interim lifted) and a forwarded `establish_route`
+##   (G414).
 ##
 ## These cases evidenced 33 units of core's remote layer until step 5-7a-3
 ## (the owners' pending list, DECISIONS G461): core's own cases in
@@ -147,12 +148,23 @@ when defined(posix):
   func remoteSubject(): LcnApSubject =
     LcnApSubject(runtimes: Opt.some(@[IdA]))
 
-  proc rcAllow(methods: openArray[string], subject = remoteSubject()): LcnApRule =
+  proc rcAllow(
+      methods: openArray[string],
+      subject = remoteSubject(),
+      events: Opt[seq[string]] = Opt.none(seq[string]),
+  ): LcnApRule =
     ## [G415] An allow of Runtime Control `methods` for `subject`.
     var ms: seq[LcnApDecl]
     for m in methods:
       ms.add(LcnApDecl(kind: LcnApDeclKind.Tstr, arm_Tstr: m))
     sortSet(ms)
+    var rcScope = LcnApRuntimeControl(methods: Opt.some(ms))
+    if events.isSome:
+      var es: seq[LcnApDecl]
+      for e in events.get:
+        es.add(LcnApDecl(kind: LcnApDeclKind.Tstr, arm_Tstr: e))
+      sortSet(es)
+      rcScope.events = Opt.some(es)
     LcnApRule(
       kind: LcnApRuleKind.lcn_Ap_allow,
       arm_lcn_Ap_allow: LcnApAllow(
@@ -160,7 +172,7 @@ when defined(posix):
         scopes: @[
           LcnApScope(
             kind: LcnApScopeKind.lcn_Ap_runtime_control,
-            arm_lcn_Ap_runtime_control: LcnApRuntimeControl(methods: Opt.some(ms)),
+            arm_lcn_Ap_runtime_control: rcScope,
           )
         ],
       ),
@@ -1104,7 +1116,7 @@ when defined(posix):
       r.close()
       c.down(d)
 
-    test "[IMPL-DECISION G413] [DECISIONS G414] [DECISIONS G570] the interim left is a Runtime Control event subscription, MODULE_ERROR; establish_route for a forwarded consumer makes remote routes (G414): allowed, with the contract's provider not exported, it is NOT_READY and logosd's diagnostics say why; not allowed, NOT_AUTHORISED":
+    test "[IMPL-DECISION G413] [DECISIONS G414] [DECISIONS G570] Runtime Control event subscriptions over remote RC are authorized by policy (G413 interim lifted); establish_route for a forwarded consumer makes remote routes (G414): allowed, with the contract's provider not exported, it is NOT_READY and logosd's diagnostics say why; not allowed, NOT_AUTHORISED":
       let c =
         newCase(@[rcAllow(["establish_route"]), discoverAllow(meterRoot)], meter = true)
       let d = c.up()
@@ -1133,17 +1145,29 @@ when defined(posix):
           let m = decodeMessage(f.get.get).expect("a message")
           check m.kind == mkSubscriptionResult
           if m.kind == mkSubscriptionResult:
-            check m.subscriptionResult.failure.isSome
-            if m.subscriptionResult.failure.isSome:
-              check m.subscriptionResult.failure.get.code == ecModule
+            check m.subscriptionResult.failure.isNone
       r.close()
       c.down(d)
       check "provider(s) of the contract have no enabled export through an enabled listener" in
         d.errText
-      let c2 = newCase(@[rcAllow(["list_modules"])])
+      let c2 =
+        newCase(@[rcAllow(["list_modules"], events = Opt.some(newSeq[string]()))])
       let d2 = c2.up()
       var r2 = c2.rcOpen(c2.ports[0])
       check r2.call("establish_route", req).code == ecNotAuthorised
+      let sub2 = r2.c.subscribe(7, "logos.runtime_control.inventory_changed_event")
+      check sub2.isOk
+      if sub2.isOk:
+        check (waitFor r2.s.writeFrame(sub2.get)).isOk
+        let f2 = r2.s.readWithin(AnswerMs)
+        check f2.isOk and f2.get.isSome
+        if f2.isOk and f2.get.isSome:
+          let m2 = decodeMessage(f2.get.get).expect("a message")
+          check m2.kind == mkSubscriptionResult
+          if m2.kind == mkSubscriptionResult:
+            check m2.subscriptionResult.failure.isSome
+            if m2.subscriptionResult.failure.isSome:
+              check m2.subscriptionResult.failure.get.code == ecNotAuthorised
       r2.close()
       c2.down(d2)
 
