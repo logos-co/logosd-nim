@@ -1434,7 +1434,7 @@ lcn.cli_fd_role = "stdout" / "stderr" / "file"
 lcn.cli_command =
   lcn.cli_call_command / lcn.cli_describe_command /
   lcn.cli_subscribe_command / lcn.cli_events_command / lcn.cli_rc_command /
-  lcn.cli_package_command / lcn.cli_catalog_command
+  lcn.cli_package_command / lcn.cli_catalog_command / lcn.cli_grant_command
 
 ; A provider: the instance of a module, and the contract to use, an
 ; implemented interface by its root; absent, the primary contract.
@@ -1534,6 +1534,28 @@ lcn.cli_catalog_command = {
   action: "list",
   ? package: tstr .size (1..128),
 }
+
+; Capability Authority grant issuance (Step 5-8 Option 2; S15), on the composed
+; logos_capability_authority instance through lcn_call's route. contract is a
+; 32-byte schema root; actions are provider-access actions; providers are local
+; instance ids or provider ids; methods / publish_events / subscribe_events are
+; 32-byte declaration roots; expires_in_ms is relative to issue time.
+lcn.cli_grant_command = {
+  op: "grant",
+  action: "issue",
+  target_instance: tstr .size (1..128),
+  contract: bstr .size 32,
+  actions: [* lcn.cli_grant_action],
+  ? providers: [* tstr .size (1..128)],
+  ? methods: [* bstr .size 32],
+  ? publish_events: [* bstr .size 32],
+  ? subscribe_events: [* bstr .size 32],
+  ? expires_in_ms: uint64,
+}
+
+lcn.cli_grant_action =
+  "discover" / "establish-route" / "renew-route" / "call" / "publish-event" /
+  "subscribe-event"
 
 lcn.cli_reply = {
   protocol: "logos-core-nim.cli.v1",

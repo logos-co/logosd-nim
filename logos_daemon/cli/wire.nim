@@ -252,6 +252,7 @@ func opName*(c: LcnCliCommand): string =
   of LcnCliCommandKind.lcn_Cli_rc_command: "rc"
   of LcnCliCommandKind.lcn_Cli_package_command: "package"
   of LcnCliCommandKind.lcn_Cli_catalog_command: "catalog"
+  of LcnCliCommandKind.lcn_Cli_grant_command: "grant"
 
 func checkMessage*(m: LcnCliMessage, received: int): Result[void, string] =
   ## [G344] The bounds cli.cddl gives in comments (G10 has no occurrence
@@ -303,7 +304,7 @@ func checkMessage*(m: LcnCliMessage, received: int): Result[void, string] =
   of LcnCliCommandKind.lcn_Cli_describe_command,
       LcnCliCommandKind.lcn_Cli_subscribe_command, LcnCliCommandKind.lcn_Cli_rc_command,
       LcnCliCommandKind.lcn_Cli_package_command,
-      LcnCliCommandKind.lcn_Cli_catalog_command:
+      LcnCliCommandKind.lcn_Cli_catalog_command, LcnCliCommandKind.lcn_Cli_grant_command:
     if m.fds.len != 2:
       return err(c.opName & " takes no file")
   ok()

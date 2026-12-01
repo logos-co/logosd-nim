@@ -1,0 +1,1079 @@
+## End-to-end daemon tests for Step 5-8: package-backed module selection,
+## PM-first ordering, `logosctl module create --package`, durable pin store &
+## offline `logosctl pin`, Option 2 auto-grants + async retire revocation,
+## signer rotation & `state_transfers` upgrades, and `logosctl grant issue`
+## through `lcn_call` (S15).
+
+when defined(posix):
+  import std/[algorithm, json, monotimes, os, strutils, times]
+  import unittest2
+  import logos_sdk_common/cbor
+  import logos_sdk_common/crypto/blake3
+  import logos_sdk_common/iface/[accept, surface]
+  import logos_sdk_common/pins
+  import logos_sdk_common/contracts/generated/lcn_storage_fetch_root
+  import logos_sdk_common/testing/[specdata, testdirs]
+  import logos_sdk/testing/kitbuild
+  import logos_core/crypto/slhdsa
+  import logos_core/package/[lgx, manifest, signing]
+  import logos_core/durable
+  from logos_core/authority/scopes import sortSet
+  import
+    logos_core/testing/[
+      childbuild, modulehostbuild, pmbuild, pmfixture, sanitizerenv, shortdir, slowdown
+    ]
+  import
+    ../logos_daemon/
+      [compose, config, daemon_config_types, packagepins, session, sessioninit]
+  import ./support/[clibuild, daemonbuild, daemonproc]
+
+  const
+    ReadyMs = 120_000 * Slow
+    StopDeadlineMs = 10_000 * Slow
+    StopMs = 3 * StopDeadlineMs
+    HostsGoneMs = 10_000 * Slow
+    FakeInstance = "fetch-1"
+    FakeState = "fetch-1"
+    PmState = "pm"
+    CatalogName = "catalog"
+    Hosts = [
+      ("linux-x86_64", "linux", "x86_64"),
+      ("linux-aarch64", "linux", "aarch64"),
+      ("darwin-aarch64", "darwin", "aarch64"),
+      ("darwin-x86_64", "darwin", "x86_64"),
+    ]
+
+  func hexOf(bytes: openArray[byte]): string =
+    for b in bytes:
+      result.add(toHex(b, 2).toLowerAscii)
+
+  proc fileBytes(path: string): seq[byte] =
+    let s = readFile(path)
+    result = newSeq[byte](s.len)
+    if s.len > 0:
+      copyMem(addr result[0], unsafeAddr s[0], s.len)
+
+  proc digestOfFile(path: string): seq[byte] =
+    let bytes = fileBytes(path)
+    @(blake3(bytes))
+
+  proc textOf(bytes: openArray[byte]): string =
+    result = newString(bytes.len)
+    if bytes.len > 0:
+      copyMem(addr result[0], unsafeAddr bytes[0], bytes.len)
+
+  proc bytesOf(s: string): seq[byte] =
+    result = newSeq[byte](s.len)
+    if s.len > 0:
+      copyMem(addr result[0], unsafeAddr s[0], s.len)
+
+  func commitmentCbor(root: seq[byte]): CborValue =
+    cborMap(
+      (cbor("commitment_model"), cbor(CommitmentModelId)),
+      (cbor("schema_root"), cbor(root)),
+      (cbor("hash_profile"), cbor(HashProfileId)),
+      (cbor("hash_suite"), cbor(HashSuiteId)),
+    )
+
+  proc buildModuleLgx(
+      pkgName, pkgVersion, modName, artId: string,
+      binBytes: seq[byte],
+      primaryRoot: seq[byte],
+      kid: string,
+      key: SecretKey,
+  ): seq[byte] =
+    let binRel =
+      when defined(macosx):
+        "lib/lib" & artId & ".dylib"
+      else:
+        "lib/lib" & artId & ".so"
+    let modEntries = @[
+      (cbor("module"), cbor(modName)),
+      (cbor("artifact"), cbor(artId)),
+      (cbor("primary_contract"), commitmentCbor(primaryRoot)),
+      (
+        cbor("requested_permissions"),
+        cborArray(
+          cborMap(
+            (cbor("permission"), cbor("host-ambient")),
+            (cbor("constraints"), cbor(encodeCbor(cborMap()))),
+            (cbor("reason"), cbor("package selection test")),
+          )
+        ),
+      ),
+    ]
+    let artList = @[
+      cborMap(
+        (cbor("id"), cbor(artId)),
+        (cbor("kind"), cbor("module-binary")),
+        (cbor("path"), cbor(binRel)),
+        (cbor("hash"), cbor(blake3(binBytes))),
+      )
+    ]
+    let vFiles = @[(binRel, binBytes)]
+    var variants: seq[CborValue]
+    var dirs: seq[(string, seq[(string, seq[byte])])]
+    for (vid, osName, archName) in Hosts:
+      variants.add(
+        cborMap(
+          (cbor("id"), cbor(vid)),
+          (
+            cbor("platform"),
+            cborMap((cbor("os"), cbor(osName)), (cbor("architecture"), cbor(archName))),
+          ),
+          (cbor("artifacts"), CborValue(kind: ckArray, items: artList)),
+        )
+      )
+      dirs.add((vid, vFiles))
+    let manifestVal = cborMap(
+      (cbor("package"), cbor(pkgName)),
+      (cbor("version"), cbor(pkgVersion)),
+      (cbor("modules"), cborArray(CborValue(kind: ckMap, entries: modEntries))),
+      (cbor("variants"), CborValue(kind: ckArray, items: variants)),
+    )
+    let m = decodeManifest(encodeCbor(manifestVal)).expect("manifest decodes")
+    let cose = signManifest(m, bytesOf(kid), key).expect("signManifest")
+    writeLgx(m.encoded, cose, dirs).expect("writeLgx")
+
+  let
+    dExe = logosdProgram()
+    ctlExe = logosctlProgram()
+    hostExe = moduleHostProgram()
+    cliArt = cliArtifact()
+    fakeLib = buildKitLibrary("fetch_fake_impl.nim", "lpsfake")
+    meterLib = buildKitLibrary("meter_impl.nim", "lpsmeter")
+    watchLib = buildKitLibrary("watch_impl.nim", "lpswatch")
+    pmLib = pmLibrary()
+    fakeRoot = @(
+      acceptContractSet(
+        readFile(fixtureDir / "fetch_fake_module.cddl"),
+        [readFile(sdkContractDir / "lcn_storage_fetch.cddl")],
+      )
+      .expect("fetch_fake contract").primary.root
+    )
+    meterSet =
+      acceptContractSet(mirror("IFC/3.9.1.module.cddl")).expect("meter contract")
+    meterRoot = @(meterSet.primary.root)
+    meterSchema =
+      encodeCbor(schemaResponse(meterSet, meterSet.primary.root).expect("meter schema"))
+    watchRoot = @(
+      acceptContractSet(readFile(fixtureDir / "watch_module.cddl"))
+      .expect("watch contract").primary.root
+    )
+    meterBytes = fileBytes(meterLib)
+    watchBytes = fileBytes(watchLib)
+    (orgKey1, orgPub1) = testKey(31)
+    (orgKey2, orgPub2) = testKey(32)
+    meter100 = buildModuleLgx(
+      "logos.meter", "1.0.0", "meter_module", "meter", meterBytes, meterRoot, "org1",
+      orgKey1,
+    )
+    meter100Key2 = buildModuleLgx(
+      "logos.meter", "1.0.0", "meter_module", "meter", meterBytes, meterRoot, "org2",
+      orgKey2,
+    )
+    meter200 = buildModuleLgx(
+      "logos.meter", "2.0.0", "meter_module", "meter", meterBytes, meterRoot, "org1",
+      orgKey1,
+    )
+    other100 = buildModuleLgx(
+      "logos.other", "1.0.0", "meter_module", "meter", meterBytes, meterRoot, "org1",
+      orgKey1,
+    )
+    watch100 = buildModuleLgx(
+      "logos.watch", "1.0.0", "watch_module", "watch", watchBytes, watchRoot, "org1",
+      orgKey1,
+    )
+    baseObjects = @[
+      ("meter-1.0.0", meter100),
+      ("meter-2.0.0", meter200),
+      ("other-1.0.0", other100),
+      ("watch-1.0.0", watch100),
+    ]
+    baseCatalog = catalogBytes(
+      [
+        entryOf("logos.meter", "1.0.0", locator = "fetch-fake/state/meter-1.0.0"),
+        entryOf("logos.meter", "2.0.0", locator = "fetch-fake/state/meter-2.0.0"),
+        entryOf("logos.other", "1.0.0", locator = "fetch-fake/state/other-1.0.0"),
+        entryOf("logos.watch", "1.0.0", locator = "fetch-fake/state/watch-1.0.0"),
+      ]
+    )
+    rotatedObjects = @[("meter-1.0.0", meter100Key2), ("meter-2.0.0", meter200)]
+    rotatedCatalog = catalogBytes(
+      [
+        entryOf("logos.meter", "1.0.0", locator = "fetch-fake/state/meter-1.0.0"),
+        entryOf("logos.meter", "2.0.0", locator = "fetch-fake/state/meter-2.0.0"),
+      ],
+      sequence = 2'u64,
+    )
+
+  var cases = 0
+  var children: seq[Child]
+
+  proc pmArtifactOf(path = pmLib): LcnAppArtifact =
+    LcnAppArtifact(
+      id: "logos_package_manager", local_path: path, hash: digestOfFile(path)
+    )
+
+  type Case = object
+    dir: string
+    s: Session
+
+  proc newCase(): Case =
+    inc cases
+    result.dir = makeShortBase(
+      "lps" & $cases,
+      deepest = "/s/run/ep/12345678/logos_logos_package_manager.sock",
+      perCase = true,
+    )
+    result.s = Session(dir: result.dir / "s")
+
+  proc ctl(c: Case, args: varargs[string]): Ran =
+    runOnce(
+      ctlExe,
+      @["--session-dir", c.s.dir, "--text"] & @args,
+      c.dir,
+      timeoutMs = 120_000 * Slow,
+    )
+
+  proc ctlJson(c: Case, args: varargs[string]): (int, JsonNode, string) =
+    let r = runOnce(
+      ctlExe,
+      @["--session-dir", c.s.dir, "--json"] & @args,
+      c.dir,
+      timeoutMs = 120_000 * Slow,
+    )
+    var j = newJNull()
+    try:
+      j = parseJson(r.stdout)
+    except CatchableError:
+      discard
+    (r.code, j, r.stdout & "\n" & r.stderr)
+
+  proc callJson(c: Case, args: varargs[string]): (int, JsonNode, string) =
+    c.ctlJson(@["call"] & @args)
+
+  proc moduleOf(c: Case, instance: string): JsonNode =
+    let (code, j, _) = c.ctlJson("module", "ls")
+    if code != 0 or j.kind != JObject:
+      return nil
+    for m in j{"result"}{"modules"}.getElems:
+      if m{"instance"}.getStr == instance:
+        return m
+    nil
+
+  proc stateOf(c: Case, instance: string): string =
+    c.moduleOf(instance){"state"}.getStr
+
+  proc hostedEntry(
+      instance, module, lib: string,
+      root: seq[byte],
+      state: string,
+      implements: seq[seq[byte]] = @[],
+  ): LcnAppModule =
+    result = LcnAppModule(
+      instance: instance,
+      module: module,
+      primary_contract: Opt.some(SchemaCommitment(schema_root: root)),
+      implementation: LcnAppImplementation(
+        kind: LcnAppImplementationKind.Process_hosted_dynamic,
+        arm_Process_hosted_dynamic: LcnAppImplementationARProcessHostedDynamicMap(
+          artifact: LcnAppArtifact(id: module, local_path: lib, hash: digestOfFile(lib))
+        ),
+      ),
+      state_assignment: Opt.some(state),
+    )
+    if implements.len > 0:
+      var cs: seq[SchemaCommitment]
+      for r in implements:
+        cs.add(SchemaCommitment(schema_root: r))
+      result.implements = Opt.some(cs)
+
+  proc pkgModuleEntry(
+      instance, module, pkgName, pkgVer: string, state = Opt.none(string)
+  ): LcnAppModule =
+    LcnAppModule(
+      instance: instance,
+      module: module,
+      implementation: LcnAppImplementation(
+        kind: LcnAppImplementationKind.Process_package,
+        arm_Process_package: LcnAppImplementationARProcessPackageMap(
+          package: LcnAppPackagePin(package: pkgName, version: pkgVer)
+        ),
+      ),
+      state_assignment: state,
+    )
+
+  proc callerRule(root: seq[byte], discoverOnly = false): LcnApRule =
+    var actions = @[LcnApAction(kind: LcnApActionKind.Discover)]
+    if not discoverOnly:
+      actions.add(LcnApAction(kind: LcnApActionKind.Establish_route))
+      actions.add(LcnApAction(kind: LcnApActionKind.Renew_route))
+      actions.add(LcnApAction(kind: LcnApActionKind.Call))
+    sortSet(actions)
+    LcnApRule(
+      kind: LcnApRuleKind.lcn_Ap_allow,
+      arm_lcn_Ap_allow: LcnApAllow(
+        subject: LcnApSubject(instances: Opt.some(@[CliInstance])),
+        scopes: @[
+          LcnApScope(
+            kind: LcnApScopeKind.lcn_Ap_provider_access,
+            arm_lcn_Ap_provider_access: LcnApProviderAccess(
+              contract: LcnApProviderAccessContractChoice(
+                kind: LcnApProviderAccessContractChoiceKind.logos_Schema_commitment,
+                arm_logos_Schema_commitment: SchemaCommitment(schema_root: root),
+              ),
+              actions: actions,
+            ),
+          )
+        ],
+      ),
+    )
+
+  proc baseConfig(
+      allowPins = false,
+      catalogDoc = baseCatalog,
+      extraModules: seq[LcnAppModule] = @[],
+      extraStart: seq[string] = @[],
+      extraRules: seq[LcnApRule] = @[],
+  ): LcnDaemonConfig =
+    result = defaultDaemonConfig("assigned-by-init")
+    result.runtime.module_host = Opt.some(hostExe)
+    result.runtime.module_host_env = Opt.some(@SanitizerEnv)
+    when Slow > 1:
+      result.runtime.stop_deadline_ms = Opt.some(uint32(StopDeadlineMs))
+      result.runtime.shutdown_grace_ms = Opt.some(uint32(StopDeadlineMs))
+    var mods = @[
+      hostedEntry(
+        FakeInstance,
+        "fetch_fake_module",
+        fakeLib,
+        fakeRoot,
+        FakeState,
+        implements = @[@LcnStorageFetchRoot],
+      )
+    ]
+    for m in extraModules:
+      mods.add(m)
+    result.modules = Opt.some(mods)
+    var o = result.orchestration.get(LcnDcOrchestration())
+    var starts = @[FakeInstance]
+    for s in extraStart:
+      starts.add(s)
+    o.start = Opt.some(starts)
+    result.orchestration = Opt.some(o)
+    result.package_manager = Opt.some(
+      LcnDcPackageManager(
+        state: PmState,
+        artifact: Opt.some(pmArtifactOf()),
+        storage:
+          @[daemon_config_types.LcnPmBinding(binding: "main", instance: FakeInstance)],
+        catalog: daemon_config_types.LcnPmCatalogRef(
+          storage: "main",
+          `object`: bytesOf("fetch-fake/state/" & CatalogName),
+          digest: @(blake3(catalogDoc)),
+        ),
+        allow_runtime_pins: (if allowPins: Opt.some(true) else: Opt.none(bool)),
+      )
+    )
+    var rules =
+      @[callerRule(fakeRoot), callerRule(@LcnStorageFetchRoot, discoverOnly = true)]
+    for r in extraRules:
+      rules.add(r)
+    sortSet(rules)
+    result.policy.arm_Capability_authority.rules = rules
+    result.cli = Opt.some(LcnDcCli(artifact: Opt.some(cliArt)))
+
+  proc initWith(c: Case, dc: LcnDaemonConfig): Ran =
+    let path = c.dir / "config.cbor"
+    writeFile(path, textOf(dc.encode.expect("config encodes")))
+    c.ctl("init", "--config", "@" & path)
+
+  proc editConfig(c: Case, edit: proc(dc: var LcnDaemonConfig)) =
+    var (dc, _) = readDaemonConfig(c.s).expect("daemon-config")
+    edit(dc)
+    check writeAtomic(c.s.dir, DaemonConfigName, dc.encode.expect("bytes")).isOk
+
+  proc stock(
+      c: Case, catalogDoc = baseCatalog, objs: seq[(string, seq[byte])] = baseObjects
+  ) =
+    let fake = c.s.modulesDir / FakeState
+    for d in [c.s.stateDir, c.s.modulesDir, fake, fake / "objects"]:
+      check ensurePrivateDir(d).isOk
+    writeFile(fake / "objects" / CatalogName, textOf(catalogDoc))
+    for (name, bytes) in objs:
+      writeFile(fake / "objects" / name, textOf(bytes))
+
+  proc addAnchor(c: Case, kid: string, pub: openArray[byte], names: varargs[string]) =
+    let r =
+      c.ctl(@["trust", "anchor", "add", "--kid", kid, "--key", hexOf(pub)] & @names)
+    checkpoint r.stdout & "\n" & r.stderr
+    check r.code == 0
+
+  proc startDaemonProc(c: Case): Child =
+    result =
+      spawnChild(dExe, ["--session-dir", c.s.dir], c.dir, "logosd" & $children.len)
+    children.add(result)
+
+  proc stopDaemonProc(d: Child): int =
+    result = stopChild(d, StopMs)
+    if result != 0:
+      checkpoint("logosd stderr:\n" & d.errText)
+
+  proc expectReady(c: Case, d: Child) =
+    let until = getMonoTime() + initDuration(milliseconds = ReadyMs)
+    while getMonoTime() < until and d.alive:
+      if entryExists(c.s.socketPath()) and c.ctl("status").code == 0:
+        return
+      sleep(20)
+    checkpoint("logosd stderr:\n" & d.errText)
+    fail()
+
+  proc eventually(what: string, d: Child, cond: proc(): bool): bool =
+    let until = getMonoTime() + initDuration(milliseconds = ReadyMs)
+    while getMonoTime() < until:
+      if cond():
+        return true
+      sleep(50)
+    checkpoint("waited for " & what & "; logosd stderr:\n" & d.errText)
+    false
+
+  proc reaches(c: Case, d: Child, instance, state: string): bool =
+    eventually(
+      instance & " -> " & state,
+      d,
+      proc(): bool =
+        c.stateOf(instance) == state,
+    )
+
+  proc readyWithCatalog(c: Case, pkgCheck = "logos.meter", verCheck = "1.0.0"): Child =
+    result = c.startDaemonProc()
+    c.expectReady(result)
+    check c.reaches(result, PmInstance, "ready")
+    let (rc, j, raw) = c.callJson(
+      "fetch_fake_module", "set_readiness", "--request",
+      """{"readiness": "ready", "held": []}""",
+    )
+    checkpoint raw
+    check rc == 0 and j{"status"}.getStr == "ok"
+    check eventually(
+      "catalog acquired",
+      result,
+      proc(): bool =
+        let (code, ij, _) = c.ctlJson("package", "inspect", pkgCheck, verCheck)
+        code == 0 and ij{"status"}.getStr == "ok",
+    )
+
+  proc installPackage(c: Case, pkg, ver: string) =
+    let (code, j, raw) = c.ctlJson("package", "install", pkg, ver)
+    checkpoint raw
+    check code == 0 and j{"status"}.getStr == "ok"
+
+  proc hostsGone(): bool =
+    let until = getMonoTime() + initDuration(milliseconds = HostsGoneMs)
+    while hostPids().len > 0:
+      if getMonoTime() >= until:
+        return false
+      sleep(50)
+    true
+
+  proc cleanupAll() =
+    for d in children:
+      if d.alive:
+        discard stopChild(d, StopMs)
+    children.setLen(0)
+
+  suite "logosd package-backed selection, runtime pins, Option 2 auto-grants & grant issue [5-8] [PKG-0422]":
+    teardown:
+      cleanupAll()
+      check hostsGone()
+
+    test "configured package-backed startup, PM-first ordering, and restart persistence":
+      let c = newCase()
+      check c.initWith(baseConfig(extraRules = @[callerRule(meterRoot)])).code == 0
+      c.stock()
+      c.addAnchor("org1", orgPub1, "logos.meter")
+
+      # First start: install logos.meter@1.0.0 into the Package Manager.
+      var d = c.readyWithCatalog()
+      c.installPackage("logos.meter", "1.0.0")
+      check stopDaemonProc(d) == 0
+
+      # Offline: add configured package-backed meter-1 ahead of fetch-1 in start list;
+      # compose must order package_manager BEFORE meter-1 (PM-first ordering).
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          var ms = dc.modules.get(@[])
+          ms.add(
+            pkgModuleEntry(
+              "meter-1", "meter_module", "logos.meter", "1.0.0", Opt.some("m1")
+            )
+          )
+          dc.modules = Opt.some(ms)
+          var o = dc.orchestration.get
+          o.start = Opt.some(@["meter-1", FakeInstance])
+          dc.orchestration = Opt.some(o)
+      )
+
+      # Start 2: package_manager starts first, then meter-1 reaches ready automatically!
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      check c.reaches(d, PmInstance, "ready")
+      check c.reaches(d, "meter-1", "ready")
+      let (rc1, j1, raw1) =
+        c.callJson("meter_module", "read", "channel=3", "--instance", "meter-1")
+      checkpoint raw1
+      check rc1 == 0
+      check j1{"result"}{"label"}.getStr == "ch3"
+      check j1{"result"}{"reading"}{"value"}.getInt == 30
+
+      # Execution summary reports verified package & signer.
+      let (sc, sj, sraw) = c.ctlJson("module", "summary", "meter-1")
+      checkpoint sraw
+      check sc == 0
+      check sj{"result"}{"selection"}{"package"}{"package"}.getStr == "logos.meter"
+      check sj{"result"}{"selection"}{"package"}{"version"}.getStr == "1.0.0"
+      check stopDaemonProc(d) == 0
+
+      # Start 3 (restart persistence): meter-1 starts cleanly again across restart.
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      check c.reaches(d, "meter-1", "ready")
+      let (rc2, j2, raw2) =
+        c.callJson("meter_module", "read", "channel=4", "--instance", "meter-1")
+      checkpoint raw2
+      check rc2 == 0
+      check j2{"result"}{"reading"}{"value"}.getInt == 40
+      check stopDaemonProc(d) == 0
+
+    test "logosctl module create --package end-to-end: Option 2 auto-grants, events, restart, and retire revocation":
+      let c = newCase()
+      # NOTE: NO operator rule grants lcn_call meterRoot, and NO operator rule grants
+      # meter_module publish-event! Everything works via Option 2 protected auto-grants!
+      check c.initWith(baseConfig(allowPins = true)).code == 0
+      c.stock()
+      c.addAnchor("org1", orgPub1, "logos.meter")
+
+      var d = c.readyWithCatalog()
+      c.installPackage("logos.meter", "1.0.0")
+
+      # Create via `logosctl module create --package` (JSON output verifies selection).
+      let (cc, cj, craw) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+        "--request-key", "pkg-e2e-k1",
+      )
+      checkpoint craw
+      check cc == 0
+      let instId = cj{"result"}{"instance"}.getStr
+      check instId.len > 0
+      check cj{"result"}{"verified_selection"}{"package"}.getStr == "logos.meter"
+      check cj{"result"}{"verified_selection"}{"version"}.getStr == "1.0.0"
+      check cj{"result"}{"verified_selection"}{"signer"}{"public_key"}.getStr ==
+        hexOf(orgPub1)
+      check cj{"result"}{"verified_selection"}{"signer"}{"fingerprint_blake3"}.getStr ==
+        hexOf(blake3(orgPub1))
+
+      # Idempotent text retry prints verified package & signer clearly apart from manifest.
+      let retryText =
+        c.ctl("module", "create", "meter_module", "--request-key", "pkg-e2e-k1")
+      checkpoint retryText.stdout & "\n" & retryText.stderr
+      check retryText.code == 0
+      check "verified package: logos.meter@1.0.0" in retryText.stdout
+      check "verified signer: " in retryText.stdout
+      check hexOf(blake3(orgPub1)) in retryText.stdout
+
+      # Start instance and call via Option 2 auto-grant!
+      let st = c.ctl("module", "start", "meter_module", "--instance", instId)
+      checkpoint st.stdout & "\n" & st.stderr
+      check st.code == 0
+      check c.reaches(d, instId, "ready")
+
+      let (rc1, j1, raw1) =
+        c.callJson("meter_module", "read", "channel=7", "--instance", instId)
+      checkpoint raw1
+      check rc1 == 0
+      check j1{"result"}{"label"}.getStr == "ch7"
+      check j1{"result"}{"reading"}{"value"}.getInt == 70
+
+      # Publish/subscribe event via Option 2 auto-grants (Grant 1 publish-event +
+      # Grant 2 subscribe-event)!
+      let subProc = spawnChild(
+        ctlExe,
+        [
+          "--session-dir", c.s.dir, "--json", "subscribe", "meter_module", "changed",
+          "--instance", instId, "--count", "1", "--for", "20s",
+        ],
+        c.dir,
+        "sub-meter",
+      )
+      # Wait until the subscribe stream has established its subscription, then publish!
+      sleep(500 * Slow)
+      let (pubRc, pubJ, pubRaw) =
+        c.callJson("meter_module", "read", "channel=15", "--instance", instId)
+      checkpoint pubRaw
+      check pubRc == 0
+      check pubJ{"result"}{"label"}.getStr == "published"
+      let subExit = waitExit(subProc, 20_000 * Slow)
+      checkpoint "sub stdout:\n" & subProc.outText & "\nsub stderr:\n" & subProc.errText
+      check subExit == 0
+      check "150" in subProc.outText
+
+      # Restart logosd: pin store & auto-grants survive restart!
+      check stopDaemonProc(d) == 0
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      check c.reaches(d, PmInstance, "ready")
+      check c.ctl("module", "start", "meter_module", "--instance", instId).code == 0
+      check c.reaches(d, instId, "ready")
+      let (rc2, j2, raw2) =
+        c.callJson("meter_module", "read", "channel=8", "--instance", instId)
+      checkpoint raw2
+      check rc2 == 0 and j2{"result"}{"reading"}{"value"}.getInt == 80
+
+      # Startup replay of state/package-pins.cbor lets create_module work WITHOUT --package!
+      let (cc2, cj2, craw2) = c.ctlJson("module", "create", "meter_module")
+      checkpoint craw2
+      check cc2 == 0
+      check cj2{"result"}{"instance"}.getStr.len > 0
+      check cj2{"result"}{"instance"}.getStr != instId
+
+      # Stop & retire instId: async background worker revokes both auto-grants!
+      check c.ctl("module", "stop", "meter_module", "--instance", instId).code == 0
+      check c.reaches(d, instId, "unloaded")
+      let ret = c.ctl("module", "retire", instId)
+      checkpoint ret.stdout & "\n" & ret.stderr
+      check ret.code == 0
+      check eventually(
+        "auto-grants revoked on retire",
+        d,
+        proc(): bool =
+          ("package auto-grant: revoked grant" in d.errText) and
+            ("on retire of " & instId in d.errText),
+      )
+      check stopDaemonProc(d) == 0
+
+    test "all runtime pin safety refusals and offline logosctl pin list/remove":
+      let c = newCase()
+      # Start 1: allow_runtime_pins OFF (default).
+      let polRule = LcnApRule(
+        kind: LcnApRuleKind.lcn_Ap_allow,
+        arm_lcn_Ap_allow: LcnApAllow(
+          subject: LcnApSubject(modules: Opt.some(@["pol_mod"])),
+          scopes: @[
+            LcnApScope(
+              kind: LcnApScopeKind.lcn_Ap_provider_access,
+              arm_lcn_Ap_provider_access: LcnApProviderAccess(
+                contract: LcnApProviderAccessContractChoice(
+                  kind: LcnApProviderAccessContractChoiceKind.logos_Schema_commitment,
+                  arm_logos_Schema_commitment: SchemaCommitment(schema_root: meterRoot),
+                ),
+                actions: @[LcnApAction(kind: LcnApActionKind.Discover)],
+              ),
+            )
+          ],
+        ),
+      )
+      check c.initWith(baseConfig(allowPins = false, extraRules = @[polRule])).code == 0
+      c.stock()
+      c.addAnchor("org1", orgPub1, "logos.meter", "logos.other")
+
+      var d = c.readyWithCatalog()
+      c.installPackage("logos.meter", "1.0.0")
+      c.installPackage("logos.meter", "2.0.0")
+      c.installPackage("logos.other", "1.0.0")
+
+      # Refusal 1: allow_runtime_pins is disabled.
+      let rOff =
+        c.ctl("module", "create", "meter_module", "--package", "logos.meter@1.0.0")
+      checkpoint rOff.stdout & "\n" & rOff.stderr
+      check rOff.code != 0
+      check "disabled" in (rOff.stdout & rOff.stderr)
+      check stopDaemonProc(d) == 0
+
+      # Enable allow_runtime_pins offline and restart.
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          var pm = dc.package_manager.get
+          pm.allow_runtime_pins = Opt.some(true)
+          dc.package_manager = Opt.some(pm)
+      )
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      check c.reaches(d, PmInstance, "ready")
+
+      # Refusal 2: reserved / logos_* module names.
+      let rLogo =
+        c.ctl("module", "create", "logos_bad", "--package", "logos.meter@1.0.0")
+      check rLogo.code != 0
+      check "reserved" in (rLogo.stdout & rLogo.stderr)
+      let rCtl = c.ctl("module", "create", "logosctl", "--package", "logos.meter@1.0.0")
+      check rCtl.code != 0
+
+      # Refusal 3: configured module (fetch_fake_module is in modules).
+      let rConf =
+        c.ctl("module", "create", "fetch_fake_module", "--package", "logos.meter@1.0.0")
+      check rConf.code != 0
+      check "already configured" in (rConf.stdout & rConf.stderr)
+
+      # Refusal 4: policy-named module (R l.1367).
+      let rPol = c.ctl("module", "create", "pol_mod", "--package", "logos.meter@1.0.0")
+      check rPol.code != 0
+      check "policy.rules" in (rPol.stdout & rPol.stderr)
+
+      # Valid pin: logos.meter@1.0.0.
+      let (ok1c, ok1j, ok1raw) =
+        c.ctlJson("module", "create", "meter_module", "--package", "logos.meter@1.0.0")
+      checkpoint ok1raw
+      check ok1c == 0
+      let inst1 = ok1j{"result"}{"instance"}.getStr
+
+      # Refusal 5: conflicting package for existing module pin (logos.other != logos.meter).
+      let rConfPkg =
+        c.ctl("module", "create", "meter_module", "--package", "logos.other@1.0.0")
+      checkpoint rConfPkg.stdout & "\n" & rConfPkg.stderr
+      check rConfPkg.code != 0
+      check "already pinned to package logos.meter" in
+        (rConfPkg.stdout & rConfPkg.stderr)
+
+      # Allowed: another version of the SAME package (logos.meter@2.0.0)!
+      let (ok2c, ok2j, ok2raw) =
+        c.ctlJson("module", "create", "meter_module", "--package", "logos.meter@2.0.0")
+      checkpoint ok2raw
+      check ok2c == 0
+      check ok2j{"result"}{"verified_selection"}{"version"}.getStr == "2.0.0"
+
+      # Offline pin commands refuse while logosd holds the session lock!
+      let busyList = c.ctl("pin", "list")
+      check busyList.code != 0
+      let busyRem = c.ctl("pin", "remove", "meter_module")
+      check busyRem.code != 0
+
+      # Stop logosd and test offline `logosctl pin list` & `pin remove`!
+      check stopDaemonProc(d) == 0
+      let (lc, lj, lraw) = c.ctlJson("pin", "list")
+      checkpoint lraw
+      check lc == 0
+      check lj{"result"}{"pins"}.len == 1
+      check lj{"result"}{"pins"}[0]{"module"}.getStr == "meter_module"
+      check lj{"result"}{"pins"}[0]{"package"}.getStr == "logos.meter"
+      check lj{"result"}{"pins"}[0]{"version"}.getStr == "2.0.0"
+
+      let (rmc, rmj, rmraw) = c.ctlJson("pin", "remove", "meter_module")
+      checkpoint rmraw
+      check rmc == 0
+      check rmj{"result"}{"removed"}{"module"}.getStr == "meter_module"
+
+      let (lc2, lj2, _) = c.ctlJson("pin", "list")
+      check lc2 == 0 and lj2{"result"}{"pins"}.len == 0
+
+      # Restart: existing instance inst1 is UNTOUCHED (R l.3490), while new create
+      # without --package fails because the pin was removed!
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      check c.reaches(d, PmInstance, "ready")
+      check c.ctl("module", "start", "meter_module", "--instance", inst1).code == 0
+      check c.reaches(d, inst1, "ready")
+      let noPin = c.ctl("module", "create", "meter_module")
+      check noPin.code != 0
+      check stopDaemonProc(d) == 0
+
+    test "signer rotation recovery, removal refusal, and upgrade via replacement instance + state_transfers":
+      let c = newCase()
+      check c.initWith(baseConfig(extraRules = @[callerRule(meterRoot)])).code == 0
+      c.stock()
+      c.addAnchor("org1", orgPub1, "logos.meter")
+
+      # Install logos.meter@1.0.0 (signed by orgKey1) and configure meter-1.
+      var d = c.readyWithCatalog()
+      c.installPackage("logos.meter", "1.0.0")
+      check stopDaemonProc(d) == 0
+
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          var ms = dc.modules.get(@[])
+          ms.add(
+            pkgModuleEntry(
+              "meter-1", "meter_module", "logos.meter", "1.0.0", Opt.some("m1")
+            )
+          )
+          dc.modules = Opt.some(ms)
+          var o = dc.orchestration.get
+          o.start = Opt.some(@[FakeInstance, "meter-1"])
+          dc.orchestration = Opt.some(o)
+      )
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      check c.reaches(d, "meter-1", "ready")
+      # Write a canary file into m1's state directory to verify state_transfers later.
+      writeFile(c.s.modulesDir / "m1" / "canary.txt", "from-v1")
+
+      # Remove logos.meter@1.0.0 from PM, stop meter-1, and verify start fails (removal refusal).
+      check c.ctl("module", "stop", "meter_module", "--instance", "meter-1").code == 0
+      check c.reaches(d, "meter-1", "unloaded")
+      let (remRc, _, remRaw) = c.ctlJson("package", "remove", "logos.meter", "1.0.0")
+      checkpoint remRaw
+      check remRc == 0
+      let badStart = c.ctl("module", "start", "meter_module", "--instance", "meter-1")
+      checkpoint badStart.stdout & "\n" & badStart.stderr
+      # Runtime either rejects start or transitions meter-1 to error!
+      check eventually(
+        "meter-1 fails without installed package",
+        d,
+        proc(): bool =
+          badStart.code != 0 or c.stateOf("meter-1") == "error",
+      )
+      check stopDaemonProc(d) == 0
+
+      # Signer rotation: add orgKey2 anchor, switch catalog to meter100Key2 (equal
+      # manifest commitment, signed by orgKey2) + meter200!
+      c.addAnchor("org2", orgPub2, "logos.meter")
+      c.stock(rotatedCatalog, rotatedObjects)
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          var pm = dc.package_manager.get
+          pm.catalog.digest = @(blake3(rotatedCatalog))
+          dc.package_manager = Opt.some(pm)
+      )
+      d = c.readyWithCatalog("logos.meter", "1.0.0")
+      c.installPackage("logos.meter", "1.0.0")
+      c.installPackage("logos.meter", "2.0.0")
+
+      # Recover / start meter-1 under rotated signer orgKey2 -> SUCCEEDS and retains
+      # original signer orgPub1!
+      discard c.ctl("module", "recover", "meter-1")
+      check c.ctl("module", "start", "meter_module", "--instance", "meter-1").code == 0
+      check c.reaches(d, "meter-1", "ready")
+      let (sc1, sj1, sraw1) = c.ctlJson("module", "summary", "meter-1")
+      checkpoint sraw1
+      check sc1 == 0
+      check sj1{"result"}{"selection"}{"package"}{"version"}.getStr == "1.0.0"
+      check stopDaemonProc(d) == 0
+
+      # Upgrade via replacement instance meter-2 (logos.meter@2.0.0) + state_transfers!
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          var ms: seq[LcnAppModule]
+          for m in dc.modules.get(@[]):
+            if m.instance != "meter-1":
+              ms.add(m)
+          ms.add(
+            pkgModuleEntry(
+              "meter-2", "meter_module", "logos.meter", "2.0.0", Opt.some("m2")
+            )
+          )
+          dc.modules = Opt.some(ms)
+          dc.state_transfers = Opt.some(
+            @[
+              LcnAppStateTransfer(
+                `from`: "meter-1",
+                to: "meter-2",
+                mode: LcnAppStateTransferModeChoice(
+                  kind: LcnAppStateTransferModeChoiceKind.Move
+                ),
+              )
+            ]
+          )
+          var o = dc.orchestration.get
+          o.start = Opt.some(@[FakeInstance, "meter-2"])
+          dc.orchestration = Opt.some(o)
+      )
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      check c.reaches(d, "meter-2", "ready")
+      check fileExists(c.s.modulesDir / "m2" / "canary.txt")
+      check readFile(c.s.modulesDir / "m2" / "canary.txt") == "from-v1"
+      let (sc2, sj2, sraw2) = c.ctlJson("module", "summary", "meter-2")
+      checkpoint sraw2
+      check sc2 == 0
+      check sj2{"result"}{"selection"}{"package"}{"version"}.getStr == "2.0.0"
+      check stopDaemonProc(d) == 0
+
+    test "logosctl grant issue end-to-end (S15, packages selector, cross-module call, bounds & denials)":
+      let c = newCase()
+      # Offline rules:
+      # 1. Watch package may use its own Runtime Control methods (NO provider-access to meter).
+      # 2. `issue` rule allows lcn_call to issue provider-access on meterRoot ONLY to
+      #    targets in packages ["logos.watch"] with max_validity_ms = 120000!
+      # NOTE: NO operator `allow` rule grants lcn_call access to `authority` (S15 alone does!).
+      var rcMethods = @[
+        LcnApDecl(kind: LcnApDeclKind.Tstr, arm_Tstr: "close_route"),
+        LcnApDecl(kind: LcnApDeclKind.Tstr, arm_Tstr: "describe_provider"),
+        LcnApDecl(kind: LcnApDeclKind.Tstr, arm_Tstr: "establish_route"),
+        LcnApDecl(kind: LcnApDeclKind.Tstr, arm_Tstr: "list_modules"),
+        LcnApDecl(kind: LcnApDeclKind.Tstr, arm_Tstr: "renew_route"),
+      ]
+      sortSet(rcMethods)
+      let watchRcRule = LcnApRule(
+        kind: LcnApRuleKind.lcn_Ap_allow,
+        arm_lcn_Ap_allow: LcnApAllow(
+          subject: LcnApSubject(packages: Opt.some(@["logos.watch"])),
+          scopes: @[
+            LcnApScope(
+              kind: LcnApScopeKind.lcn_Ap_runtime_control,
+              arm_lcn_Ap_runtime_control:
+                LcnApRuntimeControl(methods: Opt.some(rcMethods)),
+            )
+          ],
+        ),
+      )
+      var issueActions = @[
+        LcnApAction(kind: LcnApActionKind.Call),
+        LcnApAction(kind: LcnApActionKind.Discover),
+        LcnApAction(kind: LcnApActionKind.Establish_route),
+        LcnApAction(kind: LcnApActionKind.Renew_route),
+      ]
+      sortSet(issueActions)
+      let issueRule = LcnApRule(
+        kind: LcnApRuleKind.lcn_Ap_issue,
+        arm_lcn_Ap_issue: LcnApIssue(
+          subject: LcnApSubject(instances: Opt.some(@[CliInstance])),
+          targets: LcnApTarget(
+            kind: LcnApTargetKind.lcn_Ap_subject,
+            arm_lcn_Ap_subject: LcnApSubject(packages: Opt.some(@["logos.watch"])),
+          ),
+          scopes: @[
+            LcnApScope(
+              kind: LcnApScopeKind.lcn_Ap_provider_access,
+              arm_lcn_Ap_provider_access: LcnApProviderAccess(
+                contract: LcnApProviderAccessContractChoice(
+                  kind: LcnApProviderAccessContractChoiceKind.logos_Schema_commitment,
+                  arm_logos_Schema_commitment: SchemaCommitment(schema_root: meterRoot),
+                ),
+                actions: issueActions,
+              ),
+            )
+          ],
+          max_validity_ms: Opt.some(120_000'u64),
+        ),
+      )
+      check c.initWith(
+        baseConfig(allowPins = true, extraRules = @[watchRcRule, issueRule])
+      ).code == 0
+      c.stock()
+      c.addAnchor("org1", orgPub1, "logos.meter", "logos.watch")
+
+      var d = c.readyWithCatalog()
+      c.installPackage("logos.meter", "1.0.0")
+      c.installPackage("logos.watch", "1.0.0")
+
+      # Create & start meter_module and watch_module via --package!
+      let (mc, mj, mraw) =
+        c.ctlJson("module", "create", "meter_module", "--package", "logos.meter@1.0.0")
+      checkpoint mraw
+      check mc == 0
+      let meterInst = mj{"result"}{"instance"}.getStr
+      check c.ctl("module", "start", "meter_module", "--instance", meterInst).code == 0
+      check c.reaches(d, meterInst, "ready")
+
+      let (wc, wj, wraw) =
+        c.ctlJson("module", "create", "watch_module", "--package", "logos.watch@1.0.0")
+      checkpoint wraw
+      check wc == 0
+      let watchInst = wj{"result"}{"instance"}.getStr
+      # Find watchInst's state assignment directory and write watch.cmd (meterRoot, meterSchema, noopen).
+      let watchModRec = c.moduleOf(watchInst)
+      let watchStateId = watchModRec{"state_assignment"}.getStr
+      check watchStateId.len > 0
+      let watchStateDir = c.s.modulesDir / watchStateId
+      check ensurePrivateDir(watchStateDir).isOk
+      writeFile(
+        watchStateDir / "watch.cmd",
+        hexOf(meterRoot) & "\n" & hexOf(meterSchema) & "\nnoopen\n",
+      )
+      check c.ctl("module", "start", "watch_module", "--instance", watchInst).code == 0
+      check c.reaches(d, watchInst, "ready")
+
+      # Before grant: watch cannot open a route to meter (NOT_AUTHORISED).
+      let (preRc, preJ, preRaw) = c.callJson(
+        "watch_module", "probe", "op=1", "route=0", "slot=0", "channel=0", "value=0",
+        "--instance", watchInst,
+      )
+      checkpoint preRaw
+      check preRc == 0
+      check preJ{"result"}{"code"}.getInt != 0
+
+      let meterHex = hexOf(meterRoot)
+      let wrongHex = hexOf(watchRoot)
+
+      # Out-of-bounds denial 1: wrong target (meterInst is NOT in packages ["logos.watch"]).
+      let (d1c, _, d1raw) = c.ctlJson(
+        "grant", "issue", "--target", meterInst, "--contract", meterHex, "--action",
+        "call", "--expires-in", "60s",
+      )
+      checkpoint d1raw
+      check d1c != 0
+
+      # Out-of-bounds denial 2: wrong contract (watchRoot not allowed by issue rule).
+      let (d2c, _, d2raw) = c.ctlJson(
+        "grant", "issue", "--target", watchInst, "--contract", wrongHex, "--action",
+        "call", "--expires-in", "60s",
+      )
+      checkpoint d2raw
+      check d2c != 0
+
+      # Out-of-bounds denial 3: exceeds max_validity_ms (300s > 120s).
+      let (d3c, _, d3raw) = c.ctlJson(
+        "grant", "issue", "--target", watchInst, "--contract", meterHex, "--action",
+        "call", "--expires-in", "300s",
+      )
+      checkpoint d3raw
+      check d3c != 0
+
+      # Out-of-bounds denial 4: missing --expires-in when max_validity_ms is set.
+      let (d4c, _, d4raw) = c.ctlJson(
+        "grant", "issue", "--target", watchInst, "--contract", meterHex, "--action",
+        "call",
+      )
+      checkpoint d4raw
+      check d4c != 0
+
+      # Valid `logosctl grant issue` within bounds -> SUCCEEDS!
+      let (gc, gj, graw) = c.ctlJson(
+        "grant", "issue", "--target", watchInst, "--contract", meterHex, "--action",
+        "discover", "--action", "establish-route", "--action", "renew-route",
+        "--action", "call", "--provider", meterInst, "--expires-in", "60s",
+      )
+      checkpoint graw
+      check gc == 0
+      check gj{"status"}.getStr == "ok"
+      check gj{"result"}{"grant"}{"grant_id"}.getStr.len > 0
+
+      # Now watch opens route to meter (op=1) and calls meter.read(channel=5) (op=2)!
+      let (op1Rc, op1J, op1Raw) = c.callJson(
+        "watch_module", "probe", "op=1", "route=0", "slot=0", "channel=0", "value=0",
+        "--instance", watchInst,
+      )
+      checkpoint op1Raw
+      check op1Rc == 0
+      check op1J{"result"}{"code"}.getInt == 0
+      check op1J{"result"}{"value"}.getInt == 1
+
+      let (op2Rc, op2J, op2Raw) = c.callJson(
+        "watch_module", "probe", "op=2", "route=0", "slot=0", "channel=5", "value=1",
+        "--instance", watchInst,
+      )
+      checkpoint op2Raw
+      check op2Rc == 0
+      check op2J{"result"}{"code"}.getInt == 0
+      check op2J{"result"}{"value"}.getInt == 50
+      check op2J{"result"}{"note"}.getStr == "ch5"
+
+      # Remove the offline `issue` rule, restart, and verify `grant issue` is denied!
+      check stopDaemonProc(d) == 0
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          var kept: seq[LcnApRule]
+          for r in dc.policy.arm_Capability_authority.rules:
+            if r.kind != LcnApRuleKind.lcn_Ap_issue:
+              kept.add(r)
+          dc.policy.arm_Capability_authority.rules = kept
+      )
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      let (noRuleRc, _, noRuleRaw) = c.ctlJson(
+        "grant", "issue", "--target", watchInst, "--contract", meterHex, "--action",
+        "call", "--expires-in", "60s",
+      )
+      checkpoint noRuleRaw
+      check noRuleRc != 0
+      check stopDaemonProc(d) == 0

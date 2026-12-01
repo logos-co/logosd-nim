@@ -124,6 +124,9 @@ online, through the lcn_call instance (it writes the result itself):
   package handoff PACKAGE VERSION MODULE
   package watch [--count N] [--for DURATION]
   catalog list [PACKAGE]
+  grant issue --target INSTANCE --contract ROOT --action ACTION...
+        [--provider ID]... [--method ROOT]... [--publish-event ROOT]...
+        [--subscribe-event ROOT]... [--expires-in DURATION]
 
 offline (the session's files; writers hold its lock):
   init [--config @FILE] [--policy @FILE] [--module-config INSTANCE=@FILE]... [--development]
@@ -1560,7 +1563,97 @@ fields); --provider names an export of that listener."""
       )
     )
 
+  proc parseRootHex(flag, text: string): Result[seq[byte], Fail] =
+    let b = hex.fromHex(text)
+    if b.isErr or b.get.len != 32:
+      return err(usage("--" & flag & " takes a 32-byte root, 64 hex digits"))
+    ok(b.get)
+
+  proc parseGrantAction(text: string): Result[LcnCliGrantAction, Fail] =
+    case text
+    of "discover":
+      ok(LcnCliGrantAction(kind: LcnCliGrantActionKind.Discover))
+    of "establish-route":
+      ok(LcnCliGrantAction(kind: LcnCliGrantActionKind.Establish_route))
+    of "renew-route":
+      ok(LcnCliGrantAction(kind: LcnCliGrantActionKind.Renew_route))
+    of "call":
+      ok(LcnCliGrantAction(kind: LcnCliGrantActionKind.Call))
+    of "publish-event":
+      ok(LcnCliGrantAction(kind: LcnCliGrantActionKind.Publish_event))
+    of "subscribe-event":
+      ok(LcnCliGrantAction(kind: LcnCliGrantActionKind.Subscribe_event))
+    else:
+      err(
+        usage(
+          "unknown grant action " & text &
+            " (expected discover, establish-route, renew-route, call, publish-event or subscribe-event)"
+        )
+      )
+
+  proc grantOf(c: Cli): Result[LcnCliCommand, Fail] =
+    ## [5-8 Option 2] `grant issue ...`: invokes `logos_capability_authority.issue_grant`
+    ## through lcn_call (S15).
+    let action = ?c.arg(1, "issue")
+    if action != "issue":
+      return err(usage("unknown grant action " & action & " (expected issue)"))
+    if c.args.len > 2:
+      return err(usage("grant issue takes options only, no extra positional arguments"))
+    let target = c.opt("target")
+    if target.isNone or target.get.len == 0:
+      return err(usage("grant issue requires --target INSTANCE"))
+    let contractHex = c.opt("contract")
+    if contractHex.isNone:
+      return err(usage("grant issue requires --contract ROOT"))
+    let contract = ?parseRootHex("contract", contractHex.get)
+    var actions: seq[LcnCliGrantAction]
+    for raw in c.optAll("action"):
+      for part in raw.split(','):
+        let trimmed = part.strip()
+        if trimmed.len > 0:
+          actions.add(?parseGrantAction(trimmed))
+    if actions.len == 0:
+      return err(usage("grant issue requires at least one --action"))
+    let providers = c.optAll("provider")
+    var methods: seq[seq[byte]]
+    for raw in c.optAll("method"):
+      methods.add(?parseRootHex("method", raw))
+    var pubEvents: seq[seq[byte]]
+    for raw in c.optAll("publish-event"):
+      pubEvents.add(?parseRootHex("publish-event", raw))
+    var subEvents: seq[seq[byte]]
+    for raw in c.optAll("subscribe-event"):
+      subEvents.add(?parseRootHex("subscribe-event", raw))
+    var expiresInMs = Opt.none(uint64)
+    let expOpt = c.opt("expires-in")
+    if expOpt.isSome:
+      expiresInMs =
+        Opt.some(?durationMs("expires-in", expOpt.get, 365'u64 * 86_400_000'u64))
+    let cmd = LcnCliGrantCommand(
+      target_instance: target.get,
+      contract: contract,
+      actions: actions,
+      providers: (if providers.len > 0: Opt.some(providers)
+      else: Opt.none(seq[string])),
+      methods: (if methods.len > 0: Opt.some(methods)
+      else: Opt.none(seq[seq[byte]])),
+      publish_events:
+        (if pubEvents.len > 0: Opt.some(pubEvents)
+        else: Opt.none(seq[seq[byte]])),
+      subscribe_events:
+        (if subEvents.len > 0: Opt.some(subEvents)
+        else: Opt.none(seq[seq[byte]])),
+      expires_in_ms: expiresInMs,
+    )
+    ok(
+      LcnCliCommand(
+        kind: LcnCliCommandKind.lcn_Cli_grant_command, arm_lcn_Cli_grant_command: cmd
+      )
+    )
+
   proc commandOf(c: Cli, files: var seq[cint]): Result[LcnCliCommand, Fail] =
+    if c.args[0] == "grant":
+      return c.grantOf()
     if c.args[0] in ["package", "catalog"]:
       return c.packageOf()
     if c.args[0] == "events":
@@ -3161,7 +3254,8 @@ fields); --provider names an export of that listener."""
       c.emitFail(c.args[0], "unknown", fail(ExitUsage, error))
       return ExitUsage
     let command = c.args.join(" ")
-    if c.args[0] in ["call", "describe", "subscribe", "events", "package", "catalog"]:
+    if c.args[0] in
+        ["call", "describe", "subscribe", "events", "package", "catalog", "grant"]:
       let r = cmdLaunch(c, s)
       if r.isErr:
         if r.error.exit != ExitInterrupted:

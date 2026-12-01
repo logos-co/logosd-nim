@@ -6,6 +6,7 @@
   "test_deployment",
   "test_lcn_call",
   "test_logosd",
+  "test_logosd_pkg_selection",
   "test_logosd_pm",
   "test_remote_e2e",
   "test_wipe_cli"

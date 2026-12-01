@@ -43,7 +43,9 @@
 import std/[algorithm, atomics, json, locks, monotimes, strutils, tables, times]
 import results
 import logos_sdk_common/cbor
+from logos_sdk_common/cbor/encode import cmpBytes
 import logos_sdk_common/commitment
+from logos_sdk_common/pins import CommitmentModelId, HashProfileId, HashSuiteId
 import logos_sdk_common/base/[hex, testhooks, wipe]
 import logos_sdk_common/hash/hashinput
 import logos_sdk_common/iface/[accept, provider, surface]
@@ -2001,6 +2003,250 @@ proc runRc(c: Ctx, cmd: LcnCliRcCommand): Result[void, Stop] =
     return err(outputStop(error))
   ok()
 
+# Capability Authority grant issuance (Step 5-8 Option 2; S15) ------------------------------
+
+func grantActionName(a: LcnCliGrantActionKind): string =
+  case a
+  of LcnCliGrantActionKind.Call: "call"
+  of LcnCliGrantActionKind.Discover: "discover"
+  of LcnCliGrantActionKind.Establish_route: "establish-route"
+  of LcnCliGrantActionKind.Publish_event: "publish-event"
+  of LcnCliGrantActionKind.Renew_route: "renew-route"
+  of LcnCliGrantActionKind.Subscribe_event: "subscribe-event"
+
+func sortDedupCbor(items: openArray[CborValue]): seq[CborValue] =
+  var keyed: seq[(seq[byte], CborValue)]
+  for x in items:
+    keyed.add((encodeCbor(x), x))
+  keyed.sort(
+    proc(a, b: (seq[byte], CborValue)): int =
+      cmpBytes(a[0], b[0])
+  )
+  for i, x in keyed:
+    if i > 0 and x[0] == keyed[i - 1][0]:
+      continue
+    result.add(x[1])
+
+proc resolveProviderAddresses(
+    c: Ctx, rtId: string, names: openArray[string]
+): Result[seq[CborValue], Stop] =
+  ## Resolves each `--provider` entry (either a local instance id whose provider
+  ## record is discovered via `list_modules`, or a raw provider id) into a
+  ## deterministic-CBOR `logos.runtime.module_provider_address`.
+  var byInstance = initTable[string, Opt[LogosNSRuntimeModuleProviderAddress]]()
+  var cursor = Opt.none(string)
+  for _ in 0 ..< MaxListPages:
+    let req = LogosNSRuntimeControlListModulesRequest(cursor: cursor)
+    let r = rcCall(
+      c.rc, "list_modules", req, LogosNSRuntimeControlListModulesResponse, c.cancelFd
+    ).valueOr:
+      return err(c.rcStop(error))
+    for m in r.modules:
+      if m.instance.isSome:
+        byInstance[m.instance.get] = m.provider
+    if r.next_cursor.isNone:
+      break
+    cursor = r.next_cursor
+  var addrs: seq[CborValue]
+  for name in names:
+    if name in byInstance:
+      let prov = byInstance.getOrDefault(name)
+      if prov.isNone:
+        return err(refused("provider instance " & name & " has no provider record"))
+      let addr0 = prov.get
+      let prt = addr0.runtime_instance_id.get(rtId)
+      addrs.add(
+        cborMap(
+          (cbor("runtime_instance_id"), cbor(prt)),
+          (cbor("provider"), cbor(addr0.provider)),
+        )
+      )
+    else:
+      addrs.add(
+        cborMap(
+          (cbor("runtime_instance_id"), cbor(rtId)), (cbor("provider"), cbor(name))
+        )
+      )
+  ok(sortDedupCbor(addrs))
+
+proc runGrant(c: Ctx, cmd: LcnCliGrantCommand): Result[void, Stop] =
+  ## [5-8 Option 2; S15] Invokes `logos_capability_authority.issue_grant` on
+  ## `authority` through lcn_call's route. Actual grant issuance stays strictly
+  ## gated by the operator's offline `issue` policy rules.
+  if cmd.actions.len == 0:
+    return err(refused("grant issue requires at least one --action"))
+  if cmd.contract.len != 32:
+    return err(refused("grant issue --contract must be a 32-byte schema root"))
+  if cmd.expires_in_ms.isSome and cmd.expires_in_ms.get == 0'u64:
+    return err(refused("grant issue --expires-in must be greater than 0"))
+  let selfResp = rcCall(
+    c.rc,
+    "get_self",
+    LogosNSRuntimeControlGetSelfRequest(),
+    LogosNSRuntimeControlGetSelfResponse,
+    c.cancelFd,
+  ).valueOr:
+    return err(c.rcStop(error))
+  let rtId = selfResp.consumer.runtime_instance_id
+  let selfInst = selfResp.consumer.module_instance_id
+  let p = ?c.provider(
+    LcnCliProvider(
+      module: "logos_capability_authority", instance: Opt.some("authority")
+    )
+  )
+  let commitment = cborMap(
+    (cbor("commitment_model"), cbor(CommitmentModelId)),
+    (cbor("schema_root"), cbor(cmd.contract)),
+    (cbor("hash_profile"), cbor(HashProfileId)),
+    (cbor("hash_suite"), cbor(HashSuiteId)),
+  )
+  var hasDiscover = false
+  var otherActions: seq[CborValue]
+  var allActions: seq[CborValue]
+  for a in cmd.actions:
+    let nm = cbor(grantActionName(a.kind))
+    allActions.add(nm)
+    if a.kind == LcnCliGrantActionKind.Discover:
+      hasDiscover = true
+    else:
+      otherActions.add(nm)
+  allActions = sortDedupCbor(allActions)
+  otherActions = sortDedupCbor(otherActions)
+
+  var accessEntries: seq[CborEntry]
+  if cmd.methods.isSome:
+    var ms: seq[CborValue]
+    for m in cmd.methods.get:
+      ms.add(cbor(m))
+    accessEntries.add((cbor("methods"), cborArray(sortDedupCbor(ms))))
+  if cmd.publish_events.isSome:
+    var pe: seq[CborValue]
+    for ev in cmd.publish_events.get:
+      pe.add(cbor(ev))
+    accessEntries.add((cbor("publish_events"), cborArray(sortDedupCbor(pe))))
+  if cmd.subscribe_events.isSome:
+    var se: seq[CborValue]
+    for ev in cmd.subscribe_events.get:
+      se.add(cbor(ev))
+    accessEntries.add((cbor("subscribe_events"), cborArray(sortDedupCbor(se))))
+
+  var scopes: seq[CborValue]
+  if cmd.providers.isSome and cmd.providers.get.len > 0:
+    let provAddrs = ?c.resolveProviderAddresses(rtId, cmd.providers.get)
+    if hasDiscover and otherActions.len > 0:
+      # Discovery names no provider; split discover into its own scope so both
+      # discovery and provider-scoped calls work cleanly.
+      scopes.add(
+        cborMap(
+          (cbor("kind"), cbor("provider-access")),
+          (cbor("contract"), commitment),
+          (cbor("actions"), cborArray([cbor("discover")])),
+        )
+      )
+      var scEntries: seq[CborEntry] = @[
+        (cbor("kind"), cbor("provider-access")),
+        (cbor("contract"), commitment),
+        (cbor("actions"), cborArray(otherActions)),
+        (cbor("providers"), cborArray(provAddrs)),
+      ]
+      if accessEntries.len > 0:
+        scEntries.add((cbor("access"), cborMap(accessEntries)))
+      scopes.add(cborMap(scEntries))
+    else:
+      var scEntries: seq[CborEntry] = @[
+        (cbor("kind"), cbor("provider-access")),
+        (cbor("contract"), commitment),
+        (cbor("actions"), cborArray(allActions)),
+        (cbor("providers"), cborArray(provAddrs)),
+      ]
+      if accessEntries.len > 0:
+        scEntries.add((cbor("access"), cborMap(accessEntries)))
+      scopes.add(cborMap(scEntries))
+  else:
+    var scEntries: seq[CborEntry] = @[
+      (cbor("kind"), cbor("provider-access")),
+      (cbor("contract"), commitment),
+      (cbor("actions"), cborArray(allActions)),
+    ]
+    if accessEntries.len > 0:
+      scEntries.add((cbor("access"), cborMap(accessEntries)))
+    scopes.add(cborMap(scEntries))
+  scopes = sortDedupCbor(scopes)
+
+  var reqEntries: seq[CborEntry] = @[
+    (
+      cbor("consumer"),
+      cborMap(
+        (cbor("runtime_instance_id"), cbor(rtId)),
+        (cbor("module_instance_id"), cbor(selfInst)),
+      ),
+    ),
+    (
+      cbor("target"),
+      cborMap(
+        (cbor("runtime_instance_id"), cbor(rtId)),
+        (cbor("module_instance_id"), cbor(cmd.target_instance)),
+      ),
+    ),
+    (cbor("scopes"), cborArray(scopes)),
+  ]
+  if cmd.expires_in_ms.isSome:
+    let t = getTime()
+    let nowMs = uint64(toUnix(t) * 1000 + t.nanosecond div 1_000_000)
+    reqEntries.add((cbor("expires_at"), cbor(nowMs + cmd.expires_in_ms.get)))
+
+  let callRes = ?c.within.pmSend(p, "issue_grant", cborMap(reqEntries))
+  if callRes.cancelled:
+    return err(cancelled())
+  if not callRes.ok:
+    return err(classify(callRes))
+  let v = decodeCbor(callRes.response).valueOr:
+    return err(
+      Stop(
+        exit: ExitProvider,
+        code: $ecModule,
+        message: "the Capability Authority answer is not Logos deterministic CBOR",
+      )
+    )
+  let denial = v.lookup("denial")
+  if denial.isSome:
+    let code = denial.get.textOf("code")
+    let msg =
+      if code.len > 0:
+        "grant issuance denied (" & code & ")"
+      else:
+        "grant issuance denied"
+    return err(Stop(exit: ExitProvider, code: code, message: msg))
+  let errArm = v.lookup("error")
+  if errArm.isSome:
+    let code = errArm.get.textOf("code")
+    let detail = errArm.get.textOf("message")
+    let msg =
+      "grant issuance failed (" & code & ")" &
+      (if detail.len > 0: ": " & detail else: "")
+    return err(Stop(exit: ExitProvider, code: code, message: msg))
+  let grant = v.lookup("grant")
+  if grant.isNone:
+    return err(
+      Stop(
+        exit: ExitProvider,
+        code: $ecModule,
+        message: "unexpected issue_grant response shape",
+      )
+    )
+  let g = grant.get
+  let gid = g.textOf("grant_id")
+  let status = g.textOf("status")
+  var text = "grant " & gid & " issued to " & cmd.target_instance
+  if status.len > 0:
+    text.add(" (status " & status & ")")
+  let exp = g.lookup("expires_at")
+  if exp.isSome and exp.get.getUint64.isSome:
+    text.add(" expires_at " & $exp.get.getUint64.get)
+  c.pres.done(jsonOf(v), text).isOkOr:
+    return err(outputStop(error))
+  ok()
+
 # A request ---------------------------------------------------------------------------------
 
 func what(cmd: LcnCliCommand): string =
@@ -2025,6 +2271,8 @@ func what(cmd: LcnCliCommand): string =
       (if x.package.isSome: " " & x.package.get else: "")
   of LcnCliCommandKind.lcn_Cli_catalog_command:
     "catalog list"
+  of LcnCliCommandKind.lcn_Cli_grant_command:
+    "grant issue"
 
 proc run*(env: Env, job: Job): Done =
   ## [G344-G349, G418] One request: its output written to the launcher's
@@ -2092,6 +2340,8 @@ proc run*(env: Env, job: Job): Done =
       r = runPackage(c, job.msg.command.arm_lcn_Cli_package_command)
     of LcnCliCommandKind.lcn_Cli_catalog_command:
       r = runCatalog(c, job.msg.command.arm_lcn_Cli_catalog_command)
+    of LcnCliCommandKind.lcn_Cli_grant_command:
+      r = runGrant(c, job.msg.command.arm_lcn_Cli_grant_command)
     of LcnCliCommandKind.lcn_Cli_rc_command:
       r = runRc(c, job.msg.command.arm_lcn_Cli_rc_command)
   if r.isOk:
