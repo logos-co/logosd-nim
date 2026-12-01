@@ -7,4 +7,4 @@
 const
   NimblePkgVersion {.strdefine.} = ""
   lcnVersion* {.strdefine.} =
-    if NimblePkgVersion.len > 0: NimblePkgVersion else: "0.4.0-dev"
+    if NimblePkgVersion.len > 0: NimblePkgVersion else: "0.4.1-dev"

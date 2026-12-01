@@ -1,32 +1,37 @@
 # Running a Logos Node (Testnet v0.4: Storage + Delivery + RLN + Blockchain + OpenMetrics)
 
-This guide walks through building and running a full **Testnet v0.4** Logos node—combining **Storage** (`storage_module`), **LEZ RLN** (`lez_rln_module`), **RLN** (`rln_module`), **Membership Allocation Client** (`membership_allocation_client_module`), **Delivery** (`delivery_module`), **Blockchain** (`blockchain_module`), and **OpenMetrics** (`openmetrics_module`)—under a single `logosd` Runtime managed with `logosctl`. Every component is built reproducibly with Nix.
+This guide walks through running a full **Testnet v0.4** Logos node—combining **Storage** (`storage_module`), **LEZ RLN** (`lez_rln_module`), **RLN** (`rln_module`), **Membership Allocation Client** (`membership_allocation_client_module`), **Delivery** (`delivery_module`), **Blockchain** (`blockchain_module`), and **OpenMetrics** (`openmetrics_module`)—under a single `logosd` Runtime managed with `logosctl` and the built-in **Package Manager (`logos_package_manager`)**.
+
+In this architecture, **`storage_module`** is the single static bootstrap module (providing `lcn.storage_fetch` for `logos_package_manager`), and the other **6 Testnet v0.4 modules** are installed, verified, and upgraded as **SLH-DSA-SHA2-192s-signed `.lgx` packages**.
 
 - **Want a one-command local devnet first?** Jump to [§2.1 One-Command Local Devnet Launcher (`logos-node-nim`)](#21-one-command-local-devnet-launcher-logos-node-nim) (`nix run github:logos-co/logos-node-nim`).
-- **Want signed LGX package management (`N-6b`) instead of explicit Nix artifact paths?** See [§8 Packaged-Node Workflow (`N-6b`)](#8-packaged-node-workflow-n-6b-package-manager--signed-lgx-packages).
-- For a general introduction to `logosd`, `logosctl`, and custom modules, start with [TUTORIAL.md](TUTORIAL.md). For architecture, wire formats, and operational details, see [DAEMON.md](DAEMON.md) and [DEPLOYMENT.md](DEPLOYMENT.md).
+- **Prefer managing all 7 module binaries directly via Nix flakes without `.lgx` packages?** See [Appendix A: Direct Static Nix-Store Deployment (Unpackaged)](#appendix-a-direct-static-nix-store-deployment-unpackaged).
+- For a general introduction to `logosd`, `logosctl`, and packaging custom modules, start with [TUTORIAL.md](TUTORIAL.md). For architecture, wire formats, and operational details, see [DAEMON.md](DAEMON.md) and [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ---
 
 ## 1. Architecture Overview
 
-All seven node modules run as **`hosted_dynamic`** (`placement: "process"`) instances, each in its own `logos-module-host` process managed by `logosd`:
+Every node module runs in its own isolated `logos-module-host` process (`placement: "process"`). `storage_module` starts statically (`strategy: "hosted_dynamic"`) so `logos_package_manager` can fetch signed `.lgx` archives and catalogs over `lcn.storage_fetch`; the remaining six modules run as verified package-backed instances (`strategy: "package"` or runtime-pinned via `logosctl module create --package`):
 
-| Instance | Module | SDK | Contract / Interfaces | Persistent State (`<session>/state/modules/...`) |
-|---|---|---|---|---|
-| `storage` | `storage_module` | `logos-sdk-nim` | `storage_module.cddl` + implements `lcn.storage_fetch` & `lcn.metrics_source` | `storage/` (`key`, `mix-identity`, block store) |
-| `lez_rln` | `lez_rln_module` | `logos-sdk-rust` | `lez_rln_module.cddl` (LEZ RLN registry & payer wallet) | `lez_rln/` (`wallet-home/`) |
-| `rln` | `rln_module` | `logos-sdk-rust` | `rln_module.cddl` (RLN keystore, memberships, proofs) | `rln/` (sealed keystore, `rln_autounlock.secret`, nullifier log) |
-| `membership_alloc` | `membership_allocation_client_module` | `logos-sdk-rust` | `membership_allocation_client_module.cddl` (sponsored RLN allocation client) | `membership_alloc/` (`allocation_node.key`, mode `0600`) |
-| `delivery` | `delivery_module` | `logos-sdk-nim` | `delivery_module.cddl` (Messaging / Waku + Mix) + implements `lcn.metrics_source` | `delivery/` (`node.key`, `data/`) |
-| `blockchain` | `blockchain_module` | `logos-sdk-rust` | `blockchain_module.cddl` (v2) + extends `v1.cddl` + implements `lcn.metrics_source` | `blockchain/` (`keystore.yaml`, `node/`, `prover/`, `run/`, `spends.cbor`) |
-| `openmetrics` | `openmetrics_module` | `logos-sdk-cpp` | `openmetrics_module.cddl` (consumes `lcn.metrics_source`, serves `/metrics` & `/health`) | `openmetrics/` |
+| Instance | Module | Package Name | Deployment | Contract / Interfaces | Persistent State (`<session>/state/modules/...`) |
+|---|---|---|---|---|---|
+| `storage` | `storage_module` | *(static bootstrap)* | `hosted_dynamic` | `storage_module.cddl` + implements `lcn.storage_fetch` & `lcn.metrics_source` | `storage/` (`key`, `mix-identity`, block store) |
+| `package_manager` | `logos_package_manager` | *(bundled with `logosd`)* | composed by `logosd` | Package Manager contract; fetches `.lgx` & catalog from `storage` | `pm-state/` (verified package store & catalog) |
+| `lez_rln` | `lez_rln_module` | `logos.lez_rln` | signed `.lgx` | `lez_rln_module.cddl` (LEZ RLN registry & payer wallet) | `lez_rln/` (`wallet-home/`) |
+| `rln` | `rln_module` | `logos.rln` | signed `.lgx` | `rln_module.cddl` (RLN keystore, memberships, proofs) | `rln/` (sealed keystore, `rln_autounlock.secret`, nullifier log) |
+| `membership_alloc` | `membership_allocation_client_module` | `logos.membership_alloc` | signed `.lgx` | `membership_allocation_client_module.cddl` (sponsored RLN allocation client) | `membership_alloc/` (`allocation_node.key`, mode `0600`) |
+| `delivery` | `delivery_module` | `logos.delivery` | signed `.lgx` | `delivery_module.cddl` (Messaging / Waku + Mix) + implements `lcn.metrics_source` | `delivery/` (`node.key`, `data/`) |
+| `blockchain` | `blockchain_module` | `logos.blockchain` | signed `.lgx` | `blockchain_module.cddl` (v2) + extends `v1.cddl` + implements `lcn.metrics_source` | `blockchain/` (`keystore.yaml`, `node/`, `prover/`, `run/`, `spends.cbor`) |
+| `openmetrics` | `openmetrics_module` | `logos.openmetrics` | signed `.lgx` | `openmetrics_module.cddl` (consumes `lcn.metrics_source`, serves `/metrics` & `/health`) | `openmetrics/` |
 
 ### 1.1 Inter-Module Route Topology
 
-`delivery_module` is built without an embedded zerokit/on-chain RLN engine; it delegates all RLN proof generation, validation, and quota checks over Runtime routes. `membership_allocation_client_module` sits alongside `rln_module` and `lez_rln_module` so operators can request sponsored RLN memberships over libp2p without holding LEZ funds. `openmetrics_module` scrapes `blockchain`, `storage`, and `delivery` exclusively over least-privilege `lcn.metrics_source` Runtime routes:
+`package_manager` fetches signed `.lgx` packages and `catalog.cbor` from `storage` over `lcn.storage_fetch` (granted automatically by `logosd` system rules S9–S11). `delivery_module` is built without an embedded zerokit/on-chain RLN engine; it delegates all RLN proof generation, validation, and quota checks over Runtime routes. `membership_allocation_client_module` sits alongside `rln_module` and `lez_rln_module` so operators can request sponsored RLN memberships over libp2p without holding LEZ funds. `openmetrics_module` scrapes `blockchain`, `storage`, and `delivery` exclusively over least-privilege `lcn.metrics_source` Runtime routes:
 
 ```text
+package_manager  ──(lcn.storage_fetch)──▶  storage  ──▶  Testnet Storage network / seeder
+
 delivery_module  ──(Runtime route)──▶  rln_module  ──(Runtime route)──▶  lez_rln_module  ──▶  LEZ sequencer
 
 membership_allocation_client_module  ──(libp2p /logos/paymaster/rln-membership/1.0.0)──▶  RLN allocator
@@ -36,8 +41,8 @@ openmetrics_module  ──(lcn.metrics_source routes only)──▶  {blockchain
         └──▶  http://127.0.0.1:9464/{health,metrics}  (Prometheus scrape endpoint)
 ```
 
-- Because every module runs `hosted_dynamic`, **no storage chunks, RLN secrets/proofs, delivery messages, blockchain wallet/chain payloads, or scraped metrics pass through `logosd`**.
-- `logosctl call` and `logosctl subscribe` communicate directly with each module's host through the lazily started `lcn_call` Module Host.
+- Because every module runs in its own `logos-module-host` process, **no storage chunks, RLN secrets/proofs, delivery messages, blockchain wallet/chain payloads, or scraped metrics pass through `logosd`**.
+- `logosctl call`, `logosctl subscribe`, `logosctl catalog`, and `logosctl package` communicate directly with each module's host through the lazily started `lcn_call` Module Host.
 
 ### 1.2 Testnet v0.4 Ports & Firewall
 
@@ -55,7 +60,7 @@ When running on **Testnet v0.4**, allow inbound P2P traffic only on the public p
 
 ---
 
-## 2. Quick-Start Launcher & Building Everything with Nix
+## 2. Quick-Start Launcher & Bootstrap Prerequisites
 
 Supported systems: `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`.
 
@@ -83,11 +88,11 @@ nix run github:logos-co/logos-node-nim -- stop
 nix run github:logos-co/logos-node-nim -- reset --yes
 ```
 
-For full **Testnet v0.4** customization (custom configs, `membership_allocation_client_module`, `openmetrics_module`, kernel-only relay mode, Blend core node, or signed LGX packages), follow the full build and configuration walkthrough below.
+For full **Testnet v0.4** customization (custom configs, `membership_allocation_client_module`, `openmetrics_module`, kernel-only relay mode, Blend core node, or managing modules through `logos_package_manager`), follow the walkthrough below.
 
-### 2.2 Building All Components with Nix
+### 2.2 Building the Bootstrap Binaries with Nix
 
-Create a working directory and build every component with `--out-link` (`-o`) so each output stays pinned as a Nix GC root:
+When installing the 6 node modules from a Testnet / Storage catalog, you only need to build `logosctl` (which links `logosd`, `logos-module-host`, `liblcn_call`, and `liblogos_package_manager`), `lcn-common`, `lcn-pkg`, and the single bootstrap `storage_module`:
 
 ```sh
 mkdir -p ~/logos-node/out ~/logos-node/cfg && cd ~/logos-node
@@ -95,275 +100,23 @@ mkdir -p ~/logos-node/out ~/logos-node/cfg && cd ~/logos-node
 # 1. Daemon, CLI shell, Module Host, and companion lcn_call / Package Manager libraries
 nix build 'github:logos-co/logosd-nim#logosctl' -o out/logosctl
 
-# 2. Language-neutral SDK tools (for reading schema roots & building config declarations)
+# 2. Language-neutral SDK tools (for reading schema roots)
 nix build 'github:logos-co/logos-sdk-common#lcn-common' -o out/lcn-common
 
-# 3. Storage module (liblogos_storage_module + configuration-declaration.cbor)
+# 3. LGX package producer & catalog CLI (needed if building/seeding your own packages in §5)
+nix build 'github:logos-co/logos-core-nim#lcn-pkg' -o out/lcn-pkg
+
+# 4. Single static bootstrap module: storage_module (implements lcn.storage_fetch & lcn.metrics_source)
 nix build 'github:dlipicar/logos-storage-nim/logos-core-module?dir=logos_module' -o out/storage
 
-# 4. LEZ RLN registry & wallet module (liblogos_lez_rln_module + configuration-declaration.cbor + .lcnbd)
-nix build 'github:dlipicar/logos-rln-modules/logos-core-module?dir=logos-lez-rln-module/logos_module' -o out/lez-rln
-
-# 5. RLN membership & prover/verifier module (liblogos_rln_module + configuration-declaration.cbor + .lcnbd)
-nix build 'github:dlipicar/logos-rln-modules/logos-core-module?dir=logos-rln-module/logos_module' -o out/rln
-
-# 6. Membership Allocation Client module (logos-sdk-rust: liblogos_membership_allocation_client_module + .lcnbd)
-nix build 'github:dlipicar/logos-membership-allocation-client-module/logos-core-module?dir=logos_module' -o out/membership-alloc
-
-# 7. Delivery module (liblogos_delivery_module + configuration-declaration.cbor)
-nix build 'github:dlipicar/logos-delivery/logos-core-module?dir=logos_module' -o out/delivery
-
-# 8. Blockchain module (liblogos_blockchain_module + CDDL + .lcnbd)
-#    Note: the root default package of logos-blockchain is logos-blockchain-c, so select #blockchain-module.
-nix build 'github:dlipicar/logos-blockchain/lcn/blockchain-module#blockchain-module' -o out/blockchain
-
-# 9. OpenMetrics exporter module (logos-sdk-cpp: liblogos_openmetrics_module + configuration-declaration.cbor + .lcnbd)
-nix build 'github:dlipicar/openmetrics-module/logos-core-module?dir=logos_module' -o out/openmetrics
-
-export PATH="$PWD/out/logosctl/bin:$PATH"
+export PATH="$PWD/out/logosctl/bin:$PWD/out/lcn-common/bin:$PWD/out/lcn-pkg/bin:$PATH"
 ```
 
-> **macOS note:** Keep the `out/*` symlinks (or a Nix profile) while the session exists. Rebuilding a module library on macOS produces different bytes and therefore a different BLAKE3-256 hash than the one pinned in `daemon-config.cbor` ([DEPLOYMENT.md §22](DEPLOYMENT.md#22-builds)).
-
-### 2.3 Optional: Single-Flake Composition
-
-To pin all Testnet v0.4 node components in one `flake.nix` and build them with a single `nix build`:
-
-```nix
-{
-  description = "Logos Testnet v0.4 node (logosd + 7 hosted modules)";
-
-  inputs = {
-    logosd-nim.url = "github:logos-co/logosd-nim";
-    logos-sdk-common.follows = "logosd-nim/logos-sdk-common";
-    logos-sdk-nim.follows = "logosd-nim/logos-sdk-nim";
-    logos-core-nim.follows = "logosd-nim/logos-core-nim";
-    logos-sdk-rust = {
-      url = "github:logos-co/logos-sdk-rust";
-      inputs.logos-sdk-common.follows = "logos-sdk-common";
-      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
-      inputs.logosd-nim.follows = "logosd-nim";
-    };
-    logos-sdk-cpp = {
-      url = "github:logos-co/logos-sdk-cpp";
-      inputs.logos-sdk-common.follows = "logos-sdk-common";
-      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
-      inputs.logosd-nim.follows = "logosd-nim";
-    };
-    nixpkgs.follows = "logos-sdk-common/nixpkgs";
-
-    logos-storage = {
-      url = "github:dlipicar/logos-storage-nim/logos-core-module?dir=logos_module";
-      inputs.logos-sdk-common.follows = "logos-sdk-common";
-      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
-    };
-    logos-lez-rln = {
-      url = "github:dlipicar/logos-rln-modules/logos-core-module?dir=logos-lez-rln-module/logos_module";
-      inputs.logos-sdk-common.follows = "logos-sdk-common";
-      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
-      inputs.logos-sdk-rust.follows = "logos-sdk-rust";
-    };
-    logos-rln = {
-      url = "github:dlipicar/logos-rln-modules/logos-core-module?dir=logos-rln-module/logos_module";
-      inputs.logos-sdk-common.follows = "logos-sdk-common";
-      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
-      inputs.logos-sdk-rust.follows = "logos-sdk-rust";
-    };
-    logos-membership-alloc = {
-      url = "github:dlipicar/logos-membership-allocation-client-module/logos-core-module?dir=logos_module";
-      inputs.logos-sdk-common.follows = "logos-sdk-common";
-      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
-      inputs.logos-core-nim.follows = "logos-core-nim";
-      inputs.logosd-nim.follows = "logosd-nim";
-      inputs.logos-sdk-rust.follows = "logos-sdk-rust";
-    };
-    logos-delivery = {
-      url = "github:dlipicar/logos-delivery/logos-core-module?dir=logos_module";
-      inputs.logos-sdk-common.follows = "logos-sdk-common";
-      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
-    };
-    logos-blockchain = {
-      url = "github:dlipicar/logos-blockchain/lcn/blockchain-module";
-      inputs.logos-sdk-common.follows = "logos-sdk-common";
-      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
-      inputs.logos-core-nim.follows = "logos-core-nim";
-      inputs.logosd-nim.follows = "logosd-nim";
-      inputs.logos-sdk-rust.follows = "logos-sdk-rust";
-    };
-    logos-openmetrics = {
-      url = "github:dlipicar/openmetrics-module/logos-core-module?dir=logos_module";
-      inputs.logos-sdk-common.follows = "logos-sdk-common";
-      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
-      inputs.logos-core-nim.follows = "logos-core-nim";
-      inputs.logosd-nim.follows = "logosd-nim";
-      inputs.logos-sdk-cpp.follows = "logos-sdk-cpp";
-    };
-  };
-
-  outputs = {
-    self,
-    nixpkgs,
-    logosd-nim,
-    logos-sdk-common,
-    logos-storage,
-    logos-lez-rln,
-    logos-rln,
-    logos-membership-alloc,
-    logos-delivery,
-    logos-blockchain,
-    logos-openmetrics,
-    ...
-  }:
-    let
-      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
-      forAll = f: nixpkgs.lib.genAttrs systems (system: f system nixpkgs.legacyPackages.${system});
-    in {
-      packages = forAll (system: pkgs: {
-        default = pkgs.symlinkJoin {
-          name = "logos-node-bundle";
-          paths = [
-            logosd-nim.packages.${system}.logosctl
-            logos-sdk-common.packages.${system}.lcn-common
-          ];
-          postBuild = ''
-            ln -s ${logos-storage.packages.${system}.storage-module}                                   $out/storage
-            ln -s ${logos-lez-rln.packages.${system}.lez-rln-module}                                   $out/lez-rln
-            ln -s ${logos-rln.packages.${system}.rln-module}                                           $out/rln
-            ln -s ${logos-membership-alloc.packages.${system}.membership-allocation-client-module}     $out/membership-alloc
-            ln -s ${logos-delivery.packages.${system}.delivery-module}                                 $out/delivery
-            ln -s ${logos-blockchain.packages.${system}.blockchain-module}                             $out/blockchain
-            ln -s ${logos-openmetrics.packages.${system}.openmetrics-module}                           $out/openmetrics
-          '';
-        };
-      });
-    };
-}
-```
+> **macOS note:** Keep the `out/storage` symlink (or a Nix profile) while the session exists. Rebuilding `storage_module` on macOS produces different bytes and therefore a different BLAKE3-256 hash than the one pinned for the static `storage` bootstrap entry ([DEPLOYMENT.md §22](DEPLOYMENT.md#22-builds)). All six `.lgx`-packaged modules are verified and stored inside `package_manager`'s own store and are unaffected by Nix garbage collection.
 
 ---
 
-## 3. Extracting Hashes, Contract Roots, and Configuration Declarations
-
-Each module entry in `daemon-config.diag` pins:
-1. Its shared library's absolute path and **BLAKE3-256** digest (`hash`).
-2. Its **contract schema root(s)**:
-   - `storage_module`: `primary_contract` + `implements` (`lcn.storage_fetch` `09f784c92559ee90dcbf3a47248fdaaf64abbfc29b766dc511edbd9587e72429` + `lcn.metrics_source` `3ada1c27f23d15cce47a06364185cf528b5131f94025a5ba4e66434b4b381cd3`).
-   - `lez_rln_module`: `primary_contract`.
-   - `rln_module`: `primary_contract`.
-   - `membership_allocation_client_module`: `primary_contract` (`95464326411d263c541e65650bd467ce03195e9adf475302f2fc73db0ceadc1f`).
-   - `delivery_module`: `primary_contract` + `implements` (`lcn.metrics_source` `3ada1c27f23d15cce47a06364185cf528b5131f94025a5ba4e66434b4b381cd3`).
-   - `blockchain_module`: `primary_contract` (v2) + **`extends` (v1)** + `implements` (`lcn.metrics_source` `3ada1c27f23d15cce47a06364185cf528b5131f94025a5ba4e66434b4b381cd3`) — omitting `extends` fails start with `initialization-failed`.
-   - `openmetrics_module`: `primary_contract` (`9d2a8b2ad033753d5072a44dcd63e9e3fb72bf27910e595bf5e2f7ade0df4539`); consumes shared `lcn.metrics_source` (`3ada1c27f23d15cce47a06364185cf528b5131f94025a5ba4e66434b4b381cd3`).
-3. Its serialized `configuration` declaration bytes (`lcn.configuration_declaration`). `out/storage`, `out/lez-rln`, `out/rln`, `out/membership-alloc`, `out/delivery`, and `out/openmetrics` ship `configuration-declaration.cbor` directly; for `blockchain_module` we derive it from `blockchain_module.lcnbd` and `blockchain_config.cddl`.
-
-Compute every value cleanly into `cfg/roots.env`:
-
-```sh
-EXT=$( [ "$(uname -s)" = "Darwin" ] && echo dylib || echo so )
-
-STORAGE_LIB=$(realpath "out/storage/lib/liblogos_storage_module.$EXT")
-LEZ_RLN_LIB=$(realpath "out/lez-rln/lib/liblogos_lez_rln_module.$EXT")
-RLN_LIB=$(realpath "out/rln/lib/liblogos_rln_module.$EXT")
-MAC_LIB=$(realpath "out/membership-alloc/lib/liblogos_membership_allocation_client_module.$EXT")
-DELIVERY_LIB=$(realpath "out/delivery/lib/liblogos_delivery_module.$EXT")
-BLOCKCHAIN_LIB=$(realpath "out/blockchain/lib/liblogos_blockchain_module.$EXT")
-OPENMETRICS_LIB=$(realpath "out/openmetrics/lib/liblogos_openmetrics_module.$EXT")
-
-STORAGE_HASH=$(nix run nixpkgs#b3sum -- --no-names "$STORAGE_LIB")
-LEZ_RLN_HASH=$(nix run nixpkgs#b3sum -- --no-names "$LEZ_RLN_LIB")
-RLN_HASH=$(nix run nixpkgs#b3sum -- --no-names "$RLN_LIB")
-MAC_HASH=$(nix run nixpkgs#b3sum -- --no-names "$MAC_LIB")
-DELIVERY_HASH=$(nix run nixpkgs#b3sum -- --no-names "$DELIVERY_LIB")
-BLOCKCHAIN_HASH=$(nix run nixpkgs#b3sum -- --no-names "$BLOCKCHAIN_LIB")
-OPENMETRICS_HASH=$(nix run nixpkgs#b3sum -- --no-names "$OPENMETRICS_LIB")
-
-# Describe storage_module and delivery_module CDDLs into .lcnbd to read their exact schema roots:
-mkdir -p cfg/desc
-./out/lcn-common/bin/lcn-common describe --out:cfg/desc out/storage/storage_module.cddl
-./out/lcn-common/bin/lcn-common describe --out:cfg/desc out/delivery/delivery_module.cddl
-
-nix run 'nixpkgs#python3.withPackages(p: [p.cbor2])' -- - <<'PY' > cfg/roots.env
-import cbor2, pathlib
-
-def load(p):
-    return cbor2.load(open(p, "rb"))
-
-storage_desc     = load("cfg/desc/storage_module.lcnbd")
-lez_rln_desc     = load("out/lez-rln/lez_rln_module.lcnbd")
-rln_desc         = load("out/rln/rln_module.lcnbd")
-mac_desc         = load("out/membership-alloc/membership_allocation_client_module.lcnbd")
-delivery_desc    = load("cfg/desc/delivery_module.lcnbd")
-bc_desc          = load("out/blockchain/share/logos-blockchain-module/blockchain_module.lcnbd")
-openmetrics_desc = load("out/openmetrics/openmetrics_module.lcnbd")
-
-storage_root        = storage_desc["documents"][0]["root"].hex()
-storage_fetch_root  = "09f784c92559ee90dcbf3a47248fdaaf64abbfc29b766dc511edbd9587e72429"
-metrics_source_root = "3ada1c27f23d15cce47a06364185cf528b5131f94025a5ba4e66434b4b381cd3"
-lez_rln_root        = lez_rln_desc["documents"][0]["root"].hex()
-rln_root            = rln_desc["documents"][0]["root"].hex()
-mac_root            = mac_desc["documents"][0]["root"].hex()
-delivery_root       = delivery_desc["documents"][0]["root"].hex()
-bc_v2_root          = bc_desc["documents"][0]["root"].hex()
-bc_v1_root          = bc_desc["extends"][0].hex() if "extends" in bc_desc else bc_desc["documents"][1]["root"].hex()
-openmetrics_root    = openmetrics_desc["documents"][0]["root"].hex()
-
-storage_cfg_decl     = pathlib.Path("out/storage/configuration-declaration.cbor").read_bytes().hex()
-lez_rln_cfg_decl     = pathlib.Path("out/lez-rln/configuration-declaration.cbor").read_bytes().hex()
-rln_cfg_decl         = pathlib.Path("out/rln/configuration-declaration.cbor").read_bytes().hex()
-mac_cfg_decl         = pathlib.Path("out/membership-alloc/configuration-declaration.cbor").read_bytes().hex()
-delivery_cfg_decl    = pathlib.Path("out/delivery/configuration-declaration.cbor").read_bytes().hex()
-openmetrics_cfg_decl = pathlib.Path("out/openmetrics/configuration-declaration.cbor").read_bytes().hex()
-
-# Build deterministic CBOR lcn.configuration_declaration for blockchain_config.cddl:
-bc_cfg_doc  = pathlib.Path("out/blockchain/share/logos-blockchain-module/blockchain_config.cddl").read_text("utf-8")
-bc_cfg_meta = bc_desc["configuration"]
-bc_cfg_root = bc_cfg_meta["document"]["root"]
-bc_cfg_sub  = next(
-    d["subtree"] for d in bc_cfg_meta["document"]["declarations"]
-    if d["name"] == bc_cfg_meta["root"]
-)
-bc_cfg_decl = cbor2.dumps({
-    "schema": {
-        "document": bc_cfg_doc,
-        "root": bc_cfg_meta["root"],
-        "schema_commitment": {
-            "commitment_model": "logos.commitment-model.2026-10",
-            "hash_profile": "logos.hash-profile.2026-08.choice-index",
-            "hash_suite": "logos.hash-suite.blake3-256",
-            "schema_root": bc_cfg_root,
-            "schema_subtree_root": bc_cfg_sub,
-        },
-    }
-}, canonical=True).hex()
-
-for k, v in [
-    ("STORAGE_ROOT", storage_root),
-    ("STORAGE_FETCH_ROOT", storage_fetch_root),
-    ("METRICS_SOURCE_ROOT", metrics_source_root),
-    ("LEZ_RLN_ROOT", lez_rln_root),
-    ("RLN_ROOT", rln_root),
-    ("MAC_ROOT", mac_root),
-    ("DELIVERY_ROOT", delivery_root),
-    ("BC_V2_ROOT", bc_v2_root),
-    ("BC_V1_ROOT", bc_v1_root),
-    ("OPENMETRICS_ROOT", openmetrics_root),
-    ("STORAGE_CFG_DECL", storage_cfg_decl),
-    ("LEZ_RLN_CFG_DECL", lez_rln_cfg_decl),
-    ("RLN_CFG_DECL", rln_cfg_decl),
-    ("MAC_CFG_DECL", mac_cfg_decl),
-    ("DELIVERY_CFG_DECL", delivery_cfg_decl),
-    ("BC_CFG_DECL", bc_cfg_decl),
-    ("OPENMETRICS_CFG_DECL", openmetrics_cfg_decl),
-]:
-    print(f"{k}={v}")
-PY
-
-. ./cfg/roots.env
-```
-
----
-
-## 4. Writing the Module Configuration Files
+## 3. Writing the Module Configuration Files
 
 All seven modules load their typed configuration at initialization (`live_reconfiguration = false`).
 
@@ -378,9 +131,9 @@ export RLN_RELAY_ID="726c6e2f77616b752d726c6e2d72656c61792f76322e302e30000000000
 export RLN_MIX_ID="6d69782d726c6e2d7370616d2d70726f74656374696f6e2f7631000000000000"
 ```
 
-### 4.1 Storage (`cfg/storage.diag`)
+### 3.1 Storage (`cfg/storage.diag`)
 
-Every field is optional; the module keeps its node key and block store inside `<session>/state/modules/storage/` and automatically exposes metrics via `lcn.metrics_source`.
+Every field is optional; the module keeps its node key and block store inside `<session>/state/modules/storage/` and automatically exposes both `lcn.storage_fetch` (for `package_manager`) and `lcn.metrics_source` (for `openmetrics`).
 
 ```sh
 cat > cfg/storage.diag <<'EOF'
@@ -395,11 +148,11 @@ cat > cfg/storage.diag <<'EOF'
 EOF
 ```
 
-> **Joining a live Storage network:** Replace `listen_ip` with `"0.0.0.0"`, set a fixed `listen_port` (e.g., `8070`), set `"nat": "auto"` (or your public `extip`), and add `"bootstrap": ["spr:..."]`. To enable path-based `upload_file` / `download_to_file`, add `"files": {"import_roots": ["/abs/dir"], "export_roots": ["/abs/dir"]}`.
+> **Joining a live Storage network (or connecting to a package seeder):** Replace `listen_ip` with `"0.0.0.0"`, set a fixed `listen_port` (e.g., `8070`), set `"nat": "auto"` (or your public `extip`), and add `"bootstrap": ["spr:..."]`. To enable path-based `upload_file` / `download_to_file` (required when seeding your own `.lgx` packages in [§5.3](#53-uploading-lgx-packages--catalog-to-storage_module)), add `"files": {"import_roots": ["/abs/dir"], "export_roots": ["/abs/dir"]}`.
 
 > **Storage v0.6.0 Mix Private Downloads:** To enable anonymous Mix downloads (`private: true` on `download_init`, `download_to_file`, `fetch`, or `manifest`), add a `"mix"` section configuring `"enabled": true`, `"pool": [...]` (mix relay descriptors), and `"dht_proxies": ["spr:..."]` (without `mix.enabled` and `mix.dht_proxies`, `private: true` returns `mix-not-configured`).
 
-### 4.2 LEZ RLN (`cfg/lez-rln.diag`)
+### 3.2 LEZ RLN (`cfg/lez-rln.diag`)
 
 Points `lez_rln_module`'s wallet home (`<session>/state/modules/lez_rln/wallet-home`) at the LEZ sequencer and pins the CAIP-2 network reference (`"testnet"`). Note that once initialized, a wallet home cannot be re-pointed to a different `sequencer_url` or `network`.
 
@@ -415,7 +168,7 @@ EOF
 
 > **Using a local LEZ sequencer instead of testnet:** Build the sequencer with `nix build 'github:dlipicar/logos-rln-modules/logos-core-module?dir=logos-lez-rln-module/logos_module#lez-sequencer'`, run it locally, and point `sequencer_url` at `http://127.0.0.1:<port>/` (omitting `network` if using a custom local chain).
 
-### 4.3 RLN (`cfg/rln.diag`)
+### 3.3 RLN (`cfg/rln.diag`)
 
 Configures the shared rate-limit epoch (`epoch_size_sec`, must match `delivery.diag`), keeps the testnet registry's root window warm for `validate_proof`, and sets `provision` explicitly (`false` avoids spending payer funds automatically; set `true` once the `lez_rln` payer address is funded, or use `membership_allocation_client_module` below to request a sponsored membership without holding LEZ funds).
 
@@ -436,7 +189,7 @@ cat > cfg/rln.diag <<EOF
 EOF
 ```
 
-### 4.4 Membership Allocation Client (`cfg/membership-alloc.diag`)
+### 3.4 Membership Allocation Client (`cfg/membership-alloc.diag`)
 
 Runs an isolated loopback libp2p client node whose persistent secp256k1 key is stored at `<session>/state/modules/membership_alloc/allocation_node.key` (mode `0600`) so its `peer_id` stays stable across restarts. All configuration fields are optional; populate `default_bootstrap_peers` with your Testnet v0.4 allocator discovery bootstrap multiaddrs (or pass `bootstrap_peers` per call).
 
@@ -450,7 +203,7 @@ EOF
 
 > **Adding default allocator bootstrap peers:** Add `"default_bootstrap_peers": ["/dns4/.../tcp/.../p2p/<peerId>"]` so `membership_alloc.discover` and `membership_alloc.request` do not need to repeat `bootstrap_peers` on each call.
 
-### 4.5 Delivery (`cfg/delivery.diag`)
+### 3.5 Delivery (`cfg/delivery.diag`)
 
 `delivery_module` connects to `rln_module` over a Runtime route via `rln` (and `mix_rln` when Mix is enabled) and exposes metrics via `lcn.metrics_source`. `dns_name_servers` is required and must be non-empty.
 
@@ -512,7 +265,7 @@ EOF
 
 > **Local / loopback Delivery testing:** Omit `"preset"`, set `"listen_ip": "127.0.0.1"`, `"tcp_port": 0`, `"discv5": false`, `"discovery": "none"`, `"mix": false` (omitting `"mix_rln"`), and `"dns_name_servers": ["127.0.0.1"]` while keeping the `"rln"` block (bound to the `"rln"` instance via Capability Authority policy below). Never select `"preset": "twn"` or `"cluster_id": 1` (refused as embedded on-chain EVM RLN).
 
-### 4.6 Blockchain (`cfg/blockchain.diag`)
+### 3.6 Blockchain (`cfg/blockchain.diag`)
 
 `blockchain_module` requires `deployment`, `network` (`listen_host`, non-zero `port`, `nat`), `blend` (distinct non-zero `port`), and `time.ntp_server`. Setting `"metrics": {"open_metrics": true}` enables its `lcn.metrics_source` text exporter so `openmetrics_module` can scrape it.
 
@@ -566,7 +319,7 @@ EOF
 > - Point `"time": {"ntp_server": "pool.ntp.org:123"}` at a real NTP server (`127.0.0.1:9` disables outbound NTP for offline testing).
 > - Omit `prolonged_bootstrap_period` to use the network default (1 hour).
 
-### 4.7 OpenMetrics (`cfg/openmetrics.diag`)
+### 3.7 OpenMetrics (`cfg/openmetrics.diag`)
 
 `openmetrics_module` binds **`127.0.0.1`** by default (safe loopback bind) on port `9464` and scrapes `blockchain` (`text`), `storage` (`data`), and `delivery` (`text`) on demand via their shared `lcn.metrics_source` interface, injecting an authoritative `module="<label>"` label on every exported series:
 
@@ -590,15 +343,55 @@ EOF
 
 ---
 
-## 5. Daemon Configuration & Capability-Authority Policy
+## 4. Operator Path 1: Installing from a Testnet / Storage Catalog (Standard Path)
 
-### 5.1 `cfg/daemon-config.diag`
+For standard Testnet v0.4 node operators, the release team publishes:
+1. The release SLH-DSA-SHA2-192s **public key** (`release-v04.pub`) and key ID (`release-v04`).
+2. The Storage **catalog locator** (`CATALOG_OBJECT`, hex bytes of the Storage CID) and **BLAKE3-256 digest** (`CATALOG_DIGEST`, 64 hex digits).
+3. The package versions (e.g., `PKG_VER=0.4.0`) and contract schema roots (also queryable from any `.lcnbd` or via `logosctl package inspect`).
 
-Notice:
-- Recommended node deadlines (`stop_deadline_ms: 15000`, `shutdown_grace_ms: 20000`, `transport.write_stall_timeout_ms: 10000`).
-- `implements` includes `lcn.metrics_source` (`METRICS_SOURCE_ROOT`) on `storage`, `delivery`, and `blockchain` (and `lcn.storage_fetch` on `storage`).
-- `ordering` ensures `lez_rln` starts before `rln`, `rln` starts before `delivery`, and `blockchain`/`storage`/`delivery` start before `openmetrics`.
-- W3-S `orchestration.preparations` cleanly call `stop` (with `undo: start`) on `storage`, `delivery`, and `openmetrics` before shutdown.
+*(If you are building and seeding your own packages for a private devnet, complete [§5](#5-operator-path-2-building-packaging-and-seeding-your-own-lgx-packages) first to obtain `CATALOG_OBJECT`, `CATALOG_DIGEST`, and your signing public key, then return here.)*
+
+### 4.1 Bootstrap Storage Metadata & `cfg/daemon-config.diag`
+
+Only the single bootstrap `storage` instance pins a local Nix library path and BLAKE3-256 hash. Every other node module uses `"implementation": {"strategy": "package", "placement": "process", "package": {"package": "...", "version": "..."}}`—omitting artifact hashes, `primary_contract`, `implements`, `extends`, and `configuration`, because `logosd` receives all of them from `package_manager`'s verified handoff!
+
+Compute `storage_module`'s bootstrap variables:
+
+```sh
+EXT=$( [ "$(uname -s)" = "Darwin" ] && echo dylib || echo so )
+STORAGE_LIB=$(realpath "out/storage/lib/liblogos_storage_module.$EXT")
+STORAGE_HASH=$(nix run nixpkgs#b3sum -- --no-names "$STORAGE_LIB")
+STORAGE_FETCH_ROOT="09f784c92559ee90dcbf3a47248fdaaf64abbfc29b766dc511edbd9587e72429"
+METRICS_SOURCE_ROOT="3ada1c27f23d15cce47a06364185cf528b5131f94025a5ba4e66434b4b381cd3"
+
+mkdir -p cfg/desc
+lcn-common describe --out:cfg/desc out/storage/storage_module.cddl
+STORAGE_ROOT=$(nix run 'nixpkgs#python3.withPackages(p: [p.cbor2])' -- -c \
+  'import cbor2; print(cbor2.load(open("cfg/desc/storage_module.lcnbd","rb"))["documents"][0]["root"].hex())')
+STORAGE_CFG_DECL=$(nix run 'nixpkgs#python3' -- -c \
+  'import pathlib; print(pathlib.Path("out/storage/configuration-declaration.cbor").read_bytes().hex())')
+
+# Set from the Testnet v0.4 release announcement (or from §5.3 when self-seeding):
+export PKG_VER="0.4.0"
+export CATALOG_OBJECT="<hex-catalog-storage-locator>"
+export CATALOG_DIGEST="<64-hex-blake3-catalog-digest>"
+# Contract roots for policy rules and W3-S preparations (from release notes or §5 / Appendix A):
+export LEZ_RLN_ROOT="<64-hex-lez-rln-root>"
+export RLN_ROOT="<64-hex-rln-root>"
+export MAC_ROOT="95464326411d263c541e65650bd467ce03195e9adf475302f2fc73db0ceadc1f"
+export DELIVERY_ROOT="<64-hex-delivery-root>"
+export BC_V2_ROOT="<64-hex-blockchain-v2-root>"
+export BC_V1_ROOT="<64-hex-blockchain-v1-root>"
+export OPENMETRICS_ROOT="9d2a8b2ad033753d5072a44dcd63e9e3fb72bf27910e595bf5e2f7ade0df4539"
+```
+
+Write `cfg/daemon-config.diag`:
+
+- Recommended node deadlines: `stop_deadline_ms: 15000`, `shutdown_grace_ms: 20000`, `transport.write_stall_timeout_ms: 10000`.
+- `package_manager` binds `"main"` to the bootstrap `"storage"` instance and sets `"allow_runtime_pins": true` so optional modules can also be instantiated live via `logosctl module create --package`.
+- `logosd` automatically enforces **PM-first ordering** (starting `package_manager` before any `strategy: "package"` instance) and automatically installs system rules **S9–S14** for `package_manager` <-> `storage` and `lcn_call` <-> `package_manager`.
+- W3-S `orchestration.preparations` cleanly call `stop` (with `undo: start`) on `storage`, `delivery`, and `openmetrics` before shutdown (`delivery` and `openmetrics` carry explicit `"contract"` roots because package-backed module entries omit `primary_contract`).
 - Leave `runtime.module_host_env` unset so neither `blockchain_module`'s 24 forbidden config env vars nor `rln_module`'s `LOGOS_RLN_DISABLE_AUTO_UNLOCK` leak into Module Hosts.
 
 ```sh
@@ -660,159 +453,75 @@ cat > cfg/daemon-config.diag <<EOF
       "instance": "lez_rln",
       "module": "lez_rln_module",
       "implementation": {
-        "strategy": "hosted_dynamic",
+        "strategy": "package",
         "placement": "process",
-        "artifact": {
-          "id": "lez_rln_module",
-          "local_path": "$LEZ_RLN_LIB",
-          "hash": h'$LEZ_RLN_HASH',
-          "hash_suite": "logos.hash-suite.blake3-256"
-        }
+        "package": {"package": "logos.lez_rln", "version": "$PKG_VER"}
       },
-      "primary_contract": {
-        "commitment_model": "logos.commitment-model.2026-10",
-        "hash_profile": "logos.hash-profile.2026-08.choice-index",
-        "hash_suite": "logos.hash-suite.blake3-256",
-        "schema_root": h'$LEZ_RLN_ROOT'
-      },
-      "state_assignment": "lez_rln",
-      "configuration": h'$LEZ_RLN_CFG_DECL'
+      "state_assignment": "lez_rln"
     },
     {
       "instance": "rln",
       "module": "rln_module",
       "implementation": {
-        "strategy": "hosted_dynamic",
+        "strategy": "package",
         "placement": "process",
-        "artifact": {
-          "id": "rln_module",
-          "local_path": "$RLN_LIB",
-          "hash": h'$RLN_HASH',
-          "hash_suite": "logos.hash-suite.blake3-256"
-        }
+        "package": {"package": "logos.rln", "version": "$PKG_VER"}
       },
-      "primary_contract": {
-        "commitment_model": "logos.commitment-model.2026-10",
-        "hash_profile": "logos.hash-profile.2026-08.choice-index",
-        "hash_suite": "logos.hash-suite.blake3-256",
-        "schema_root": h'$RLN_ROOT'
-      },
-      "state_assignment": "rln",
-      "configuration": h'$RLN_CFG_DECL'
+      "state_assignment": "rln"
     },
     {
       "instance": "membership_alloc",
       "module": "membership_allocation_client_module",
       "implementation": {
-        "strategy": "hosted_dynamic",
+        "strategy": "package",
         "placement": "process",
-        "artifact": {
-          "id": "membership_allocation_client_module",
-          "local_path": "$MAC_LIB",
-          "hash": h'$MAC_HASH',
-          "hash_suite": "logos.hash-suite.blake3-256"
-        }
+        "package": {"package": "logos.membership_alloc", "version": "$PKG_VER"}
       },
-      "primary_contract": {
-        "commitment_model": "logos.commitment-model.2026-10",
-        "hash_profile": "logos.hash-profile.2026-08.choice-index",
-        "hash_suite": "logos.hash-suite.blake3-256",
-        "schema_root": h'$MAC_ROOT'
-      },
-      "state_assignment": "membership_alloc",
-      "configuration": h'$MAC_CFG_DECL'
+      "state_assignment": "membership_alloc"
     },
     {
       "instance": "delivery",
       "module": "delivery_module",
       "implementation": {
-        "strategy": "hosted_dynamic",
+        "strategy": "package",
         "placement": "process",
-        "artifact": {
-          "id": "delivery_module",
-          "local_path": "$DELIVERY_LIB",
-          "hash": h'$DELIVERY_HASH',
-          "hash_suite": "logos.hash-suite.blake3-256"
-        }
+        "package": {"package": "logos.delivery", "version": "$PKG_VER"}
       },
-      "primary_contract": {
-        "commitment_model": "logos.commitment-model.2026-10",
-        "hash_profile": "logos.hash-profile.2026-08.choice-index",
-        "hash_suite": "logos.hash-suite.blake3-256",
-        "schema_root": h'$DELIVERY_ROOT'
-      },
-      "implements": [
-        {
-          "commitment_model": "logos.commitment-model.2026-10",
-          "hash_profile": "logos.hash-profile.2026-08.choice-index",
-          "hash_suite": "logos.hash-suite.blake3-256",
-          "schema_root": h'$METRICS_SOURCE_ROOT'
-        }
-      ],
-      "state_assignment": "delivery",
-      "configuration": h'$DELIVERY_CFG_DECL'
+      "state_assignment": "delivery"
     },
     {
       "instance": "blockchain",
       "module": "blockchain_module",
       "implementation": {
-        "strategy": "hosted_dynamic",
+        "strategy": "package",
         "placement": "process",
-        "artifact": {
-          "id": "blockchain_module",
-          "local_path": "$BLOCKCHAIN_LIB",
-          "hash": h'$BLOCKCHAIN_HASH',
-          "hash_suite": "logos.hash-suite.blake3-256"
-        }
+        "package": {"package": "logos.blockchain", "version": "$PKG_VER"}
       },
-      "primary_contract": {
-        "commitment_model": "logos.commitment-model.2026-10",
-        "hash_profile": "logos.hash-profile.2026-08.choice-index",
-        "hash_suite": "logos.hash-suite.blake3-256",
-        "schema_root": h'$BC_V2_ROOT'
-      },
-      "extends": [
-        {
-          "commitment_model": "logos.commitment-model.2026-10",
-          "hash_profile": "logos.hash-profile.2026-08.choice-index",
-          "hash_suite": "logos.hash-suite.blake3-256",
-          "schema_root": h'$BC_V1_ROOT'
-        }
-      ],
-      "implements": [
-        {
-          "commitment_model": "logos.commitment-model.2026-10",
-          "hash_profile": "logos.hash-profile.2026-08.choice-index",
-          "hash_suite": "logos.hash-suite.blake3-256",
-          "schema_root": h'$METRICS_SOURCE_ROOT'
-        }
-      ],
-      "state_assignment": "blockchain",
-      "configuration": h'$BC_CFG_DECL'
+      "state_assignment": "blockchain"
     },
     {
       "instance": "openmetrics",
       "module": "openmetrics_module",
       "implementation": {
-        "strategy": "hosted_dynamic",
+        "strategy": "package",
         "placement": "process",
-        "artifact": {
-          "id": "openmetrics_module",
-          "local_path": "$OPENMETRICS_LIB",
-          "hash": h'$OPENMETRICS_HASH',
-          "hash_suite": "logos.hash-suite.blake3-256"
-        }
+        "package": {"package": "logos.openmetrics", "version": "$PKG_VER"}
       },
-      "primary_contract": {
-        "commitment_model": "logos.commitment-model.2026-10",
-        "hash_profile": "logos.hash-profile.2026-08.choice-index",
-        "hash_suite": "logos.hash-suite.blake3-256",
-        "schema_root": h'$OPENMETRICS_ROOT'
-      },
-      "state_assignment": "openmetrics",
-      "configuration": h'$OPENMETRICS_CFG_DECL'
+      "state_assignment": "openmetrics"
     }
   ],
+  "package_manager": {
+    "state": "pm-state",
+    "storage": [
+      {"binding": "main", "instance": "storage"}
+    ],
+    "catalog": {
+      "storage": "main",
+      "object": h'$CATALOG_OBJECT',
+      "digest": h'$CATALOG_DIGEST'
+    },
+    "allow_runtime_pins": true
+  },
   "ordering": [
     {"prerequisite": "lez_rln", "dependent": "rln"},
     {"prerequisite": "rln", "dependent": "delivery"},
@@ -832,12 +541,24 @@ cat > cfg/daemon-config.diag <<EOF
       {
         "instance": "delivery",
         "method": "stop",
+        "contract": {
+          "commitment_model": "logos.commitment-model.2026-10",
+          "hash_profile": "logos.hash-profile.2026-08.choice-index",
+          "hash_suite": "logos.hash-suite.blake3-256",
+          "schema_root": h'$DELIVERY_ROOT'
+        },
         "deadline_ms": 15000,
         "undo": {"method": "start", "deadline_ms": 15000}
       },
       {
         "instance": "openmetrics",
         "method": "stop",
+        "contract": {
+          "commitment_model": "logos.commitment-model.2026-10",
+          "hash_profile": "logos.hash-profile.2026-08.choice-index",
+          "hash_suite": "logos.hash-suite.blake3-256",
+          "schema_root": h'$OPENMETRICS_ROOT'
+        },
         "deadline_ms": 5000,
         "undo": {"method": "start", "deadline_ms": 5000}
       }
@@ -854,13 +575,14 @@ cat > cfg/daemon-config.diag <<EOF
 EOF
 ```
 
-### 5.2 `cfg/policy.diag`
+### 4.2 Capability-Authority Policy (`cfg/policy.diag`)
 
-Grant:
+`logosd` automatically composes system rules **S9–S14** for `package_manager` <-> `storage` (`lcn.storage_fetch`) and `lcn_call` <-> `package_manager`. Your operator policy (`cfg/policy.diag`) grants:
+
 1. **`rln` -> `lez_rln`**: `discover` + `call`, `renew-route`, `establish-route` (and Runtime Control route management methods for `rln`, `delivery`, and `openmetrics`).
-2. **`delivery` -> `rln`**: `discover` + `call`, `renew-route`, `establish-route`, `subscribe-event` (bound specifically to instance `"rln"` via policy; `subscribe-event` is required because `rln_module.cddl` declares `membership_state_changed_event` and `delivery` requests unconstrained route access).
+2. **`delivery` -> `rln`**: `discover` + `call`, `renew-route`, `establish-route`, `subscribe-event` (bound specifically to instance `"rln"`; `subscribe-event` is required because `rln_module.cddl` declares `membership_state_changed_event` and `delivery` requests unconstrained route access).
 3. **`openmetrics` -> `blockchain`, `storage`, `delivery` (least-privilege)**: **ONLY** `lcn.metrics_source` (`METRICS_SOURCE_ROOT`) `discover` and `call`/`establish-route`/`renew-route` on those three instances. `openmetrics` receives zero authority over primary contracts (no blockchain wallet/spend methods, no storage upload/delete, no delivery send, no RLN secrets).
-4. **`lcn_call` -> all 7 modules**: `discover`, `call`, `renew-route`, `establish-route`, and `subscribe-event` where applicable (including `discover` on `lcn.storage_fetch`, `lcn.metrics_source`, and `blockchain_module`'s extended `v1` contract—required for `describe_provider` to succeed).
+4. **`lcn_call` -> all 7 configured modules**: `discover`, `call`, `renew-route`, `establish-route`, and `subscribe-event` where applicable (including `discover` on `lcn.storage_fetch`, `lcn.metrics_source`, and `blockchain_module`'s extended `v1` contract—required for `describe_provider` to succeed).
 5. **`publish-event`**: for `storage`, `rln` (`membership_state_changed_event`), `delivery`, and `blockchain` on their own primary contracts.
 
 ```sh
@@ -1212,15 +934,15 @@ EOF
 
 > **Hardening `blockchain_module`:** To restrict `lcn_call` to read-only chain queries rather than wallet/key operations, add an `"access": {"methods": [...]}` list to the `blockchain` scope using the method subtree roots from `logos-blockchain/logos_module/policy-classes.json` (never grant `spend` or `keys` classes to remote subjects).
 
----
-
-## 6. Initializing and Starting Your Node
+### 4.3 Initialize, Authorize Trust, Start `logosd`, and Install Signed `.lgx` Packages
 
 Choose a short session directory path (<= 75 bytes on macOS, <= 79 bytes on Linux):
 
 ```sh
 export LOGOSCTL_SESSION_DIR=/tmp/logos-node
 
+# 1. Initialize the session and attach all 7 module configuration files.
+#    (Add --development ONLY for self-signed devnet packages; omit for production release keys!)
 logosctl init \
   --config @cfg/daemon-config.diag \
   --policy @cfg/policy.diag \
@@ -1232,18 +954,229 @@ logosctl init \
   --module-config blockchain=@cfg/blockchain.diag \
   --module-config openmetrics=@cfg/openmetrics.diag
 
-logosctl daemon start --wait-ready
+# 2. Authorize the Testnet v0.4 release signing key for the exact package names.
+#    (Pass --development here only if using a devnet key in a --development session.)
+logosctl trust anchor add \
+  --kid release-v04 \
+  --key @release-v04.pub \
+  logos.lez_rln logos.rln logos.membership_alloc logos.delivery logos.blockchain logos.openmetrics
+
+logosctl trust show
+
+# 3. Start logosd.
+#    `storage` and `package_manager` reach `ready` immediately; the 6 configured
+#    package-backed instances start cleanly in `unloaded` / `prerequisite-unavailable`
+#    (D7) until their packages are installed below.
+logosctl daemon start
+logosctl module wait storage_module --instance storage --state ready
+logosctl module wait logos_package_manager --instance package_manager --state ready
+
+# 4. Browse the catalog and install the 6 signed .lgx packages with live progress:
+logosctl catalog list
+logosctl package inspect logos.delivery "$PKG_VER"
+
+for pkg in logos.lez_rln logos.rln logos.membership_alloc logos.delivery logos.blockchain logos.openmetrics; do
+  logosctl package install "$pkg" "$PKG_VER" --progress
+done
 ```
 
-Check overall daemon and module health:
+As each package finishes verifying (SLH-DSA signature, manifest commitment, and BLAKE3 artifact hashes), the orchestrator **automatically recovers (`D7`)** each configured package-backed instance in dependency order (`lez_rln` -> `rln` -> `delivery`; `storage`/`delivery`/`blockchain` -> `openmetrics`) without restarting `logosd`!
+
+Verify overall node health and verified package provenance:
 
 ```sh
 logosctl status
 logosctl module ls
 logosctl route ls
+logosctl module summary delivery
 ```
 
-Expected: `storage`, `lez_rln`, `rln`, `membership_alloc`, `delivery`, `blockchain`, and `openmetrics` all appear in state `ready`, with an active route from `rln` -> `lez_rln` opened during startup (`delivery` -> `rln` is established lazily on the first RLN operation, and `openmetrics` -> `{blockchain, storage, delivery}` are opened lazily on the first scrape). If anything fails to start, inspect `$LOGOSCTL_SESSION_DIR/logs/logosd.log`.
+Expected: `storage`, `package_manager`, `lez_rln`, `rln`, `membership_alloc`, `delivery`, `blockchain`, and `openmetrics` all appear in state `ready`, with `module summary` reporting each instance's verified package identity and signer fingerprint, and an active route from `rln` -> `lez_rln` (`delivery` -> `rln` opens lazily on the first RLN operation, and `openmetrics` -> `{blockchain, storage, delivery}` open lazily on the first scrape). On subsequent restarts (`logosctl daemon start --wait-ready`), all packages are already installed and every instance boots straight to `ready`.
+
+#### Optional: Launching Modules Dynamically at Runtime (`logosctl module create --package`)
+
+If you prefer to leave optional modules like `openmetrics_module` or `membership_allocation_client_module` out of `daemon-config.diag`'s `modules` list and launch them on demand without restarting `logosd` (requires `"allow_runtime_pins": true` in `package_manager`):
+
+```sh
+# Install the package and create + start an instance live (Option 2 auto-grants enable logosctl call):
+logosctl package install logos.membership_alloc "$PKG_VER" --progress
+MAC_INST=$(logosctl --json module create membership_allocation_client_module \
+  --package "logos.membership_alloc@$PKG_VER" | jq -r '.result.instance')
+logosctl module start membership_allocation_client_module --instance "$MAC_INST"
+logosctl module wait  membership_allocation_client_module --instance "$MAC_INST" --state ready
+
+# Inspect or remove recorded runtime pins offline (with logosd stopped):
+#   logosctl pin list
+#   logosctl pin remove membership_allocation_client_module
+```
+
+---
+
+## 5. Operator Path 2: Building, Packaging, and Seeding Your Own `.lgx` Packages
+
+For self-built nodes, custom patches, or private devnets, you can produce your own signed `.lgx` packages and seed them into `storage_module` in three steps.
+
+### 5.1 Generate a Signing Key
+
+```sh
+mkdir -p pkgs
+lcn-pkg keygen --out:dev.key | tee dev.pub.txt
+# dev.key is mode 0600; pass @dev.pub.txt to `logosctl trust anchor add --development`
+```
+
+### 5.2 Build & Pack Signed `.lgx` Archives
+
+Choose whichever packaging workflow fits your setup:
+
+#### Option A — One-Command Node Pack Helper (`logos-node-nim#pack-all`)
+
+Package all node modules in one command using the pinned Nix builds from `logos-node-nim`:
+
+```sh
+nix run github:logos-co/logos-node-nim#pack-all -- \
+  --key ./dev.key \
+  --kid dev \
+  --out ./pkgs
+```
+
+#### Option B — Manual `lcn-pkg pack` (or Nix LGX Bundler) per Module
+
+If you built individual module outputs from source (see [Appendix A.1](#a1-building-all-7-modules-with-nix)), pack any module directly with `lcn-pkg pack`:
+
+```sh
+EXT=$( [ "$(uname -s)" = "Darwin" ] && echo dylib || echo so )
+
+# Example 1: delivery_module (with lcn.metrics_source interface + configuration declaration)
+lcn-pkg pack \
+  --package:logos.delivery \
+  --version:0.4.0 \
+  --module:delivery_module \
+  --binary:"out/delivery/lib/liblogos_delivery_module.$EXT" \
+  --contract:out/delivery/delivery_module.cddl \
+  --implements:out/delivery/lcn_metrics_source.cddl \
+  --config-decl:out/delivery/configuration-declaration.cbor \
+  --permission:host-ambient \
+  --kid:dev \
+  --key:./dev.key \
+  --out:pkgs/logos.delivery-0.4.0.lgx
+
+# Example 2: blockchain_module (v2 primary + extends v1 + implements lcn.metrics_source)
+lcn-pkg pack \
+  --package:logos.blockchain \
+  --version:0.4.0 \
+  --module:blockchain_module \
+  --binary:"out/blockchain/lib/liblogos_blockchain_module.$EXT" \
+  --contract:out/blockchain/share/logos-blockchain-module/blockchain_module.lcnbd \
+  --config-decl:cfg/blockchain-config-declaration.cbor \
+  --permission:host-ambient \
+  --kid:dev \
+  --key:./dev.key \
+  --out:pkgs/logos.blockchain-0.4.0.lgx
+```
+
+*(Because `blockchain_module.lcnbd` already carries its primary v2 contract, extended v1 contract, and `lcn.metrics_source` interface, `lcn-pkg pack --contract:...lcnbd` extracts all three automatically!)*
+
+Or stage reproducibly via the Nix LGX bundler and sign outside `/nix/store`:
+
+```sh
+nix bundle --bundler 'github:logos-co/logos-core-nim#lgx' \
+  'github:dlipicar/logos-delivery/logos-core-module?dir=logos_module' \
+  -o out/delivery-lgx
+./out/delivery-lgx/bin/sign-lgx \
+  --kid:dev \
+  --key:./dev.key \
+  --out:pkgs/logos.delivery-0.4.0.lgx
+```
+
+### 5.3 Uploading `.lgx` Packages & Catalog to `storage_module`
+
+On a Storage seeder node (or on your node's own `storage` instance configured with `"files": {"import_roots": ["$PWD/pkgs"]}` in `cfg/storage.diag`), upload each `.lgx` file via `storage.upload_file`, build the canonical catalog with `lcn-pkg catalog-from`, and upload `catalog.cbor`:
+
+```sh
+# 1. Upload each signed .lgx file and capture its Storage CID locator (hex bytes):
+upload_lgx() {
+  local f="$1"
+  logosctl --json call storage_module upload_file \
+    path="$(realpath "$f")" \
+    filename="$(basename "$f")" \
+    mimetype=application/octet-stream | jq -r '.result.cid'
+}
+
+CID_LEZ_RLN=$(upload_lgx pkgs/logos.lez_rln-0.4.0.lgx)
+CID_RLN=$(upload_lgx pkgs/logos.rln-0.4.0.lgx)
+CID_MAC=$(upload_lgx pkgs/logos.membership_alloc-0.4.0.lgx)
+CID_DELIVERY=$(upload_lgx pkgs/logos.delivery-0.4.0.lgx)
+CID_BLOCKCHAIN=$(upload_lgx pkgs/logos.blockchain-0.4.0.lgx)
+CID_OPENMETRICS=$(upload_lgx pkgs/logos.openmetrics-0.4.0.lgx)
+
+# Convert each Storage CID string to its hex-encoded locator bytes (as lcn.storage_fetch expects):
+hex_of() { printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; }
+
+# 2. Build canonical catalog.cbor directly from the .lgx manifests and Storage locators:
+lcn-pkg catalog-from \
+  --storage:main \
+  --sequence:1 \
+  --entry:"pkgs/logos.lez_rln-0.4.0.lgx=$(hex_of "$CID_LEZ_RLN")" \
+  --entry:"pkgs/logos.rln-0.4.0.lgx=$(hex_of "$CID_RLN")" \
+  --entry:"pkgs/logos.membership_alloc-0.4.0.lgx=$(hex_of "$CID_MAC")" \
+  --entry:"pkgs/logos.delivery-0.4.0.lgx=$(hex_of "$CID_DELIVERY")" \
+  --entry:"pkgs/logos.blockchain-0.4.0.lgx=$(hex_of "$CID_BLOCKCHAIN")" \
+  --entry:"pkgs/logos.openmetrics-0.4.0.lgx=$(hex_of "$CID_OPENMETRICS")" \
+  --out:pkgs/catalog.cbor | tee pkgs/catalog.txt
+
+CATALOG_DIGEST=$(awk '/^digest:/ {print $2}' pkgs/catalog.txt)
+
+# 3. Upload catalog.cbor itself to Storage and record its locator hex:
+CATALOG_CID=$(upload_lgx pkgs/catalog.cbor)
+CATALOG_OBJECT=$(hex_of "$CATALOG_CID")
+
+echo "CATALOG_OBJECT=$CATALOG_OBJECT"
+echo "CATALOG_DIGEST=$CATALOG_DIGEST"
+```
+
+Plug `CATALOG_OBJECT`, `CATALOG_DIGEST`, and `@dev.pub.txt` (with `--development`) into [§4](#4-operator-path-1-installing-from-a-testnet--storage-catalog-standard-path) to install and run all 6 packages through `logos_package_manager`.
+
+---
+
+## 6. Upgrading Packaged Node Modules Safely (`logosctl package update` + `state_transfers`)
+
+To upgrade a packaged node module (for example, `logos.delivery` from `0.4.0` to `0.4.1`) without losing persistent node keys, block stores, or RLN keystores:
+
+1. **Point `package_manager.catalog` at the new catalog sequence (`N+1`)** (offline: update `object` and `digest` in `cfg/daemon-config.diag`, run `logosctl daemon config set @cfg/daemon-config.diag`, and start `logosd`).
+2. **Download and verify the new package version live:**
+
+   ```sh
+   logosctl package update logos.delivery 0.4.0 --to 0.4.1 --progress
+   ```
+
+   Per `RUN-0997`, the currently running `0.4.0` instance stays untouched and continues serving traffic until you explicitly replace it.
+3. **Stop `logosd` cleanly:**
+
+   ```sh
+   logosctl daemon stop --wait
+   ```
+
+4. **Replace the instance in `cfg/daemon-config.diag` with a `state_transfers` move** ([DAEMON.md §11](DAEMON.md#11-state-protection)):
+   - Replace `"instance": "delivery"` (`version: "0.4.0"`) with `"instance": "delivery_041"` (`version: "0.4.1"`, `"state_assignment": "delivery_041"`), updating `ordering`, `orchestration.start`, `orchestration.preparations`, and `policy.diag` references accordingly.
+   - Add a `state_transfers` entry moving persistent state atomically from the retired instance to the replacement:
+
+     ```json
+     "state_transfers": [
+       {"from": "delivery", "to": "delivery_041", "mode": "move"}
+     ]
+     ```
+
+   > **Always use `"mode": "move"`** for `blockchain`, `lez_rln`, `rln`, and `membership_alloc` so keystores, wallets, and node keys are never cloned across two instances.
+5. **Apply offline, start, verify, and clean up:**
+
+   ```sh
+   logosctl daemon config set @cfg/daemon-config.diag
+   logosctl daemon start --wait-ready
+   logosctl module summary delivery_041
+
+   # Once verified, remove the superseded package version:
+   logosctl package remove logos.delivery 0.4.0
+   ```
 
 ---
 
@@ -1485,101 +1418,7 @@ scrape_configs:
 
 ---
 
-## 8. Packaged-Node Workflow (`N-6b`: Package Manager & Signed LGX Packages)
-
-Instead of pinning every module's Nix store path and BLAKE3-256 hash by hand in `daemon-config.diag`, `logosd` composes the hosted **`logos_package_manager`** (`instance: "package_manager"`, realizing signed **LGX** packages from any `lcn.storage_fetch` Storage provider such as `storage_module`).
-
-### 8.1 Configure `package_manager` in `daemon-config.diag`
-
-Add a `package_manager` section pointing at your `storage` instance (`implements: [lcn.storage_fetch]`) and the protected catalog object locator + BLAKE3-256 digest:
-
-```json
-"package_manager": {
-  "state": "pm-state",
-  "storage": [
-    {"binding": "main", "instance": "storage"}
-  ],
-  "catalog": {
-    "storage": "main",
-    "object": h'<catalog-locator-bytes>',
-    "digest": h'<64-hex-blake3-catalog-digest>'
-  },
-  "allow_runtime_pins": true
-}
-```
-
-> `allow_runtime_pins` defaults to `false` (strict offline declarative selection). Set `"allow_runtime_pins": true` only if you want to instantiate packages dynamically at runtime via `logosctl module create --package`.
-
-### 8.2 Administer Package-Signing Trust Offline (`logosctl trust`)
-
-Before starting `logosd`, authorize the release signing key(s) and exact package names in `<session>/trust.cbor` (applies at the next start):
-
-```sh
-# Add a release trust anchor authorizing exact package names:
-logosctl trust anchor add \
-  --kid release-v04 \
-  --key @release-v04.pub \
-  logos-storage logos-delivery logos-rln logos-lez-rln logos-blockchain logos-openmetrics
-
-# Verify trust revision, anchors, and continuity:
-logosctl trust show
-```
-
-Start (or restart) `logosd` so the Package Manager receives the updated trust file.
-
-### 8.3 Browse Catalog & Install Signed LGX Packages (`logosctl catalog` / `package`)
-
-```sh
-# List catalog entries and inspect a package before installing:
-logosctl catalog list
-logosctl package inspect logos-delivery 0.4.0
-
-# Install with live progress (verifies signature, manifest commitment, and artifact digests):
-logosctl package install logos-delivery 0.4.0 --progress
-logosctl package list
-
-# Optional: watch installed-set changes in another terminal:
-#   logosctl package watch --for 300s
-```
-
-### 8.4 Run Package-Backed Modules (Declarative or Runtime-Pinned)
-
-- **Declarative (`daemon-config.diag`):** Set `"implementation": {"strategy": "package", "placement": "process", "package": {"package": "logos-delivery", "version": "0.4.0"}}` on the module entry (omit `primary_contract` — the Runtime obtains the verified contract and artifact path directly from `package_manager` via `get_runtime_handoff`).
-- **Dynamic runtime pin (requires `allow_runtime_pins: true`):**
-
-  ```sh
-  # Instantiate a module from an installed signed package:
-  logosctl module create delivery_module --package logos-delivery@0.4.0
-
-  # Inspect or remove recorded runtime pins offline (with logosd stopped):
-  logosctl pin list
-  logosctl pin remove delivery_module
-  ```
-
-### 8.5 Package Upgrades & State-Preserving Replacement (`state_transfers`)
-
-To upgrade an installed package and carry forward its persistent state safely:
-
-```sh
-# 1. Install the new version via the Package Manager:
-logosctl package update logos-delivery 0.4.0 --to 0.4.1 --progress
-
-# 2. Stop logosd cleanly:
-logosctl daemon stop --wait
-```
-
-3. Update `daemon-config.diag` to add the replacement instance pinned to `0.4.1` (retiring the old instance) and declare a `state_transfers` entry ([DAEMON.md §11](DAEMON.md#11-state-protection)):
-   ```json
-   "state_transfers": [
-     {"from": "delivery_040", "to": "delivery_041", "mode": "move"}
-   ]
-   ```
-   (Always use `"mode": "move"` for `blockchain`, `lez_rln`, `rln`, and `membership_alloc` so keystores, wallets, and node keys are never cloned across two instances.)
-4. Apply offline (`logosctl daemon config set @cfg/daemon-config.diag`) and start `logosd` (`logosctl daemon start --wait-ready`). After verifying the upgraded instance, remove the superseded package (`logosctl package remove logos-delivery 0.4.0`) and purge retired state if desired.
-
----
-
-## 9. Day-2 Operations & Security Notes
+## 8. Day-2 Operations & Security Notes
 
 ### Clean Shutdown
 
@@ -1598,9 +1437,9 @@ Because `daemon-config.diag` configures W3-S `orchestration.preparations` for `s
 
 Both units use a 90 s stop timeout, which comfortably exceeds the node's `shutdown_grace_ms` (20 s).
 
-### State, Backups, and Upgrades
+### State, Backups, and Purging
 
-- Persistent state lives under `$LOGOSCTL_SESSION_DIR/state/modules/{storage,lez_rln,rln,membership_alloc,delivery,blockchain,openmetrics}/` (directories `0700`, key files `0600`).
+- Persistent state lives under `$LOGOSCTL_SESSION_DIR/state/modules/{storage,pm-state,lez_rln,rln,membership_alloc,delivery,blockchain,openmetrics}/` (directories `0700`, key files `0600`).
 - **Always stop `logosd` before backing up `$LOGOSCTL_SESSION_DIR/state/`.**
 - Sensitive key material lives in `blockchain/keystore.yaml`, `lez_rln/wallet-home/`, `rln/` (keystore + `rln_autounlock.secret`), `membership_alloc/allocation_node.key`, `delivery/node.key`, and `storage/key`; keep the session on an encrypted volume if disk-level confidentiality is required.
 - Inspect or purge state of retired instances offline:
@@ -1610,12 +1449,529 @@ Both units use a 90 s stop timeout, which comfortably exceeds the node's `shutdo
   logosctl state purge <retired-instance> --yes
   ```
 
-- To upgrade an explicit-artifact module library to a new artifact hash while preserving its state, follow the replacement + `state_transfers` workflow in [DAEMON.md §11](DAEMON.md#11-state-protection) (use `mode: "move"` for `blockchain`, `lez_rln`, `rln`, and `membership_alloc` so two instances never clone the same keystore, wallet, or node key).
-
 ### Important Operational Caveats
 
-- **Single instance per process:** `lez_rln_module`, `rln_module`, `membership_allocation_client_module`, `delivery_module`, `blockchain_module`, and `openmetrics_module` must always run as `hosted_dynamic` (`placement: "process"`), never `direct_dynamic`.
+- **Single instance per process:** `lez_rln_module`, `rln_module`, `membership_allocation_client_module`, `delivery_module`, `blockchain_module`, and `openmetrics_module` must always run with `placement: "process"` (`strategy: "package"` or `hosted_dynamic`), never `direct_dynamic`.
 - **RLN keystore custody:** By default `rln_module` auto-unlocks its keystore using `rln_autounlock.secret` (mode `0600`) inside its state directory. To use an operator-supplied password instead, provision the keystore with a custom password and unlock it after each restart via `logosctl call rln_module unlock_keystore password=@pw.txt` (marked field — must be passed via `@FILE` or `@-`).
 - **Blockchain local HTTP API:** The underlying blockchain node starts an unauthenticated HTTP API on `127.0.0.1:<ephemeral-port>`. Run the node only on a host where all local users are trusted (see [DEPLOYMENT.md §26](DEPLOYMENT.md#26-payload-modules)).
 - **Blockchain Tokio threads:** By default `blockchain_module` starts one Tokio worker per CPU core. To cap workers, pass `"module_host_env": ["TOKIO_WORKER_THREADS"]` in `daemon-config.diag`'s `runtime` section and set `TOKIO_WORKER_THREADS` in `logosd`'s environment. Never pass any of the 24 blockchain config env vars or `LOGOS_RLN_DISABLE_AUTO_UNLOCK` in `module_host_env`.
 - **OpenMetrics port exposure:** Never expose `openmetrics_module`'s port (`9464/tcp`) publicly without firewall/VPN/auth controls; keep `listen_host: "127.0.0.1"`.
+
+---
+
+## Appendix A: Direct Static Nix-Store Deployment (Unpackaged)
+
+Operators who manage every module revision strictly via Nix flakes (without `logos_package_manager` or `.lgx` packages) can pin all seven shared libraries directly in `daemon-config.diag` using `"strategy": "hosted_dynamic"`.
+
+### A.1 Building All 7 Modules with Nix
+
+```sh
+# 1. Daemon, CLI shell, Module Host, and SDK tools
+nix build 'github:logos-co/logosd-nim#logosctl' -o out/logosctl
+nix build 'github:logos-co/logos-sdk-common#lcn-common' -o out/lcn-common
+
+# 2. All 7 Testnet v0.4 node modules
+nix build 'github:dlipicar/logos-storage-nim/logos-core-module?dir=logos_module' -o out/storage
+nix build 'github:dlipicar/logos-rln-modules/logos-core-module?dir=logos-lez-rln-module/logos_module' -o out/lez-rln
+nix build 'github:dlipicar/logos-rln-modules/logos-core-module?dir=logos-rln-module/logos_module' -o out/rln
+nix build 'github:dlipicar/logos-membership-allocation-client-module/logos-core-module?dir=logos_module' -o out/membership-alloc
+nix build 'github:dlipicar/logos-delivery/logos-core-module?dir=logos_module' -o out/delivery
+nix build 'github:dlipicar/logos-blockchain/lcn/blockchain-module#blockchain-module' -o out/blockchain
+nix build 'github:dlipicar/openmetrics-module/logos-core-module?dir=logos_module' -o out/openmetrics
+```
+
+#### Optional: Single-Flake Composition
+
+To pin all seven components in one `flake.nix` and build them with a single `nix build`:
+
+```nix
+{
+  description = "Logos Testnet v0.4 node (logosd + 7 static hosted modules)";
+
+  inputs = {
+    logosd-nim.url = "github:logos-co/logosd-nim";
+    logos-sdk-common.follows = "logosd-nim/logos-sdk-common";
+    logos-sdk-nim.follows = "logosd-nim/logos-sdk-nim";
+    logos-core-nim.follows = "logosd-nim/logos-core-nim";
+    logos-sdk-rust = {
+      url = "github:logos-co/logos-sdk-rust";
+      inputs.logos-sdk-common.follows = "logos-sdk-common";
+      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
+      inputs.logosd-nim.follows = "logosd-nim";
+    };
+    logos-sdk-cpp = {
+      url = "github:logos-co/logos-sdk-cpp";
+      inputs.logos-sdk-common.follows = "logos-sdk-common";
+      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
+      inputs.logosd-nim.follows = "logosd-nim";
+    };
+    nixpkgs.follows = "logos-sdk-common/nixpkgs";
+
+    logos-storage = {
+      url = "github:dlipicar/logos-storage-nim/logos-core-module?dir=logos_module";
+      inputs.logos-sdk-common.follows = "logos-sdk-common";
+      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
+    };
+    logos-lez-rln = {
+      url = "github:dlipicar/logos-rln-modules/logos-core-module?dir=logos-lez-rln-module/logos_module";
+      inputs.logos-sdk-common.follows = "logos-sdk-common";
+      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
+      inputs.logos-sdk-rust.follows = "logos-sdk-rust";
+    };
+    logos-rln = {
+      url = "github:dlipicar/logos-rln-modules/logos-core-module?dir=logos-rln-module/logos_module";
+      inputs.logos-sdk-common.follows = "logos-sdk-common";
+      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
+      inputs.logos-sdk-rust.follows = "logos-sdk-rust";
+    };
+    logos-membership-alloc = {
+      url = "github:dlipicar/logos-membership-allocation-client-module/logos-core-module?dir=logos_module";
+      inputs.logos-sdk-common.follows = "logos-sdk-common";
+      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
+      inputs.logos-core-nim.follows = "logos-core-nim";
+      inputs.logosd-nim.follows = "logosd-nim";
+      inputs.logos-sdk-rust.follows = "logos-sdk-rust";
+    };
+    logos-delivery = {
+      url = "github:dlipicar/logos-delivery/logos-core-module?dir=logos_module";
+      inputs.logos-sdk-common.follows = "logos-sdk-common";
+      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
+    };
+    logos-blockchain = {
+      url = "github:dlipicar/logos-blockchain/lcn/blockchain-module";
+      inputs.logos-sdk-common.follows = "logos-sdk-common";
+      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
+      inputs.logos-core-nim.follows = "logos-core-nim";
+      inputs.logosd-nim.follows = "logosd-nim";
+      inputs.logos-sdk-rust.follows = "logos-sdk-rust";
+    };
+    logos-openmetrics = {
+      url = "github:dlipicar/openmetrics-module/logos-core-module?dir=logos_module";
+      inputs.logos-sdk-common.follows = "logos-sdk-common";
+      inputs.logos-sdk-nim.follows = "logos-sdk-nim";
+      inputs.logos-core-nim.follows = "logos-core-nim";
+      inputs.logosd-nim.follows = "logosd-nim";
+      inputs.logos-sdk-cpp.follows = "logos-sdk-cpp";
+    };
+  };
+
+  outputs = {
+    self,
+    nixpkgs,
+    logosd-nim,
+    logos-sdk-common,
+    logos-storage,
+    logos-lez-rln,
+    logos-rln,
+    logos-membership-alloc,
+    logos-delivery,
+    logos-blockchain,
+    logos-openmetrics,
+    ...
+  }:
+    let
+      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
+      forAll = f: nixpkgs.lib.genAttrs systems (system: f system nixpkgs.legacyPackages.${system});
+    in {
+      packages = forAll (system: pkgs: {
+        default = pkgs.symlinkJoin {
+          name = "logos-node-bundle";
+          paths = [
+            logosd-nim.packages.${system}.logosctl
+            logos-sdk-common.packages.${system}.lcn-common
+          ];
+          postBuild = ''
+            ln -s ${logos-storage.packages.${system}.storage-module}                                   $out/storage
+            ln -s ${logos-lez-rln.packages.${system}.lez-rln-module}                                   $out/lez-rln
+            ln -s ${logos-rln.packages.${system}.rln-module}                                           $out/rln
+            ln -s ${logos-membership-alloc.packages.${system}.membership-allocation-client-module}     $out/membership-alloc
+            ln -s ${logos-delivery.packages.${system}.delivery-module}                                 $out/delivery
+            ln -s ${logos-blockchain.packages.${system}.blockchain-module}                             $out/blockchain
+            ln -s ${logos-openmetrics.packages.${system}.openmetrics-module}                           $out/openmetrics
+          '';
+        };
+      });
+    };
+}
+```
+
+### A.2 Extracting Hashes, Contract Roots, and Configuration Declarations
+
+Note that `blockchain_module` declares `primary_contract` (v2), **`extends` (v1)**, and `implements` (`lcn.metrics_source`)—omitting `extends` fails start with `initialization-failed`:
+
+```sh
+EXT=$( [ "$(uname -s)" = "Darwin" ] && echo dylib || echo so )
+
+STORAGE_LIB=$(realpath "out/storage/lib/liblogos_storage_module.$EXT")
+LEZ_RLN_LIB=$(realpath "out/lez-rln/lib/liblogos_lez_rln_module.$EXT")
+RLN_LIB=$(realpath "out/rln/lib/liblogos_rln_module.$EXT")
+MAC_LIB=$(realpath "out/membership-alloc/lib/liblogos_membership_allocation_client_module.$EXT")
+DELIVERY_LIB=$(realpath "out/delivery/lib/liblogos_delivery_module.$EXT")
+BLOCKCHAIN_LIB=$(realpath "out/blockchain/lib/liblogos_blockchain_module.$EXT")
+OPENMETRICS_LIB=$(realpath "out/openmetrics/lib/liblogos_openmetrics_module.$EXT")
+
+STORAGE_HASH=$(nix run nixpkgs#b3sum -- --no-names "$STORAGE_LIB")
+LEZ_RLN_HASH=$(nix run nixpkgs#b3sum -- --no-names "$LEZ_RLN_LIB")
+RLN_HASH=$(nix run nixpkgs#b3sum -- --no-names "$RLN_LIB")
+MAC_HASH=$(nix run nixpkgs#b3sum -- --no-names "$MAC_LIB")
+DELIVERY_HASH=$(nix run nixpkgs#b3sum -- --no-names "$DELIVERY_LIB")
+BLOCKCHAIN_HASH=$(nix run nixpkgs#b3sum -- --no-names "$BLOCKCHAIN_LIB")
+OPENMETRICS_HASH=$(nix run nixpkgs#b3sum -- --no-names "$OPENMETRICS_LIB")
+
+mkdir -p cfg/desc
+./out/lcn-common/bin/lcn-common describe --out:cfg/desc out/storage/storage_module.cddl
+./out/lcn-common/bin/lcn-common describe --out:cfg/desc out/delivery/delivery_module.cddl
+
+nix run 'nixpkgs#python3.withPackages(p: [p.cbor2])' -- - <<'PY' > cfg/roots.env
+import cbor2, pathlib
+
+def load(p):
+    return cbor2.load(open(p, "rb"))
+
+storage_desc     = load("cfg/desc/storage_module.lcnbd")
+lez_rln_desc     = load("out/lez-rln/lez_rln_module.lcnbd")
+rln_desc         = load("out/rln/rln_module.lcnbd")
+mac_desc         = load("out/membership-alloc/membership_allocation_client_module.lcnbd")
+delivery_desc    = load("cfg/desc/delivery_module.lcnbd")
+bc_desc          = load("out/blockchain/share/logos-blockchain-module/blockchain_module.lcnbd")
+openmetrics_desc = load("out/openmetrics/openmetrics_module.lcnbd")
+
+storage_root        = storage_desc["documents"][0]["root"].hex()
+storage_fetch_root  = "09f784c92559ee90dcbf3a47248fdaaf64abbfc29b766dc511edbd9587e72429"
+metrics_source_root = "3ada1c27f23d15cce47a06364185cf528b5131f94025a5ba4e66434b4b381cd3"
+lez_rln_root        = lez_rln_desc["documents"][0]["root"].hex()
+rln_root            = rln_desc["documents"][0]["root"].hex()
+mac_root            = mac_desc["documents"][0]["root"].hex()
+delivery_root       = delivery_desc["documents"][0]["root"].hex()
+bc_v2_root          = bc_desc["documents"][0]["root"].hex()
+bc_v1_root          = bc_desc["extends"][0].hex() if "extends" in bc_desc else bc_desc["documents"][1]["root"].hex()
+openmetrics_root    = openmetrics_desc["documents"][0]["root"].hex()
+
+storage_cfg_decl     = pathlib.Path("out/storage/configuration-declaration.cbor").read_bytes().hex()
+lez_rln_cfg_decl     = pathlib.Path("out/lez-rln/configuration-declaration.cbor").read_bytes().hex()
+rln_cfg_decl         = pathlib.Path("out/rln/configuration-declaration.cbor").read_bytes().hex()
+mac_cfg_decl         = pathlib.Path("out/membership-alloc/configuration-declaration.cbor").read_bytes().hex()
+delivery_cfg_decl    = pathlib.Path("out/delivery/configuration-declaration.cbor").read_bytes().hex()
+openmetrics_cfg_decl = pathlib.Path("out/openmetrics/configuration-declaration.cbor").read_bytes().hex()
+
+# Build deterministic CBOR lcn.configuration_declaration for blockchain_config.cddl:
+bc_cfg_doc  = pathlib.Path("out/blockchain/share/logos-blockchain-module/blockchain_config.cddl").read_text("utf-8")
+bc_cfg_meta = bc_desc["configuration"]
+bc_cfg_root = bc_cfg_meta["document"]["root"]
+bc_cfg_sub  = next(
+    d["subtree"] for d in bc_cfg_meta["document"]["declarations"]
+    if d["name"] == bc_cfg_meta["root"]
+)
+bc_cfg_decl_bytes = cbor2.dumps({
+    "schema": {
+        "document": bc_cfg_doc,
+        "root": bc_cfg_meta["root"],
+        "schema_commitment": {
+            "commitment_model": "logos.commitment-model.2026-10",
+            "hash_profile": "logos.hash-profile.2026-08.choice-index",
+            "hash_suite": "logos.hash-suite.blake3-256",
+            "schema_root": bc_cfg_root,
+            "schema_subtree_root": bc_cfg_sub,
+        },
+    }
+}, canonical=True)
+pathlib.Path("cfg/blockchain-config-declaration.cbor").write_bytes(bc_cfg_decl_bytes)
+bc_cfg_decl = bc_cfg_decl_bytes.hex()
+
+for k, v in [
+    ("STORAGE_ROOT", storage_root),
+    ("STORAGE_FETCH_ROOT", storage_fetch_root),
+    ("METRICS_SOURCE_ROOT", metrics_source_root),
+    ("LEZ_RLN_ROOT", lez_rln_root),
+    ("RLN_ROOT", rln_root),
+    ("MAC_ROOT", mac_root),
+    ("DELIVERY_ROOT", delivery_root),
+    ("BC_V2_ROOT", bc_v2_root),
+    ("BC_V1_ROOT", bc_v1_root),
+    ("OPENMETRICS_ROOT", openmetrics_root),
+    ("STORAGE_CFG_DECL", storage_cfg_decl),
+    ("LEZ_RLN_CFG_DECL", lez_rln_cfg_decl),
+    ("RLN_CFG_DECL", rln_cfg_decl),
+    ("MAC_CFG_DECL", mac_cfg_decl),
+    ("DELIVERY_CFG_DECL", delivery_cfg_decl),
+    ("BC_CFG_DECL", bc_cfg_decl),
+    ("OPENMETRICS_CFG_DECL", openmetrics_cfg_decl),
+]:
+    print(f"{k}={v}")
+PY
+
+. ./cfg/roots.env
+```
+
+### A.3 Static `cfg/daemon-config-static.diag`
+
+Replace the `package_manager` and `"strategy": "package"` entries from [§4.1](#41-bootstrap-storage-metadata--cfgdaemon-configdiag) with explicit `"strategy": "hosted_dynamic"` entries (keeping the same `cfg/policy.diag` from [§4.2](#42-capability-authority-policy-cfgpolicydiag) and the same `cfg/*.diag` module configs from [§3](#3-writing-the-module-configuration-files)):
+
+```sh
+cat > cfg/daemon-config-static.diag <<EOF
+{
+  "format": "logos-core-nim.daemon-config.v1",
+  "runtime": {
+    "runtime_instance_id": "assigned-by-init",
+    "stop_deadline_ms": 15000,
+    "shutdown_grace_ms": 20000
+  },
+  "transport": {
+    "write_stall_timeout_ms": 10000
+  },
+  "policy": {
+    "kind": "capability-authority",
+    "source": "logos-node",
+    "recovery": true,
+    "rules": []
+  },
+  "modules": [
+    {
+      "instance": "storage",
+      "module": "storage_module",
+      "implementation": {
+        "strategy": "hosted_dynamic",
+        "placement": "process",
+        "artifact": {
+          "id": "storage_module",
+          "local_path": "$STORAGE_LIB",
+          "hash": h'$STORAGE_HASH',
+          "hash_suite": "logos.hash-suite.blake3-256"
+        }
+      },
+      "primary_contract": {
+        "commitment_model": "logos.commitment-model.2026-10",
+        "hash_profile": "logos.hash-profile.2026-08.choice-index",
+        "hash_suite": "logos.hash-suite.blake3-256",
+        "schema_root": h'$STORAGE_ROOT'
+      },
+      "implements": [
+        {
+          "commitment_model": "logos.commitment-model.2026-10",
+          "hash_profile": "logos.hash-profile.2026-08.choice-index",
+          "hash_suite": "logos.hash-suite.blake3-256",
+          "schema_root": h'$STORAGE_FETCH_ROOT'
+        },
+        {
+          "commitment_model": "logos.commitment-model.2026-10",
+          "hash_profile": "logos.hash-profile.2026-08.choice-index",
+          "hash_suite": "logos.hash-suite.blake3-256",
+          "schema_root": h'$METRICS_SOURCE_ROOT'
+        }
+      ],
+      "state_assignment": "storage",
+      "configuration": h'$STORAGE_CFG_DECL'
+    },
+    {
+      "instance": "lez_rln",
+      "module": "lez_rln_module",
+      "implementation": {
+        "strategy": "hosted_dynamic",
+        "placement": "process",
+        "artifact": {
+          "id": "lez_rln_module",
+          "local_path": "$LEZ_RLN_LIB",
+          "hash": h'$LEZ_RLN_HASH',
+          "hash_suite": "logos.hash-suite.blake3-256"
+        }
+      },
+      "primary_contract": {
+        "commitment_model": "logos.commitment-model.2026-10",
+        "hash_profile": "logos.hash-profile.2026-08.choice-index",
+        "hash_suite": "logos.hash-suite.blake3-256",
+        "schema_root": h'$LEZ_RLN_ROOT'
+      },
+      "state_assignment": "lez_rln",
+      "configuration": h'$LEZ_RLN_CFG_DECL'
+    },
+    {
+      "instance": "rln",
+      "module": "rln_module",
+      "implementation": {
+        "strategy": "hosted_dynamic",
+        "placement": "process",
+        "artifact": {
+          "id": "rln_module",
+          "local_path": "$RLN_LIB",
+          "hash": h'$RLN_HASH',
+          "hash_suite": "logos.hash-suite.blake3-256"
+        }
+      },
+      "primary_contract": {
+        "commitment_model": "logos.commitment-model.2026-10",
+        "hash_profile": "logos.hash-profile.2026-08.choice-index",
+        "hash_suite": "logos.hash-suite.blake3-256",
+        "schema_root": h'$RLN_ROOT'
+      },
+      "state_assignment": "rln",
+      "configuration": h'$RLN_CFG_DECL'
+    },
+    {
+      "instance": "membership_alloc",
+      "module": "membership_allocation_client_module",
+      "implementation": {
+        "strategy": "hosted_dynamic",
+        "placement": "process",
+        "artifact": {
+          "id": "membership_allocation_client_module",
+          "local_path": "$MAC_LIB",
+          "hash": h'$MAC_HASH',
+          "hash_suite": "logos.hash-suite.blake3-256"
+        }
+      },
+      "primary_contract": {
+        "commitment_model": "logos.commitment-model.2026-10",
+        "hash_profile": "logos.hash-profile.2026-08.choice-index",
+        "hash_suite": "logos.hash-suite.blake3-256",
+        "schema_root": h'$MAC_ROOT'
+      },
+      "state_assignment": "membership_alloc",
+      "configuration": h'$MAC_CFG_DECL'
+    },
+    {
+      "instance": "delivery",
+      "module": "delivery_module",
+      "implementation": {
+        "strategy": "hosted_dynamic",
+        "placement": "process",
+        "artifact": {
+          "id": "delivery_module",
+          "local_path": "$DELIVERY_LIB",
+          "hash": h'$DELIVERY_HASH',
+          "hash_suite": "logos.hash-suite.blake3-256"
+        }
+      },
+      "primary_contract": {
+        "commitment_model": "logos.commitment-model.2026-10",
+        "hash_profile": "logos.hash-profile.2026-08.choice-index",
+        "hash_suite": "logos.hash-suite.blake3-256",
+        "schema_root": h'$DELIVERY_ROOT'
+      },
+      "implements": [
+        {
+          "commitment_model": "logos.commitment-model.2026-10",
+          "hash_profile": "logos.hash-profile.2026-08.choice-index",
+          "hash_suite": "logos.hash-suite.blake3-256",
+          "schema_root": h'$METRICS_SOURCE_ROOT'
+        }
+      ],
+      "state_assignment": "delivery",
+      "configuration": h'$DELIVERY_CFG_DECL'
+    },
+    {
+      "instance": "blockchain",
+      "module": "blockchain_module",
+      "implementation": {
+        "strategy": "hosted_dynamic",
+        "placement": "process",
+        "artifact": {
+          "id": "blockchain_module",
+          "local_path": "$BLOCKCHAIN_LIB",
+          "hash": h'$BLOCKCHAIN_HASH',
+          "hash_suite": "logos.hash-suite.blake3-256"
+        }
+      },
+      "primary_contract": {
+        "commitment_model": "logos.commitment-model.2026-10",
+        "hash_profile": "logos.hash-profile.2026-08.choice-index",
+        "hash_suite": "logos.hash-suite.blake3-256",
+        "schema_root": h'$BC_V2_ROOT'
+      },
+      "extends": [
+        {
+          "commitment_model": "logos.commitment-model.2026-10",
+          "hash_profile": "logos.hash-profile.2026-08.choice-index",
+          "hash_suite": "logos.hash-suite.blake3-256",
+          "schema_root": h'$BC_V1_ROOT'
+        }
+      ],
+      "implements": [
+        {
+          "commitment_model": "logos.commitment-model.2026-10",
+          "hash_profile": "logos.hash-profile.2026-08.choice-index",
+          "hash_suite": "logos.hash-suite.blake3-256",
+          "schema_root": h'$METRICS_SOURCE_ROOT'
+        }
+      ],
+      "state_assignment": "blockchain",
+      "configuration": h'$BC_CFG_DECL'
+    },
+    {
+      "instance": "openmetrics",
+      "module": "openmetrics_module",
+      "implementation": {
+        "strategy": "hosted_dynamic",
+        "placement": "process",
+        "artifact": {
+          "id": "openmetrics_module",
+          "local_path": "$OPENMETRICS_LIB",
+          "hash": h'$OPENMETRICS_HASH',
+          "hash_suite": "logos.hash-suite.blake3-256"
+        }
+      },
+      "primary_contract": {
+        "commitment_model": "logos.commitment-model.2026-10",
+        "hash_profile": "logos.hash-profile.2026-08.choice-index",
+        "hash_suite": "logos.hash-suite.blake3-256",
+        "schema_root": h'$OPENMETRICS_ROOT'
+      },
+      "state_assignment": "openmetrics",
+      "configuration": h'$OPENMETRICS_CFG_DECL'
+    }
+  ],
+  "ordering": [
+    {"prerequisite": "lez_rln", "dependent": "rln"},
+    {"prerequisite": "rln", "dependent": "delivery"},
+    {"prerequisite": "storage", "dependent": "openmetrics"},
+    {"prerequisite": "delivery", "dependent": "openmetrics"},
+    {"prerequisite": "blockchain", "dependent": "openmetrics"}
+  ],
+  "orchestration": {
+    "start": ["storage", "lez_rln", "rln", "membership_alloc", "delivery", "blockchain", "openmetrics"],
+    "preparations": [
+      {
+        "instance": "storage",
+        "method": "stop",
+        "deadline_ms": 15000,
+        "undo": {"method": "start", "deadline_ms": 15000}
+      },
+      {
+        "instance": "delivery",
+        "method": "stop",
+        "deadline_ms": 15000,
+        "undo": {"method": "start", "deadline_ms": 15000}
+      },
+      {
+        "instance": "openmetrics",
+        "method": "stop",
+        "deadline_ms": 5000,
+        "undo": {"method": "start", "deadline_ms": 5000}
+      }
+    ],
+    "restart": {
+      "kind": "backoff",
+      "initial_delay_ms": 1000,
+      "max_delay_ms": 30000,
+      "multiplier": 2,
+      "stable_ms": 60000
+    }
+  }
+}
+EOF
+
+export LOGOSCTL_SESSION_DIR=/tmp/logos-node-static
+logosctl init \
+  --config @cfg/daemon-config-static.diag \
+  --policy @cfg/policy.diag \
+  --module-config storage=@cfg/storage.diag \
+  --module-config lez_rln=@cfg/lez-rln.diag \
+  --module-config rln=@cfg/rln.diag \
+  --module-config membership_alloc=@cfg/membership-alloc.diag \
+  --module-config delivery=@cfg/delivery.diag \
+  --module-config blockchain=@cfg/blockchain.diag \
+  --module-config openmetrics=@cfg/openmetrics.diag
+
+logosctl daemon start --wait-ready
+```
+
+To upgrade an unpackaged module library to a new Nix artifact hash while preserving its state, follow the same replacement + `state_transfers` (`"mode": "move"`) workflow described in [§6](#6-upgrading-packaged-node-modules-safely-logosctl-package-update--state_transfers) and [DAEMON.md §11](DAEMON.md#11-state-protection).

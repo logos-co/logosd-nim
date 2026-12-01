@@ -1,27 +1,40 @@
 # logosd & logosctl Tutorial
 
-This guide gets a local `logosd` daemon running, introduces `logosctl`, and walks through building simple cross-language Logos modules in **Rust**, **Nim**, **C++**, and **Plain C** that call each other and are invoked from `logosctl`. Every build uses Nix.
+This guide gets a local `logosd` daemon running, introduces `logosctl`, walks through building cross-language Logos modules in **Rust**, **Nim**, **C++**, and **Plain C**, and shows how to **package, sign, index, install, run, and upgrade** them live through the built-in **Package Manager (`logos_package_manager`)** backed by the bundled **`lcn_local_store`** provider. Every build uses Nix.
 
-> For the complete daemon specification, wire formats, and policy details, see [DAEMON.md](DAEMON.md) and [DEPLOYMENT.md](DEPLOYMENT.md). For running a full Storage + Delivery + Blockchain node, see [RUN-A-NODE.md](RUN-A-NODE.md).
+> For the complete daemon specification, wire formats, and policy details, see [DAEMON.md](DAEMON.md) and [DEPLOYMENT.md](DEPLOYMENT.md). For running a full Testnet v0.4 Storage + Delivery + RLN + Blockchain + OpenMetrics node, see [RUN-A-NODE.md](RUN-A-NODE.md).
 
 ---
 
-## 1. Prerequisites & Building `logosd` / `logosctl` with Nix
+## 1. Prerequisites & Building with Nix
 
-You need Nix with flakes enabled on Linux (`x86_64-linux`, `aarch64-linux`) or macOS (`aarch64-darwin`).
+You need Nix with flakes enabled on Linux (`x86_64-linux`, `aarch64-linux`) or macOS (`aarch64-darwin`), plus `jq` for extracting JSON fields in shell snippets.
 
-Build `logosctl` (which bundles links to its companion `logosd`, `logos-module-host`, and `liblcn_call` CLI module):
+Build the daemon, CLI shell, packaging tool, and schema compiler:
 
 ```sh
 mkdir -p ~/logos-tutorial && cd ~/logos-tutorial
 
+# 1. logosd (bundles logos-module-host, logos_keyholder, logos_remote,
+#    liblcn_call, liblogos_package_manager, and liblcn_local_store + metadata)
+nix build 'github:logos-co/logosd-nim#logosd' -o out/logosd
+
+# 2. logosctl CLI shell (links its companion logosd beside it in bin/)
 nix build 'github:logos-co/logosd-nim#logosctl' -o out/logosctl
-export PATH="$PWD/out/logosctl/bin:$PATH"
+
+# 3. lcn-pkg (SLH-DSA-SHA2-192s keygen, LGX packing/signing, repo-sync, catalog-from)
+nix build 'github:logos-co/logos-core-nim#lcn-pkg' -o out/lcn-pkg
+
+# 4. lcn-common (CDDL contract compiler -> .lcnbd descriptions, headers, exports)
+nix build 'github:logos-co/logos-sdk-common#lcn-common' -o out/lcn-common
+
+export PATH="$PWD/out/logosctl/bin:$PWD/out/lcn-pkg/bin:$PWD/out/lcn-common/bin:$PATH"
 
 logosctl version
+lcn-pkg --help | head -n 5
 ```
 
-> **Tip (macOS):** Keep `-o out/...` garbage-collection roots for every built module library. On macOS, rebuilding a module library from the same commit produces different bytes (and therefore a different BLAKE3-256 hash pinned in `daemon-config.cbor`). See [DEPLOYMENT.md §22](DEPLOYMENT.md#22-builds).
+> **Tip (macOS):** Keep `-o out/...` garbage-collection roots for every built package. On macOS, rebuilding a shared library from the same commit can produce different bytes (and therefore a different BLAKE3-256 hash). Signed `.lgx` packages carry their own verified binaries inside `package_manager`'s store, while `lcn_local_store`'s pinned hash in `daemon-config.cbor` stays valid as long as `out/logosd` is kept. See [DEPLOYMENT.md §22](DEPLOYMENT.md#22-builds).
 
 ---
 
@@ -35,6 +48,7 @@ Every `logosd` instance owns one **session directory** (mode `0700`, default `~/
 export LOGOSCTL_SESSION_DIR=/tmp/lcn-demo
 
 # 1. Create the session layout, Runtime ID (UUIDv4), evidence key, trust file, and default daemon-config.
+#    (Pass --development for local dev sessions that accept dev-signed LGX packages.)
 logosctl init
 
 # 2. Start logosd in the background (logs go to $LOGOSCTL_SESSION_DIR/logs/logosd.log).
@@ -120,10 +134,9 @@ relay.bump_twice_response = {
 Compile both CDDL contracts into language-neutral binary descriptions (`.lcnbd`) using `lcn-common`:
 
 ```sh
-nix build 'github:logos-co/logos-sdk-common#lcn-common' -o out/lcn-common
 mkdir -p generated
-./out/lcn-common/bin/lcn-common describe --out:generated contracts/counter_module.cddl
-./out/lcn-common/bin/lcn-common describe --out:generated contracts/relay_module.cddl
+lcn-common describe --out:generated contracts/counter_module.cddl
+lcn-common describe --out:generated contracts/relay_module.cddl
 ```
 
 ---
@@ -334,7 +347,7 @@ The Nim SDK (`github:logos-co/logos-sdk-nim`) generates both provider kits (`lcn
        ok(RelayBumpTwiceResponse(first: a.value, second: b.value, source: "nim:" & b.by))
    ```
 
-   *(Note: if `counter_module` starts concurrently or may restart, open the route lazily inside `bumpTwice` instead of `initModule`, or declare `ordering` in `daemon-config` so `counter` starts before `relay`.)*
+   *(Note: if `counter_module` starts concurrently or may restart, open the route lazily inside `bumpTwice` instead of `initModule`, or start `counter_module` and wait for `ready` before starting `relay_module`.)*
 
 3. **`nim-relay/flake.nix`** & build:
 
@@ -379,6 +392,7 @@ The Nim SDK (`github:logos-co/logos-sdk-nim`) generates both provider kits (`lcn
                '';
                installPhase = ''
                  install -Dm755 build/librelay_module${ext} -t $out/lib/
+                 install -Dm444 ${../contracts/relay_module.cddl} $out/relay_module.cddl
                '';
              };
            });
@@ -835,6 +849,7 @@ EXPORT logos_result_t logos_counter_module_CALL_counter_get(
             '';
             installPhase = ''
               install -Dm755 libcounter_module${ext} -t $out/lib/
+              install -Dm444 ${../contracts/counter_module.cddl} $out/counter_module.cddl
             '';
           };
         });
@@ -849,33 +864,127 @@ nix build ./c-counter -o out/c-counter
 
 ---
 
-## 4. Running Your Modules Together Under `logosd`
+## 4. Packaging, Installing, and Running Your Modules via Package Manager
+
+The recommended way to deploy and manage modules under `logosd` is through the built-in **Package Manager (`logos_package_manager`)**:
+
+- Modules are distributed as **SLH-DSA-SHA2-192s-signed `.lgx` archives** containing the canonical manifest, contract commitments, optional configuration schemas/defaults, and platform binaries.
+- For local development and air-gapped repositories, `logosd` bundles **`lcn_local_store`**—a zero-dependency, read-only local-directory provider of `lcn.storage_fetch`.
+- Once `local_store` and `package_manager` are running, you install, start, inspect, and upgrade modules **live with zero `daemon-config` boilerplate per module**.
 
 Pick any provider (`out/rust-counter` or `out/c-counter`) and any consumer (`out/nim-relay` or `out/cpp-relay`).
 
-### 4.1 Compute Artifact Hashes and Contract Roots
+### 4.1 Generate a Dev SLH-DSA-SHA2-192s Signing Key
 
-`logosd` verifies every dynamic library's BLAKE3-256 digest before loading it, and `capability-authority` grants are anchored to each contract's 32-byte `schema_root`.
+```sh
+mkdir -p repo
+lcn-pkg keygen --out:dev.key | tee dev.pub.txt
+# Prints: public key: <96-hex-digits>
+DEV_PUB=$(awk '/^public key:/ {print $3}' dev.pub.txt)
+```
+
+`dev.key` is created mode `0600` (owner-readable only). Keep private keys outside your repository and outside the Nix store.
+
+### 4.2 Package Your Modules into Signed `.lgx` Archives
+
+You have two convenient ways to produce signed `.lgx` archives:
+
+#### Option A — One-Command Manual CLI (`lcn-pkg pack`)
+
+`lcn-pkg pack` accepts a module binary and its `.cddl` (or `.lcnbd`) contract directly, validates the contract binding, builds the canonical manifest, signs it with your SLH-DSA key, and writes a verified `.lgx` archive:
 
 ```sh
 EXT=$( [ "$(uname -s)" = "Darwin" ] && echo dylib || echo so )
 
-COUNTER_LIB="$PWD/out/rust-counter/lib/libcounter_module.$EXT"
-RELAY_LIB="$PWD/out/nim-relay/lib/librelay_module.$EXT"
+lcn-pkg pack \
+  --package:example.counter \
+  --version:1.0.0 \
+  --module:counter_module \
+  --binary:"out/rust-counter/lib/libcounter_module.$EXT" \
+  --contract:contracts/counter_module.cddl \
+  --permission:host-ambient \
+  --kid:dev \
+  --key:dev.key \
+  --out:repo/example.counter-1.0.0.lgx
 
-COUNTER_HASH=$(nix run nixpkgs#b3sum -- --no-names "$COUNTER_LIB")
-RELAY_HASH=$(nix run nixpkgs#b3sum -- --no-names "$RELAY_LIB")
-
-# Extract the 32-byte primary schema_root hex from each .lcnbd description:
-COUNTER_ROOT=$(nix run 'nixpkgs#python3.withPackages(p: [p.cbor2])' -- -c \
-  'import cbor2; print(cbor2.load(open("generated/counter_module.lcnbd","rb"))["documents"][0]["root"].hex())')
-RELAY_ROOT=$(nix run 'nixpkgs#python3.withPackages(p: [p.cbor2])' -- -c \
-  'import cbor2; print(cbor2.load(open("generated/relay_module.lcnbd","rb"))["documents"][0]["root"].hex())')
+lcn-pkg pack \
+  --package:example.relay \
+  --version:1.0.0 \
+  --module:relay_module \
+  --binary:"out/nim-relay/lib/librelay_module.$EXT" \
+  --contract:contracts/relay_module.cddl \
+  --permission:host-ambient \
+  --kid:dev \
+  --key:dev.key \
+  --out:repo/example.relay-1.0.0.lgx
 ```
 
-### 4.2 Write `daemon-config.diag` and `policy.diag`
+> **More module features:** For modules with supporting CDDL files, shared interfaces, extended base contracts, or typed configuration schemas, pass `--support:<file>`, `--implements:<iface.cddl>`, `--extends:<base.cddl>`, `--config-decl:<configuration-declaration.cbor>`, and optionally `--config-default:<default.cbor>` to `lcn-pkg pack`.
 
-Create `daemon-config.diag` (CBOR diagnostic notation):
+#### Option B — Reproducible Nix Bundler (`nix bundle --bundler github:logos-co/logos-core-nim#lgx`)
+
+For reproducible CI/release pipelines, `logos-core-nim` provides an LGX Nix bundler (`bundlers.<system>.lgx`). Pure staging (manifest assembly, contract validation, BLAKE3 artifact hashing) runs inside the Nix sandbox, while signing happens **outside** the Nix store through the generated `bin/sign-lgx` wrapper so private keys never touch `/nix/store`:
+
+```sh
+# 1. Stage the module reproducibly in Nix (auto-discovers lib/lib*.{so,dylib}, *.cddl,
+#    and optional configuration-declaration.cbor / passthru.logosPackage metadata):
+nix bundle --bundler 'github:logos-co/logos-core-nim#lgx' ./rust-counter -o out/counter-lgx
+
+# 2. Sign outside the Nix store and emit the verified .lgx archive:
+./out/counter-lgx/bin/sign-lgx \
+  --kid:dev \
+  --key:./dev.key \
+  --out:repo/example.counter-1.0.0.lgx
+```
+
+> **Custom metadata & multi-arch releases:** Set `passthru.logosPackage = { package = "example.counter"; version = "1.0.0"; };` on your module derivation (or call `logos-core-nim.lib.mkLgxStage` directly) to override auto-discovered package names, versions, `implements`, `extends`, or `configDecl`. To combine `linux/x86_64`, `linux/aarch64`, and `darwin/aarch64` builds into one multi-variant `.lgx` archive, use `logos-core-nim.lib.mkMultiPlatformLgxStage` (or `lcn-pkg merge-stages`).
+
+### 4.3 Index the Local Repository & Generate `catalog.cbor` (`lcn-pkg repo-sync`)
+
+Scan `repo/` for every `*.lgx` file, copy each archive into `repo/objects/<blake3-hex>`, generate the canonical `repo/catalog.cbor`, and index the catalog itself into `repo/objects/`:
+
+```sh
+lcn-pkg repo-sync --dir:./repo --storage:local --sequence:1 | tee repo/sync.txt
+# Prints:
+#   catalog: ./repo/catalog.cbor
+#   object: <64-hex-blake3>
+#   digest: <64-hex-blake3>
+#   entries: 2
+
+CATALOG_DIGEST=$(awk '/^digest:/ {print $2}' repo/sync.txt)
+```
+
+### 4.4 Write a Minimal `daemon-config.diag` & `policy.diag`
+
+Notice how short the daemon configuration becomes with `package_manager`: `daemon-config.diag` configures only the bundled `lcn_local_store` bootstrap provider and the `package_manager` section—no module binary hashes, no per-module contract roots, and no `lcn_call` rules for packaged modules.
+
+Compute `lcn_local_store`'s metadata from `out/logosd` and `counter_module`'s schema root (used by `policy.diag` for the cross-module `relay` -> `counter` route):
+
+```sh
+LOCAL_STORE_LIB=$(realpath "out/logosd/lib/logos-core/liblcn_local_store.$EXT")
+LOCAL_STORE_HASH=$(nix run nixpkgs#b3sum -- --no-names "$LOCAL_STORE_LIB")
+STORAGE_FETCH_ROOT="09f784c92559ee90dcbf3a47248fdaaf64abbfc29b766dc511edbd9587e72429"
+
+read -r LOCAL_STORE_ROOT LOCAL_STORE_CFG_DECL COUNTER_ROOT < <(
+  nix run 'nixpkgs#python3.withPackages(p: [p.cbor2])' -- - <<'PY'
+import cbor2, pathlib
+ls_root = cbor2.load(open("out/logosd/share/logos-core/lcn_local_store/lcn_local_store.lcnbd", "rb"))["documents"][0]["root"].hex()
+ls_decl = pathlib.Path("out/logosd/share/logos-core/lcn_local_store/configuration-declaration.cbor").read_bytes().hex()
+c_root  = cbor2.load(open("generated/counter_module.lcnbd", "rb"))["documents"][0]["root"].hex()
+print(ls_root, ls_decl, c_root)
+PY
+)
+```
+
+Write `local-store-cfg.diag` pointing `lcn_local_store` at the content-addressed objects directory:
+
+```sh
+cat > local-store-cfg.diag <<EOF
+{"root": "$PWD/repo/objects"}
+EOF
+```
+
+Write `daemon-config.diag`:
 
 ```sh
 cat > daemon-config.diag <<EOF
@@ -889,6 +998,438 @@ cat > daemon-config.diag <<EOF
     "source": "tutorial",
     "recovery": true,
     "rules": []
+  },
+  "modules": [
+    {
+      "instance": "local_store",
+      "module": "lcn_local_store",
+      "implementation": {
+        "strategy": "hosted_dynamic",
+        "placement": "process",
+        "artifact": {
+          "id": "lcn_local_store",
+          "local_path": "$LOCAL_STORE_LIB",
+          "hash": h'$LOCAL_STORE_HASH',
+          "hash_suite": "logos.hash-suite.blake3-256"
+        }
+      },
+      "primary_contract": {
+        "commitment_model": "logos.commitment-model.2026-10",
+        "hash_profile": "logos.hash-profile.2026-08.choice-index",
+        "hash_suite": "logos.hash-suite.blake3-256",
+        "schema_root": h'$LOCAL_STORE_ROOT'
+      },
+      "implements": [
+        {
+          "commitment_model": "logos.commitment-model.2026-10",
+          "hash_profile": "logos.hash-profile.2026-08.choice-index",
+          "hash_suite": "logos.hash-suite.blake3-256",
+          "schema_root": h'$STORAGE_FETCH_ROOT'
+        }
+      ],
+      "configuration": h'$LOCAL_STORE_CFG_DECL'
+    }
+  ],
+  "orchestration": {
+    "start": ["local_store"]
+  },
+  "package_manager": {
+    "state": "pm",
+    "storage": [
+      {"binding": "local", "instance": "local_store"}
+    ],
+    "catalog": {
+      "storage": "local",
+      "object": h'$CATALOG_DIGEST',
+      "digest": h'$CATALOG_DIGEST'
+    },
+    "allow_runtime_pins": true
+  }
+}
+EOF
+```
+
+Now write `policy.diag`. Notice how little policy you need to write by hand:
+
+- `logosd` automatically composes system rules **S9–S14** granting `package_manager` access to `local_store`'s `lcn.storage_fetch` methods and granting `lcn_call` access to `package_manager`.
+- When you instantiate a package-backed module via `logosctl module create <mod> --package <pkg>@<ver>`, `logosd` automatically issues protected **Option 2 auto-grants** giving `lcn_call` `discover`/`establish-route`/`renew-route`/`call`/`subscribe-event` on its primary contract and giving the module `publish-event` on its own contract (and revokes them automatically when the instance is retired).
+- Therefore `policy.diag` only needs **one** rule—authorizing package `example.relay` to discover and call `example.counter` (scoped by package name, never by bare `modules` name, so runtime pinning stays allowed):
+
+```sh
+cat > policy.diag <<EOF
+[
+  {
+    "kind": "allow",
+    "subject": {"packages": ["example.relay"]},
+    "scopes": [
+      {
+        "kind": "runtime-control",
+        "methods": ["close_route", "establish_route", "renew_route"]
+      },
+      {
+        "kind": "provider-access",
+        "contract": {
+          "commitment_model": "logos.commitment-model.2026-10",
+          "hash_profile": "logos.hash-profile.2026-08.choice-index",
+          "hash_suite": "logos.hash-suite.blake3-256",
+          "schema_root": h'$COUNTER_ROOT'
+        },
+        "actions": ["discover"]
+      },
+      {
+        "kind": "provider-access",
+        "contract": {
+          "commitment_model": "logos.commitment-model.2026-10",
+          "hash_profile": "logos.hash-profile.2026-08.choice-index",
+          "hash_suite": "logos.hash-suite.blake3-256",
+          "schema_root": h'$COUNTER_ROOT'
+        },
+        "actions": ["call", "establish-route", "renew-route"],
+        "providers": {"packages": ["example.counter"]}
+      }
+    ]
+  }
+]
+EOF
+```
+
+> **Live grant issuance alternative:** Instead of pre-authorizing `example.relay` -> `example.counter` with an `allow` rule, you can add an offline `issue` rule allowing `lcn_call` to issue bounded provider-access grants to `packages: ["example.relay"]`, and then issue temporary grants live with `logosctl grant issue --target "$RELAY_INST" --contract "$COUNTER_ROOT" --action discover --action establish-route --action renew-route --action call --provider "$COUNTER_INST" --expires-in 10m`.
+>
+> **Quick prototyping shortcut:** To skip writing policy rules completely during local experiments, set `"policy": {"kind": "allow-all"}` in `daemon-config.diag` alongside `logosctl init --development`. `logosd` and `logosctl` mark every development session `NON-PRODUCTION`.
+
+### 4.5 Initialize with Dev Trust, Install & Run Live (Zero Restart)
+
+Initialize the session, register your dev trust anchor for exact package names `example.counter` and `example.relay`, start `logosd`, and install + launch both modules live:
+
+```sh
+export LOGOSCTL_SESSION_DIR=/tmp/lcn-modules
+
+# 1. Initialize the session in development mode (required for --development trust anchors)
+logosctl init \
+  --config @daemon-config.diag \
+  --policy @policy.diag \
+  --module-config local_store=@local-store-cfg.diag \
+  --development
+
+# 2. Authorize your dev SLH-DSA public key for exact package names
+logosctl trust anchor add \
+  --kid dev \
+  --key "$DEV_PUB" \
+  --development \
+  example.counter example.relay
+
+# 3. Start logosd and wait for local_store + package_manager to be ready
+logosctl daemon start --wait-ready
+logosctl module wait lcn_local_store --instance local_store --state ready
+logosctl module wait logos_package_manager --instance package_manager --state ready
+
+# 4. Browse the catalog and install both signed .lgx packages
+logosctl catalog list
+logosctl package install example.counter 1.0.0 --progress
+logosctl package install example.relay   1.0.0 --progress
+
+# 5. Create and start instances live (zero restart)
+COUNTER_INST=$(logosctl --json module create counter_module --package example.counter@1.0.0 | jq -r '.result.instance')
+RELAY_INST=$(logosctl --json module create relay_module --package example.relay@1.0.0 | jq -r '.result.instance')
+
+logosctl module start counter_module --instance "$COUNTER_INST"
+logosctl module wait  counter_module --instance "$COUNTER_INST" --state ready
+logosctl module start relay_module   --instance "$RELAY_INST"
+logosctl module wait  relay_module   --instance "$RELAY_INST" --state ready
+```
+
+Verify the verified package selection and signer recorded by the Runtime:
+
+```sh
+logosctl module summary "$COUNTER_INST"
+logosctl call relay_module bump_twice step=5
+# -> {"first":5,"second":10,"source":"nim:<relay-instance-id>"}
+```
+
+Both runtime pins (`state/package-pins.cbor`) and Option 2 auto-grants (`state/package-auto-grants.cbor`) persist across `logosd` restarts. After restarting `logosd`, you can even create another instance without repeating `--package`: `logosctl module create counter_module`.
+
+### 4.6 Live Package Upgrade (`1.0.0` -> `1.0.1`)
+
+Suppose you rebuild `counter_module` (for example, swapping the Rust implementation for the Plain C one in `out/c-counter`) and release version `1.0.1`:
+
+1. Pack `1.0.1` and publish catalog sequence `2`:
+
+   ```sh
+   lcn-pkg pack \
+     --package:example.counter \
+     --version:1.0.1 \
+     --module:counter_module \
+     --binary:"out/c-counter/lib/libcounter_module.$EXT" \
+     --contract:contracts/counter_module.cddl \
+     --permission:host-ambient \
+     --kid:dev \
+     --key:dev.key \
+     --out:repo/example.counter-1.0.1.lgx
+
+   lcn-pkg repo-sync --dir:./repo --storage:local --sequence:2 | tee repo/sync-v2.txt
+   CATALOG_DIGEST_V2=$(awk '/^digest:/ {print $2}' repo/sync-v2.txt)
+   ```
+
+2. Update the protected catalog pointer in `daemon-config.diag` (offline, so `package_manager` verifies the new catalog's BLAKE3-256 digest on restart):
+
+   ```sh
+   logosctl daemon stop --wait
+   sed -i.bak "s/$CATALOG_DIGEST/$CATALOG_DIGEST_V2/g" daemon-config.diag
+   logosctl daemon config set @daemon-config.diag
+   logosctl daemon start --wait-ready
+   logosctl module wait logos_package_manager --instance package_manager --state ready
+   ```
+
+3. Install `1.0.1` via `package update` and cut over:
+
+   ```sh
+   logosctl package update example.counter 1.0.0 --to 1.0.1 --progress
+
+   # Running 1.0.0 instances stay completely untouched until you explicitly replace them (RUN-0997):
+   COUNTER_V2=$(logosctl --json module create counter_module --package example.counter@1.0.1 | jq -r '.result.instance')
+   logosctl module start counter_module --instance "$COUNTER_V2"
+   logosctl module wait  counter_module --instance "$COUNTER_V2" --state ready
+
+   # Verify the new Plain C 1.0.1 instance answers directly:
+   logosctl call counter_module increment step=1 --instance "$COUNTER_V2"
+   # -> {"by":"plain-c","value":1}
+
+   # Stop and retire the old 1.0.0 instance (automatically revokes its Option 2 auto-grants),
+   # then remove the old package version:
+   logosctl module stop counter_module --instance "$COUNTER_INST"
+   logosctl module retire "$COUNTER_INST"
+   logosctl package remove example.counter 1.0.0
+   ```
+
+---
+
+## 5. Tour of `logosctl` Capabilities
+
+`logosctl` talks to two Unix sockets inside the session:
+- **`logosctl.sock`** (in-process `logosctl` instance): daemon status, module lifecycle, routes, permissions, and live module configuration. No operator payloads pass through `logosd`.
+- **`lcn_call.sock`** (hosted `lcn_call` CLI module, started lazily on first use): `call`, `describe`, `subscribe`, `events`, `package`, `catalog`, and `grant issue`. Payloads go directly between the provider's Module Host and `lcn_call`'s Module Host.
+
+### 5.1 Output Formats & Global Flags
+
+```sh
+# Automatic JSON when piped, human-readable text on a terminal; force either explicitly:
+logosctl --json status
+logosctl --text status | cat
+
+# Override session path or command timeout (ms, s, m, h; default 65s):
+logosctl --session-dir /tmp/lcn-modules --timeout 15s status
+```
+
+### 5.2 Inspecting Modules, Packages, Routes, Permissions, and Contracts
+
+```sh
+# List all instances and their states/revisions
+logosctl module ls
+logosctl module ls --module counter_module
+
+# Readiness and execution summary (including verified package & signer) for one instance
+logosctl module status counter_module --instance "$COUNTER_INST"
+logosctl module summary "$COUNTER_INST"
+
+# Wait for an instance to reach a target state (unloaded, loaded, ready, stopping)
+logosctl module wait relay_module --instance "$RELAY_INST" --state ready
+
+# Inspect active routes and granted permission settings
+logosctl route ls
+logosctl permissions get "$COUNTER_INST"
+
+# Browse catalog entries, installed packages, and package metadata (via lcn_call -> package_manager)
+logosctl catalog list
+logosctl package list
+logosctl package inspect example.counter 1.0.0
+
+# Describe a provider's contracts, schema roots, methods, and events (via lcn_call)
+logosctl describe counter_module
+logosctl describe relay_module
+```
+
+### 5.3 Calling Modules & Module-to-Module Calls
+
+`logosctl call` accepts scalar `NAME=VALUE` arguments, file/stdin `NAME=@FILE` / `NAME=@-` descriptors (passed via `SCM_RIGHTS` directly to `lcn_call`, required for `@marked` sensitive fields), or a full JSON object via `--request`:
+
+```sh
+# Call counter_module directly
+logosctl call counter_module increment step=3
+# -> {"by":"lcn_call","value":3}
+
+# Call relay_module, which opens a route to counter_module and calls increment twice!
+logosctl call relay_module bump_twice step=5
+# -> {"first":8,"second":13,"source":"nim:<relay-instance-id>"}
+
+# Verify counter_module's new value directly
+logosctl call counter_module get
+# -> {"value":13}
+
+# Pass a structured JSON request (bytes as hex strings, ints > 2^53 as decimal strings)
+logosctl call relay_module bump_twice --request '{"step": 10}'
+
+# Pass an argument from a file or stdin (for large values or @marked fields)
+printf '2\n' > step.txt
+logosctl call counter_module increment step=@step.txt
+printf '1\n' | logosctl call counter_module increment step=@-
+```
+
+When multiple instances or implemented interfaces exist, select them explicitly with `--instance <id>` and `--contract <64-hex-root>`.
+
+### 5.4 Streaming Module Events & Runtime Events
+
+Open a second terminal (or background the command) to watch live events:
+
+```sh
+# Subscribe to counter_module's ticked_event (stops after 2 events or --for duration)
+logosctl subscribe counter_module ticked --count 2 --for 30s
+```
+
+In the first terminal, trigger a call through `relay_module`:
+
+```sh
+logosctl call relay_module bump_twice step=1
+```
+
+The subscriber immediately prints two `counter.ticked_event` lines (one per call `relay_module` made to `counter_module`).
+
+You can also follow Runtime Control lifecycle events (`module_state_changed`, `execution_state_changed`, `inventory_changed`) or Package Manager installed-set events:
+
+```sh
+logosctl events --for 20s
+logosctl package watch --for 60s
+```
+
+### 5.5 Module Lifecycle & Runtime Pin Operations
+
+```sh
+# Stop and restart an operator instance cleanly
+logosctl module stop  relay_module --instance "$RELAY_INST"
+logosctl module start relay_module --instance "$RELAY_INST"
+logosctl module wait  relay_module --instance "$RELAY_INST" --state ready
+
+# Recover an instance that entered `error`
+logosctl module recover "$RELAY_INST"
+
+# Create an instance from a package pin or `declarations` entry (idempotent via --request-key)
+logosctl module create counter_module --package example.counter@1.0.0 --request-key lcli-demo-0001
+
+# Retire an instance (revokes Option 2 auto-grants; preserves its state directory until offline `state purge`)
+logosctl module retire "$RELAY_INST"
+
+# Inspect or remove durable runtime package pins offline (stop logosd first; existing instances stay untouched)
+logosctl pin list
+logosctl pin remove counter_module
+```
+
+### 5.6 Offline & Online Configuration Management
+
+**Daemon configuration (offline — stop `logosd` first):**
+
+```sh
+# Export current daemon-config in diagnostic notation or CBOR
+logosctl daemon config get --format diag --out current.diag
+
+# Validate a modified file before applying it
+logosctl daemon config check @current.diag
+
+# Replace daemon-config.cbor (applies on next start)
+logosctl daemon config set @current.diag
+
+# Set or remove one instance's provisioned_configuration
+logosctl daemon config module-config local_store @local-store-cfg.diag
+logosctl daemon config module-config local_store --remove
+```
+
+**Module configuration (online — for modules declaring a configuration schema):**
+
+```sh
+logosctl config schema  local_store
+logosctl config summary local_store
+logosctl config get     local_store
+
+# Stage, optionally discard, or apply a new configuration value (for live-reconfigurable modules)
+logosctl config stage   <instance> @new-cfg.diag
+logosctl config apply   <instance>
+# or: logosctl config discard <instance>
+```
+
+### 5.7 Trust, Live Grants, Audit Evidence, State Disposal, and Remote Nodes
+
+```sh
+# Package trust & evidence keys (offline for writers)
+logosctl trust show
+logosctl trust anchor add --kid release --key @release.pub example.counter
+logosctl trust evidence-keys ls
+
+# Issue bounded live provider-access grants (requires an offline `issue` rule in policy.diag)
+logosctl grant issue \
+  --target "$RELAY_INST" \
+  --contract "$COUNTER_ROOT" \
+  --action discover --action establish-route --action renew-route --action call \
+  --provider "$COUNTER_INST" \
+  --expires-in 10m
+
+# Call-evidence audit store (when call_audit.store is enabled; read-only, works online or offline)
+logosctl audit evidence ls
+logosctl audit evidence export --seq 1 --out evidence-1.cose
+
+# Persistent module state inspection & disposal (offline, logosd stopped)
+logosctl state list
+logosctl state purge <retired-instance> --yes
+
+# Remote Runtime peering (TLS-TCP mutual authentication; see DAEMON.md §6a-§6b, §10)
+logosctl remote trust init
+logosctl remote credential new
+logosctl remote trust import @peer.cbor --node peer-a --address 10.0.0.2:7443
+# Once remote.enabled is true and policy grants access:
+logosctl call --node peer-a counter_module get
+```
+
+### 5.8 Exit Codes Reference
+
+| Exit | Meaning |
+|---|---|
+| `0` | Success |
+| `1` | Usage error, invalid argument, refused frame, or failed offline check/write |
+| `2` | Daemon / `lcn_call` unreachable, busy past `--timeout`, or outcome unknown after send |
+| `4` | Runtime Control error (`NOT_AUTHORISED`, `NOT_READY`, error arm, or `--wait-ready` start failure) |
+| `5` | Provider error (`METHOD_NOT_FOUND`, `INVALID_PARAMS`, `MODULE_ERROR`, or Package Manager error arm) |
+| `6` | Event stream ended by `lcn_call` or Runtime (route ended, authority revoked, or queue overflow) |
+| `130` | Interrupted (`SIGINT` / `SIGTERM`) |
+
+---
+
+## Appendix A: Running an Unpacked Local Library Directly
+
+For tight edit-compile-debug loops where you want to load a freshly compiled `.so`/`.dylib` directly without packing an `.lgx` archive, pin its absolute path, BLAKE3-256 hash, and primary contract root directly in `daemon-config.diag` using `"strategy": "hosted_dynamic"`:
+
+```sh
+EXT=$( [ "$(uname -s)" = "Darwin" ] && echo dylib || echo so )
+
+COUNTER_LIB=$(realpath "out/rust-counter/lib/libcounter_module.$EXT")
+RELAY_LIB=$(realpath "out/nim-relay/lib/librelay_module.$EXT")
+
+COUNTER_HASH=$(nix run nixpkgs#b3sum -- --no-names "$COUNTER_LIB")
+RELAY_HASH=$(nix run nixpkgs#b3sum -- --no-names "$RELAY_LIB")
+
+COUNTER_ROOT=$(nix run 'nixpkgs#python3.withPackages(p: [p.cbor2])' -- -c \
+  'import cbor2; print(cbor2.load(open("generated/counter_module.lcnbd","rb"))["documents"][0]["root"].hex())')
+RELAY_ROOT=$(nix run 'nixpkgs#python3.withPackages(p: [p.cbor2])' -- -c \
+  'import cbor2; print(cbor2.load(open("generated/relay_module.lcnbd","rb"))["documents"][0]["root"].hex())')
+```
+
+Write `daemon-config-direct.diag`:
+
+```sh
+cat > daemon-config-direct.diag <<EOF
+{
+  "format": "logos-core-nim.daemon-config.v1",
+  "runtime": {
+    "runtime_instance_id": "assigned-by-init"
+  },
+  "policy": {
+    "kind": "allow-all"
   },
   "modules": [
     {
@@ -933,309 +1474,18 @@ cat > daemon-config.diag <<EOF
     }
   ],
   "ordering": [
-    {"before": "counter", "after": "relay"}
+    {"prerequisite": "counter", "dependent": "relay"}
   ],
   "orchestration": {
     "start": ["counter", "relay"]
   }
 }
 EOF
-```
 
-Now create `policy.diag` granting:
-- `relay` permission to discover and call `counter`,
-- `lcn_call` (which serves `logosctl call` / `describe` / `subscribe`) permission to discover, call, and subscribe to `counter` and `relay`,
-- `counter` permission to publish events on its own contract.
-
-```sh
-cat > policy.diag <<EOF
-[
-  {
-    "kind": "allow",
-    "subject": {"instances": ["relay"]},
-    "scopes": [
-      {
-        "kind": "provider-access",
-        "contract": {
-          "commitment_model": "logos.commitment-model.2026-10",
-          "hash_profile": "logos.hash-profile.2026-08.choice-index",
-          "hash_suite": "logos.hash-suite.blake3-256",
-          "schema_root": h'$COUNTER_ROOT'
-        },
-        "actions": ["discover"]
-      },
-      {
-        "kind": "provider-access",
-        "contract": {
-          "commitment_model": "logos.commitment-model.2026-10",
-          "hash_profile": "logos.hash-profile.2026-08.choice-index",
-          "hash_suite": "logos.hash-suite.blake3-256",
-          "schema_root": h'$COUNTER_ROOT'
-        },
-        "actions": ["call", "renew-route", "establish-route"],
-        "providers": {"instances": ["counter"]}
-      }
-    ]
-  },
-  {
-    "kind": "allow",
-    "subject": {"instances": ["lcn_call"]},
-    "scopes": [
-      {
-        "kind": "provider-access",
-        "contract": {
-          "commitment_model": "logos.commitment-model.2026-10",
-          "hash_profile": "logos.hash-profile.2026-08.choice-index",
-          "hash_suite": "logos.hash-suite.blake3-256",
-          "schema_root": h'$COUNTER_ROOT'
-        },
-        "actions": ["discover"]
-      },
-      {
-        "kind": "provider-access",
-        "contract": {
-          "commitment_model": "logos.commitment-model.2026-10",
-          "hash_profile": "logos.hash-profile.2026-08.choice-index",
-          "hash_suite": "logos.hash-suite.blake3-256",
-          "schema_root": h'$COUNTER_ROOT'
-        },
-        "actions": ["call", "renew-route", "establish-route", "subscribe-event"],
-        "providers": {"instances": ["counter"]}
-      },
-      {
-        "kind": "provider-access",
-        "contract": {
-          "commitment_model": "logos.commitment-model.2026-10",
-          "hash_profile": "logos.hash-profile.2026-08.choice-index",
-          "hash_suite": "logos.hash-suite.blake3-256",
-          "schema_root": h'$RELAY_ROOT'
-        },
-        "actions": ["discover"]
-      },
-      {
-        "kind": "provider-access",
-        "contract": {
-          "commitment_model": "logos.commitment-model.2026-10",
-          "hash_profile": "logos.hash-profile.2026-08.choice-index",
-          "hash_suite": "logos.hash-suite.blake3-256",
-          "schema_root": h'$RELAY_ROOT'
-        },
-        "actions": ["call", "renew-route", "establish-route"],
-        "providers": {"instances": ["relay"]}
-      }
-    ]
-  },
-  {
-    "kind": "allow",
-    "subject": {"instances": ["counter"]},
-    "scopes": [
-      {
-        "kind": "provider-access",
-        "contract": {
-          "commitment_model": "logos.commitment-model.2026-10",
-          "hash_profile": "logos.hash-profile.2026-08.choice-index",
-          "hash_suite": "logos.hash-suite.blake3-256",
-          "schema_root": h'$COUNTER_ROOT'
-        },
-        "actions": ["publish-event"]
-      }
-    ]
-  }
-]
-EOF
-```
-
-> **Quick prototyping shortcut:** If you want to skip writing policy rules during local experiments, pass `--development` to `logosctl init` and set `"policy": {"kind": "allow-all"}` in `daemon-config.diag`. `logosd` and `logosctl` will mark every output `NON-PRODUCTION`.
-
-### 4.3 Initialize and Start
-
-```sh
-export LOGOSCTL_SESSION_DIR=/tmp/lcn-modules
-
-logosctl init --config @daemon-config.diag --policy @policy.diag
+export LOGOSCTL_SESSION_DIR=/tmp/lcn-direct
+logosctl init --config @daemon-config-direct.diag --development
 logosctl daemon start --wait-ready
-```
-
----
-
-## 5. Tour of `logosctl` Capabilities
-
-`logosctl` talks to two Unix sockets inside the session:
-- **`logosctl.sock`** (in-process `logosctl` instance): daemon status, module lifecycle, routes, permissions, and live module configuration. No operator payloads pass through `logosd`.
-- **`lcn_call.sock`** (hosted `lcn_call` CLI module, started lazily on first use): `call`, `describe`, `subscribe`, `events`, `package`, and `catalog`. Payloads go directly between the provider's Module Host and `lcn_call`'s Module Host.
-
-### 5.1 Output Formats & Global Flags
-
-```sh
-# Automatic JSON when piped, human-readable text on a terminal; force either explicitly:
-logosctl --json status
-logosctl --text status | cat
-
-# Override session path or command timeout (ms, s, m, h; default 65s):
-logosctl --session-dir /tmp/lcn-modules --timeout 15s status
-```
-
-### 5.2 Inspecting Modules, Routes, Permissions, and Contracts
-
-```sh
-# List all instances and their states/revisions
-logosctl module ls
-logosctl module ls --module counter_module
-
-# Readiness and execution summary for one instance
-logosctl module status counter_module --instance counter
-logosctl module summary counter
-
-# Wait for an instance to reach a target state (unloaded, loaded, ready, stopping)
-logosctl module wait relay_module --state ready
-
-# Inspect active routes and granted permission settings
-logosctl route ls
-logosctl permissions get counter
-
-# Describe a provider's contracts, schema roots, methods, and events (via lcn_call)
-logosctl describe counter_module
-logosctl describe relay_module
-```
-
-### 5.3 Calling Modules & Module-to-Module Calls
-
-`logosctl call` accepts scalar `NAME=VALUE` arguments, file/stdin `NAME=@FILE` / `NAME=@-` descriptors (passed via `SCM_RIGHTS` directly to `lcn_call`, required for `@marked` sensitive fields), or a full JSON object via `--request`:
-
-```sh
-# Call counter_module directly
-logosctl call counter_module increment step=3
-# -> {"by":"lcn_call","value":3}
-
-# Call relay_module, which opens a route to counter_module and calls increment twice!
 logosctl call relay_module bump_twice step=5
-# -> {"first":8,"second":13,"source":"nim:relay"}
-
-# Verify counter_module's new value directly
-logosctl call counter_module get
-# -> {"value":13}
-
-# Pass a structured JSON request (bytes as hex strings, ints > 2^53 as decimal strings)
-logosctl call relay_module bump_twice --request '{"step": 10}'
-
-# Pass an argument from a file or stdin (for large values or @marked fields)
-printf '2\n' > step.txt
-logosctl call counter_module increment step=@step.txt
-printf '1\n' | logosctl call counter_module increment step=@-
 ```
 
-When multiple instances or implemented interfaces exist, select them explicitly with `--instance <id>` and `--contract <64-hex-root>`.
-
-### 5.4 Streaming Module Events & Runtime Events
-
-Open a second terminal (or background the command) to watch live events:
-
-```sh
-# Subscribe to counter_module's ticked_event (stops after 2 events or --for duration)
-logosctl subscribe counter_module ticked --count 2 --for 30s
-```
-
-In the first terminal, trigger a call through `relay_module`:
-
-```sh
-logosctl call relay_module bump_twice step=1
-```
-
-The subscriber immediately prints two `counter.ticked_event` lines (one per call `relay` made to `counter`).
-
-You can also follow Runtime Control lifecycle events (`module_state_changed`, `execution_state_changed`, `inventory_changed`):
-
-```sh
-logosctl events --for 20s
-```
-
-### 5.5 Module Lifecycle Operations
-
-```sh
-# Stop and restart an operator instance cleanly
-logosctl module stop relay_module --instance relay
-logosctl module start relay_module --instance relay
-logosctl module wait relay_module --state ready
-
-# Recover an instance that entered `error`
-logosctl module recover relay
-
-# Create an instance from a `declarations` entry (idempotent via --request-key)
-logosctl module create counter_module --request-key lcli-demo-0001
-
-# Retire an instance (preserves its state directory until offline `state purge`)
-logosctl module retire relay
-```
-
-### 5.6 Offline & Online Configuration Management
-
-**Daemon configuration (offline — stop `logosd` first):**
-
-```sh
-# Export current daemon-config in diagnostic notation or CBOR
-logosctl daemon config get --format diag --out current.diag
-
-# Validate a modified file before applying it
-logosctl daemon config check @current.diag
-
-# Replace daemon-config.cbor (applies on next start)
-logosctl daemon config set @current.diag
-
-# Set or remove one instance's provisioned_configuration
-logosctl daemon config module-config counter @counter-cfg.diag
-logosctl daemon config module-config counter --remove
-```
-
-**Module configuration (online — for modules declaring a configuration schema):**
-
-```sh
-logosctl config schema  counter
-logosctl config summary counter
-logosctl config get     counter
-
-# Stage, optionally discard, or apply a new configuration value (for live-reconfigurable modules)
-logosctl config stage   counter @new-cfg.diag
-logosctl config apply   counter
-# or: logosctl config discard counter
-```
-
-### 5.7 Trust, Audit Evidence, State Disposal, Packages, and Remote Nodes
-
-```sh
-# Package trust & evidence keys (offline for writers)
-logosctl trust show
-logosctl trust evidence-keys ls
-
-# Call-evidence audit store (when call_audit.store is enabled; read-only, works online or offline)
-logosctl audit evidence ls
-logosctl audit evidence export --seq 1 --out evidence-1.cose
-
-# Persistent module state inspection & disposal (offline, logosd stopped)
-logosctl state list
-logosctl state purge <retired-instance> --yes
-
-# Package Manager (when a `package_manager` section is configured)
-logosctl catalog list
-logosctl package list
-logosctl package install <pkg> --progress
-logosctl package watch --for 60s
-
-# Remote Runtime peering (TLS-TCP mutual authentication; see DAEMON.md §6a-§6b, §10)
-logosctl remote trust init
-logosctl remote credential new
-logosctl remote trust import @peer.cbor --node peer-a --address 10.0.0.2:7443
-# Once remote.enabled is true and policy grants access:
-logosctl call --node peer-a counter_module get
-```
-
-### 5.8 Exit Codes Reference
-
-| Exit | Meaning |
-|---|---|
-| `0` | Success |
-| `1` | Usage error, invalid argument, refused frame, or failed offline check/write |
-| `2` | Daemon / `lcn_call` unreachable, busy past `--timeout`, or outcome unknown after send |
-| `4` | Runtime Control error (`NOT_AUTHORISED`, `NOT_READY`, error arm, or `--wait-ready` start failure) |
-| `5` | Provider error (`METHOD_NOT_FOUND`, `INVALID_PARAMS`, `MODULE_ERROR`, or Package Manager error arm) |
-| `6` | Event stream ended by `lcn_call` or Runtime (route ended, authority revoked, or queue overflow) |
-| `130` | Interrupted (`SIGINT` / `SIGTERM`) |
+*(For production sessions with unpacked libraries, switch `"policy"` back to `"kind": "capability-authority"` and provide explicit `allow` rules for `relay` -> `counter`, `lcn_call` -> `counter`/`relay`, and `counter` `publish-event`.)*
