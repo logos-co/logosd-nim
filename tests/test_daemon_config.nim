@@ -3334,7 +3334,7 @@ suite "dc.pkg: package-backed modules/declarations, PM-first ordering, allow_run
     check policyNamedModules(dc) ==
       toHashSet(["sub_m", "prov_m", "rc_m", "exec_m", "iss_t", "rev_t", "gr_t", "au_t"])
 
-  test "[5-8] S15, decided by the Capability Authority: lcn_call discovers authority and calls issue_grant only; no other method or caller":
+  test "[5-8] [IMPL-DECISION G728] S15, decided by the Capability Authority: lcn_call discovers authority and calls issue_grant and revoke_grant only; no other method or caller":
     let caInfo = caContractInfo()
     let caRoot = caInfo.commitment.schema_root
     let issueRoot = caInfo.methods["issue_grant"]
@@ -3380,14 +3380,16 @@ suite "dc.pkg: package-backed modules/declarations, PM-first ordering, allow_run
       check e.allows(caReq(aaRoute, "renew_route", CliInstance, access = accessIssue)) ==
         cli
       check e.allows(caReq(aaCall, "issue_grant", CliInstance, decl = issueRoot)) == cli
-      # Other CA methods remain denied even with cli = true.
-      check not e.allows(
+      check e.allows(
         caReq(aaRoute, "establish_route", CliInstance, access = accessRevoke)
-      )
-      check not e.allows(caReq(aaCall, "revoke_grant", CliInstance, decl = revokeRoot))
+      ) == cli
+      check e.allows(caReq(aaCall, "revoke_grant", CliInstance, decl = revokeRoot)) ==
+        cli
+      # Other CA methods remain denied even with cli = true.
       check not e.allows(caReq(aaCall, "evaluate", CliInstance, decl = evalRoot))
       # Other instances never get S15.
       check not e.allows(caReq(aaCall, "issue_grant", "a", decl = issueRoot))
+      check not e.allows(caReq(aaCall, "revoke_grant", "a", decl = revokeRoot))
       e.close()
 
 suite "dc.facades: remote.facades, facade_freshness_ms, max_continuation_hops and composition [5-7b]":

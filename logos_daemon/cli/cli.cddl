@@ -40,7 +40,8 @@ lcn.cli_fd_role = "stdout" / "stderr" / "file"
 lcn.cli_command =
   lcn.cli_call_command / lcn.cli_describe_command /
   lcn.cli_subscribe_command / lcn.cli_events_command / lcn.cli_rc_command /
-  lcn.cli_package_command / lcn.cli_catalog_command / lcn.cli_grant_command
+  lcn.cli_package_command / lcn.cli_catalog_command / lcn.cli_grant_command /
+  lcn.cli_grant_revoke_command
 
 ; A provider: the instance or provider id of a module (instance and provider
 ; are exclusive), and the contract to use, an implemented interface or earlier
@@ -159,6 +160,14 @@ lcn.cli_grant_command = {
   ? publish_events: [* bstr .size 32],
   ? subscribe_events: [* bstr .size 32],
   ? expires_in_ms: uint64,
+}
+
+; Capability Authority grant revocation (revoke_grant), on the same route. The
+; operator's own revoke policy rules decide it (DECISIONS G728).
+lcn.cli_grant_revoke_command = {
+  op: "grant",
+  action: "revoke",
+  grant_id: tstr .size (1..128),
 }
 
 lcn.cli_grant_action =

@@ -141,6 +141,7 @@ online, through the lcn_call instance (it writes the result itself):
   grant issue --target INSTANCE --contract ROOT --action ACTION...
         [--provider ID]... [--method ROOT]... [--publish-event ROOT]...
         [--subscribe-event ROOT]... [--expires-in DURATION]
+  grant revoke GRANT_ID
 
 offline (the session's files; writers hold its lock):
   init [--config @FILE] [--policy @FILE] [--module-config INSTANCE=@FILE]... [--development]
@@ -1847,11 +1848,24 @@ fields); --provider names an export of that listener."""
       )
 
   proc grantOf(c: Cli): Result[LcnCliCommand, Fail] =
-    ## [5-8 Option 2] `grant issue ...`: invokes `logos_capability_authority.issue_grant`
-    ## through lcn_call (S15).
-    let action = ?c.arg(1, "issue")
+    ## [5-8 Option 2; G728] `grant issue ...` and `grant revoke GRANT_ID`: invoke
+    ## `logos_capability_authority.issue_grant` and `revoke_grant` through lcn_call (S15).
+    let action = ?c.arg(1, "issue or revoke")
+    if action == "revoke":
+      let id = ?c.arg(2, "GRANT_ID")
+      if c.args.len > 3:
+        return err(usage("grant revoke takes one GRANT_ID"))
+      if id.len notin 1 .. 128:
+        return err(usage("a grant id is 1 to 128 bytes"))
+      return ok(
+        LcnCliCommand(
+          kind: LcnCliCommandKind.lcn_Cli_grant_revoke_command,
+          arm_lcn_Cli_grant_revoke_command: LcnCliGrantRevokeCommand(grant_id: id),
+        )
+      )
     if action != "issue":
-      return err(usage("unknown grant action " & action & " (expected issue)"))
+      return
+        err(usage("unknown grant action " & action & " (expected issue or revoke)"))
     if c.args.len > 2:
       return err(usage("grant issue takes options only, no extra positional arguments"))
     let target = c.opt("target")

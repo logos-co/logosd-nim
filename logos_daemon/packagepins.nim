@@ -7,16 +7,15 @@
 ## - `state/package-auto-grants.cbor` (mode 0600): durable index mapping each
 ##   package-backed instance created via `logosctl` to the protected grants
 ##   issued for it under `capability-authority` (source
-##   `"logosd.runtime-package-grants"`).
-## - `PinManager`: shared-heap state (refc-safe) holding the retire worker
-##   thread so `onRetireHook` (which runs on the Runtime thread) never calls
-##   into the Runtime or Capability Authority synchronously.
+##   `"logosd.runtime-package-grants"`), so a repeated `create_module` issues
+##   them once. Nothing revokes them: they stay when the instance retires
+##   (RUNTIME l.3453; DECISIONS G728), until `logosctl grant revoke`.
+## - `PinManager`: shared-heap state (refc-safe) of the two files.
 
 {.push raises: [], gcsafe.}
 
 import std/[algorithm, locks, sequtils, sets, strutils, tables, times]
 import results
-import logos_sdk_common/base/perthread
 import logos_sdk_common/cbor
 import logos_sdk_common/iface/[names, outcome]
 from logos_sdk_common/pins import CommitmentModelId, HashProfileId, HashSuiteId
@@ -44,10 +43,6 @@ type
     data: ptr UncheckedArray[byte]
     len: int
 
-  RetireNode = object
-    instance: cstring
-    next: ptr RetireNode
-
   PinManagerObj = object
     lock: Lock
     rt: ptr LogosRuntimeHandle
@@ -57,12 +52,6 @@ type
     authorityEnabled: bool
     cliComposed: bool
     replayed: bool
-    retireLock: Lock
-    retireCond: Cond
-    retireHead, retireTail: ptr RetireNode
-    retireStopping: bool
-    retireStarted: bool
-    retireThread: Thread[PinManager]
 
   PinManager* = ptr PinManagerObj
 
@@ -406,83 +395,6 @@ proc issueAutoGrantsFor(
           $g2.error.code & " " & g2.error.detail
       )
 
-# Background retire/revocation worker -----------------------------------------
-
-proc popRetire(mgr: PinManager): Opt[string] =
-  acquire(mgr.retireLock)
-  while mgr.retireHead == nil and not mgr.retireStopping:
-    wait(mgr.retireCond, mgr.retireLock)
-  let node = mgr.retireHead
-  if node != nil:
-    mgr.retireHead = node.next
-    if mgr.retireHead == nil:
-      mgr.retireTail = nil
-  release(mgr.retireLock)
-  if node == nil:
-    return Opt.none(string)
-  let inst = $node.instance
-  deallocShared(node.instance)
-  deallocShared(node)
-  Opt.some(inst)
-
-proc revokeInstanceGrants(mgr: PinManager, instance: string) =
-  let s = Session(dir: $mgr.sessionDir)
-  var grantIds: seq[string]
-  withLock mgr.lock:
-    let cur = readAutoGrants(s)
-    if cur.isOk:
-      var tbl = cur.get
-      if instance in tbl:
-        grantIds = tbl.getOrDefault(instance)
-        tbl.del(instance)
-        let wr = writeAutoGrants(s, tbl)
-        if wr.isErr:
-          logWarn(
-            "package auto-grant: could not update auto-grants store on retire of " &
-              instance & ": " & wr.error
-          )
-  for gid in grantIds:
-    let r = runtimeRevokeProtectedGrant(
-      mgr.rt, AutoGrantSource, gid, Opt.some("instance retired: " & instance)
-    )
-    if r.isOk:
-      logInfo("package auto-grant: revoked grant " & gid & " on retire of " & instance)
-    else:
-      logWarn(
-        "package auto-grant: revoke of grant " & gid & " on retire of " & instance &
-          " returned " & $r.error.code & " " & r.error.detail
-      )
-
-proc retireWorkerMain(mgr: PinManager) {.thread.} =
-  while true:
-    let next = popRetire(mgr)
-    if next.isNone:
-      break
-    revokeInstanceGrants(mgr, next.get)
-  releasePerThread()
-
-proc onRetireHook*(data: pointer, instance: string) {.nimcall, gcsafe, raises: [].} =
-  ## [5-8] Runtime thread callback (`runtimeSetOnRetire`): NEVER calls into the
-  ## Runtime or Capability Authority synchronously; only enqueues `instance`
-  ## onto the background revocation worker thread.
-  if data == nil:
-    return
-  let mgr = cast[PinManager](data)
-  let node = cast[ptr RetireNode](allocShared0(sizeof(RetireNode)))
-  node.instance = allocText(instance)
-  withLock mgr.retireLock:
-    if mgr.retireStopping:
-      deallocShared(node.instance)
-      deallocShared(node)
-      return
-    if mgr.retireTail == nil:
-      mgr.retireHead = node
-      mgr.retireTail = node
-    else:
-      mgr.retireTail.next = node
-      mgr.retireTail = node
-    signal(mgr.retireCond)
-
 # PinManager lifecycle & operations -------------------------------------------
 
 proc validatePinStore*(s: Session): Result[void, string] =
@@ -495,67 +407,26 @@ proc validatePinStore*(s: Session): Result[void, string] =
 proc newPinManager*(
     s: Session, rt: ptr LogosRuntimeHandle, dc: LcnDaemonConfig, cliComposed: bool
 ): Result[PinManager, string] =
-  ## Validates durable pin & auto-grant files (fail closed on corruption) and
-  ## spawns the background retire revocation worker.
+  ## Validates durable pin & auto-grant files (fail closed on corruption).
   discard ?readPackagePins(s)
   discard ?readAutoGrants(s)
   let ctxBytes = encodeContext(pinContext(dc))
   let mgr = cast[PinManager](allocShared0(sizeof(PinManagerObj)))
   initLock(mgr.lock)
-  initLock(mgr.retireLock)
-  initCond(mgr.retireCond)
   mgr.rt = rt
   mgr.sessionDir = allocText(s.dir)
   mgr.runtimeId = allocText(dc.runtime.runtime_instance_id)
   mgr.ctxCbor = allocBuf(ctxBytes)
   mgr.authorityEnabled = dc.policy.kind == LcnDcPolicyKind.Capability_authority
   mgr.cliComposed = cliComposed
-  try:
-    createThread(mgr.retireThread, retireWorkerMain, mgr)
-    mgr.retireStarted = true
-  except ResourceExhaustedError as e:
-    freeBuf(mgr.ctxCbor)
-    freeText(mgr.sessionDir)
-    freeText(mgr.runtimeId)
-    deinitCond(mgr.retireCond)
-    deinitLock(mgr.retireLock)
-    deinitLock(mgr.lock)
-    deallocShared(mgr)
-    return err("cannot start retire revocation worker thread: " & e.msg)
   ok(mgr)
-
-proc stopPinManager*(mgr: PinManager) =
-  ## Stops and joins the background retire revocation worker (idempotent).
-  ## Call BEFORE `runtimeDestroy(rt)`.
-  if mgr == nil:
-    return
-  var started = false
-  withLock mgr.retireLock:
-    mgr.retireStopping = true
-    started = mgr.retireStarted
-    mgr.retireStarted = false
-    broadcast(mgr.retireCond)
-  if started:
-    joinThread(mgr.retireThread)
 
 proc freePinManager*(mgr: PinManager) =
   if mgr == nil:
     return
-  stopPinManager(mgr)
-  withLock mgr.retireLock:
-    var p = mgr.retireHead
-    mgr.retireHead = nil
-    mgr.retireTail = nil
-    while p != nil:
-      let next = p.next
-      deallocShared(p.instance)
-      deallocShared(p)
-      p = next
   freeBuf(mgr.ctxCbor)
   freeText(mgr.sessionDir)
   freeText(mgr.runtimeId)
-  deinitCond(mgr.retireCond)
-  deinitLock(mgr.retireLock)
   deinitLock(mgr.lock)
   deallocShared(mgr)
 
@@ -674,7 +545,10 @@ proc onInstanceCreated*(mgr: PinManager, instance: string) =
   ## [5-8 Option 2] Called after `create_module` succeeds on the ctl worker
   ## thread: detects package-backed instances via `runtimeInstanceHandoff`,
   ## issues protected grants (source `"logosd.runtime-package-grants"`), and
-  ## records them durably for automatic revocation on retire.
+  ## records them durably, so that a repeat of the create (its request key)
+  ## issues none again, revoked ones included. [IMPL-DECISION G728] Issued
+  ## first, recorded second: a crash between the two leaves grants that a
+  ## repeat issues once more, never an instance without them.
   if mgr == nil or not mgr.authorityEnabled:
     return
   let hRes = runtimeInstanceHandoff(mgr.rt, instance)

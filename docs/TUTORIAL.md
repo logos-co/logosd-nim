@@ -1052,7 +1052,7 @@ EOF
 Now write `policy.diag`. Notice how little policy you need to write by hand:
 
 - `logosd` automatically composes system rules **S9–S14** granting `package_manager` access to `local_store`'s `lcn.storage_fetch` methods and granting `lcn_call` access to `package_manager`.
-- When you instantiate a package-backed module via `logosctl module create <mod> --package <pkg>@<ver>`, `logosd` automatically issues protected **Option 2 auto-grants** giving `lcn_call` `discover`/`establish-route`/`renew-route`/`call`/`subscribe-event` on its primary contract and giving the module `publish-event` on its own contract (and revokes them automatically when the instance is retired).
+- When you instantiate a package-backed module via `logosctl module create <mod> --package <pkg>@<ver>`, `logosd` automatically issues protected **Option 2 auto-grants** giving `lcn_call` `discover`/`establish-route`/`renew-route`/`call`/`subscribe-event` on its primary contract and giving the module `publish-event` on its own contract. They stay when the instance is retired; `logosctl grant revoke` ends them.
 - Therefore `policy.diag` only needs **one** rule—authorizing package `example.relay` to discover and call `example.counter` (scoped by package name, never by bare `modules` name, so runtime pinning stays allowed):
 
 ```sh
@@ -1194,7 +1194,7 @@ Suppose you rebuild `counter_module` (for example, swapping the Rust implementat
    logosctl call counter_module increment step=1 --instance "$COUNTER_V2"
    # -> {"by":"plain-c","value":1}
 
-   # Stop and retire the old 1.0.0 instance (automatically revokes its Option 2 auto-grants),
+   # Stop and retire the old 1.0.0 instance (its Option 2 auto-grants stay until `logosctl grant revoke`),
    # then remove the old package version:
    logosctl module stop counter_module --instance "$COUNTER_INST"
    logosctl module retire "$COUNTER_INST"
@@ -1207,7 +1207,7 @@ Suppose you rebuild `counter_module` (for example, swapping the Rust implementat
 
 `logosctl` talks to two Unix sockets inside the session:
 - **`logosctl.sock`** (in-process `logosctl` instance): daemon status, module lifecycle, routes, permissions, and live module configuration. No operator payloads pass through `logosd`.
-- **`lcn_call.sock`** (hosted `lcn_call` CLI module, started lazily on first use): `call`, `describe`, `subscribe`, `events`, `package`, `catalog`, and `grant issue`. Payloads go directly between the provider's Module Host and `lcn_call`'s Module Host.
+- **`lcn_call.sock`** (hosted `lcn_call` CLI module, started lazily on first use): `call`, `describe`, `subscribe`, `events`, `package`, `catalog`, and `grant issue|revoke`. Payloads go directly between the provider's Module Host and `lcn_call`'s Module Host.
 
 ### 5.1 Output Formats & Global Flags
 
@@ -1314,7 +1314,7 @@ logosctl module recover "$RELAY_INST"
 # Create an instance from a package pin or `declarations` entry (idempotent via --request-key)
 logosctl module create counter_module --package example.counter@1.0.0 --request-key lcli-demo-0001
 
-# Retire an instance (revokes Option 2 auto-grants; preserves its state directory until offline `state purge`)
+# Retire an instance (its Option 2 auto-grants stay; preserves its state directory until offline `state purge`)
 logosctl module retire "$RELAY_INST"
 
 # Inspect or remove durable runtime package pins offline (stop logosd first; existing instances stay untouched)
@@ -1376,6 +1376,10 @@ logosctl grant issue \
   --action discover --action establish-route --action renew-route --action call \
   --provider "$COUNTER_INST" \
   --expires-in 10m
+
+# Revoke a grant by its id (requires an offline `revoke` rule in policy.diag, for example
+#   {"kind": "revoke", "subject": {"instances": ["lcn_call"]}, "targets": "issued"})
+logosctl grant revoke "$GRANT_ID"
 
 # Call-evidence audit store (when call_audit.store is enabled; read-only, works online or offline)
 logosctl audit evidence ls

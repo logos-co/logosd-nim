@@ -88,8 +88,7 @@ type
       ## processes' sign requests (the key holder, in that mode) and takes
       ## their log lines; freed once the Runtime is destroyed
     pinManager*: PinManager
-      ## [5-8] durable runtime package pins, Option 2 auto-grants, and
-      ## background retire revocation worker
+      ## [5-8] durable runtime package pins and Option 2 auto-grants
 
 func startError(exit: int, message: string): StartError =
   StartError(exit: exit, message: message)
@@ -456,8 +455,7 @@ proc assembleDaemon*(
       if signer != nil:
         signer.close()
       return err(startError(ExitStartFailed, failure))
-  # [5-8] Durable runtime package pins, Option 2 auto-grants, and async
-  # retire-revocation hook (NEVER calls CA synchronously on Runtime thread).
+  # [5-8] Durable runtime package pins and Option 2 auto-grants.
   let pinMgr = newPinManager(s, rt, c.value, cliArt.isSome).valueOr:
     discard runtimeDestroy(rt)
     closeRemoteSide(side)
@@ -466,16 +464,6 @@ proc assembleDaemon*(
     if signer != nil:
       signer.close()
     return err(startError(ExitRefused, "the package pins store: " & error))
-  let retireHooked = runtimeSetOnRetire(rt, onRetireHook, pinMgr)
-  if not retireHooked.ok:
-    freePinManager(pinMgr)
-    discard runtimeDestroy(rt)
-    closeRemoteSide(side)
-    closeStore(store)
-    freeSupervisor(sv)
-    if signer != nil:
-      signer.close()
-    return err(startError(ExitStartFailed, "the retire hook: " & retireHooked.text))
   setPinManager(pinMgr)
   let started = uint64(toUnix(getTime()) * 1000 + getTime().nanosecond div 1_000_000)
   setPresentation(
@@ -529,7 +517,6 @@ proc assembleDaemon*(
 proc destroyRuntime*(d: var Daemon): Result[void, string] =
   ## [RUN-0761] Destroy, retried with backoff while module code is still
   ## running, for at most the grace plus `DestroyExtraMs`.
-  stopPinManager(d.pinManager)
   if d.rt == nil:
     return ok()
   let until = getMonoTime() + initDuration(milliseconds = d.graceMs + DestroyExtraMs)
@@ -568,7 +555,6 @@ proc release*(d: var Daemon) =
     closeStore(d.store)
     d.store = nil
   else:
-    stopPinManager(d.pinManager)
     stop(d.store)
 
 proc startDaemon*(

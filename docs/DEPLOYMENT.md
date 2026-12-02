@@ -804,8 +804,11 @@ Items 18a–18c and 19.
   start; the operating system authenticates the owner ([DAEMON.md](DAEMON.md) §8). Whoever can write the
   session can change everything logosd does. Under an offline `issue` rule naming `lcn_call`,
   `logosctl grant issue` invokes `logos_capability_authority.issue_grant` via S15 within what the rule
-  allows (Step 5-8 Option 2); runtime-created package-backed instances also receive protected auto-grants
-  (source `logosd.runtime-package-grants`, revoked automatically on retirement).
+  allows (Step 5-8 Option 2), and under an offline `revoke` rule `logosctl grant revoke` invokes
+  `revoke_grant`; under an operator rule for `update_permission_settings`, `logosctl permissions set`
+  changes an operator instance's permission settings live. Runtime-created package-backed instances also
+  receive protected auto-grants (source `logosd.runtime-package-grants`). They stay when the instance
+  retires (RUNTIME l.3453; DECISIONS G728, G729).
 - **Approval presentation** (18b): none; nothing asks a user to approve anything (`logosctl module create`
   prints verified `package`, `version`, and `signer` key id/fingerprint from Runtime's execution summary
   clearly apart from manifest metadata, BCP l.386).
