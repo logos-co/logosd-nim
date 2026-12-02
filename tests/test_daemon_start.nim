@@ -536,7 +536,10 @@ when defined(posix) or defined(windows):
         "logosd (pid " & $pid & ") did not answer status within " & msText(timeoutMs)
       ) in message
       check "it still runs" in message
-      check ("kill " & $pid) in message
+      when defined(windows):
+        check ("taskkill /F /PID " & $pid) in message
+      else:
+        check ("kill " & $pid) in message
       check took < 10 * timeoutMs
       check j{"result", "log"}.getStr == c.s.logPath
       check processLives(pid)

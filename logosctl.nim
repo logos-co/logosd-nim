@@ -1075,17 +1075,20 @@ fields); --provider names an export of that listener."""
     var text = "shutdown accepted"
     if "wait" in c.flags:
       when defined(windows):
-        let peerPid = block:
+        let process = block:
           let p = peerOf(cl.fd)
           if p.isOk and p.get.pid.isSome:
-            int(p.get.pid.get)
+            winOpenToWait(int(p.get.pid.get))
           else:
-            -1
+            0'u
+        defer:
+          if process != 0:
+            discard winCloseHandle(process)
       cl.close()
       let until = getMonoTime() + initDuration(milliseconds = c.timeoutMs)
       while entryExists(path) or (
         when defined(windows):
-          peerPid > 0 and winProcessAlive(peerPid)
+          process != 0 and not winIsSet(process)
         else:
           false
       )
@@ -1331,12 +1334,20 @@ fields); --provider names an export of that listener."""
         terminateCurrentProcess(ExitInterrupted)
       0'i32
 
+  func killText(pid: int): string =
+    ## How to end a logosd whose socket does not answer. Windows has no signal to
+    ## ask it with: only a hard end is left.
+    when defined(windows):
+      "taskkill /F /PID " & $pid & " (an unclean end)"
+    else:
+      "kill " & $pid
+
   proc noteOnInterrupt(pid: int, s: Session) =
     ## SIGINT/SIGTERM (or Ctrl+C/Break/Close on Windows) during the wait print
     ## logosd's pid and log, and end logosctl with 130.
     let t =
       "\nlogosctl: interrupted; logosd (pid " & $pid & ") goes on: logosctl daemon " &
-      "stop, or kill " & $pid & ", ends it; its log is " & s.logPath & "\n"
+      "stop, or " & killText(pid) & ", ends it; its log is " & s.logPath & "\n"
     startNoteLen = min(t.len, startNote.len)
     copyMem(addr startNote[0], unsafeAddr t[0], startNoteLen)
     when defined(posix):
@@ -1430,8 +1441,8 @@ fields); --provider names an export of that listener."""
 
     noteOnInterrupt(pid, s)
     let stopHint =
-      "logosctl --session-dir " & quoteShell(s.dir) &
-      " daemon stop --wait ends it, or kill " & $pid
+      "logosctl --session-dir " & quoteShell(s.dir) & " daemon stop --wait ends it, or " &
+      killText(pid)
     template endedFail(phase: string, st: int): Fail =
       startFail(
         s,

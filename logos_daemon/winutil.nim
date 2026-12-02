@@ -251,6 +251,14 @@ when defined(windows):
       return false
     code == WIN_STILL_ACTIVE
 
+  proc winOpenToWait*(pid: int): uint =
+    ## A handle that is set once process `pid` ended, whoever gets its pid then;
+    ## 0 when it cannot be opened, as when it has ended.
+    let h = openProcess(SYNCHRONIZE, 0, DWORD(pid))
+    if h == INVALID_HANDLE_VALUE:
+      return 0
+    uint(h)
+
   proc winSelfSid*(): Result[string, string] =
     var buf: array[256, char]
     let r = winSelfSidRaw(addr buf[0], cint(buf.len))
