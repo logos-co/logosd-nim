@@ -46,7 +46,11 @@ lcn.dc_runtime = {
   ? module_host: lcn.app_path,
   ? module_host_env: [* lcn.app_env_name],
   ? remote_program: lcn.app_path,
+  ? allow_core_dumps: bool,
 }
+
+; allow_core_dumps: logosd, its Module Hosts and its remote processes may dump
+; core, for debugging (DECISIONS G795; DAEMON.md section 3). Absent or false: off.
 
 ; allow-all needs the development switch in the trust file (decision 11).
 ; capability-authority: the authority instance is logosd's own; rules are the

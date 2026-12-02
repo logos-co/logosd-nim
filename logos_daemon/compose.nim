@@ -1172,6 +1172,7 @@ proc compose*(
       module_host: moduleHost,
       module_host_env: r.module_host_env,
       remote_program: remoteProgram,
+      allow_core_dumps: r.allow_core_dumps,
     ),
     policy: policy,
     orchestration: OrchestratorInstance,

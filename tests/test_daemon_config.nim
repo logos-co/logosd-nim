@@ -941,6 +941,13 @@ suite "dc.compose: the derived host configuration [IMPL-DECISION G294] [IMPL-DEC
     check o.defaults.get.mapIt(it.instance) == @[CtlInstance]
     check p.composition.bytes == app.encode.get
 
+  test "[IMPL] [IMPL-DECISION G795] allow_core_dumps reaches the host configuration as written; absent, it stays absent, which is off":
+    var dc = defaultDaemonConfig("rt-1")
+    for v in [Opt.none(bool), Opt.some(false), Opt.some(true)]:
+      dc.runtime.allow_core_dumps = v
+      let p = prepareDaemon(Session(dir: freshDir()), dc.encode.get, prod).get
+      check p.composition.appConfig.runtime.allow_core_dumps == v
+
   test "allow-all under the development switch: no authority instance, no policy":
     let s = Session(dir: freshDir())
     let p =

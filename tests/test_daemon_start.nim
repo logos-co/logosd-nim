@@ -35,6 +35,9 @@ when defined(posix) or defined(windows):
   import
     ./support/[daemonbuild, daemonproc, procinfo],
     logos_core/testing/[modulehostbuild, sanitizerenv, shortdir, signals, slowdown]
+  when defined(linux):
+    from logos_core/coredumps import CoreDumpsAllowed
+    import logos_core/testing/corelimits
 
   const
     ReadyMs = 120_000 * Slow
@@ -389,6 +392,27 @@ when defined(posix) or defined(windows):
       check ("logosd[" & $pid & "]") notin c.logOf
       check ("logosd[" & $again & "]: info: ready") in c.logOf
       check c.stoppedClean(again)
+
+    when defined(linux):
+      test "[IMPL] [IMPL-DECISION G795] logosd started by logosctl: core limit 1 by default; with runtime.allow_core_dumps on, the limits logosctl was started with, not logosctl's own":
+        let inherited = inheritedSettings()
+        let c = newCase()
+        check c.initWith(baseConfig()).code == 0
+        for allowed in [false, true]:
+          if allowed:
+            c.editConfig(
+              proc(dc: var LcnDaemonConfig) =
+                dc.runtime.allow_core_dumps = Opt.some(true)
+            )
+          let (code, j) = c.ctlJson("daemon", "start", "--timeout", StartWait)
+          check code == 0
+          let pid = started(j)
+          if allowed:
+            check coreSettings(pid).restored(inherited)
+          else:
+            check coreSettings(pid) == inherited.offUnder
+          check c.logOf.count(CoreDumpsAllowed) == (if allowed: 1 else: 0)
+          check c.stoppedClean(pid)
 
     test "[IMPL-DECISION G560] a second start while logosd runs is refused (1, session-locked) naming its pid, text and JSON, its log untouched; one while another process holds the session names no pid":
       let c = newCase()
