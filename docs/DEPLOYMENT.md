@@ -498,9 +498,12 @@ Item 11 (CA l.104-106; DECISIONS G47).
   from the Package Manager handoff, matching CA policy `packages: [...]` and `signers: [...]` selectors;
   non-package instances carry neither).
 - **Freshness.** Identity, module, and package facts are fixed for an instance's life; `selection.signer`
-  is populated on the first verified Package Manager handoff and updated with decision-cache invalidation
-  on equal-commitment signer rotation (`PKG-0423`, `RUN-0996`); the only other transition is retirement.
-- **Failure.** A fact that is missing is an evaluation failure, never an allow or an invented deny.
+  is what the last Package Manager handoff of this run verified: none after a restart until the first
+  one, updated with decision-cache invalidation on equal-commitment signer rotation, and cleared when a
+  handoff is refused (`PKG-0423`, `PKG-0424`, `RUN-0996`; DECISIONS G726); the only other transition is
+  retirement.
+- **Failure.** A fact that is missing is an evaluation failure, never an allow or an invented deny. For a
+  missing signer that holds for the evaluations that depend on it (DECISIONS G727).
 - **Disclosure.** The facts go to the authority only.
 
 ## 12. Resource bounds

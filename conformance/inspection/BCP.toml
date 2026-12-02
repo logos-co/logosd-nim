@@ -185,7 +185,7 @@ reason = "docs/DEPLOYMENT.md rows 16a and 16b and §1 / §16: Package Manager in
 # bcp-deploy-admin-path (DECISIONS I97, G309)
 [[item]]
 ids = ["BCP-0082"]
-reason = "docs/DEPLOYMENT.md row 18a and §17: the administrative path is offline edits of owner-only session files, applying at the next start; the operating system authenticates the owner, and whoever can write the session authorizes every change (docs/DAEMON.md §8). Supported."
+reason = "docs/DEPLOYMENT.md row 18a and §17: the administrative path of the policy, the trust input and the runtime-pin switch is offline edits of owner-only session files, applying at the next start; the operating system authenticates the owner, and whoever can write the session authorizes every change (docs/DAEMON.md §8). Four online commands of logosd's own user (the peer check of §7 and §7a) act inside what those files allow: `module create --package` with `allow_runtime_pins`, which records a pin and brings the instance's automatic grants, `permissions set` under an operator rule for `update_permission_settings`, `grant issue` under an `issue` rule and `grant revoke` under a `revoke` rule (docs/DAEMON.md §5, §7, §7a; DECISIONS G728, G729). Supported."
 
 # bcp-deploy-approval (DECISIONS I97, G309)
 [[item]]

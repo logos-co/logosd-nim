@@ -1109,9 +1109,13 @@ The socket is external application activation, documented by the five items BCP 
    second). The shell does the converse: before it sends anything it checks that the listener runs as its
    own uid, and refuses otherwise ("nothing was sent").
 3. **Selection.** The socket reaches exactly one instance, `logosctl`, accepted and realized by the
-   Loader. No command selects an artifact, chooses an instance id, grants anything or bypasses a
-   realization constraint (BCP l.391-392): the commands are the eighteen methods below, with the
-   Runtime's own checks.
+   Loader. No command chooses an instance id or bypasses a realization constraint (BCP l.391-392): the
+   commands are the eighteen methods below, with the Runtime's own checks, and two of logosd's own,
+   `daemon-info` and `set-package-pin`. `set-package-pin` selects the package of a module name, within
+   the checks under "Runtime package pins" and only with `package_manager.allow_runtime_pins`. Two
+   commands change what a module may do: `update_permission_settings`, only under an operator rule (§5),
+   and `create_module`, after which logosd issues the instance's automatic grants ("Option 2 protected
+   auto-grants").
 4. **Presentation handoff.** At initialization logosd hands the instance, in process: the socket path,
    the worker count and idle timeout, the deployment, the trust revision, logosd's version and start
    time. Nothing that authenticates a caller crosses it, or the socket: no binding, ticket or invocation
@@ -2006,8 +2010,8 @@ l.1435); an error exits 5 with the code. Revoking a revoked grant answers the sa
 
 ## 8. Administration
 
-There is no approval path and no client command that changes authority. The policy, its grants and the
-trust input change only through the owner-only files, offline: `logosctl init`, `logosctl daemon config
+There is no approval path and no client command that changes the policy. The policy and the trust input
+change only through the owner-only files, offline: `logosctl init`, `logosctl daemon config
 set`, `logosctl trust …`, or the owner's own edits, each applying at the next start (BCP l.385-387).
 
 - **Authentication** of that path is the operating system's: the files are the session owner's, mode
