@@ -7,16 +7,19 @@ build 19041 / Windows 11 / Windows Server 2022+ with AF_UNIX `SIO_AF_UNIX_GETPEE
 embeds `liblogos_runtime` itself is a different deployment and writes its own.
 
 It indexes choices; it does not restate formats. Formats and procedures are in
-[DAEMON.md](DAEMON.md) (the daemon's chapter), [HOST-CONFIG.md](../../docs/HOST-CONFIG.md) (the host
-configuration logosd derives), [AUTHORITY-POLICY.md](../../docs/AUTHORITY-POLICY.md),
-[PERMISSIONS.md](../../docs/PERMISSIONS.md) and [CONFORMANCE.md](../../docs/CONFORMANCE.md). Requirement-level claims are in
+[DAEMON.md](DAEMON.md) (the daemon's chapter), [HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md) (the host
+configuration logosd derives), [AUTHORITY-POLICY.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/AUTHORITY-POLICY.md),
+[PERMISSIONS.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PERMISSIONS.md) and [CONFORMANCE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/CONFORMANCE.md). Requirement-level claims are in
 CONFORMANCE and `conformance/`.
 
 ## 0. This document
 
 - **What logosd claims.** logosd on Linux, macOS, and qualified Windows builds (M12; G333) claims
   conformance as a **complete Logos module system** (Tier 5 Step 5-13; Batch E decision E1 / TF-43;
-  BCP §5.1 l.283-296; CONFORMANCE, "Claims"). On Windows, hosted modules (`logos-module-host.exe`),
+  BCP §5.1 l.283-296; CONFORMANCE, "Claims"), on Linux, macOS, and qualified Windows builds (M12; G333).
+  The section is optional ([DAEMON.md](DAEMON.md) §3) and `logosctl init` without `--config` writes
+  none. A session without it deploys no Package Manager, so it makes no complete-system claim: it
+  claims the individual specifications only (BCP l.283-284). On Windows, hosted modules (`logos-module-host.exe`),
   the hosted CLI module (`lcn_call.dll`), the hosted Package Manager (`logos_package_manager.dll`),
   remote processes (`logos_remote.exe`), and the key holder (`logos_keyholder.exe`) run under the
   same OS user with kill-on-close Job Objects, protected self-only DACLs on session files and
@@ -112,28 +115,28 @@ over the lines the revision changed: it added IF l.1473 and PM l.1727, the Crede
 | R | l.3632 | resumption after a restart apart from retries after a failure | [§9](#9-directories-and-state), recovery; [HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "The reference orchestration module" | RUN-1064 |
 | R | l.3900 | each configuration format and how protected inputs are supplied | `logos-core-nim.app-config.v1` ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md)); logosd derives it from `daemon-config.v1` ([DAEMON.md](DAEMON.md) §3) | RUN-0740 |
 | IF | l.853 | code-generation tooling's identifier-length and resource limits | lcn-gen's usage text, `Limits`, for both directions (`lcn-gen cddl` included) | IFC-0624 |
-| IF | l.1473 | the bound on a subscription's pending deliveries at which a binding ends it | a direct route's subscription: `eventQueue`, 1,024 deliveries or 16 MiB, then it ends with `LOGOS_ERR_MODULE` ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "Runtime limits"; DECISIONS G176); a Runtime Control subscription: 256 queued events ("Runtime Control subscriptions", Limits; G178, G225) | IFC-0964 |
+| IF | l.1473 | the bound on a subscription's pending deliveries at which a binding ends it | a direct route's subscription: `eventQueue`, 1,024 deliveries or 16 MiB, then it ends with `LOGOS_ERR_MODULE` ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "Runtime limits"; DECISIONS G176); a Runtime Control subscription: 256 queued events ("Runtime Control subscriptions", Limits; G178, G225) | IFC-0964 |
 | IF | l.3104 | a documented, finite, configurable payload depth | `max_payload_depth`, 128 to 1024, default 1024 ([§12](#12-resource-bounds)) | IFC-0923, IFC-0924, IFC-0925 |
 | CA | l.104-106 | a protected attribute-source integration | [§11](#11-the-attribute-source) | CAP-0274, CAP-0275, CAP-0276, CAP-0277, CAP-0278 |
 | CA | l.404-405 | each permission's enforcement component and behaviour | [§7](#7-permission-definitions) | CAP-0083 |
-| CA | l.406 | the consent principal of a profile claiming per-module device restrictions | no such claim ([PERMISSIONS.md](../../docs/PERMISSIONS.md)) | CAP-0292, CAP-0293 |
-| CA | l.752 | historical retention when the Authority contract is replaced | a different contract refuses to start ([AUTHORITY-POLICY.md](../../docs/AUTHORITY-POLICY.md), "State") | CAP-0339 |
-| CA | l.1207-1208 | the point at which an evaluation audit record counts as retained | at its append in memory under the backlog bound, with no audit write failing ([AUTHORITY-POLICY.md](../../docs/AUTHORITY-POLICY.md), "Audit retention") | CAP-0439 |
+| CA | l.406 | the consent principal of a profile claiming per-module device restrictions | no such claim ([PERMISSIONS.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PERMISSIONS.md)) | CAP-0292, CAP-0293 |
+| CA | l.752 | historical retention when the Authority contract is replaced | a different contract refuses to start ([AUTHORITY-POLICY.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/AUTHORITY-POLICY.md), "State") | CAP-0339 |
+| CA | l.1207-1208 | the point at which an evaluation audit record counts as retained | at its append in memory under the backlog bound, with no audit write failing ([AUTHORITY-POLICY.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/AUTHORITY-POLICY.md), "Audit retention") | CAP-0439 |
 | CA | l.1364 | evidence export: selection, authorization, limits, delivery | [DAEMON.md](DAEMON.md) §9, "Export" and "Limits" | CAP-0415 |
-| T | l.803-804 | event output overflow actions, waits, closure | [CONFORMANCE.md](../../docs/CONFORMANCE.md), "Event output overflow" | TRN-0309, TRN-0310 |
-| T | l.1329-1331 | finite Transport limits, their scope and exhaustion | [CONFORMANCE.md](../../docs/CONFORMANCE.md), "Transport limits" | TRN-0378, TRN-0379, TRN-0380 |
+| T | l.803-804 | event output overflow actions, waits, closure | [CONFORMANCE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/CONFORMANCE.md), "Event output overflow" | TRN-0309, TRN-0310 |
+| T | l.1329-1331 | finite Transport limits, their scope and exhaustion | [CONFORMANCE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/CONFORMANCE.md), "Transport limits" | TRN-0378, TRN-0379, TRN-0380 |
 | CFG | l.134 | whether package defaults are accepted; a verified default for reset | [§14](#14-upgrade-and-verified-defaults) | CFG-0129 |
-| PM | l.1252 | the maximum value supported for each resolver limit | [CONFORMANCE.md](../../docs/CONFORMANCE.md), "Resolver limits" | PKG-0597 |
+| PM | l.1252 | the maximum value supported for each resolver limit | [CONFORMANCE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/CONFORMANCE.md), "Resolver limits" | PKG-0597 |
 | CFG | l.266 | the configuration-preserving upgrade workflow | [§14](#14-upgrade-and-verified-defaults) | CFG-0134, CFG-0135 |
 | PM | l.408 | whether continued execution depends on current package-signing trust | running realizations: no; subsequent starts/restarts/recoveries of package-backed instances: yes, via fresh PM handoff ([§1](#1-package-manager)) | PKG-0422 |
 | PM | l.926-931 | the installation and inventory scope, shared state, and the root's path-comparison rules | the instance's own `install/`, never shared, its rules found at each start ([§1](#1-package-manager)) | PKG-0487, PKG-0488, PKG-0489 |
 | PM | l.950 | the supported `os`, `architecture` and `abi` values and their matching rules | the host's platform, G73's values and rules ([§1](#1-package-manager)) | PKG-0493 |
 | PM | l.1181-1183 | how a module reaches its packaged resources and data | through its schema-typed configuration only ([§1](#1-package-manager)) | PKG-0498 |
 | PM | l.1721-1727 | the storage failure model under which installed state is committed | a write is complete once synced; the index replaced atomically ([§19](#19-state-at-rest)) | PKG-0610 |
-| PM | l.1731 | the retention policy, reclamation and overload behaviour of installed-state snapshots and cursors | 8 cursors per origin, 256 aggregate; idle 60 s / max 10 min; per-origin LRU eviction; aggregate overload `MODULE_ERROR`; superseded snapshots not retained ([PACKAGE-MANAGER.md](../../docs/PACKAGE-MANAGER.md) §15; [§12](#12-resource-bounds)) | PKG-0538, PKG-0539, PKG-0540, PKG-0541 |
+| PM | l.1731 | the retention policy, reclamation and overload behaviour of installed-state snapshots and cursors | 8 cursors per origin, 256 aggregate; idle 60 s / max 10 min; per-origin LRU eviction; aggregate overload `MODULE_ERROR`; superseded snapshots not retained ([PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md) §15; [§12](#12-resource-bounds)) | PKG-0538, PKG-0539, PKG-0540, PKG-0541 |
 
 The Package Manager's catalogs (PM l.834) and its bindings' retrieval and locators (PM l.854-857) are
-documented in [PACKAGE-MANAGER.md](../../docs/PACKAGE-MANAGER.md) §3 and §4, with the locator encodings in
+documented in [PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md) §3 and §4, with the locator encodings in
 `sdk/docs/STORAGE-FETCH.md` §5. Its duties of l.926-931 (installation scope), l.950 (the platform profile),
 l.1183 (resource access), l.1727 (the storage failure model) and l.1731 (the retention policy of
 installed-state snapshots and cursors, built in step 5-6b) are rows of this table. The Credential
@@ -151,7 +154,7 @@ Items 1, 5b, 5c, 10b, 12b and 16a.
   `package_manager.artifact`), and hands it its `lcn.pm_input` as protected realization input (G400):
   the bindings to its Storage providers, the protected catalog, the resolver limits and a copy of the
   trust file the start accepted. It acquires the catalog over its own routes (G401, G402), inspects,
-  installs, removes and updates packages against it ([PACKAGE-MANAGER.md](../../docs/PACKAGE-MANAGER.md) §11, §14;
+  installs, removes and updates packages against it ([PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md) §11, §14;
   DECISIONS G449), and serves authenticated Runtime handoffs (`get_runtime_handoff`, PM §12) for
   package-backed module selection (Step 5-8; §10).
 - **Moving from an operator entry** (5-6a-1). Before 5-6a-1 the section named an operator instance
@@ -214,12 +217,12 @@ Items 1, 5b, 5c, 10b, 12b and 16a.
     never following a link, so no destination can leave the root; an existing name or a planted link
     fails the installation with `artifact-integrity-failed`.
 - **Resource access** (PM l.1180-1185; DECISIONS G93, G444). The convention is the implementation's,
-  stated in [PACKAGE-MANAGER.md](../../docs/PACKAGE-MANAGER.md) §13, "Resource access". For the operator: a module
+  stated in [PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md) §13, "Resource access". For the operator: a module
   that should read a file gets the file's location in its configuration.
 - **The baseline only** (G404). The Package Manager applies the package-signature and
   artifact-verification baseline (PM §4.1, §4.3, §4.4) and selects no catalog or provenance profile: it
   provides no authenticated catalog ordering, freshness or external anchoring, and claims no package
-  provenance ([PACKAGE-MANAGER.md](../../docs/PACKAGE-MANAGER.md) §6).
+  provenance ([PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md) §6).
 - **Does continued execution depend on current package-signing trust acceptance** (PM l.408; re-read at Step 5-8)?
   1. **Already-running realizations: no.** Trust-file changes (`<session>/trust.cbor`, [DAEMON.md](DAEMON.md) §6)
      take effect only at the next start of logosd, and no running realization is re-verified while it runs.
@@ -254,7 +257,7 @@ Item 2. Each is a file of the session, owned by its user, mode 0600 in 0700 dire
 | the TLS credential (with `remote.enabled`) | `key.p8` (PKCS#8 P-256), `cert.der`, `peer.cbor` (§6b there) | `remote credential new`, `rotate` | at every start: present, the key the certificate's, the peer file naming both; a pending rotation taken up | at the next start (a rotation is a cutover) |
 
 **Revocation.** A grant's end, its expiry and a policy decision that no longer allows an execution or
-route take effect at once, while logosd runs (CA §8; [HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "Under
+route take effect at once, while logosd runs (CA §8; [HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "Under
 `capability-authority`", Authority over time). A withdrawn development switch, a removed trust anchor or
 package name, a rotated evidence key and a changed policy take effect at the next start, since every
 input is read once. A removal that names an anchor or package name the file does not hold withdraws
@@ -265,12 +268,12 @@ command says so.
 
 ## 3. Authority policy
 
-Item 3. The format is `logos-core-nim.authority-policy.v1` ([AUTHORITY-POLICY.md](../../docs/AUTHORITY-POLICY.md)).
+Item 3. The format is `logos-core-nim.authority-policy.v1` ([AUTHORITY-POLICY.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/AUTHORITY-POLICY.md)).
 logosd merges the operator's rules with its system rules S1–S5, S6–S8 when it composes the CLI
 module `lcn_call`, and S9–S12 with a `package_manager` section (the Package Manager's routes to its
 Storage providers, and what `logosctl` may not do to it), which are derived and not configurable ([DAEMON.md](DAEMON.md) §5). Administration is
 the offline path of §17. The explicit permissions of the bootstrap and system instances: host-ambient for
-`orchestrator`, `logosctl`, `authority` and `lcn_call`, written by logosd; the Module Loader holds it by construction ([PERMISSIONS.md](../../docs/PERMISSIONS.md), "What BCP asks to
+`orchestrator`, `logosctl`, `authority` and `lcn_call`, written by logosd; the Module Loader holds it by construction ([PERMISSIONS.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PERMISSIONS.md), "What BCP asks to
 be documented"). `allow-all` is accepted only with the development switch on (§20).
 
 ## 4. Transport
@@ -278,13 +281,13 @@ be documented"). `allow-all` is accepted only with the development switch on (§
 Items 4a, 4b and 4c.
 
 - **Local:** `logos.local.unix-stream`, the only local profile, with endpoints under `<session>/run/ep/`
-  ([CONFORMANCE.md](../../docs/CONFORMANCE.md), "Unix-stream endpoints and peer checks").
+  ([CONFORMANCE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/CONFORMANCE.md), "Unix-stream endpoints and peer checks").
 - **Remote:** `logos.remote.tls-tcp`, with `remote.enabled` and `runtime.remote_program` (the
   `logos_remote` program). Remote listeners and provider exports are disabled by default; the
   deployment's records are `remote.listeners` and `remote.exports` in the daemon configuration,
   validated as Runtime Control validates the same records, a bad one refusing the start (RUNTIME
   l.3319-3321; DECISIONS G412). Each enabled listener is one `logos_remote` process that logosd spawns,
-  supervises and ends with itself ([REMOTE.md](../../docs/REMOTE.md), "The listener process and its end"; G411).
+  supervises and ends with itself ([REMOTE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/REMOTE.md), "The listener process and its end"; G411).
   A listener with `runtime_control_enabled` serves Runtime Control to enrolled Runtimes' consumers, as
   a capability-authority policy with `runtimes` rules allows (G413, G415); `policy: allow-all` with
   `remote.enabled` refuses the start. **Which changes last** (Q4): a listener's `enabled` or
@@ -298,7 +301,7 @@ Items 4a, 4b and 4c.
   unexported ones (`RUN-0676`/`RUN-0677`). A forwarded consumer's `establish_route` or `renew_route` makes
   a `remote-transport` route for an exported local provider (whose one-time ticket is bound to the listener
   and the consumer's Runtime, admitted on the same authenticated connection; RUNTIME §9.3.8; DECISIONS G414;
-  [REMOTE.md](../../docs/REMOTE.md), "Remote routes to this Runtime's providers"), or returns a
+  [REMOTE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/REMOTE.md), "Remote routes to this Runtime's providers"), or returns a
   `route_continuation` for an exported remote-module facade (`TXT-0188`). logosd's diagnostics record each
   admission, refusal and end, and each failed handshake at a listener (G417, G570, G571; [DAEMON.md](DAEMON.md) §10).
 - **The source side** (item 4c; steps 5-7a-4, 5-7b): with `remote.enabled` and `runtime.remote_program`,
@@ -351,7 +354,7 @@ Each trust input has its own file and purpose (SEC l.521).
 ## 6. Module Loader mappings
 
 Items 6a and 6b. The Loader is built in, `direct_static`, bound first, never configured
-([HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "The Module Loader").
+([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "The Module Loader").
 
 | Strategy | Where the module runs | Selected by |
 |---|---|---|
@@ -377,7 +380,7 @@ permission, `logos-core-nim.host-ambient` (DECISIONS G110, G279, G283):
 | `logos-core-nim.host-ambient` | the empty map | all seven (CA l.396-402) | Runtime admission | the start or recovery is refused | the Runtime stops the execution form; intent is kept |
 
 An unknown permission and one that cannot be enforced are refused (CAP-0074, CAP-0084). No per-class or
-per-resource limit can be expressed. Details: [PERMISSIONS.md](../../docs/PERMISSIONS.md).
+per-resource limit can be expressed. Details: [PERMISSIONS.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PERMISSIONS.md).
 
 ## 8. Isolation and the data path
 
@@ -386,7 +389,7 @@ Items 8a and 8b.
 **Isolation (8a).** A `direct_*` module shares logosd's address space. A `hosted_dynamic` module runs in
 a separate process: its own address space, a process group of its own that is killed after every end
 of the host, an environment of only `module_host_env`, and the descriptors listed in
-[HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "Module Hosts". Every process runs as logosd's user. The CLI module
+[HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "Module Hosts". Every process runs as logosd's user. The CLI module
 `lcn_call` is such a module; the terminal descriptors a launcher hands it are its own for the command.
 The Package Manager and its Storage providers are such modules too: logosd composes the Package Manager
 `hosted_dynamic` and refuses a `package_manager` section whose Storage instances are not (DECISIONS
@@ -398,7 +401,7 @@ user, and no operating-system resource control is applied. A process the module 
 group or session outlives the host. Processes of the same user can reach each other's sockets and
 files (CONFORMANCE, "Properties not claimed"). So it is with the Package Manager's protected input: its
 file is written by logosd's Runtime, owner-only, which keeps other users out; any process of logosd's
-user can replace it between the write and the Package Manager's read ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md),
+user can replace it between the write and the Package Manager's read ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md),
 `protected_inputs`). Outside Tier 5: DECISIONS D16 leaves sandbox and container
 placements and their controls out, and so does the Tier 5 plan (its area K). A payload module's own
 network behaviour, beside its peers, is in §26.
@@ -443,9 +446,9 @@ Item 9.
   are reserved in every state directory (DECISIONS G400): the protected realization input's file,
   written before each realization attempt's initialization and removed when it returns, at release
   and at retirement. A state transfer by `copy` skips them; a backup of the state directory does
-  not, so it may hold the input while an attempt runs ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md)). The Package
+  not, so it may hold the input while an attempt runs ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md)). The Package
   Manager's own state is `catalog.kept`, the last catalog it accepted, and `install/`, its installation
-  root ([§1](#1-package-manager)), both under its state assignment ([PACKAGE-MANAGER.md](../../docs/PACKAGE-MANAGER.md)
+  root ([§1](#1-package-manager)), both under its state assignment ([PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md)
   §3, §8). `install/` is reserved in the Package Manager's state directory; nothing else writes in it,
   and its own start deletes what its index does not name (DECISIONS G445).
 - **Retention.** Retiring an instance keeps its state directory ("retired; its state directory is
@@ -508,14 +511,14 @@ Item 11 (CA l.104-106; DECISIONS G47).
 Items 12a, 12b and 25. Every bound is finite and listed with its scope and what happens when it is
 reached:
 
-- the Runtime: [HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "Runtime limits" (instances, workers, store snapshot,
+- the Runtime: [HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "Runtime limits" (instances, workers, store snapshot,
   asynchronous calls, Module Hosts, state transfers, payload depth `max_payload_depth` 128 to 1024,
   default 1024, DECISIONS G241);
-- the Transport: [CONFORMANCE.md](../../docs/CONFORMANCE.md), "Transport limits";
+- the Transport: [CONFORMANCE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/CONFORMANCE.md), "Transport limits";
 - the Module Loader: one instance with one thread; its calls run on the lifecycle workers (same table);
 - schema processing: the INTERFACE §5.3 limits (`MaxSchemaNodes` and the others in `iface/accept.nim`);
 - the daemon: [DAEMON.md](DAEMON.md) §7 "Limits" and §9 "Limits";
-- the Package Manager's resolver: [CONFORMANCE.md](../../docs/CONFORMANCE.md), "Resolver limits" (the protected
+- the Package Manager's resolver: [CONFORMANCE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/CONFORMANCE.md), "Resolver limits" (the protected
   policy supplies the values; these are their maxima). logosd supplies `package_manager.resolver_limits`,
   or its preset when the section names none ([DAEMON.md](DAEMON.md) §3; DECISIONS G443: 256 names,
   depth 32, 256 candidates per name, 1,024 attempts). A new preset changes the results of a
@@ -536,7 +539,7 @@ reached:
     too. CONFORMANCE "Resolver limits" gives the measured figures on both machines, before and after.
     Any accepted signer with a package in the closure can bring these costs, not only the root's, so
     a raised limit is the operator's choice for every package its trust admits;
-- the Package Manager's own bounds, `package_manager.limits` ([PACKAGE-MANAGER.md](../../docs/PACKAGE-MANAGER.md)
+- the Package Manager's own bounds, `package_manager.limits` ([PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md)
   §2): one archive (`archive_bytes`, 1 GiB by default, spooled to the instance's state directory and
   judged by the worker thread, never held in memory: the budget below), the catalog document (4 MiB) and
   its entries (65,536), the verification cache (256 entries, each at most 256 KiB by its estimate),
@@ -673,8 +676,8 @@ block lists each pool's total and per-consumer limit (`admission_pools`; the aud
 | routes | no pool: routes are not counted; a transported route's session takes the Transport totals | — | — |
 | route tickets | no pool: tickets are not counted; each expires within 60 s of its issue (`MaxTicketLifetime`), sooner if its route's authorization ends | — | — |
 | grants | 16,384 kept | none | the oldest revoked or expired grant goes; with all active, issuance is `authority-unavailable` |
-| audit storage: unwritten evaluation records | 4,096 | none | evaluations fail closed, `authority-unavailable` ([AUTHORITY-POLICY.md](../../docs/AUTHORITY-POLICY.md), "Audit retention") |
-| audit storage: retained records (`audit.records`) | 65,536 by default | none | no pool: the oldest written records go and nothing is refused, so one consumer's evaluations can push out others' records ([AUTHORITY-POLICY.md](../../docs/AUTHORITY-POLICY.md), "State") |
+| audit storage: unwritten evaluation records | 4,096 | none | evaluations fail closed, `authority-unavailable` ([AUTHORITY-POLICY.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/AUTHORITY-POLICY.md), "Audit retention") |
+| audit storage: retained records (`audit.records`) | 65,536 by default | none | no pool: the oldest written records go and nothing is refused, so one consumer's evaluations can push out others' records ([AUTHORITY-POLICY.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/AUTHORITY-POLICY.md), "State") |
 | module instances, retained ones included (`MaxInstances`) | 1,024 | none | `create_module` is `LOGOS_ERR_MODULE` |
 | call workers for asynchronous calls | 64, then 64 more | none | with all 128 busy for 1 s, the oldest call not started completes `LOGOS_ERR_MODULE` |
 | evaluations waiting for an evaluation worker (`EvalQueue`) | 256, behind 4 workers | none | one more is an evaluation failure at once |
@@ -684,8 +687,8 @@ block lists each pool's total and per-consumer limit (`admission_pools`; the aud
 | the Runtime store's snapshot (`MaxStoreBytes`) | 64 MiB | none | a change that would pass it fails |
 | the authority's queued module requests | 1,024 | none | `authority-unavailable` |
 | the authority's watches | 64 | 8 per consumer | `watch_changes` is `authority-unavailable` |
-| Transport, per I/O loop (the Runtime's, and each hosted provider's Module Host) | the connections above; 16,384 outbound calls, 16,384 callee subscriptions, 65,536 subscription ids; 32 MiB of frames before a Hello completes, 256 MiB held after, 256 MiB of committed output, 64 MiB of output not yet committed | none; each connection has its own limits | [CONFORMANCE.md](../../docs/CONFORMANCE.md), "Transport limits" |
-| the reference orchestrator's open restart episodes | 4,096 | none (one per instance) | no new retry is made, with a diagnostic ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "The reference orchestration module", Limits) |
+| Transport, per I/O loop (the Runtime's, and each hosted provider's Module Host) | the connections above; 16,384 outbound calls, 16,384 callee subscriptions, 65,536 subscription ids; 32 MiB of frames before a Hello completes, 256 MiB held after, 256 MiB of committed output, 64 MiB of output not yet committed | none; each connection has its own limits | [CONFORMANCE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/CONFORMANCE.md), "Transport limits" |
+| the reference orchestrator's open restart episodes | 4,096 | none (one per instance) | no new retry is made, with a diagnostic ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "The reference orchestration module", Limits) |
 
 - **Not pools:** they queue, evict or drop, and refuse nothing: the lifecycle workers (G242), the
   Module Host proxy workers, the Transport's execution slots, the ended route records kept per
@@ -752,7 +755,7 @@ preparation phase's 1 to 600,000:
   `fetch_readiness`) and the wait for `ready` after `not-ready`. It sits above the provider's own bound
   for one call (storage_module's longest is 180 s at its defaults), so it catches a provider that broke
   its bound; availability comes from the provider's `unavailable`, never from the deadline
-  ([PACKAGE-MANAGER.md](../../docs/PACKAGE-MANAGER.md) §4).
+  ([PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md) §4).
 - **A payload module's figures** (its stop time, the shutdown grace its profile sets) are in §26.
 - **Large packages and `logosctl --timeout`:** a maximal install or update passes the default 65 s on every host,
   and its client `TIMEOUT` leaves the outcome unknown (§12, "A large reply's passes").
@@ -768,13 +771,13 @@ Item 14 (CFG l.134, l.266).
 - **Package defaults are accepted.** A declaration's `default_value` (in daemon-config's `modules` or
   `declarations`, or from a verified installed package's configuration declaration) is staged for a
   new instance that has no provisioned value, after the Runtime checked it as a complete value of the
-  accepted schema ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "Module configuration"; DECISIONS
+  accepted schema ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "Module configuration"; DECISIONS
   I87). For non-package declarations, "the package's default" is the declaration's own.
 - **A verified complete default for a reset.** No Runtime Control method returns the default. An
   application offering a reset takes it from the same declaration, checks its `schema_commitment`
   against the one `get_configuration_schema` reports for the instance, and stages it with
   `update_configuration`, which validates it as a complete value before anything changes
-  ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "Package defaults and reset").
+  ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "Package defaults and reset").
 
 ## 15. Presentation
 
@@ -892,7 +895,7 @@ production logosd has none of them in force:
 - **Relaxed debugging entitlements:** none exist.
 - **Transport test hooks** (TRANSPORT §8.5): hook code exists only in test builds (the `lcnTestHooks`
   define; the flake check `no-test-hooks` searches every packaged binary for its marker), and a hook
-  stays inert until its Runtime's host selects it by an in-process call ([CONFORMANCE.md](../../docs/CONFORMANCE.md),
+  stays inert until its Runtime's host selects it by an in-process call ([CONFORMANCE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/CONFORMANCE.md),
   "Test hooks").
 - **Unknown-artifact analysis:** none: an artifact is loaded only with its daemon-config digest.
 
@@ -929,7 +932,7 @@ kit warns without it), and link it with its kit's export list (G341). A refc mod
 GC'd values in the instance must be generated with `lcn-gen kit --confined`, which runs each instance
 on a thread of its own (G335; measured in logosd too, both placements, `tests/test_logosd.nim`); in a
 refc module without it, handlers on threads other than the loading one must not store GC'd values
-(DECISIONS I71). The author's guide is [sdk/docs/MODULE-KIT.md](../../sdk/docs/MODULE-KIT.md).
+(DECISIONS I71). The author's guide is [sdk/docs/MODULE-KIT.md](https://github.com/logos-co/logos-sdk-nim/blob/master/docs/MODULE-KIT.md).
 
 **On macOS, a rebuilt module library is another library.** The same build gives the same bytes. On
 macOS, building the same commit again makes another build. A Nim library built twice there, from the
