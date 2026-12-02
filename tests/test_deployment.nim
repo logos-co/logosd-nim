@@ -12,7 +12,7 @@
 ## kept after retirement and the execution summary's selection.
 ## `spectrace deploydoc` checks the document's tables against the claims.
 
-when defined(posix):
+when defined(posix) or defined(windows):
   import std/[algorithm, json, locks, monotimes, os, sequtils, strutils, tables, times]
   import unittest2
   import logos_core/testing/sanitizerenv
@@ -69,7 +69,11 @@ when defined(posix):
   import logos_core/testing/core_mirrored_names as core_names
   import ./support/daemontree
 
-  import std/posix
+  when defined(posix):
+    import std/posix
+  elif defined(windows):
+    import logos_core/transport/io/sock
+    import ../logos_daemon/winutil
 
   const
     Patience = 20 * Slow ## seconds a bounding wait allows
@@ -335,11 +339,12 @@ when defined(posix):
     else:
       -1
 
-  proc modeOf(path: string): (int, int) =
-    ## Permission bits and owner, not following a final link.
-    var st: Stat
-    doAssert lstat(cstring(path), st) == 0, "lstat " & path
-    (int(st.st_mode) and 0o7777, int(st.st_uid))
+  when defined(posix):
+    proc modeOf(path: string): (int, int) =
+      ## Permission bits and owner, not following a final link.
+      var st: Stat
+      doAssert lstat(cstring(path), st) == 0, "lstat " & path
+      (int(st.st_mode) and 0o7777, int(st.st_uid))
 
   # A module named as the Credential Store ------------------------------------------------
 
@@ -493,10 +498,15 @@ when defined(posix):
       check l.d.prepared.composition.appConfig.runtime.endpoint_dir ==
         Opt.some(l.s.endpointDir)
       var sockets: seq[string]
-      for path in walkDirRec(l.s.endpointDir, yieldFilter = {pcFile}):
-        var st: Stat
-        if lstat(cstring(path), st) == 0 and S_ISSOCK(st.st_mode):
-          sockets.add(path.extractFilename)
+      for path in walkDirRec(l.s.endpointDir, yieldFilter = {pcFile, pcLinkToFile}):
+        when defined(posix):
+          var st: Stat
+          if lstat(cstring(path), st) == 0 and S_ISSOCK(st.st_mode):
+            sockets.add(path.extractFilename)
+        elif defined(windows):
+          var info: WinFileInfo
+          if winFileInfo(cstring(path), addr info) == 0 and info.is_af_unix != 0:
+            sockets.add(path.extractFilename)
       check sockets == @["logos_beacon_module.sock"]
 
     test "[BCP-0044] the selected permission profile defines what the facts list, each enforced by Runtime admission, and logosd always selects it":
@@ -543,9 +553,12 @@ when defined(posix):
       let pids = hostPids()
       check pids.len == 1
       for pid in pids:
-        check uidOf(pid) == int(geteuid())
-        check int(getpgid(Pid(pid))) == pid
-        check getpgid(Pid(pid)) != getpgrp()
+        when defined(posix):
+          check uidOf(pid) == int(geteuid())
+          check int(getpgid(Pid(pid))) == pid
+          check getpgid(Pid(pid)) != getpgrp()
+        elif defined(windows):
+          check winProcessSid(uint32(pid)) == winSelfSid()
 
     test "[BCP-0046] [BCP-0091] [BCP-0092] the session is owner-only, its directories 0700; retiring an instance keeps its state directory":
       let modes = facts["modes"]
@@ -554,21 +567,27 @@ when defined(posix):
       let copyMode = parseOctInt(modes["artifact_copy"].getStr)
       check facts["state_after_retire"].getStr == "kept"
       l = hostedBoot()
-      let uid = int(geteuid())
-      check modeOf(l.s.dir) == (dirMode, uid)
-      for path in walkDirRec(l.s.dir, yieldFilter = {pcDir, pcFile}, relative = false):
-        let (mode, owner) = modeOf(path)
-        checkpoint(path & " " & toOct(mode, 4))
-        check owner == uid
-        check (mode and 0o077) == 0
-        if dirExists(path) and not symlinkExists(path):
-          check mode == dirMode
-        elif path.parentDir.extractFilename.startsWith("lcn-artifacts-"):
-          check mode == copyMode
-        else:
-          check mode == fileMode
-      for path in [l.s.configPath, l.s.trustPath]:
-        check modeOf(path) == (fileMode, uid)
+      when defined(posix):
+        let uid = int(geteuid())
+        check modeOf(l.s.dir) == (dirMode, uid)
+        for path in walkDirRec(l.s.dir, yieldFilter = {pcDir, pcFile}, relative = false):
+          let (mode, owner) = modeOf(path)
+          checkpoint(path & " " & toOct(mode, 4))
+          check owner == uid
+          check (mode and 0o077) == 0
+          if dirExists(path) and not symlinkExists(path):
+            check mode == dirMode
+          elif path.parentDir.extractFilename.startsWith("lcn-artifacts-"):
+            check mode == copyMode
+          else:
+            check mode == fileMode
+        for path in [l.s.configPath, l.s.trustPath]:
+          check modeOf(path) == (fileMode, uid)
+      elif defined(windows):
+        var dInfo: WinFileInfo
+        check winFileInfo(cstring(l.s.dir), addr dInfo) == 0 and dInfo.is_owner_self != 0
+        for path in [l.s.configPath, l.s.trustPath]:
+          check winCheckSelfOnlyFile(path).isOk
       check dirExists(l.s.modulesDir / ChatterState)
       # An instance the host configuration names cannot be retired, so the
       # retired one is created through logosctl, with state of its own.
@@ -614,7 +633,13 @@ when defined(posix):
       for name in fresh:
         let kept = l.s.modulesDir / name
         check dirExists(kept)
-        check modeOf(kept) == (dirMode, uid)
+        when defined(posix):
+          check modeOf(kept) == (dirMode, uid)
+        elif defined(windows):
+          var info: WinFileInfo
+          check winFileInfo(cstring(kept), addr info) == 0
+          check info.is_dir != 0 and info.is_reparse == 0
+          check info.dacl_protected_self_only != 0 or winDaclSelfOnly(kept)
 
     test "[BCP-0078] the five deadlines' defaults are the facts', and init's configuration leaves each to its default":
       let f = facts["deadlines"]
@@ -684,9 +709,9 @@ when defined(posix):
     test "[IMPL-DECISION G343] [IMPL-DECISION G344] [IMPL-DECISION G346] the CLI module's facts are the code's: its instance hosted in a process of its own, not started at boot, its socket, its defaults, the events it may follow and its bound on continuations":
       let f = facts["cli"]
       check f["instance"].getStr == CliInstance
-      check f["socket"].getStr == "run" / "lcn_call.sock"
+      check f["socket"].getStr == "run/lcn_call.sock"
       let s = Session(dir: makeShortBase("dpcli", perCase = true) / "s")
-      check cliSocketPath(s, "") == s.dir / f["socket"].getStr
+      check cliSocketPath(s, "") == normalizedPath(s.dir / f["socket"].getStr)
       check f["workers"].getInt == DefaultCliWorkers
       check f["streams"].getInt == DefaultCliStreams
       check f["idle_timeout"].getInt == DefaultIdleTimeoutMs

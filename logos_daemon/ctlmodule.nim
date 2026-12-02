@@ -62,6 +62,8 @@ import ./[ctlwire, logging, logosctl_kit, packagepins, preparing]
 
 when defined(posix):
   import std/posix except Stat
+elif defined(windows):
+  import ./winutil
 
 export results
 
@@ -237,7 +239,12 @@ type
     cond: Cond
     rc: ptr LogosRuntimeControlBinding
     listenFd, wakeR, wakeW: cint
-    dev, ino: uint64 ## the bound socket's identity, for the unlink
+    when defined(windows):
+      wakeEv: uint
+      volSerial: uint64
+      fileId: array[16, byte]
+    else:
+      dev, ino: uint64 ## the bound socket's identity, for the unlink
     path, version: SharedBuf
     production: bool
     trustRevision, startedAtMs: uint64
@@ -670,13 +677,16 @@ proc workerMain(arg: (ptr Server, int)) {.thread.} =
     serve(s, worker, c)
     withLock s.lock:
       dec s.inService
-    discard fdClose(c.fd)
+    when defined(windows):
+      winGracefulClose(c.fd)
+    else:
+      discard fdClose(c.fd)
   releasePerThread()
 
 proc admit(s: ptr Server, fd: cint) =
-  ## [K20; BCP l.390, l.394] The owner's uid, or closed with nothing written.
+  ## [K20; BCP l.390, l.394] The owner's identity, or closed with nothing written.
   let peer = credOf(fd)
-  if peer.isErr or peer.get.uid != effectiveUid():
+  if peer.isErr or not peer.get.isSameOwner:
     let who =
       if peer.isErr:
         "a connection whose credentials are unreadable (" & peer.error & ")"
@@ -705,7 +715,10 @@ proc admit(s: ptr Server, fd: cint) =
     else:
       LcnCtlRefusedReasonChoiceKind.Closing
   discard s.send(fd, refusedReply(s.production, reason))
-  discard fdClose(fd)
+  when defined(windows):
+    winGracefulClose(fd)
+  else:
+    discard fdClose(fd)
 
 proc acceptMain(s: ptr Server) {.thread.} =
   when defined(posix):
@@ -726,6 +739,31 @@ proc acceptMain(s: ptr Server) {.thread.} =
           s.logRefusal("accept: " & $strerror(cint(-fd)))
         continue
       admit(s, fd)
+  elif defined(windows):
+    let acceptEv = winCreateEvent()
+    if acceptEv == 0:
+      logError("logosctl: CreateEvent failed")
+    else:
+      defer:
+        discard winEventSelect(s.listenFd, 0'u, 0'i32)
+        discard winCloseHandle(acceptEv)
+      if winEventSelect(s.listenFd, acceptEv, WIN_FD_ACCEPT or WIN_FD_CLOSE) < 0:
+        logError("logosctl: WSAEventSelect(FD_ACCEPT) failed")
+      else:
+        while not s.isClosing:
+          while not s.isClosing:
+            let fd = sockAccept(s.listenFd)
+            if fd < 0:
+              if not wouldBlock(fd):
+                s.logRefusal("accept: " & errText(cint(-fd)))
+              break
+            admit(s, fd)
+          if s.isClosing:
+            break
+          let idx = winWaitTwoHandles(s.wakeEv, acceptEv, WIN_INFINITE)
+          if idx == 0 or idx < 0:
+            break
+          discard winEnumEvents(s.listenFd, acceptEv, nil, nil, nil, nil, nil)
   releasePerThread()
 
 # Init and destroy -------------------------------------------------------------------
@@ -734,9 +772,15 @@ proc fail(message: string): Result[CtlServer, InvocationFailure] =
   logError("logosctl: cannot start: " & message)
   err(failure(ecModule, message))
 
-proc bindSocket(path: string): Result[(cint, uint64, uint64), string] =
-  ## [IMPL] The socket at `path`, 0600, listening. Anything already there is
-  ## refused, never followed or removed: `run/` was emptied at start.
+when defined(windows):
+  type BoundSocket = tuple[fd: cint, volSerial: uint64, fileId: array[16, byte]]
+else:
+  type BoundSocket = tuple[fd: cint, dev: uint64, ino: uint64]
+
+proc bindSocket(path: string): Result[BoundSocket, string] =
+  ## [IMPL] The socket at `path`, 0600 (Windows: protected self-only DACL),
+  ## listening. Anything already there is refused, never followed or removed:
+  ## `run/` was emptied at start.
   when defined(posix):
     if not fitsSunPath(path):
       return err(path & " does not fit sun_path (" & $(sunPathMax() - 1) & " bytes)")
@@ -764,6 +808,38 @@ proc bindSocket(path: string): Result[(cint, uint64, uint64), string] =
       discard fdClose(fd)
       return err(path & ": listen: " & $strerror(cint(-l)))
     ok((fd, st.dev, st.ino))
+  elif defined(windows):
+    if not unixStreamSupported():
+      return err("unix-stream is not supported on this Windows build")
+    if not fitsSunPath(path):
+      return err(path & " does not fit sun_path (" & $(sunPathMax() - 1) & " bytes)")
+    if winEntryExists(path):
+      return err(path & " already exists")
+    let fd = unixSocket()
+    if fd < 0:
+      return err("socket: " & errText(cint(-fd)))
+    let b = sockBind(fd, cstring(path))
+    if b < 0:
+      discard fdClose(fd)
+      return err(path & ": bind: " & errText(cint(-b)))
+    var errBuf: array[256, char]
+    if winProtectPath(cstring(path), 0'i32, addr errBuf[0], cint(errBuf.len)) < 0:
+      let e = $cast[cstring](addr errBuf[0])
+      discard winDeleteFile(cstring(path))
+      discard fdClose(fd)
+      return err(path & ": protect: " & e)
+    var info: WinFileInfo
+    if winFileInfo(cstring(path), addr info) < 0 or info.is_af_unix == 0 or
+        info.is_owner_self == 0:
+      discard winDeleteFile(cstring(path))
+      discard fdClose(fd)
+      return err(path & " is not the socket just bound")
+    let l = sockListen(fd, Backlog)
+    if l < 0:
+      discard winDeleteFile(cstring(path))
+      discard fdClose(fd)
+      return err(path & ": listen: " & errText(cint(-l)))
+    ok((fd, info.vol_serial, info.file_id))
   else:
     err("logosctl's socket is not supported on this platform")
 
@@ -775,6 +851,12 @@ proc unlinkOwn(s: ptr Server) =
     if lstatPath(cstring(path), addr st) == 0 and st.isSocket and st.dev == s.dev and
         st.ino == s.ino:
       discard unlink(cstring(path))
+  elif defined(windows):
+    let path = textOf(s.path)
+    var info: WinFileInfo
+    if winFileInfo(cstring(path), addr info) == 0 and info.is_af_unix != 0 and
+        info.vol_serial == s.volSerial and info.file_id == s.fileId:
+      discard winDeleteFile(cstring(path))
 
 proc freeServer(s: ptr Server) =
   free(s.path)
@@ -797,11 +879,16 @@ proc stop(s: ptr Server) =
       if s.reading[i] >= 0:
         when defined(posix):
           discard shutdown(SocketHandle(s.reading[i]), SHUT_RDWR)
+        elif defined(windows):
+          discard shutdownBoth(s.reading[i])
     broadcast(s.cond)
   unlinkOwn(s)
   when defined(posix):
     var one = [byte(1)]
     discard write(s.wakeW, addr one[0], 1)
+  elif defined(windows):
+    if s.wakeEv != 0:
+      discard winSetEvent(s.wakeEv)
   if s.acceptStarted:
     joinThread(s.acceptThread)
   for i in 0 ..< s.started:
@@ -812,8 +899,13 @@ proc stop(s: ptr Server) =
       s.qHead = (s.qHead + 1) mod s.workers
       dec s.qLen
   discard fdClose(s.listenFd)
-  discard fdClose(s.wakeR)
-  discard fdClose(s.wakeW)
+  when defined(posix):
+    discard fdClose(s.wakeR)
+    discard fdClose(s.wakeW)
+  elif defined(windows):
+    if s.wakeEv != 0:
+      discard winCloseHandle(s.wakeEv)
+      s.wakeEv = 0
 
 proc initModule(
     _: type CtlServer, init: ModuleInit
@@ -826,10 +918,11 @@ proc initModule(
     return fail("the Runtime Control binding: " & $error)
   if p.workers < 1:
     return fail("no workers")
-  let (fd, dev, ino) = bindSocket(p.socketPath).valueOr:
+  let bound = bindSocket(p.socketPath).valueOr:
     return fail(error)
-  var pipeFds: array[2, cint]
+  let fd = bound.fd
   when defined(posix):
+    var pipeFds: array[2, cint]
     if pipe(pipeFds) != 0:
       let e = $strerror(errno)
       discard unlink(cstring(p.socketPath))
@@ -837,15 +930,28 @@ proc initModule(
       return fail("pipe: " & e)
     for f in pipeFds:
       discard fcntl(f, F_SETFD, FD_CLOEXEC)
+  elif defined(windows):
+    let wakeEv = winCreateEvent()
+    if wakeEv == 0:
+      discard winDeleteFile(cstring(p.socketPath))
+      discard fdClose(fd)
+      return fail("cannot create wake event")
   let s = cast[ptr Server](allocShared0(sizeof(Server)))
   initLock(s.lock)
   initCond(s.cond)
   s.rc = init.services.runtimeControl
   s.listenFd = fd
-  s.dev = dev
-  s.ino = ino
-  s.wakeR = pipeFds[0]
-  s.wakeW = pipeFds[1]
+  when defined(posix):
+    s.dev = bound.dev
+    s.ino = bound.ino
+    s.wakeR = pipeFds[0]
+    s.wakeW = pipeFds[1]
+  elif defined(windows):
+    s.volSerial = bound.volSerial
+    s.fileId = bound.fileId
+    s.wakeEv = wakeEv
+    s.wakeR = -1
+    s.wakeW = -1
   s.path = share(p.socketPath)
   s.version = share(p.version)
   s.production = p.production

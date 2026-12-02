@@ -4,7 +4,7 @@
 ## signer rotation & `state_transfers` upgrades, and `logosctl grant issue`
 ## through `lcn_call` (S15).
 
-when defined(posix):
+when defined(posix) or defined(windows):
   import std/[algorithm, json, monotimes, os, strutils, times]
   import unittest2
   import logos_sdk_common/cbor
@@ -41,6 +41,7 @@ when defined(posix):
       ("linux-aarch64", "linux", "aarch64"),
       ("darwin-aarch64", "darwin", "aarch64"),
       ("darwin-x86_64", "darwin", "x86_64"),
+      ("windows-x86_64", "windows", "x86_64"),
     ]
 
   func hexOf(bytes: openArray[byte]): string =
@@ -85,6 +86,8 @@ when defined(posix):
     let binRel =
       when defined(macosx):
         "lib/lib" & artId & ".dylib"
+      elif defined(windows):
+        "lib/" & artId & ".dll"
       else:
         "lib/lib" & artId & ".so"
     let modEntries = @[
@@ -1076,4 +1079,281 @@ when defined(posix):
       )
       checkpoint noRuleRaw
       check noRuleRc != 0
+      check stopDaemonProc(d) == 0
+
+    test "signer-based policy rules (grant issue, provider-access, execution) and equal-commitment signer rotation [PKG-0423] [RUN-0996]":
+      let c = newCase()
+      let pub1 = @orgPub1
+      let pub2 = @orgPub2
+      var callActions = @[
+        LcnApAction(kind: LcnApActionKind.Call),
+        LcnApAction(kind: LcnApActionKind.Discover),
+        LcnApAction(kind: LcnApActionKind.Establish_route),
+        LcnApAction(kind: LcnApActionKind.Renew_route),
+      ]
+      sortSet(callActions)
+
+      proc signerCallRule(pub: seq[byte]): LcnApRule =
+        LcnApRule(
+          kind: LcnApRuleKind.lcn_Ap_allow,
+          arm_lcn_Ap_allow: LcnApAllow(
+            subject: LcnApSubject(instances: Opt.some(@[CliInstance])),
+            scopes: @[
+              LcnApScope(
+                kind: LcnApScopeKind.lcn_Ap_provider_access,
+                arm_lcn_Ap_provider_access: LcnApProviderAccess(
+                  contract: LcnApProviderAccessContractChoice(
+                    kind: LcnApProviderAccessContractChoiceKind.logos_Schema_commitment,
+                    arm_logos_Schema_commitment:
+                      SchemaCommitment(schema_root: meterRoot),
+                  ),
+                  actions: @[LcnApAction(kind: LcnApActionKind.Discover)],
+                ),
+              ),
+              LcnApScope(
+                kind: LcnApScopeKind.lcn_Ap_provider_access,
+                arm_lcn_Ap_provider_access: LcnApProviderAccess(
+                  contract: LcnApProviderAccessContractChoice(
+                    kind: LcnApProviderAccessContractChoiceKind.logos_Schema_commitment,
+                    arm_logos_Schema_commitment:
+                      SchemaCommitment(schema_root: meterRoot),
+                  ),
+                  actions: @[
+                    LcnApAction(kind: LcnApActionKind.Call),
+                    LcnApAction(kind: LcnApActionKind.Establish_route),
+                    LcnApAction(kind: LcnApActionKind.Renew_route),
+                  ],
+                  providers: Opt.some(LcnApSelector(signers: Opt.some(@[pub]))),
+                ),
+              ),
+            ],
+          ),
+        )
+
+      proc signerStopDenyRule(pub: seq[byte]): LcnApRule =
+        LcnApRule(
+          kind: LcnApRuleKind.lcn_Ap_deny,
+          arm_lcn_Ap_deny: LcnApDeny(
+            subject: LcnApSubject(instances: Opt.some(@[CtlInstance])),
+            scopes: @[
+              LcnApScope(
+                kind: LcnApScopeKind.lcn_Ap_module_execution,
+                arm_lcn_Ap_module_execution: LcnApModuleExecution(
+                  targets: LcnApSelector(signers: Opt.some(@[pub])),
+                  actions: @[
+                    LcnApModuleExecutionActionsLIChoice(
+                      kind: LcnApModuleExecutionActionsLIChoiceKind.Stop
+                    )
+                  ],
+                ),
+              )
+            ],
+            code:
+              Opt.some(LcnApDenyCodeChoice(kind: LcnApDenyCodeChoiceKind.Target_denied)),
+          ),
+        )
+
+      proc signerIssueRule(pub: seq[byte]): LcnApRule =
+        LcnApRule(
+          kind: LcnApRuleKind.lcn_Ap_issue,
+          arm_lcn_Ap_issue: LcnApIssue(
+            subject: LcnApSubject(instances: Opt.some(@[CliInstance])),
+            targets: LcnApTarget(
+              kind: LcnApTargetKind.lcn_Ap_subject,
+              arm_lcn_Ap_subject: LcnApSubject(signers: Opt.some(@[pub])),
+            ),
+            scopes: @[
+              LcnApScope(
+                kind: LcnApScopeKind.lcn_Ap_provider_access,
+                arm_lcn_Ap_provider_access: LcnApProviderAccess(
+                  contract: LcnApProviderAccessContractChoice(
+                    kind: LcnApProviderAccessContractChoiceKind.logos_Schema_commitment,
+                    arm_logos_Schema_commitment:
+                      SchemaCommitment(schema_root: meterRoot),
+                  ),
+                  actions: callActions,
+                ),
+              )
+            ],
+            max_validity_ms: Opt.some(120_000'u64),
+          ),
+        )
+
+      check c.initWith(
+        baseConfig(
+          extraRules =
+            @[signerCallRule(pub1), signerStopDenyRule(pub1), signerIssueRule(pub1)]
+        )
+      ).code == 0
+      c.stock()
+      c.addAnchor("org1", orgPub1, "logos.meter", "logos.watch")
+
+      # Start 1: install logos.meter@1.0.0 and logos.watch@1.0.0 (both signed by orgKey1).
+      var d = c.readyWithCatalog()
+      c.installPackage("logos.meter", "1.0.0")
+      c.installPackage("logos.watch", "1.0.0")
+      check stopDaemonProc(d) == 0
+
+      # Configure package-backed meter-1 and watch-1; seed watch.cmd so watch-1 starts cleanly.
+      let watchStateDir = c.s.modulesDir / "w1"
+      check ensurePrivateDir(watchStateDir).isOk
+      writeFile(
+        watchStateDir / "watch.cmd",
+        hexOf(meterRoot) & "\n" & hexOf(meterSchema) & "\nnoopen\n",
+      )
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          var ms = dc.modules.get(@[])
+          ms.add(
+            pkgModuleEntry(
+              "meter-1", "meter_module", "logos.meter", "1.0.0", Opt.some("m1")
+            )
+          )
+          ms.add(
+            pkgModuleEntry(
+              "watch-1", "watch_module", "logos.watch", "1.0.0", Opt.some("w1")
+            )
+          )
+          dc.modules = Opt.some(ms)
+          var o = dc.orchestration.get
+          o.start = Opt.some(@[FakeInstance, "meter-1", "watch-1"])
+          dc.orchestration = Opt.some(o)
+      )
+
+      # Start 2: both meter-1 and watch-1 run with verified signer orgPub1.
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      check c.reaches(d, PmInstance, "ready")
+      check c.ctl("module", "start", "meter_module", "--instance", "meter-1").code == 0
+      check c.reaches(d, "meter-1", "ready")
+      check c.reaches(d, "watch-1", "ready")
+
+      let meterHex = hexOf(meterRoot)
+
+      # 1. provider-access rule with providers: { signers: [orgPub1] } ALLOWS meter-1.
+      let (rc1, j1, raw1) =
+        c.callJson("meter_module", "read", "channel=2", "--instance", "meter-1")
+      checkpoint raw1
+      check rc1 == 0 and j1{"result"}{"reading"}{"value"}.getInt == 20
+
+      # 2. execution deny rule with targets: { signers: [orgPub1] } DENIES stopping meter-1.
+      let stopDeny = c.ctl("module", "stop", "meter_module", "--instance", "meter-1")
+      checkpoint stopDeny.stdout & "\n" & stopDeny.stderr
+      check stopDeny.code != 0
+
+      # 3. grant issue with targets: { signers: [orgPub1] } SUCCEEDS for orgPub1-signed
+      #    watch-1 and is DENIED for non-package fetch-1.
+      let (g1c, g1j, g1raw) = c.ctlJson(
+        "grant", "issue", "--target", "watch-1", "--contract", meterHex, "--action",
+        "call", "--expires-in", "60s",
+      )
+      checkpoint g1raw
+      check g1c == 0 and g1j{"status"}.getStr == "ok"
+
+      let (gNonPkgRc, _, gNonPkgRaw) = c.ctlJson(
+        "grant", "issue", "--target", FakeInstance, "--contract", meterHex, "--action",
+        "call", "--expires-in", "60s",
+      )
+      checkpoint gNonPkgRaw
+      check gNonPkgRc != 0
+      check stopDaemonProc(d) == 0
+
+      # Rotate logos.meter@1.0.0 under equal manifest_commitment from orgKey1 -> orgKey2.
+      # Keep meter-1 out of auto-start during Start 3 so we can replace the installed
+      # package cleanly and start meter-1 under orgKey2.
+      c.addAnchor("org2", orgPub2, "logos.meter")
+      c.stock(rotatedCatalog, rotatedObjects)
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          var pm = dc.package_manager.get
+          pm.catalog.digest = @(blake3(rotatedCatalog))
+          dc.package_manager = Opt.some(pm)
+          var o = dc.orchestration.get
+          o.start = Opt.some(@[FakeInstance, "watch-1"])
+          dc.orchestration = Opt.some(o)
+      )
+
+      # Start 3: replace logos.meter@1.0.0 with orgKey2-signed equal-commitment package
+      # and start meter-1 (updates selection.signer orgPub1 -> orgPub2 with cache drop).
+      d = c.readyWithCatalog("logos.meter", "1.0.0")
+      check c.reaches(d, "watch-1", "ready")
+      let (rmRc, _, rmRaw) = c.ctlJson("package", "remove", "logos.meter", "1.0.0")
+      checkpoint rmRaw
+      check rmRc == 0
+      c.installPackage("logos.meter", "1.0.0")
+
+      let startRot = c.ctl("module", "start", "meter_module", "--instance", "meter-1")
+      checkpoint startRot.stdout & "\n" & startRot.stderr
+      check startRot.code == 0
+      check c.reaches(d, "meter-1", "ready")
+
+      # Under [orgPub1] rules after rotation to orgPub2:
+      # - provider-access to meter-1 is DENIED!
+      let (rcDeny, _, rawDeny) =
+        c.callJson("meter_module", "read", "channel=3", "--instance", "meter-1")
+      checkpoint rawDeny
+      check rcDeny != 0
+
+      # - grant issue to orgPub2-signed meter-1 is DENIED, while orgPub1-signed watch-1 still SUCCEEDS!
+      let (g2DenyRc, _, g2DenyRaw) = c.ctlJson(
+        "grant", "issue", "--target", "meter-1", "--contract", meterHex, "--action",
+        "call", "--expires-in", "60s",
+      )
+      checkpoint g2DenyRaw
+      check g2DenyRc != 0
+
+      let (gWatchOkRc, gWatchOkJ, gWatchOkRaw) = c.ctlJson(
+        "grant", "issue", "--target", "watch-1", "--contract", meterHex, "--action",
+        "call", "--expires-in", "60s",
+      )
+      checkpoint gWatchOkRaw
+      check gWatchOkRc == 0 and gWatchOkJ{"status"}.getStr == "ok"
+
+      # - execution deny rule targeting [orgPub1] no longer blocks stopping orgPub2-signed meter-1!
+      let stopAllow = c.ctl("module", "stop", "meter_module", "--instance", "meter-1")
+      checkpoint stopAllow.stdout & "\n" & stopAllow.stderr
+      check stopAllow.code == 0
+      check c.reaches(d, "meter-1", "unloaded")
+      check stopDaemonProc(d) == 0
+
+      # Start 4: update offline rules from [orgPub1] -> [orgPub2] and verify meter-1 is ALLOWED!
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          var rules = @[
+            callerRule(fakeRoot),
+            callerRule(@LcnStorageFetchRoot, discoverOnly = true),
+            signerCallRule(pub2),
+            signerIssueRule(pub2),
+          ]
+          sortSet(rules)
+          dc.policy.arm_Capability_authority.rules = rules
+          var o = dc.orchestration.get
+          o.start = Opt.some(@[FakeInstance, "meter-1", "watch-1"])
+          dc.orchestration = Opt.some(o)
+      )
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      check c.reaches(d, PmInstance, "ready")
+      check c.ctl("module", "start", "meter_module", "--instance", "meter-1").code == 0
+      check c.reaches(d, "meter-1", "ready")
+      check c.reaches(d, "watch-1", "ready")
+
+      let (rc2, j2, raw2) =
+        c.callJson("meter_module", "read", "channel=6", "--instance", "meter-1")
+      checkpoint raw2
+      check rc2 == 0 and j2{"result"}{"reading"}{"value"}.getInt == 60
+
+      let (g2OkRc, g2OkJ, g2OkRaw) = c.ctlJson(
+        "grant", "issue", "--target", "meter-1", "--contract", meterHex, "--action",
+        "call", "--expires-in", "60s",
+      )
+      checkpoint g2OkRaw
+      check g2OkRc == 0 and g2OkJ{"status"}.getStr == "ok"
+
+      let (gWatchDenyRc, _, gWatchDenyRaw) = c.ctlJson(
+        "grant", "issue", "--target", "watch-1", "--contract", meterHex, "--action",
+        "call", "--expires-in", "60s",
+      )
+      checkpoint gWatchDenyRaw
+      check gWatchDenyRc != 0
       check stopDaemonProc(d) == 0

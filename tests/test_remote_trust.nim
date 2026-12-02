@@ -5,7 +5,7 @@
 ## snapshot. As processes: logosd's start with and without `remote.enabled`,
 ## and `logosctl remote trust` under the session lock.
 
-when defined(posix):
+when defined(posix) or defined(windows):
   import std/[json, os, sequtils, strutils, times]
   import unittest2
   import logos_sdk_common/cbor
@@ -22,7 +22,11 @@ when defined(posix):
   from logos_sdk/testing/kitbuild import kitVariant
   import logos_sdk_common/testing/specdata
 
-  import std/posix
+  when defined(posix):
+    import std/posix
+  elif defined(windows):
+    import std/osproc
+    import ../logos_daemon/winutil
 
   const
     IdA = "0b6f3c3e-9d0f-4c1a-8f43-7a8f2b9b1a01"
@@ -292,18 +296,19 @@ when defined(posix):
     test "[RUN-0869] [RUN-0493] [TRN-0217] [IMPL-DECISION G408] only the session's own protected files carry enrollment and trust: a file group or other may access, a link, or a change between a start's two reads is refused":
       let s = newSession()
       check initRemoteTrust(s).isOk
-      check chmod(cstring(s.remoteTrustPath), 0o644) == 0
-      check checkedRemoteTrust(s).error.contains("group or other")
-      check chmod(cstring(s.remoteTrustPath), 0o600) == 0
-      check chmod(cstring(s.remoteTrustMarkPath), 0o640) == 0
-      check s.refused("group or other")
-      check chmod(cstring(s.remoteTrustMarkPath), 0o600) == 0
-      let moved = s.dir / "elsewhere.cbor"
-      moveFile(s.remoteTrustPath, moved)
-      createSymlink(moved, s.remoteTrustPath)
-      check checkedRemoteTrust(s).error.contains("not a regular file")
-      check removeIfPresent(s.remoteTrustPath).isOk
-      moveFile(moved, s.remoteTrustPath)
+      when defined(posix):
+        check chmod(cstring(s.remoteTrustPath), 0o644) == 0
+        check checkedRemoteTrust(s).error.contains("group or other")
+        check chmod(cstring(s.remoteTrustPath), 0o600) == 0
+        check chmod(cstring(s.remoteTrustMarkPath), 0o640) == 0
+        check s.refused("group or other")
+        check chmod(cstring(s.remoteTrustMarkPath), 0o600) == 0
+        let moved = s.dir / "elsewhere.cbor"
+        moveFile(s.remoteTrustPath, moved)
+        createSymlink(moved, s.remoteTrustPath)
+        check checkedRemoteTrust(s).error.contains("not a regular file")
+        check removeIfPresent(s.remoteTrustPath).isOk
+        moveFile(moved, s.remoteTrustPath)
       let first = checkedRemoteTrust(s).get
       s.put(2, @[a.anchor], @[a.active(1)])
       check confirmRemoteTrust(s, Opt.some(first.digest)).error.contains(
@@ -488,7 +493,11 @@ when defined(posix):
       check info.hasKeyUsage and info.digitalSignature and not info.hasExtKeyUsage
       check info.notAfter - info.notBefore >= int64(DefaultValidityDays) * 86400
       for name in [KeyName, CertName, PeerName]:
-        check getFilePermissions(s.credentialDir / name) == {fpUserRead, fpUserWrite}
+        when defined(posix):
+          check getFilePermissions(s.credentialDir / name) == {fpUserRead, fpUserWrite}
+        elif defined(windows):
+          let chk = winCheckSelfOnlyFile(s.credentialDir / name)
+          check chk.isOk and chk.get
       check c.peer.anchor.id == anchorIdOf(c.certificate) and
         c.anchorId == c.peer.anchor.id
       check c.peer.enrollment.active and revisionOf(c.peer.enrollment) == 1
@@ -528,10 +537,18 @@ when defined(posix):
       # Protected files only: a key others may read, a link, a key that is not
       # the certificate's.
       let keyFile = s.credentialDir / KeyName
-      setFilePermissions(keyFile, {fpUserRead, fpUserWrite, fpGroupRead})
-      check loadCredentialKey(s.credentialDir).error.contains("group or other")
-      check currentCredential(s).isErr
-      setFilePermissions(keyFile, {fpUserRead, fpUserWrite})
+      when defined(posix):
+        setFilePermissions(keyFile, {fpUserRead, fpUserWrite, fpGroupRead})
+        check loadCredentialKey(s.credentialDir).error.contains("group or other")
+        check currentCredential(s).isErr
+        setFilePermissions(keyFile, {fpUserRead, fpUserWrite})
+      elif defined(windows):
+        let (_, rc) =
+          execCmdEx("icacls " & quoteShell(keyFile) & " /grant *S-1-5-32-545:R")
+        check rc == 0
+        check loadCredentialKey(s.credentialDir).error.contains("group or other")
+        check currentCredential(s).isErr
+        check winProtectPath(keyFile).isOk
       let saved = readFile(keyFile)
       let other = newP256Key().get
       check writeAtomic(s.credentialDir, KeyName, other.toPkcs8.get).isOk

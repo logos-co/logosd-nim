@@ -9,7 +9,12 @@ import
     algorithm, atomics, json, locks, monotimes, os, sequtils, strutils, tables, times,
     typedthreads,
   ]
-import std/posix except Time
+when defined(posix):
+  import std/posix except Time
+elif defined(windows):
+  import std/winlean
+  from logos_core/transport/io/sock import winCreateEvent, winSetEvent, winCloseHandle
+  import ../../logos_daemon/winutil
 import logos_sdk_common/testing/specdata
 import unittest2
 import logos_core/testing/sanitizerenv
@@ -500,7 +505,7 @@ proc finish(l: var Live) =
   l.d.release()
   l.lock.release()
   check hostsGone()
-  check not fileExists(l.cli)
+  check not entryExists(l.cli)
   inc cost.shutdowns
   cost.shutdownMs += msSince(began)
 
@@ -550,11 +555,31 @@ type Ran = object
 
 var outputs: Atomic[int]
 
-proc outFile(dir: string): (string, cint) =
-  let p = dir / ("o" & $outputs.fetchAdd(1))
-  let fd = posix.open(cstring(p), O_CREAT or O_TRUNC or O_WRONLY or O_CLOEXEC, 0o600)
-  doAssert fd >= 0, p & ": " & $strerror(errno)
-  (p, fd)
+when defined(windows):
+  type LiveFile = Handle
+
+  proc outFile(dir: string): (string, Handle) =
+    let p = dir / ("o" & $outputs.fetchAdd(1))
+    let h = createFileW(
+      newWideCString(p),
+      GENERIC_WRITE,
+      FILE_SHARE_READ or FILE_SHARE_WRITE,
+      nil,
+      CREATE_ALWAYS,
+      FILE_ATTRIBUTE_NORMAL,
+      0,
+    )
+    doAssert h != INVALID_HANDLE_VALUE, p & ": Windows error " & $getLastError()
+    (p, h)
+
+else:
+  type LiveFile = cint
+
+  proc outFile(dir: string): (string, cint) =
+    let p = dir / ("o" & $outputs.fetchAdd(1))
+    let fd = posix.open(cstring(p), O_CREAT or O_TRUNC or O_WRONLY or O_CLOEXEC, 0o600)
+    doAssert fd >= 0, p & ": " & $strerror(errno)
+    (p, fd)
 
 proc run(
     l: Live,
@@ -563,7 +588,7 @@ proc run(
     target = "",
     timeoutMs = Timeout,
     credOf: CredFn = nil,
-    files: seq[cint] = @[],
+    files: seq[LiveFile] = @[],
     deadlineMs = 0,
 ): Ran =
   ## `files` are the `@FILE` descriptors, in the order `fileArg`'s `fd`
@@ -584,25 +609,35 @@ proc run(
   if deadlineMs > 0:
     msg.deadline_ms = Opt.some(uint32(deadlineMs))
   let began = getMonoTime()
-  let r = launch(
-    Launch(
-      cliSocket: l.cli,
-      ctlSocket: l.d.socketPath,
-      message: msg,
-      stdoutFd: ofd,
-      stderrFd: efd,
-      timeoutMs: timeoutMs,
-      cancelFd: -1,
-      credOf: credOf,
-      files: files,
-    )
+  var la = Launch(
+    cliSocket: l.cli,
+    ctlSocket: l.d.socketPath,
+    message: msg,
+    timeoutMs: timeoutMs,
+    cancelFd: -1,
+    credOf: credOf,
   )
+  when defined(windows):
+    la.stdoutHandle = ofd
+    la.stderrHandle = efd
+    la.fileHandles = files
+  else:
+    la.stdoutFd = ofd
+    la.stderrFd = efd
+    la.files = files
+  let r = launch(la)
   discard costCommands.fetchAdd(1)
   discard costCommandMs.fetchAdd(msSince(began))
-  discard posix.close(ofd)
-  discard posix.close(efd)
-  for f in files:
-    discard posix.close(f)
+  when defined(windows):
+    discard closeHandle(ofd)
+    discard closeHandle(efd)
+    for f in files:
+      discard closeHandle(f)
+  else:
+    discard posix.close(ofd)
+    discard posix.close(efd)
+    for f in files:
+      discard posix.close(f)
   result.output = readFile(op)
   result.errors = readFile(ep)
   if r.isOk:
@@ -661,13 +696,16 @@ func callWith(module, meth: string, args: seq[LcnCliArg]): LcnCliCommand =
     ),
   )
 
-proc inFile(l: Live, data: string): cint =
+proc inFile(l: Live, data: string): LiveFile =
   ## A file holding `data`, open for reading.
   let p = l.outDir / ("i" & $outputs.fetchAdd(1))
   writeFile(p, data)
-  let fd = posix.open(cstring(p), O_RDONLY or O_CLOEXEC)
-  doAssert fd >= 0, p & ": " & $strerror(errno)
-  fd
+  when defined(windows):
+    winOpenReadFile(p).expect(p)
+  else:
+    let fd = posix.open(cstring(p), O_RDONLY or O_CLOEXEC)
+    doAssert fd >= 0, p & ": " & $strerror(errno)
+    fd
 
 func describeOf(module: string): LcnCliCommand =
   LcnCliCommand(
@@ -790,7 +828,10 @@ proc callsUntil(l: Live, until: int64, idleMs: int, cost: var int64) =
 
 proc otherUid(fd: cint): Result[Peer, string] {.nimcall, gcsafe, raises: [].} =
   let p = ?peerOf(fd)
-  ok(Peer(uid: p.uid + 1, pid: p.pid))
+  when defined(windows):
+    ok(Peer(uid: p.uid + 1, pid: p.pid, sid: "S-1-5-21-0-0-0-9999"))
+  else:
+    ok(Peer(uid: p.uid + 1, pid: p.pid))
 
 # A stream, from a thread of its own -----------------------------------------------------
 
@@ -798,9 +839,14 @@ type Watch = object ## One stream the launcher runs.
   thread: Thread[(ptr Live, ptr Watch)]
   msg: LcnCliMessage
   outPath, errPath: string ## `outPath` empty: stdout is `stalled`'s pipe
-  outFd, errFd: cint ## the launcher's stdout and stderr
-  stalled: cint ## the read end of a stdout pipe nothing reads; -1: none
-  cancelR, cancelW: cint ## the launcher's cancel
+  when defined(windows):
+    outHandle, errHandle: Handle
+    stalledHandle: Handle
+    cancelEv: uint
+  else:
+    outFd, errFd: cint ## the launcher's stdout and stderr
+    stalled: cint ## the read end of a stdout pipe nothing reads; -1: none
+    cancelR, cancelW: cint ## the launcher's cancel
   exit: Atomic[int] ## -1 while it runs
 
 var
@@ -809,26 +855,32 @@ var
 
 proc streamed(arg: (ptr Live, ptr Watch)) {.thread.} =
   let (lp, w) = arg
-  let r = launch(
-    Launch(
-      cliSocket: lp.cli,
-      ctlSocket: lp.d.socketPath,
-      message: w.msg,
-      stdoutFd: w.outFd,
-      stderrFd: w.errFd,
-      timeoutMs: Timeout,
-      cancelFd: w.cancelR,
-    )
+  var la = Launch(
+    cliSocket: lp.cli,
+    ctlSocket: lp.d.socketPath,
+    message: w.msg,
+    timeoutMs: Timeout,
+    cancelFd: -1,
   )
+  when defined(windows):
+    la.stdoutHandle = w.outHandle
+    la.stderrHandle = w.errHandle
+    la.cancelEv = w.cancelEv
+  else:
+    la.stdoutFd = w.outFd
+    la.stderrFd = w.errFd
+    la.cancelFd = w.cancelR
+  let r = launch(la)
   w.exit.store(if r.isOk: r.get else: r.error.exit)
   releasePerThread()
 
-proc cloexecPipe(): (cint, cint) =
-  var p: array[2, cint]
-  doAssert posix.pipe(p) == 0, $strerror(errno)
-  for fd in p:
-    discard fcntl(fd, F_SETFD, FD_CLOEXEC)
-  (p[0], p[1])
+when defined(posix):
+  proc cloexecPipe(): (cint, cint) =
+    var p: array[2, cint]
+    doAssert posix.pipe(p) == 0, $strerror(errno)
+    for fd in p:
+      discard fcntl(fd, F_SETFD, FD_CLOEXEC)
+    (p[0], p[1])
 
 proc stream(l: var Live, cmd: LcnCliCommand, text = false, stalled = false) =
   ## Starts `cmd`; with `stalled` its stdout is a pipe nothing reads.
@@ -840,14 +892,29 @@ proc stream(l: var Live, cmd: LcnCliCommand, text = false, stalled = false) =
       else:
         LcnCliOutput(kind: LcnCliOutputKind.Json),
   )
-  if stalled:
-    (watch.stalled, watch.outFd) = cloexecPipe()
-    watch.outPath = ""
+  when defined(windows):
+    if stalled:
+      var rd, wr: Handle
+      var sa = SECURITY_ATTRIBUTES(nLength: int32(sizeof(SECURITY_ATTRIBUTES)))
+      doAssert createPipe(rd, wr, sa, 4096'i32) != 0
+      watch.stalledHandle = rd
+      watch.outHandle = wr
+      watch.outPath = ""
+    else:
+      watch.stalledHandle = 0
+      (watch.outPath, watch.outHandle) = outFile(l.outDir)
+    (watch.errPath, watch.errHandle) = outFile(l.outDir)
+    watch.cancelEv = winCreateEvent()
+    doAssert watch.cancelEv != 0
   else:
-    watch.stalled = -1
-    (watch.outPath, watch.outFd) = outFile(l.outDir)
-  (watch.errPath, watch.errFd) = outFile(l.outDir)
-  (watch.cancelR, watch.cancelW) = cloexecPipe()
+    if stalled:
+      (watch.stalled, watch.outFd) = cloexecPipe()
+      watch.outPath = ""
+    else:
+      watch.stalled = -1
+      (watch.outPath, watch.outFd) = outFile(l.outDir)
+    (watch.errPath, watch.errFd) = outFile(l.outDir)
+    (watch.cancelR, watch.cancelW) = cloexecPipe()
   watch.exit.store(-1)
   createThread(watch.thread, streamed, (addr l, addr watch))
   watching = true
@@ -857,8 +924,11 @@ proc streamEnded(): bool =
 
 proc interrupt() =
   ## What logosctl does at SIGINT: its cancel descriptor becomes readable.
-  var b = [byte(1)]
-  discard posix.write(watch.cancelW, addr b[0], 1)
+  when defined(windows):
+    discard winSetEvent(watch.cancelEv)
+  else:
+    var b = [byte(1)]
+    discard posix.write(watch.cancelW, addr b[0], 1)
 
 proc streamOutput(): string =
   if watch.outPath.len > 0:
@@ -925,9 +995,17 @@ proc endStream(): int =
         quit(QuitFailure)
     joinThread(watch.thread)
     watching = false
-    for fd in [watch.outFd, watch.errFd, watch.stalled, watch.cancelR, watch.cancelW]:
-      if fd >= 0:
-        discard posix.close(fd)
+    when defined(windows):
+      for h in [watch.outHandle, watch.errHandle, watch.stalledHandle]:
+        if h != 0 and h != INVALID_HANDLE_VALUE:
+          discard closeHandle(h)
+      if watch.cancelEv != 0:
+        discard winCloseHandle(watch.cancelEv)
+        watch.cancelEv = 0
+    else:
+      for fd in [watch.outFd, watch.errFd, watch.stalled, watch.cancelR, watch.cancelW]:
+        if fd >= 0:
+          discard posix.close(fd)
   watch.exit.load
 
 proc addressOf(l: Live, instance: string): JsonNode =

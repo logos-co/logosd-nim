@@ -63,8 +63,14 @@ proc show(text: string) =
   except IOError:
     discard
 
-when defined(posix):
-  import std/[monotimes, posix, times]
+when defined(posix) or defined(windows):
+  import std/[monotimes, times]
+  when defined(posix):
+    import std/posix
+  elif defined(windows):
+    import std/[atomics, winlean]
+    from logos_core/transport/io/sock import winCreateEvent, winSetEvent, winCloseHandle
+    import ./logos_daemon/winutil
   import logos_sdk_common/base/hex
   import logos_sdk_common/cbor
   import logos_sdk_common/crypto/blake3
@@ -80,10 +86,17 @@ when defined(posix):
       remoteexposure, remotetrust, render, session, sessioninit, signsvc, trustfile,
     ]
   import ./logos_daemon/cli/[cli_types, daemonstart, launcher, startwait]
-  from logos_core/transport/io/peercred import peerCred
   from logos_core/orchestration/prepare import DefaultPrepareGraceMs, HandoffMs
   from ./logos_daemon/logging import parseLevel
   from logos_sdk_common/codegen/nimrt import wipeTyped
+
+  proc isTerminal(fd: int): bool =
+    when defined(posix):
+      isatty(cint(fd)) != 0
+    elif defined(windows):
+      winIsTty(if fd == 0: WIN_STD_INPUT_HANDLE else: WIN_STD_OUTPUT_HANDLE)
+    else:
+      false
 
   const
     Usage =
@@ -327,21 +340,33 @@ fields); --provider names an export of that listener."""
     err(usage(path & ": a value file ends in .cbor or .diag"))
 
   proc writeOut(path: string, data: openArray[byte]): Result[void, Fail] =
-    ## [IMPL] `--out`: a new file, 0600; an existing one is refused.
-    let fd =
-      posix.open(cstring(path), O_WRONLY or O_CREAT or O_EXCL or O_CLOEXEC, 0o600)
-    if fd < 0:
-      return err(fail(ExitUsage, path & ": " & $strerror(errno)))
-    var off = 0
-    while off < data.len:
-      let n = posix.write(fd, unsafeAddr data[off], data.len - off)
-      if n <= 0:
-        discard posix.close(fd)
+    ## [IMPL] `--out`: a new file, 0600 (Windows: protected self-only DACL); an existing one is refused.
+    when defined(posix):
+      let fd =
+        posix.open(cstring(path), O_WRONLY or O_CREAT or O_EXCL or O_CLOEXEC, 0o600)
+      if fd < 0:
         return err(fail(ExitUsage, path & ": " & $strerror(errno)))
-      off += n
-    discard fsync(fd)
-    discard posix.close(fd)
-    ok()
+      var off = 0
+      while off < data.len:
+        let n = posix.write(fd, unsafeAddr data[off], data.len - off)
+        if n <= 0:
+          discard posix.close(fd)
+          return err(fail(ExitUsage, path & ": " & $strerror(errno)))
+        off += n
+      discard fsync(fd)
+      discard posix.close(fd)
+      ok()
+    elif defined(windows):
+      let h = winOpenExclWrite(path).valueOr:
+        return err(fail(ExitUsage, path & ": " & error))
+      defer:
+        discard closeHandle(h)
+      if data.len > 0:
+        let wr = winWriteAllHandle(h, unsafeAddr data[0], data.len)
+        if wr.isErr:
+          return err(fail(ExitUsage, path & ": write error " & $wr.error))
+      discard flushFileBuffers(h)
+      ok()
 
   # Deployment -----------------------------------------------------------------------
 
@@ -1049,10 +1074,22 @@ fields); --provider names an export of that listener."""
     )
     var text = "shutdown accepted"
     if "wait" in c.flags:
+      when defined(windows):
+        let peerPid = block:
+          let p = peerOf(cl.fd)
+          if p.isOk and p.get.pid.isSome:
+            int(p.get.pid.get)
+          else:
+            -1
       cl.close()
       let until = getMonoTime() + initDuration(milliseconds = c.timeoutMs)
-      var st: Stat
-      while lstat(cstring(path), st) == 0:
+      while entryExists(path) or (
+        when defined(windows):
+          peerPid > 0 and winProcessAlive(peerPid)
+        else:
+          false
+      )
+      :
         if getMonoTime() >= until:
           return err(
             fail(
@@ -1247,7 +1284,7 @@ fields); --provider names an export of that listener."""
       s: Session,
       exit: int,
       code, message: string,
-      pid: Pid,
+      pid: int,
       ended = Opt.none(int),
       tail = true,
   ): Fail =
@@ -1265,8 +1302,8 @@ fields); --provider names an export of that listener."""
       )
     result = fail(exit, text, code)
     result.result = %*{"session": s.dir, "log": s.logPath}
-    if int(pid) > 0:
-      result.result["pid"] = %int(pid)
+    if pid > 0:
+      result.result["pid"] = %pid
     if tail:
       result.result["log_tail"] = %t
     if ended.isSome:
@@ -1276,34 +1313,49 @@ fields); --provider names an export of that listener."""
   var startNote: array[1024, char]
   var startNoteLen = 0
 
-  proc onStartSignal(
-      sig: cint
-  ) {.noconv, lcnOwnRuntime: "this program's signal handler".} =
-    discard posix.write(2, addr startNote[0], startNoteLen)
-    exitnow(ExitInterrupted)
+  when defined(posix):
+    proc onStartSignal(
+        sig: cint
+    ) {.noconv, lcnOwnRuntime: "this program's signal handler".} =
+      discard posix.write(2, addr startNote[0], startNoteLen)
+      exitnow(ExitInterrupted)
 
-  proc noteOnInterrupt(pid: Pid, s: Session) =
-    ## SIGINT or SIGTERM during the wait print logosd's pid and log, and end
-    ## logosctl with 130.
+  elif defined(windows):
+    proc onStartWinCtrl(
+        ctrlType: uint32
+    ): int32 {.stdcall, lcnOwnRuntime: "this program's console control handler".} =
+      if ctrlType in [WIN_CTRL_C_EVENT, WIN_CTRL_BREAK_EVENT, WIN_CTRL_CLOSE_EVENT]:
+        let h = winStdHandle(WIN_STD_ERROR_HANDLE)
+        if h != 0 and h != INVALID_HANDLE_VALUE and startNoteLen > 0:
+          discard winWriteAllHandle(h, addr startNote[0], startNoteLen)
+        terminateCurrentProcess(ExitInterrupted)
+      0'i32
+
+  proc noteOnInterrupt(pid: int, s: Session) =
+    ## SIGINT/SIGTERM (or Ctrl+C/Break/Close on Windows) during the wait print
+    ## logosd's pid and log, and end logosctl with 130.
     let t =
       "\nlogosctl: interrupted; logosd (pid " & $pid & ") goes on: logosctl daemon " &
       "stop, or kill " & $pid & ", ends it; its log is " & s.logPath & "\n"
     startNoteLen = min(t.len, startNote.len)
     copyMem(addr startNote[0], unsafeAddr t[0], startNoteLen)
-    var sa: Sigaction
-    sa.sa_handler = onStartSignal
-    discard sigemptyset(sa.sa_mask)
-    for sig in [SIGINT, SIGTERM]:
-      discard sigaction(sig, sa, nil)
+    when defined(posix):
+      var sa: Sigaction
+      sa.sa_handler = onStartSignal
+      discard sigemptyset(sa.sa_mask)
+      for sig in [SIGINT, SIGTERM]:
+        discard sigaction(sig, sa, nil)
+    elif defined(windows):
+      discard setConsoleCtrlHandler(onStartWinCtrl)
 
-  proc ours(cl: Client, pid: Pid): Result[void, string] =
+  proc ours(cl: Client, pid: int): Result[void, string] =
     ## [G560] The socket's listener is the logosd this command started: an
     ## answer from another logosd on the same path is not this start's.
-    let c = peerCred(cl.fd).valueOr:
+    let c = peerOf(cl.fd).valueOr:
       return err(error)
     if c.pid.isNone:
       return err("the listener's pid is not reported")
-    if int(c.pid.get) != int(pid):
+    if int(c.pid.get) != pid:
       return err("pid " & $c.pid.get & " answers on " & cl.path & ", not this logosd")
     ok()
 
@@ -1352,12 +1404,30 @@ fields); --provider names an export of that listener."""
         starting = dc.get[0].orchestration.get.start.get(@[])
     let log = openLog(s)
     probe.release()
-    let fd = log.valueOr:
-      return err(fail(ExitUsage, error))
-    let spawned = spawnDaemon(program, args, daemonEnv(hostEnv), s.dir, fd)
-    discard posix.close(fd)
-    let pid = spawned.valueOr:
-      return err(fail(ExitUsage, error, "logosd-unusable"))
+    when defined(posix):
+      let fd = log.valueOr:
+        return err(fail(ExitUsage, error))
+      let spawned = spawnDaemon(program, args, daemonEnv(hostEnv), s.dir, fd)
+      discard posix.close(fd)
+      let childPid = spawned.valueOr:
+        return err(fail(ExitUsage, error, "logosd-unusable"))
+      let pid = int(childPid)
+      template checkReaped(): Opt[int] =
+        reaped(childPid)
+
+    elif defined(windows):
+      let logH = log.valueOr:
+        return err(fail(ExitUsage, error))
+      let spawned = spawnDaemon(program, args, daemonEnv(hostEnv), s.dir, logH)
+      discard closeHandle(logH)
+      var daemon = spawned.valueOr:
+        return err(fail(ExitUsage, error, "logosd-unusable"))
+      defer:
+        closeSpawned(daemon)
+      let pid = daemon.pid
+      template checkReaped(): Opt[int] =
+        reaped(daemon)
+
     noteOnInterrupt(pid, s)
     let stopHint =
       "logosctl --session-dir " & quoteShell(s.dir) &
@@ -1378,7 +1448,7 @@ fields); --provider names an export of that listener."""
     var pause = 20
     var status = Done() # the first answer's; with --wait-ready, the last one's
     while true:
-      let ended = reaped(pid)
+      let ended = checkReaped()
       if ended.isSome:
         return err(endedFail("during its start", ended.get))
       let left = inMilliseconds(deadline - getMonoTime()).int
@@ -1411,7 +1481,7 @@ fields); --provider names an export of that listener."""
       sleep(min(pause, max(1, left)))
       pause = min(pause * 2, 250)
     var r = %*{
-      "pid": int(pid),
+      "pid": pid,
       "program": program,
       "session": s.dir,
       "log": s.logPath,
@@ -1422,7 +1492,7 @@ fields); --provider names an export of that listener."""
       # [G560; startwait] The start list: ready, failed or stopped.
       pause = 20
       while true:
-        let ended = reaped(pid)
+        let ended = checkReaped()
         if ended.isSome:
           return err(endedFail("before its start list was ready", ended.get))
         var cl = connectWithin(
@@ -1536,32 +1606,57 @@ fields); --provider names an export of that listener."""
 
   # The launcher (Tier 5 step N-2b; G344, G349) ---------------------------------------
 
-  var cancelPipe = [cint(-1), cint(-1)]
-  var signals = 0
+  when defined(posix):
+    var cancelPipe = [cint(-1), cint(-1)]
+    var signals = 0
 
-  proc onSignal(sig: cint) {.noconv, lcnOwnRuntime: "this program's signal handler".} =
-    ## The first SIGINT or SIGTERM cancels the command (the launcher half-closes
-    ## and waits for `done`); a second ends the shell at once.
-    inc signals
-    if signals > 1:
-      exitnow(ExitInterrupted)
-    var one = 1'u8
-    discard posix.write(cancelPipe[1], addr one, 1)
+    proc onSignal(
+        sig: cint
+    ) {.noconv, lcnOwnRuntime: "this program's signal handler".} =
+      ## The first SIGINT or SIGTERM cancels the command (the launcher half-closes
+      ## and waits for `done`); a second ends the shell at once.
+      inc signals
+      if signals > 1:
+        exitnow(ExitInterrupted)
+      var one = 1'u8
+      discard posix.write(cancelPipe[1], addr one, 1)
 
-  proc cancelOnSignals(): Result[cint, Fail] =
-    ## A descriptor that becomes readable on SIGINT or SIGTERM.
-    if pipe(cancelPipe) != 0:
-      return err(fail(ExitUsage, "pipe: " & $strerror(errno)))
-    for f in cancelPipe:
-      discard fcntl(f, F_SETFD, FD_CLOEXEC)
-    discard fcntl(cancelPipe[1], F_SETFL, fcntl(cancelPipe[1], F_GETFL) or O_NONBLOCK)
-    var sa: Sigaction
-    sa.sa_handler = onSignal
-    discard sigemptyset(sa.sa_mask)
-    sa.sa_flags = SA_RESTART
-    for sig in [SIGINT, SIGTERM]:
-      discard sigaction(sig, sa, nil)
-    ok(cancelPipe[0])
+    proc cancelOnSignals(): Result[cint, Fail] =
+      ## A descriptor that becomes readable on SIGINT or SIGTERM.
+      if pipe(cancelPipe) != 0:
+        return err(fail(ExitUsage, "pipe: " & $strerror(errno)))
+      for f in cancelPipe:
+        discard fcntl(f, F_SETFD, FD_CLOEXEC)
+      discard fcntl(cancelPipe[1], F_SETFL, fcntl(cancelPipe[1], F_GETFL) or O_NONBLOCK)
+      var sa: Sigaction
+      sa.sa_handler = onSignal
+      discard sigemptyset(sa.sa_mask)
+      sa.sa_flags = SA_RESTART
+      for sig in [SIGINT, SIGTERM]:
+        discard sigaction(sig, sa, nil)
+      ok(cancelPipe[0])
+
+  elif defined(windows):
+    var winCancelEv: uint = 0
+    var winSignals: Atomic[int]
+
+    proc onWinCancelCtrl(
+        ctrlType: uint32
+    ): int32 {.stdcall, lcnOwnRuntime: "this program's console control handler".} =
+      if ctrlType in [WIN_CTRL_C_EVENT, WIN_CTRL_BREAK_EVENT, WIN_CTRL_CLOSE_EVENT]:
+        if winSignals.fetchAdd(1) >= 1:
+          terminateCurrentProcess(ExitInterrupted)
+        if winCancelEv != 0:
+          discard winSetEvent(winCancelEv)
+        return 1'i32
+      0'i32
+
+    proc cancelOnSignalsWin(): Result[uint, Fail] =
+      winCancelEv = winCreateEvent()
+      if winCancelEv == 0:
+        return err(fail(ExitUsage, "CreateEvent failed"))
+      discard setConsoleCtrlHandler(onWinCancelCtrl)
+      ok(winCancelEv)
 
   proc cliSocketOf(s: Session): string =
     ## [G344] lcn_call's socket, from the daemon configuration's `cli`.
@@ -1585,7 +1680,12 @@ fields); --provider names an export of that listener."""
       p.contract = Opt.some(b.get)
     ok(p)
 
-  proc argsOf(c: Cli, files: var seq[cint]): Result[seq[LcnCliArg], Fail] =
+  when defined(windows):
+    type FileHandles = seq[(Handle, bool)] ## (handle, owned)
+  else:
+    type FileHandles = seq[cint]
+
+  proc argsOf(c: Cli, files: var FileHandles): Result[seq[LcnCliArg], Fail] =
     ## [D26 (a); G349] `NAME=VALUE`, or `NAME=@FILE` (`@-`: stdin) passed as a
     ## descriptor; lcn_call types each from the method's request rule.
     ##
@@ -1620,16 +1720,27 @@ fields); --provider names an export of that listener."""
       if files.len >= MaxFileArgs:
         return err(usage("at most " & $MaxFileArgs & " @FILE arguments"))
       let path = value[1 .. ^1]
-      var fd = cint(0)
-      if path == "-":
-        if stdinUsed:
-          return err(usage("@- (stdin) can be given once"))
-        stdinUsed = true
-      else:
-        fd = posix.open(cstring(path), O_RDONLY or O_CLOEXEC)
-        if fd < 0:
-          return err(fail(ExitUsage, path & ": " & $strerror(errno)))
-      files.add(fd)
+      when defined(posix):
+        var fd = cint(0)
+        if path == "-":
+          if stdinUsed:
+            return err(usage("@- (stdin) can be given once"))
+          stdinUsed = true
+        else:
+          fd = posix.open(cstring(path), O_RDONLY or O_CLOEXEC)
+          if fd < 0:
+            return err(fail(ExitUsage, path & ": " & $strerror(errno)))
+        files.add(fd)
+      elif defined(windows):
+        if path == "-":
+          if stdinUsed:
+            return err(usage("@- (stdin) can be given once"))
+          stdinUsed = true
+          files.add((winStdHandle(WIN_STD_INPUT_HANDLE), false))
+        else:
+          let h = winOpenReadFile(path).valueOr:
+            return err(fail(ExitUsage, path & ": " & error))
+          files.add((h, true))
       # The message's descriptors are stdout, stderr, then the files.
       args.add(
         LcnCliArg(
@@ -1795,7 +1906,7 @@ fields); --provider names an export of that listener."""
       )
     )
 
-  proc commandOf(c: Cli, files: var seq[cint]): Result[LcnCliCommand, Fail] =
+  proc commandOf(c: Cli, files: var FileHandles): Result[LcnCliCommand, Fail] =
     if c.args[0] == "grant":
       return c.grantOf()
     if c.args[0] in ["package", "catalog"]:
@@ -1859,13 +1970,27 @@ fields); --provider names an export of that listener."""
   proc cmdLaunch(c: Cli, s: Session): Result[int, Fail] =
     ## [G344] Hands the command to lcn_call; its exit status, or a failure the
     ## shell prints itself.
-    var files: seq[cint]
+    var files: FileHandles
     defer:
-      for f in files:
-        if f > 0:
-          discard posix.close(f)
+      when defined(posix):
+        for f in files:
+          if f > 0:
+            discard posix.close(f)
+      elif defined(windows):
+        for (h, owned) in files:
+          if owned and h != 0 and h != INVALID_HANDLE_VALUE:
+            discard closeHandle(h)
     var command = ?c.commandOf(files)
-    let cancelFd = ?cancelOnSignals()
+    when defined(posix):
+      let cancelFd = ?cancelOnSignals()
+    elif defined(windows):
+      let cancelEv = ?cancelOnSignalsWin()
+      defer:
+        discard winCloseHandle(cancelEv)
+        winCancelEv = 0
+      var handles = newSeqOfCap[Handle](files.len)
+      for (h, _) in files:
+        handles.add(h)
     var l = Launch(
       cliSocket: cliSocketOf(s),
       ctlSocket: socketOf(s),
@@ -1886,10 +2011,21 @@ fields); --provider names an export of that listener."""
       ),
       stdoutFd: 1,
       stderrFd: 2,
-      files: files,
       timeoutMs: c.timeoutMs,
-      cancelFd: cancelFd,
+      cancelFd: (
+        when defined(posix):
+          cancelFd
+        else:
+          cint(-1)
+      ),
     )
+    when defined(posix):
+      l.files = files
+    elif defined(windows):
+      l.stdoutHandle = winStdHandle(WIN_STD_OUTPUT_HANDLE)
+      l.stderrHandle = winStdHandle(WIN_STD_ERROR_HANDLE)
+      l.fileHandles = handles
+      l.cancelEv = cancelEv
     let r = launch(l)
     wipeTyped(l.message) # [N-2d] the arguments' values
     if r.isErr:
@@ -3137,7 +3273,7 @@ fields); --provider names an export of that listener."""
       if seqNo.isNone:
         return err(usage("audit evidence export needs --seq N"))
       let outPath = c.opt("out")
-      if outPath.isNone and isatty(1) != 0:
+      if outPath.isNone and isTerminal(1):
         return err(
           fail(
             ExitUsage,
@@ -3229,7 +3365,7 @@ fields); --provider names an export of that listener."""
         if m.state_assignment.isSome:
           configured.add(m.state_assignment.get)
       if "yes" notin c.flags:
-        if isatty(0) == 0:
+        if not isTerminal(0):
           return
             err(fail(ExitUsage, "state purge deletes module state for good: add --yes"))
         let what =
@@ -3348,7 +3484,7 @@ fields); --provider names an export of that listener."""
         c.args.add(p.key)
     if "json" in c.flags and "text" in c.flags:
       return err(usage("--json and --text exclude each other"))
-    c.json = "json" in c.flags or ("text" notin c.flags and isatty(1) == 0)
+    c.json = "json" in c.flags or ("text" notin c.flags and not isTerminal(1))
     let sd = c.opt("session-dir")
     if sd.isSome:
       c.sessionFlag = sd.get

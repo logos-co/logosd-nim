@@ -45,6 +45,10 @@ func compilerLabel(name: string): bool =
     # Mach-O temporaries: `ltmp0`, `l_.str`, `LCPI0_0`. C symbols start with `_`.
     if name.startsWith("l") or name.startsWith("L"):
       return true
+  when defined(windows):
+    # PE/COFF MinGW weak-external alias markers for C++ stdlib templates.
+    if name.startsWith(".weak."):
+      return true
   false
 
 proc definedSymbols(path: string, globalOnly = false): HashSet[string] =

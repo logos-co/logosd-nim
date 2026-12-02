@@ -31,6 +31,9 @@ export results, json
 
 when defined(posix):
   import std/posix
+elif defined(windows):
+  import ./wire
+  import ../winutil
 
 const
   Banner* = "NON-PRODUCTION deployment: the development switch is on"
@@ -44,12 +47,16 @@ type
     seStalled = "the reader took nothing in time"
     seIo = "an output error"
 
-  Sink* = object ## One of the launcher's descriptors.
+  Sink* = object ## One of the launcher's descriptors (or Windows framed stream).
     fd*: cint
     cancelFd*: cint ## the launcher's connection: readable means cancel; -1: none
     abortFd*: cint ## a stream's end: readable means stop writing; -1: none
     waitMs*: int ## the longest wait for room; -1: no limit
     regular: bool ## a regular file: writes never wait
+    when defined(windows):
+      winConn*: ptr WinCliConn
+      winTag*: uint8
+      abortEv*: uint
 
   Presenter* = object ## One command's output.
     json*: bool
@@ -64,6 +71,18 @@ proc sinkOf*(fd, cancelFd: cint): Sink =
     if fstat(fd, st) == 0:
       regular = S_ISREG(st.st_mode)
   Sink(fd: fd, cancelFd: cancelFd, abortFd: -1, waitMs: -1, regular: regular)
+
+when defined(windows):
+  proc winSinkOf*(conn: ptr WinCliConn, tag: uint8): Sink =
+    Sink(
+      fd: -1,
+      cancelFd: if conn != nil: conn.fd else: -1,
+      abortFd: -1,
+      waitMs: -1,
+      winConn: conn,
+      winTag: tag,
+      abortEv: 0,
+    )
 
 func terminalSafe*(s: string): string =
   ## DEL and the C1 controls (U+0080 to U+009F) as `\u` escapes. They occur in
@@ -122,6 +141,41 @@ proc put*(s: Sink, data: string): Result[void, SinkError] =
           return err(seClosed)
         return err(seIo)
       off += w
+    ok()
+  elif defined(windows):
+    if s.winConn == nil:
+      return err(seIo)
+    winCheckPeerSignal(s.winConn)
+    if s.winConn.cancelled:
+      return err(seCancelled)
+    if s.winTag == WinTagStdout and s.winConn.outClosed:
+      return err(seClosed)
+    if s.abortEv != 0 and winWaitHandle(s.abortEv, 0) == WIN_WAIT_OBJECT_0:
+      return err(seAborted)
+    var off = 0
+    while off < data.len:
+      winCheckPeerSignal(s.winConn)
+      if s.winConn.cancelled:
+        return err(seCancelled)
+      if s.winTag == WinTagStdout and s.winConn.outClosed:
+        return err(seClosed)
+      let chunk = min(WinFrameChunk, data.len - off)
+      let r = winSendConnTagged(
+        s.winConn, s.winTag, unsafeAddr data[off], chunk, s.waitMs, s.abortEv
+      )
+      if r.isErr:
+        case r.error
+        of 1:
+          return err(seCancelled)
+        of 2:
+          return err(seAborted)
+        of 3:
+          return err(seStalled)
+        of 5:
+          return err(seClosed)
+        else:
+          return err(seIo)
+      off += chunk
     ok()
   else:
     err(seIo)

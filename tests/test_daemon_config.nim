@@ -50,6 +50,8 @@ import logos_core/pins as core_pins
 from logos_core/package/resolver import
   ResolverLimits, resolverLimits, `==`, MaxResolverLimits, names, depth, candidates,
   attempts
+when defined(windows):
+  from ../logos_daemon/winutil import winProtectPath
 
 let work =
   currentSourcePath().parentDir.parentDir / "build" / "daemon-config" / kitVariant
@@ -2699,7 +2701,7 @@ suite "dc.keys: the evidence key and its binding to one Runtime [IMPL-DECISION G
     tampered.public_key[0] = tampered.public_key[0] xor 1
     let path = s.keysDir / bindingFileName(k.binding.kid)
     removeFile(path)
-    writeFile(path, cast[string](tampered.encode.get))
+    writeFile(path, tampered.encode.get)
     check checkEvidenceKey(k.keyFile, k.binding.kid, "rt-1").error ==
       "the evidence key does not match its binding"
     removeFile(path)
@@ -2828,7 +2830,10 @@ suite "dc.init: logosctl init's session [IMPL-DECISION G192] [batch E 19] [U8]":
     # not removed, when init is refused; one group or other may access is not.
     let e = Session(dir: freshDir())
     createDir(e.dir)
-    setFilePermissions(e.dir, {fpUserRead, fpUserWrite, fpUserExec})
+    when defined(posix):
+      setFilePermissions(e.dir, {fpUserRead, fpUserWrite, fpUserExec})
+    elif defined(windows):
+      check winProtectPath(e.dir, isDir = true).isOk
     check initSession(e, InitOptions(config: Opt.some(allowAll))).isErr
     check dirExists(e.dir) and toSeq(walkDir(e.dir)).len == 0
     check initSession(e, InitOptions()).isOk

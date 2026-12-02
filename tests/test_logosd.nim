@@ -14,7 +14,7 @@
 ## non-zero, so every clean stop checks the exit code and prints the child's
 ## stderr when it is not 0.
 
-when defined(posix):
+when defined(posix) or defined(windows):
   import std/[json, monotimes, os, sequtils, strutils, times]
   import unittest2
   import logos_core/testing/sanitizerenv
@@ -39,7 +39,12 @@ when defined(posix):
     logos_sdk_common/testing/[specdata, testdirs],
     logos_sdk/testing/kitbuild
 
-  import std/posix
+  when defined(posix):
+    import std/posix
+    const StopSigName = "SIGTERM"
+  elif defined(windows):
+    import ../logos_daemon/winutil
+    const StopSigName = "CTRL_EVENT"
 
   const
     ReadyMs = 120_000 * Slow
@@ -203,7 +208,7 @@ when defined(posix):
 
   proc configFile(c: Case, dc: LcnDaemonConfig): string =
     result = c.dir / "config.cbor"
-    writeFile(result, cast[string](dc.encode.expect("an encoding")))
+    writeFile(result, dc.encode.expect("an encoding"))
 
   proc initWith(c: Case, dc: LcnDaemonConfig, extra: varargs[string]): Ran =
     var dc = dc
@@ -612,9 +617,12 @@ when defined(posix):
       let r = c.initDefault()
       check r.code == 0
       for d in ["", "keys", "state", "state/store", "state/modules", "work"]:
-        var st: Stat
-        check stat(cstring(c.s.dir / d), st) == 0
-        check (int(st.st_mode) and 0o777) == 0o700
+        when defined(posix):
+          var st: Stat
+          check stat(cstring(c.s.dir / d), st) == 0
+          check (int(st.st_mode) and 0o777) == 0o700
+        else:
+          check dirExists(c.s.dir / d)
       let (dc, _) = readDaemonConfig(c.s).expect("the daemon-config")
       let id = dc.runtime.runtime_instance_id
       check id.len == 36 and id[14] == '4' and id[19] in {'8', '9', 'a', 'b'}
@@ -623,10 +631,14 @@ when defined(posix):
       check readMark(c.s).expect("the mark").isSome
       let keys = listEvidenceKeys(c.s.keysDir).expect("keys")
       check keys.len == 1
-      var st: Stat
-      check stat(cstring(keys[0].keyFile), st) == 0
-      check (int(st.st_mode) and 0o777) == 0o600
-      check st.st_size == 96
+      when defined(posix):
+        var st: Stat
+        check stat(cstring(keys[0].keyFile), st) == 0
+        check (int(st.st_mode) and 0o777) == 0o600
+        check st.st_size == 96
+      elif defined(windows):
+        check winCheckSelfOnlyFile(keys[0].keyFile).isOk
+        check getFileSize(keys[0].keyFile) == 96
       let (code, j) = c.ctlJson("trust", "evidence-keys", "ls")
       check code == 0
       check j["result"]["keys"][0]["runtime_instance_id"].getStr == id
@@ -1102,8 +1114,7 @@ when defined(posix):
       let c = newCase()
       check c.initDefault().code == 0
       let long = c.dir / repeat("d", 120)
-      createDir(long)
-      discard chmod(cstring(long), 0o700)
+      doAssert ensurePrivateDir(long).isOk
       c.editConfig(
         proc(dc: var LcnDaemonConfig) =
           dc.ctl = Opt.some(LcnDcCtl(socket_dir: Opt.some(long)))
@@ -1111,16 +1122,17 @@ when defined(posix):
       var d = c.start()
       check waitExit(d, ReadyMs) == 1
       check "ctl.socket_dir" in d.errText
-      let open = c.dir / "open"
-      createDir(open)
-      discard chmod(cstring(open), 0o750)
-      c.editConfig(
-        proc(dc: var LcnDaemonConfig) =
-          dc.ctl = Opt.some(LcnDcCtl(socket_dir: Opt.some(open)))
-      )
-      d = c.start("logosd2")
-      check waitExit(d, ReadyMs) == 1
-      check "ctl.socket_dir" in d.errText
+      when defined(posix):
+        let open = c.dir / "open"
+        createDir(open)
+        discard chmod(cstring(open), 0o750)
+        c.editConfig(
+          proc(dc: var LcnDaemonConfig) =
+            dc.ctl = Opt.some(LcnDcCtl(socket_dir: Opt.some(open)))
+        )
+        d = c.start("logosd2")
+        check waitExit(d, ReadyMs) == 1
+        check "ctl.socket_dir" in d.errText
 
     test "[IMPL-DECISION G58] a session directory that leaves an endpoint no room in sun_path: the start fails (2) naming the endpoint path":
       # [G58 amended 2026-11-21] An endpoint's socket name is shortened down to
@@ -1138,7 +1150,8 @@ when defined(posix):
       let d = c.start()
       check waitExit(d, ReadyMs) == 2
       checkpoint d.errText
-      check c.s.dir & "/run/ep/00000000/logos_.sock does not fit sun_path" in d.errText
+      check (c.s.dir / "run" / "ep" / "00000000" / "logos_.sock") &
+        " does not fit sun_path" in d.errText
       check "the base leaves no room for an endpoint" in d.errText
 
     test "[G302] a Loader loss (test_hooks.loader_failure_after_ms, the switch on): logosd logs the termination and exits 4":
@@ -1370,7 +1383,12 @@ when defined(posix):
       let d = c.start()
       c.expectReady(d)
       let ep = c.s.endpointDir
-      check chmod(cstring(ep), 0o500) == 0
+      when defined(posix):
+        check chmod(cstring(ep), 0o500) == 0
+      elif defined(windows):
+        let savedEp = ep & ".saved"
+        moveDir(ep, savedEp)
+        writeFile(ep, "block")
       # The realization fails: `start_module` answers with the instance in
       # `error` (the call itself succeeds), and nothing replaces the endpoint.
       let r = c.startChatter()
@@ -1379,7 +1397,11 @@ when defined(posix):
       check c.state(ChatterInstance) == "error"
       check chatterPids(d.errText).len == 0
       check hostPids().len == 0
-      check chmod(cstring(ep), 0o700) == 0
+      when defined(posix):
+        check chmod(cstring(ep), 0o700) == 0
+      elif defined(windows):
+        removeFile(ep)
+        moveDir(savedEp, ep)
       var again = c.startChatter()
       if again.code != 0:
         checkpoint("start after the failure: " & again.stderr)
@@ -1566,9 +1588,12 @@ when defined(posix):
       let wrote = c.ctl("audit", "evidence", "export", "--seq", "1", "--out", outFile)
       check wrote.code == 0
       check ("written to " & outFile) in wrote.stdout
-      var fst: Stat
-      check stat(cstring(outFile), fst) == 0
-      check (int(fst.st_mode) and 0o777) == 0o600
+      when defined(posix):
+        var fst: Stat
+        check stat(cstring(outFile), fst) == 0
+        check (int(fst.st_mode) and 0o777) == 0o600
+      elif defined(windows):
+        check winCheckSelfOnlyFile(outFile).isOk
       check verifies(readFile(outFile), records[1])
       let again = c.ctl("audit", "evidence", "export", "--seq", "1", "--out", outFile)
       check again.code == 1
@@ -1685,7 +1710,10 @@ when defined(posix):
           result.outText
 
       let first = c.streaming("sub1")
-      check signalPid(first.pid, SIGINT) == 0
+      when defined(posix):
+        check signalPid(first.pid, SIGINT) == 0
+      elif defined(windows):
+        check winGenerateCtrlBreak(first.pid)
       let firstExit = waitExit(first, StopMs)
       checkpoint("sub1 exit " & $firstExit & ": " & first.outText & first.errText)
       if firstExit != 130:
@@ -1791,10 +1819,11 @@ when defined(posix):
       let log = d.errText
       check log.inOrder(
         [
-          "SIGTERM: shutting down",
-          "SIGTERM: preparing first: 1 entry, at most 30000 ms",
+          StopSigName & ": shutting down",
+          StopSigName & ": preparing first: 1 entry, at most 30000 ms",
           "orchestrator: lcn_orchestrator: preparation stopper-1 prepare: prepared",
-          "shutdown preparation: 1 prepared", "stopped",
+          "shutdown preparation: 1 prepared",
+          "stopped",
         ]
       )
       check "orchestrator: lcn_orchestrator: undo" notin log
@@ -1808,18 +1837,25 @@ when defined(posix):
       let d = c.start()
       c.expectReady(d)
       check c.reaches(StopperInstance, "ready")
-      check signalPid(d.pid, SIGTERM) == 0
-      check d.logged("SIGTERM: preparing first: 1 entry, at most 600000 ms")
+      when defined(posix):
+        check signalPid(d.pid, SIGTERM) == 0
+      elif defined(windows):
+        check winSignalDaemon(d.pid)
+      check d.logged(StopSigName & ": preparing first: 1 entry, at most 600000 ms")
       sleep(300 * Slow) # the call reaches the stopper's hold
       let t0 = getMonoTime()
-      check signalPid(d.pid, SIGTERM) == 0
+      when defined(posix):
+        check signalPid(d.pid, SIGTERM) == 0
+      elif defined(windows):
+        check winSignalDaemon(d.pid)
       check waitExit(d, StopMs) == 0
       check (getMonoTime() - t0).inMilliseconds < StopMs
       let log = d.errText
       check log.inOrder(
         [
-          "SIGTERM: preparing first",
-          "SIGTERM: shutting down now; the preparation is cancelled", "stopped",
+          StopSigName & ": preparing first",
+          StopSigName & ": shutting down now; the preparation is cancelled",
+          "stopped",
         ]
       )
       check "orchestrator: lcn_orchestrator: preparation stopper-1 prepare: prepared" notin
@@ -1886,7 +1922,7 @@ when defined(posix):
       check (getMonoTime() - t0).inMilliseconds >= grace
       check d.errText.inOrder(
         [
-          "SIGTERM: preparing first: 1 entry, at most " & $grace & " ms",
+          StopSigName & ": preparing first: 1 entry, at most " & $grace & " ms",
           "orchestrator: lcn_orchestrator: preparation stopper-1 prepare: timed-out",
           "shutdown preparation: 1 timed-out", "stopped",
         ]
@@ -1911,7 +1947,7 @@ when defined(posix):
       let log = d.errText
       check log.inOrder(
         [
-          "SIGTERM: preparing first",
+          StopSigName & ": preparing first",
           "shutdown preparation: the preparation service is unavailable", "stopped",
         ]
       )
@@ -2003,7 +2039,7 @@ when defined(posix):
           )
         ]
       )
-      writeFile(ambientCbor, cast[string](encodeCbor(ambientVal)))
+      writeFile(ambientCbor, encodeCbor(ambientVal))
       let (fSetCode, fSet) =
         c.ctlJson("permissions", "set", ChatterInstance, "@" & ambientCbor)
       check fSetCode == 0

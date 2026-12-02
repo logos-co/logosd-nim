@@ -6,8 +6,11 @@
 ## the TLS handshakes signed this way (`logos_core/testing/tlsecho`), the TLS engine's
 ## other cases being core's `test_remote_tls`.
 
-when defined(posix):
-  import std/[os, posix, sequtils, strutils]
+when defined(posix) or defined(windows):
+  import std/[os, sequtils, strutils]
+  when defined(posix):
+    import std/posix
+  from logos_core/transport/io/sock import fdClose
   import unittest2
   import ../logos_daemon/[credential, remotetrust, session, signsvc]
   import logos_core/remote/carrier
@@ -119,14 +122,14 @@ when defined(posix):
       if args.len > 0:
         args
       else:
-        @["--session=" & s.dir, "--parent=" & $getpid()]
+        @["--session=" & s.dir, "--parent=" & $getCurrentProcessId()]
     let (program, env) =
       if frozenLimit:
         (keyholderHookedProgram(), @[(FrozenLimitVariable, "1")])
       else:
         (keyholderProgram(), newSeq[(string, string)]())
     result.child = spawnChild(program, a, s.dir, name, env = env, channel = theirs)
-    discard posix.close(theirs)
+    discard fdClose(theirs)
     result.e = endOf(ours)
 
   proc collect(e: RchEnd, n: int): Future[seq[LcnRchMessage]] {.async: (raises: []).} =
@@ -376,23 +379,26 @@ when defined(posix):
       waitFor logosd.close()
 
     test "[IMPL-DECISION G410] [IMPL-DECISION G409] what logosd reads at a key-holder start never opens key.p8: it reads, and a rotation is taken up, with the key unreadable; the key loader is refused":
-      if getuid() == 0:
-        skip() # mode 0200 does not stop root reading
+      when defined(windows):
+        skip() # Windows file permissions do not use POSIX mode 0200
       else:
-        let (s, cred) = withCredential("unread")
-        discard rotateCredential(s, IdA).get
-        let next = nextCredentialDir(s)
-        for dir in [cred.dir, next]:
-          setFilePermissions(keyPath(dir), {fpUserWrite})
-        check loadCredentialKey(cred.dir).isErr
-        check newSignService(cred.dir).isErr
-        # assemble's steps in key-holder mode: the take-up, then the check.
-        check takeUpCredential(s).get
-        let now = currentCredential(s).get
-        check now.isSome
-        check now.get.revisionOf == 2
-        check not dirExists(next)
-        check not dirExists(s.remoteDir / OldCredentialName)
+        if getuid() == 0:
+          skip() # mode 0200 does not stop root reading
+        else:
+          let (s, cred) = withCredential("unread")
+          discard rotateCredential(s, IdA).get
+          let next = nextCredentialDir(s)
+          for dir in [cred.dir, next]:
+            setFilePermissions(keyPath(dir), {fpUserWrite})
+          check loadCredentialKey(cred.dir).isErr
+          check newSignService(cred.dir).isErr
+          # assemble's steps in key-holder mode: the take-up, then the check.
+          check takeUpCredential(s).get
+          let now = currentCredential(s).get
+          check now.isSome
+          check now.get.revisionOf == 2
+          check not dirExists(next)
+          check not dirExists(s.remoteDir / OldCredentialName)
         check loadCredentialKey(credentialDir(s)).isErr
         setFilePermissions(keyPath(credentialDir(s)), {fpUserRead, fpUserWrite})
         let loaded = loadCredentialKey(credentialDir(s))
@@ -507,12 +513,12 @@ when defined(posix):
       let (ho, ht) = socketPair()
       let holder = spawnChild(
         keyholderProgram(),
-        ["--session=" & se.dir, "--parent=" & $getpid()],
+        ["--session=" & se.dir, "--parent=" & $getCurrentProcessId()],
         se.dir,
         "holder",
         channel = ht,
       )
-      discard posix.close(ht)
+      discard fdClose(ht)
       let holderEnd = endOf(ho)
       let (sp, sl) = socketPair()
       let serverProc = endOf(sp)

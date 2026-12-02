@@ -34,6 +34,9 @@ import
 
 when defined(posix):
   import std/posix
+elif defined(windows):
+  from logos_core/transport/io/sock import
+    WinFileInfo, winFileInfo, winDeleteFile, errText
 
 when defined(lcnTestHooks):
   from logos_core/runtime/plumbing import LoaderFaults
@@ -172,6 +175,15 @@ proc removeStaleSocket(path: string): Result[void, string] =
       return err(path & " exists and is not a socket of this user")
     if unlink(cstring(path)) != 0:
       return err(path & ": " & $strerror(errno))
+  elif defined(windows):
+    var info: WinFileInfo
+    if winFileInfo(cstring(path), addr info) < 0:
+      return ok()
+    if info.is_af_unix == 0 or info.is_owner_self == 0:
+      return err(path & " exists and is not a socket of this user")
+    let dr = winDeleteFile(cstring(path))
+    if dr < 0:
+      return err(path & ": " & errText(dr))
   ok()
 
 proc prepareRunDir(s: Session, socketDir: string): Result[string, string] =

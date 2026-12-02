@@ -4,14 +4,27 @@
 ## blocks. Every pid is registered: `killAll` (and an exit procedure, if the
 ## test process dies) ends what is left with SIGKILL.
 
-import std/[exitprocs, monotimes, os, posix, strutils, times]
+import std/[exitprocs, monotimes, os, strutils, times]
 import logos_core/testing/signals
 
-var environ {.importc.}: cstringArray
+when defined(posix):
+  import std/posix
+  var environ {.importc.}: cstringArray
+elif defined(windows):
+  import std/[envvars, winlean]
+  import logos_core/transport/io/[sock, winhandoff]
+  import logos_sdk_common/contracts/rc_types
+  import ../../logos_daemon/[ctl_types, ctlwire, session, winutil]
 
 type
   Child* = object
-    pid*: Pid
+    when defined(posix):
+      pid*: Pid
+    else:
+      pid*: int
+      procHandle*: uint64
+      threadHandle*: uint64
+      sessionDir*: string
     outPath*, errPath*: string
 
   Ran* = object ## A finished one-shot run.
@@ -20,42 +33,99 @@ type
 
 const MaxTrackedPids = 128
 
-var running: array[MaxTrackedPids, Pid]
-var runningLen: int
+when defined(posix):
+  var running: array[MaxTrackedPids, Pid]
+  var runningLen: int
 
-proc killAll*() =
-  for i in 0 ..< runningLen:
-    let pid = running[i]
-    if pid > 0:
-      discard signalPid(pid, SIGKILL)
-      var status: cint
-      discard waitpid(pid, status, 0)
-  runningLen = 0
+  proc killAll*() =
+    for i in 0 ..< runningLen:
+      let pid = running[i]
+      if pid > 0:
+        discard signalPid(pid, SIGKILL)
+        var status: cint
+        discard waitpid(pid, status, 0)
+    runningLen = 0
+
+elif defined(windows):
+  type TrackedWin = object
+    pid: int
+    procHandle: uint64
+    threadHandle: uint64
+
+  var running: array[MaxTrackedPids, TrackedWin]
+  var runningLen: int
+
+  proc closeTracked(t: var TrackedWin) =
+    if t.threadHandle != 0'u64:
+      discard winCloseHandle(uint(t.threadHandle))
+      t.threadHandle = 0'u64
+    if t.procHandle != 0'u64:
+      discard winCloseHandle(uint(t.procHandle))
+      t.procHandle = 0'u64
+
+  proc killAll*() =
+    for i in 0 ..< runningLen:
+      if running[i].procHandle != 0'u64:
+        discard terminateProcess(Handle(running[i].procHandle), 1)
+        var code: uint32 = 0
+        discard winWaitProcess(uint(running[i].procHandle), 5_000'u32, addr code)
+      closeTracked(running[i])
+    runningLen = 0
 
 addExitProc(killAll)
 
 proc envWith(overrides: openArray[(string, string)]): seq[string] =
-  var i = 0
-  while environ[i] != nil:
-    let kv = $environ[i]
-    var keep = true
-    for (k, _) in overrides:
-      if kv.startsWith(k & "="):
-        keep = false
-    if keep:
-      result.add(kv)
-    inc i
-  for (k, v) in overrides:
-    result.add(k & "=" & v)
-  when defined(asan) and compileOption("mm", "refc"):
-    # A refc child under ASan: no stack-use-after-return detection (plan §4).
-    var found = false
-    for j in 0 ..< result.len:
-      if result[j].startsWith("ASAN_OPTIONS="):
-        result[j].add(":detect_stack_use_after_return=0")
-        found = true
-    if not found:
-      result.add("ASAN_OPTIONS=detect_stack_use_after_return=0")
+  when defined(posix):
+    var i = 0
+    while environ[i] != nil:
+      let kv = $environ[i]
+      var keep = true
+      for (k, _) in overrides:
+        if kv.startsWith(k & "="):
+          keep = false
+      if keep:
+        result.add(kv)
+      inc i
+    for (k, v) in overrides:
+      result.add(k & "=" & v)
+    when defined(asan) and compileOption("mm", "refc"):
+      # A refc child under ASan: no stack-use-after-return detection (plan §4).
+      var found = false
+      for j in 0 ..< result.len:
+        if result[j].startsWith("ASAN_OPTIONS="):
+          result[j].add(":detect_stack_use_after_return=0")
+          found = true
+      if not found:
+        result.add("ASAN_OPTIONS=detect_stack_use_after_return=0")
+  elif defined(windows):
+    for (k, v) in envPairs():
+      var keep = true
+      for (ok, _) in overrides:
+        if k.toLowerAscii == ok.toLowerAscii:
+          keep = false
+          break
+      if keep:
+        result.add(k & "=" & v)
+    for (k, v) in overrides:
+      result.add(k & "=" & v)
+
+when defined(windows):
+  proc openChildLog(path: string): Handle =
+    var sa: SECURITY_ATTRIBUTES
+    sa.nLength = int32(sizeof(SECURITY_ATTRIBUTES))
+    sa.bInheritHandle = 1
+    let h = createFileW(
+      newWideCString(path),
+      GENERIC_WRITE,
+      FILE_SHARE_READ or FILE_SHARE_WRITE,
+      addr sa,
+      CREATE_ALWAYS,
+      FILE_ATTRIBUTE_NORMAL,
+      0,
+    )
+    doAssert h != INVALID_HANDLE_VALUE,
+      "open " & path & ": Windows error " & $getLastError()
+    h
 
 proc spawnChild*(
     exe: string,
@@ -65,90 +135,203 @@ proc spawnChild*(
     channel: cint = -1,
 ): Child =
   ## Runs `exe args` with stdout and stderr in `dir/name.out` and `.err`, and
-  ## `channel`, when given, as its fd 3 (the key holder's, Tier 5 step 5-7a-1).
+  ## `channel`, when given, as its fd 3 (or `--carrier=<fd>` on Windows).
   result.outPath = dir / (name & ".out")
   result.errPath = dir / (name & ".err")
-  var fa: Tposix_spawn_file_actions
-  doAssert posix_spawn_file_actions_init(fa) == 0
-  # dup2 onto itself would keep close-on-exec: a channel already at 3 moves first.
-  let src =
-    if channel == 3:
-      dup(channel)
+  when defined(posix):
+    var fa: Tposix_spawn_file_actions
+    doAssert posix_spawn_file_actions_init(fa) == 0
+    # dup2 onto itself would keep close-on-exec: a channel already at 3 moves first.
+    let src =
+      if channel == 3:
+        dup(channel)
+      else:
+        channel
+    if src >= 0:
+      doAssert posix_spawn_file_actions_adddup2(fa, src, 3) == 0
+    doAssert posix_spawn_file_actions_addopen(
+      fa, 1, cstring(result.outPath), O_WRONLY or O_CREAT or O_TRUNC, 0o600
+    ) == 0
+    doAssert posix_spawn_file_actions_addopen(
+      fa, 2, cstring(result.errPath), O_WRONLY or O_CREAT or O_TRUNC, 0o600
+    ) == 0
+    var attr: Tposix_spawnattr
+    doAssert posix_spawnattr_init(attr) == 0
+    var all = @[exe]
+    all.add(@args)
+    let argv = allocCStringArray(all)
+    let envp = allocCStringArray(envWith(env))
+    let r = posix_spawn(result.pid, cstring(exe), fa, attr, argv, envp)
+    deallocCStringArray(argv)
+    deallocCStringArray(envp)
+    discard posix_spawn_file_actions_destroy(fa)
+    discard posix_spawnattr_destroy(attr)
+    if src >= 0 and src != channel:
+      discard posix.close(src)
+    doAssert r == 0, "posix_spawn " & exe & ": " & $strerror(r)
+    doAssert runningLen < MaxTrackedPids, "too many tracked child processes"
+    running[runningLen] = result.pid
+    inc runningLen
+  elif defined(windows):
+    let outH = openChildLog(result.outPath)
+    let errH = openChildLog(result.errPath)
+    let nullH = winOpenNullRead(inherit = true).expect("NUL")
+    defer:
+      discard closeHandle(outH)
+      discard closeHandle(errH)
+      discard closeHandle(nullH)
+    var all = @[exe]
+    var hasParent = false
+    var hasParentHandle = false
+    var hasCarrier = false
+    var i = 0
+    while i < args.len:
+      let a = args[i]
+      all.add(a)
+      if a.startsWith("--session-dir="):
+        result.sessionDir = a["--session-dir=".len .. ^1]
+      elif a == "--session-dir" and i + 1 < args.len:
+        result.sessionDir = args[i + 1]
+      elif a.startsWith("--parent="):
+        hasParent = true
+      elif a.startsWith("--parent-handle="):
+        hasParentHandle = true
+      elif a.startsWith("--carrier="):
+        hasCarrier = true
+      inc i
+    var handles = @[uint64(nullH), uint64(outH), uint64(errH)]
+    var parentH: uint64 = 0
+    if channel >= 0:
+      handles.add(uint64(channel))
+      if not hasCarrier:
+        all.add("--carrier=" & $channel)
+      if hasParent and not hasParentHandle:
+        parentH = duplicateRuntimeHandle(inherit = true).expect("parent handle")
+        handles.add(parentH)
+        all.add("--parent-handle=" & $parentH)
+    defer:
+      if parentH != 0'u64:
+        discard winCloseHandle(uint(parentH))
+    let sp = spawnProcessEx(
+        exe,
+        winQuoteCmdLine(all),
+        envWith(env),
+        inheritEnv = false,
+        handles = handles,
+        useStdHandles = true,
+        stdinH = uint64(nullH),
+        stdoutH = uint64(outH),
+        stderrH = uint64(errH),
+        extraFlags = WIN_CREATE_NEW_PROCESS_GROUP,
+      )
+      .expect("spawnProcessEx " & exe)
+    result.pid = int(sp.pid)
+    result.procHandle = sp.procHandle
+    result.threadHandle = sp.threadHandle
+    doAssert runningLen < MaxTrackedPids, "too many tracked child processes"
+    running[runningLen] = TrackedWin(
+      pid: result.pid, procHandle: sp.procHandle, threadHandle: sp.threadHandle
+    )
+    inc runningLen
+
+when defined(posix):
+  func exitOf(status: cint): int =
+    if WIFEXITED(status):
+      int(WEXITSTATUS(status))
+    elif WIFSIGNALED(status):
+      128 + int(WTERMSIG(status))
     else:
-      channel
-  if src >= 0:
-    doAssert posix_spawn_file_actions_adddup2(fa, src, 3) == 0
-  doAssert posix_spawn_file_actions_addopen(
-    fa, 1, cstring(result.outPath), O_WRONLY or O_CREAT or O_TRUNC, 0o600
-  ) == 0
-  doAssert posix_spawn_file_actions_addopen(
-    fa, 2, cstring(result.errPath), O_WRONLY or O_CREAT or O_TRUNC, 0o600
-  ) == 0
-  var attr: Tposix_spawnattr
-  doAssert posix_spawnattr_init(attr) == 0
-  var all = @[exe]
-  all.add(@args)
-  let argv = allocCStringArray(all)
-  let envp = allocCStringArray(envWith(env))
-  let r = posix_spawn(result.pid, cstring(exe), fa, attr, argv, envp)
-  deallocCStringArray(argv)
-  deallocCStringArray(envp)
-  discard posix_spawn_file_actions_destroy(fa)
-  discard posix_spawnattr_destroy(attr)
-  if src >= 0 and src != channel:
-    discard posix.close(src)
-  doAssert r == 0, "posix_spawn " & exe & ": " & $strerror(r)
-  doAssert runningLen < MaxTrackedPids, "too many tracked child processes"
-  running[runningLen] = result.pid
-  inc runningLen
+      -1
 
-func exitOf(status: cint): int =
-  if WIFEXITED(status):
-    int(WEXITSTATUS(status))
-  elif WIFSIGNALED(status):
-    128 + int(WTERMSIG(status))
-  else:
-    -1
+  proc forget(pid: Pid) =
+    for i in 0 ..< runningLen:
+      if running[i] == pid:
+        dec runningLen
+        running[i] = running[runningLen]
+        running[runningLen] = 0
+        return
 
-proc forget(pid: Pid) =
-  for i in 0 ..< runningLen:
-    if running[i] == pid:
-      dec runningLen
-      running[i] = running[runningLen]
-      running[runningLen] = 0
-      return
+elif defined(windows):
+  proc forget(pid: int) =
+    for i in 0 ..< runningLen:
+      if running[i].pid == pid:
+        closeTracked(running[i])
+        dec runningLen
+        running[i] = running[runningLen]
+        running[runningLen] = TrackedWin()
+        return
 
 proc waitExit*(c: Child, timeoutMs: int): int =
   ## The exit code, or -1 if the child still runs at the deadline.
-  let until = getMonoTime() + initDuration(milliseconds = timeoutMs)
-  while true:
-    var status: cint
-    let r = waitpid(c.pid, status, WNOHANG)
-    if r == c.pid:
-      forget(c.pid)
-      return exitOf(status)
-    if r < 0:
-      forget(c.pid)
+  when defined(posix):
+    let until = getMonoTime() + initDuration(milliseconds = timeoutMs)
+    while true:
+      var status: cint
+      let r = waitpid(c.pid, status, WNOHANG)
+      if r == c.pid:
+        forget(c.pid)
+        return exitOf(status)
+      if r < 0:
+        forget(c.pid)
+        return -1
+      if getMonoTime() >= until:
+        return -1
+      sleep(10)
+  elif defined(windows):
+    if c.procHandle == 0'u64:
       return -1
-    if getMonoTime() >= until:
-      return -1
-    sleep(10)
+    var code: uint32 = 0
+    if winWaitProcess(uint(c.procHandle), uint32(max(0, timeoutMs)), addr code) == 0:
+      forget(c.pid)
+      return int(code)
+    -1
 
 proc alive*(c: Child): bool =
-  var status: cint
-  waitpid(c.pid, status, WNOHANG) == 0
+  when defined(posix):
+    var status: cint
+    waitpid(c.pid, status, WNOHANG) == 0
+  elif defined(windows):
+    if c.procHandle == 0'u64:
+      return false
+    var code: uint32 = 0
+    winWaitProcess(uint(c.procHandle), 0'u32, addr code) != 0
 
 proc stopChild*(c: Child, timeoutMs: int): int =
-  ## SIGTERM, then SIGKILL after `timeoutMs`: the exit code.
-  discard signalPid(c.pid, SIGTERM)
-  result = waitExit(c, timeoutMs)
-  if result < 0:
-    discard signalPid(c.pid, SIGKILL)
+  ## SIGTERM (or CTRL_BREAK_EVENT / Shutdown_runtime fallback on Windows), then
+  ## SIGKILL / TerminateProcess after `timeoutMs`: the exit code.
+  when defined(posix):
+    discard signalPid(c.pid, SIGTERM)
     result = waitExit(c, timeoutMs)
+    if result < 0:
+      discard signalPid(c.pid, SIGKILL)
+      result = waitExit(c, timeoutMs)
+  elif defined(windows):
+    var sent = winSignalDaemon(c.pid)
+    if not sent:
+      sent = winGenerateCtrlBreak(c.pid)
+    if not sent and c.sessionDir.len > 0:
+      let s = Session(dir: c.sessionDir)
+      let fd = connectCtl(s.socketPath(), 2_000)
+      if fd.isOk:
+        let params = LogosNSRuntimeControlShutdownRuntimeRequest().encode
+        if params.isOk:
+          discard roundTrip(
+            fd.get, rcMessage(LcnCtlMethodKind.Shutdown_runtime, params.get), 5_000
+          )
+        closeFd(fd.get)
+    result = waitExit(c, timeoutMs)
+    if result < 0 and c.procHandle != 0'u64:
+      discard terminateProcess(Handle(c.procHandle), 1)
+      result = waitExit(c, timeoutMs)
 
 proc killChild*(c: Child) =
-  discard signalPid(c.pid, SIGKILL)
-  discard waitExit(c, 10_000)
+  when defined(posix):
+    discard signalPid(c.pid, SIGKILL)
+    discard waitExit(c, 10_000)
+  elif defined(windows):
+    if c.procHandle != 0'u64:
+      discard terminateProcess(Handle(c.procHandle), 1)
+    discard waitExit(c, 10_000)
 
 proc errText*(c: Child): string =
   try:

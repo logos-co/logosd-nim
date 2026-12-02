@@ -4,15 +4,24 @@
 ## signing service or relaying it to a key holder. Each end records the kinds
 ## it wrote and read, the channel's trace.
 
-import std/posix
 import chronos
 import results
 import ../../logos_daemon/signsvc
 
+when defined(posix):
+  import std/posix
+elif defined(windows):
+  import std/os
+  import logos_core/durable
+  import logos_core/transport/io/[sock, winasync, winhandoff]
+
 export chronos, results, signsvc
 
 type RchEnd* = ref object
-  t*: StreamTransport
+  when defined(windows):
+    t*: WinSocketStream
+  else:
+    t*: StreamTransport
   fd*: cint
   reader: FrameReader
   queued: seq[LcnRchMessage]
@@ -21,24 +30,37 @@ type RchEnd* = ref object
   got*: seq[LcnRchMessageKind] ## every message this end read
 
 proc socketPair*(): (cint, cint) =
-  ## A connected AF_UNIX stream pair, close-on-exec.
-  var fds: array[2, cint]
-  doAssert socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0
-  for fd in fds:
-    discard fcntl(fd, F_SETFD, FD_CLOEXEC)
-  (fds[0], fds[1])
+  ## A connected AF_UNIX stream pair, close-on-exec (or protected carrier pair on Windows).
+  when defined(posix):
+    var fds: array[2, cint]
+    doAssert socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0
+    for fd in fds:
+      discard fcntl(fd, F_SETFD, FD_CLOEXEC)
+    (fds[0], fds[1])
+  elif defined(windows):
+    let dir = getTempDir() / ("lcn-rch-" & $getCurrentProcessId())
+    doAssert ensurePrivateDir(dir).isOk
+    let pair = createCarrierPair(dir).expect("carrier pair")
+    (pair[0], pair[1])
 
 proc endOf*(fd: cint): RchEnd =
   ## `fd` (now non-blocking) as one end of a channel on this thread's loop.
-  let fl = fcntl(fd, F_GETFL)
-  discard fcntl(fd, F_SETFL, fl or O_NONBLOCK)
-  RchEnd(t: fromPipe(AsyncFD(fd)), fd: fd, reader: newRchReader())
+  when defined(posix):
+    let fl = fcntl(fd, F_GETFL)
+    discard fcntl(fd, F_SETFL, fl or O_NONBLOCK)
+    RchEnd(t: fromPipe(AsyncFD(fd)), fd: fd, reader: newRchReader())
+  elif defined(windows):
+    let s = adoptWinSocket(fd).expect("adoptWinSocket")
+    RchEnd(t: s, fd: fd, reader: newRchReader())
 
 proc sendBytes*(e: RchEnd, data: seq[byte]): Future[bool] {.async: (raises: []).} =
   ## Raw bytes, for a test that writes what no conforming end would.
   try:
     var d = data
-    return (await e.t.write(addr d[0], d.len)) == d.len
+    when defined(windows):
+      return (await e.t.write(d)) == d.len
+    else:
+      return (await e.t.write(addr d[0], d.len)) == d.len
   except CatchableError:
     return false
 

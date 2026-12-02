@@ -3,7 +3,12 @@
 ## working directory, whether it is still alive. `/proc` on Linux; on macOS
 ## `sysctl(KERN_PROCARGS2)` and `proc_pidinfo`.
 
-import std/[posix, strutils]
+import std/strutils
+
+when defined(posix):
+  import std/posix
+elif defined(windows):
+  import ../../logos_daemon/winutil
 
 when defined(linux):
   import std/os
@@ -91,17 +96,22 @@ proc processCwd*(pid: int): string =
 proc processLives*(pid: int): bool =
   ## Whether `pid` runs: a zombie does not. A process this one did not start
   ## is reaped by whoever adopted it, which in a build sandbox may be late.
-  if kill(Pid(pid), 0) != 0 and errno == ESRCH:
-    return false
-  when defined(linux):
-    try:
-      let stat = readFile("/proc/" & $pid & "/stat")
-      let at = stat.rfind(')')
-      if at >= 0 and at + 2 < stat.len and stat[at + 2] == 'Z':
-        return false
-    except IOError:
+  when defined(posix):
+    if kill(Pid(pid), 0) != 0 and errno == ESRCH:
       return false
-  true
+    when defined(linux):
+      try:
+        let stat = readFile("/proc/" & $pid & "/stat")
+        let at = stat.rfind(')')
+        if at >= 0 and at + 2 < stat.len and stat[at + 2] == 'Z':
+          return false
+      except IOError:
+        return false
+    true
+  elif defined(windows):
+    winProcessAlive(pid)
+  else:
+    false
 
 proc processStatus*(pid: int, field: string): string =
   ## Linux: a field of `/proc/<pid>/status` (`SigIgn`, `SigBlk`, `Umask`),

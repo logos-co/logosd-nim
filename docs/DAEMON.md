@@ -9,12 +9,12 @@ Decisions: DECISIONS I95, G293–G304; the CLI module `lcn_call`, I102 and G343�
 
 | | |
 |---|---|
-| Programs | `logosd`, `logosctl` (POSIX hosts; on Windows each says "not supported on this platform" and exits 2) |
-| Packages | `nix build .#logosd .#logosctl`; `nimble install` (POSIX) |
-| Session | `--session-dir DIR`, else `$LOGOSCTL_SESSION_DIR`, else `$HOME/.logos-core` |
-| Socket | `<session>/run/logosctl.sock` (or in `ctl.socket_dir`), owner-only |
+| Programs | `logosd`, `logosctl`, `logos_keyholder` (Linux, macOS, and qualified Windows builds; M12 / G333) |
+| Packages | `nix build .#logosd .#logosctl`; `nimble install` (Linux, macOS, Windows) |
+| Session | `--session-dir DIR`, else `$LOGOSCTL_SESSION_DIR`, else `$HOME/.logos-core` (Windows: `%USERPROFILE%\.logos-core` when `HOME` is unset) |
+| Socket | `<session>/run/logosctl.sock` (or in `ctl.socket_dir`), owner-only (POSIX 0600; Windows protected self-only DACL + peer SID check) |
 | Wire format | `logos-core-nim.ctl.v1` (§7) |
-| CLI module | `lcn_call`, from `liblcn_call` installed with logosd; socket `<session>/run/lcn_call.sock` (or in `cli.socket_dir`), wire format `logos-core-nim.cli.v1` (§7a) |
+| CLI module | `lcn_call`, from `liblcn_call` (`lcn_call.dll` on Windows) installed with logosd; socket `<session>/run/lcn_call.sock` (or in `cli.socket_dir`), wire format `logos-core-nim.cli.v1` (§7a) |
 
 ```sh
 logosctl init                 # the session: daemon-config, trust file, evidence key
@@ -1677,9 +1677,12 @@ lcn.cli_refused = {
   (or follows continuations via `hops.nim` on `--node NAME`) before reading the call surface. On a remote
   node, continuations from `establish_route` are followed through `hops.nim` over configured node addresses
   only (at most 4 hops, cycle-checked, own Runtime refused) for both `call` and `subscribe`.
-- The descriptors travel as `SCM_RIGHTS` on the frame's first byte, at most 16. `lcn_call` makes them
+- On POSIX, the descriptors travel as `SCM_RIGHTS` on the frame's first byte, at most 16. `lcn_call` makes them
   close-on-exec at once, closes every one it received when it refuses a frame, and closes them all when
-  the command ends, before it answers, so a reader of a pipe sees its end.
+  the command ends, before it answers, so a reader of a pipe sees its end. On Windows (where AF_UNIX
+  does not carry `SCM_RIGHTS`), after `accepted` the authenticated `lcn_call.sock` carries framed I/O
+  messages (`stdout`, `stderr`, `reply`, and lazy `pull-file` chunks for `@FILE`/`@-` with immediate
+  buffer wiping on both ends), preserving marked-payload erasure and Ctrl+C cancellation (`SD_SEND`).
 - `lcn_call` answers `accepted` once it has taken the command, then one `done` with the exit status; or
   `refused` (`protocol`, `too-large`, `busy` or `closing`, with a message) instead of both. A reply
   carries no payload, argument or provider text.

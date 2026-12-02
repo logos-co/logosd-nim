@@ -21,7 +21,7 @@
 ## The children are built for the suite's variant (`daemonbuild.nim`), as in
 ## `test_logosd.nim`. Every case leaves no Module Host of this build behind.
 
-when defined(posix):
+when defined(posix) or defined(windows):
   import std/[algorithm, json, monotimes, os, sequtils, strutils, times]
   import unittest2
   import logos_sdk_common/cbor
@@ -43,7 +43,8 @@ when defined(posix):
     logos_sdk_common/testing/[specdata, testdirs],
     logos_sdk/testing/kitbuild
 
-  import std/posix
+  when defined(posix):
+    import std/posix
 
   proc pmArtifact(path = pmLibrary()): LcnAppArtifact =
     ## [G491] The library at `path` as `package_manager.artifact`, with its BLAKE3-256
@@ -88,6 +89,7 @@ when defined(posix):
       ("linux-aarch64", "linux", "aarch64"),
       ("darwin-aarch64", "darwin", "aarch64"),
       ("darwin-x86_64", "darwin", "x86_64"),
+      ("windows-x86_64", "windows", "x86_64"),
     ]
 
   let
@@ -1235,7 +1237,7 @@ when defined(posix):
       c.anchor()
       let first = c.ready(exe)
       # [G505] The start log names the library's source.
-      check ("/lib/logos-core/" & PmLibrary & " (installed with logosd)") in
+      check (DirSep & ("lib" / "logos-core" / PmLibrary) & " (installed with logosd)") in
         first.errText
       check c.setReadiness("ready")
       check c.acquired(first, catalogLine("configured"))

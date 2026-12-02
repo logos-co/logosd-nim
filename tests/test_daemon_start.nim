@@ -18,8 +18,13 @@
 ## a signal, and reads its end from its log ("info: stopped") and the
 ## process table; the teardown ends any left.
 
-when defined(posix):
-  import std/[exitprocs, json, monotimes, os, posix, sequtils, strutils, times]
+when defined(posix) or defined(windows):
+  import std/[exitprocs, json, monotimes, os, sequtils, strutils, times]
+  when defined(posix):
+    import std/posix
+  elif defined(windows):
+    import logos_core/durable
+    import ../logos_daemon/winutil
   import unittest2
   import logos_sdk_common/crypto/blake3
   import logos_sdk_common/testing/testdirs, logos_sdk/testing/kitbuild
@@ -61,7 +66,7 @@ when defined(posix):
   proc endAdopted() =
     for pid in adopted:
       if processLives(pid):
-        discard signalPid(Pid(pid), SIGKILL)
+        discard signalPid(pid, SIGKILL)
     adopted = @[]
 
   addExitProc(endAdopted)
@@ -145,7 +150,7 @@ when defined(posix):
       dc.runtime.stop_deadline_ms = Opt.some(uint32(StopDeadlineMs))
       dc.runtime.shutdown_grace_ms = Opt.some(uint32(StopDeadlineMs))
     let file = c.dir / "config.cbor"
-    writeFile(file, cast[string](dc.encode.expect("an encoding")))
+    writeFile(file, dc.encode.expect("an encoding"))
     c.ctl("init", "--config", "@" & file)
 
   proc baseConfig(): LcnDaemonConfig =
@@ -226,17 +231,34 @@ when defined(posix):
       sleep(20)
     true
 
-  proc modeOf(path: string): int =
-    var st: Stat
-    if stat(cstring(path), st) != 0:
-      return -1
-    int(st.st_mode) and 0o777
+  when defined(posix):
+    proc modeOf(path: string): int =
+      var st: Stat
+      if stat(cstring(path), st) != 0:
+        return -1
+      int(st.st_mode) and 0o777
 
-  proc inodeOf(path: string): (uint64, int64) =
-    var st: Stat
-    if stat(cstring(path), st) != 0:
-      return (0'u64, -1'i64)
-    (uint64(st.st_ino), int64(st.st_size))
+    proc inodeOf(path: string): (uint64, int64) =
+      var st: Stat
+      if stat(cstring(path), st) != 0:
+        return (0'u64, -1'i64)
+      (uint64(st.st_ino), int64(st.st_size))
+
+    proc standIn(c: Case, script: string, mode = 0o700): string =
+      ## A copy of logosctl in `<case>/bin/`, with `script` as the logosd beside
+      ## it. The copy's path.
+      let bin = c.dir / "bin"
+      createDir(bin)
+      result = bin / "logosctl"
+      copyFileWithPermissions(ctlExe, result)
+      writeFile(bin / "logosd", "#!/bin/sh\n" & script & "\n")
+      doAssert chmod(cstring(bin / "logosd"), Mode(mode)) == 0
+
+  elif defined(windows):
+    proc inodeOf(path: string): (uint64, int64) =
+      if not fileExists(path):
+        return (0'u64, -1'i64)
+      (1'u64, getFileSize(path))
 
   proc stateIn(j: JsonNode, instance: string): string =
     for m in j{"result", "instances"}.getElems:
@@ -249,31 +271,28 @@ when defined(posix):
     else:
       $ms & " ms"
 
-  proc standIn(c: Case, script: string, mode = 0o700): string =
-    ## A copy of logosctl in `<case>/bin/`, with `script` as the logosd beside
-    ## it. The copy's path.
-    let bin = c.dir / "bin"
-    createDir(bin)
-    result = bin / "logosctl"
-    copyFileWithPermissions(ctlExe, result)
-    writeFile(bin / "logosd", "#!/bin/sh\n" & script & "\n")
-    doAssert chmod(cstring(bin / "logosd"), Mode(mode)) == 0
-
   suite "daemon.start: logosctl daemon start (DAEMON.md §13) [IMPL-DECISION G560] [IMPL-DECISION G88]":
     teardown:
       # A logosd a case left: SIGTERM, then SIGKILL.
       for pid in adopted:
         if processLives(pid):
-          discard signalPid(Pid(pid), SIGTERM)
-          if not gone(pid):
-            discard signalPid(Pid(pid), SIGKILL)
+          when defined(posix):
+            discard signalPid(Pid(pid), SIGTERM)
+            if not gone(pid):
+              discard signalPid(Pid(pid), SIGKILL)
+              discard gone(pid, 10_000)
+          elif defined(windows):
+            discard signalPid(pid, SIGKILL)
             discard gone(pid, 10_000)
       adopted = @[]
       killAll()
       if not hostsGone():
         checkpoint("Module Hosts left: " & $hostPids())
         for pid in hostPids():
-          discard signalPid(Pid(pid), SIGKILL)
+          when defined(posix):
+            discard signalPid(Pid(pid), SIGKILL)
+          elif defined(windows):
+            discard signalPid(pid, SIGKILL)
         fail()
       endCaseBases(testStatusIMPL == TestStatus.FAILED)
 
@@ -324,7 +343,11 @@ when defined(posix):
       check j{"deployment"}.getStr == "production"
       let pid = started(j)
       check pid > 1
-      check j{"result", "program"}.getStr == expandFilename(dExe)
+      when defined(posix):
+        check j{"result", "program"}.getStr == expandFilename(dExe)
+      elif defined(windows):
+        check j{"result", "program"}.getStr.toLowerAscii ==
+          (ctlExe.parentDir / "logosd.exe").toLowerAscii
       check j{"result", "session"}.getStr == c.s.dir
       check j{"result", "log"}.getStr == c.s.logPath
       let (dc, _) = readDaemonConfig(c.s).expect("the daemon-config")
@@ -333,14 +356,19 @@ when defined(posix):
       check j{"result", "status", "counts", "ready"}.getInt >= 3
       check j{"result"}.hasKey("instances") == false # no --wait-ready
       if pid > 1:
-        check getsid(Pid(pid)) == Pid(pid)
-        check processCwd(pid) == expandFilename(c.s.dir)
+        when defined(posix):
+          check getsid(Pid(pid)) == Pid(pid)
+          check processCwd(pid) == expandFilename(c.s.dir)
         let h = holderOf(c.s)
         check h.isSome and h.get.pid == pid and h.get.program == "logosd"
         when defined(linux):
           check processStatus(pid, "Umask") == "0077"
-      check modeOf(c.s.logsDir) == 0o700
-      check modeOf(c.s.logPath) == 0o600
+      when defined(posix):
+        check modeOf(c.s.logsDir) == 0o700
+        check modeOf(c.s.logPath) == 0o600
+      elif defined(windows):
+        check dirExists(c.s.logsDir)
+        check winCheckSelfOnlyFile(c.s.logPath).isOk
       check "ready: runtime " & dc.runtime.runtime_instance_id in c.logOf
       check c.ctl("status").code == 0
       check c.stoppedClean(pid)
@@ -353,7 +381,10 @@ when defined(posix):
       check ("log: " & c.s.logPath) in r.stdout
       check "instances " in r.stdout and "ready " in r.stdout
       check "NON-PRODUCTION" notin r.stdout
-      check modeOf(c.s.oldLogPath(1)) == 0o600
+      when defined(posix):
+        check modeOf(c.s.oldLogPath(1)) == 0o600
+      elif defined(windows):
+        check winCheckSelfOnlyFile(c.s.oldLogPath(1)).isOk
       check ("logosd[" & $pid & "]: info: stopped") in c.logOf(c.s.oldLogPath(1))
       check ("logosd[" & $pid & "]") notin c.logOf
       check ("logosd[" & $again & "]: info: ready") in c.logOf
@@ -393,7 +424,7 @@ when defined(posix):
         "is held by a process that recorded no pid: an offline logosctl command, or a " &
         "logosd starting or stopping"
       ) in w.stderr
-      check ("pid " & $getpid()) notin w.stderr
+      check ("pid " & $getCurrentProcessId()) notin w.stderr
       held.release()
       check not fileExists(c.s.oldLogPath(1))
 
@@ -456,7 +487,10 @@ when defined(posix):
       check j{"result", "log"}.getStr == c.s.logPath
       check processLives(pid)
       check ("logosd[" & $pid & "]") in j{"result", "log_tail"}.getStr
-      discard signalPid(Pid(pid), SIGTERM)
+      when defined(posix):
+        discard signalPid(Pid(pid), SIGTERM)
+      elif defined(windows):
+        discard signalPid(pid, SIGKILL)
       check gone(pid, 10 * timeoutMs + StopMs)
 
     test "[IMPL-DECISION G560] --wait-ready: a hosted instance ready, one whose library fails its digest failed (4, instance-failed), logosd still running, text and JSON":
@@ -517,10 +551,16 @@ when defined(posix):
       let pid = started(j)
       check j.stateIn(ChatterInstance) == "ready"
       # An unclean end: logosd and its Module Host killed.
-      discard signalPid(Pid(pid), SIGKILL)
+      when defined(posix):
+        discard signalPid(Pid(pid), SIGKILL)
+      elif defined(windows):
+        discard signalPid(pid, SIGKILL)
       check gone(pid)
       for h in hostPids():
-        discard signalPid(Pid(h), SIGKILL)
+        when defined(posix):
+          discard signalPid(Pid(h), SIGKILL)
+        elif defined(windows):
+          discard signalPid(h, SIGKILL)
       check hostsGone()
       let (code2, j2) =
         c.ctlJson("daemon", "start", "--wait-ready", "--timeout", StartWait)
@@ -540,94 +580,95 @@ when defined(posix):
         r.stdout
       check c.stoppedClean(pid3)
 
-    test "[IMPL-DECISION G560] what logosd gets: HOME, module_host_env's names and the sanitizer settings, nothing else (not LOGOSCTL_SESSION_DIR), the variable reaching its Module Host too; no descriptor of the shell's; SIGHUP, SIGINT and SIGCHLD at their defaults though the shell ignored them, and a Module Host's end seen":
-      let want = deliverySettings() # this process's, so logosctl's too
-      let c = newCase()
-      var dc = baseConfig().withChatter
-      dc.runtime.module_host_env = Opt.some(@SanitizerEnv & @[PassedVar])
-      check c.initWith(dc).code == 0
-      # A pipe's write end on logosctl's fd 3, not close-on-exec there; this
-      # process keeps the read end. EOF once logosctl has ended means logosd
-      # does not hold it.
-      var fds: array[2, cint]
-      doAssert pipe(fds) == 0
-      for f in fds:
-        discard fcntl(f, F_SETFD, FD_CLOEXEC)
-      # logosctl inherits SIGHUP (nohup), SIGINT (a background job) and
-      # SIGCHLD ignored.
-      var olds: seq[(cint, typeof(SIG_IGN))]
-      for sig in [SIGHUP, SIGINT, SIGCHLD]:
-        olds.add((sig, signal(sig, SIG_IGN)))
-      let ch = spawnChild(
-        ctlExe,
-        ["--json", "daemon", "start", "--wait-ready", "--timeout", StartWait],
-        c.dir,
-        "start",
-        env = [(PassedVar, "1"), (MarkerVar, "1"), (SessionEnv, c.s.dir)],
-        channel = fds[1],
-      )
-      for (sig, old) in olds:
-        discard signal(sig, old)
-      discard posix.close(fds[1])
-      check waitExit(ch, 2 * ReadyMs) == 0
-      let j =
-        try:
-          parseJson(ch.outText)
-        except CatchableError:
-          checkpoint(ch.outText & ch.errText)
-          newJNull()
-      let pid = started(j)
-      check pid > 1
-      check j.stateIn(ChatterInstance) == "ready"
-      # The descriptor: EOF, since its only other holder, logosctl, is gone.
-      var p = TPollfd(fd: fds[0], events: POLLIN)
-      check poll(addr p, 1, 5_000 * Slow) == 1
-      var b: char
-      check posix.read(fds[0], addr b, 1) == 0
-      discard posix.close(fds[0])
-      if pid > 1:
-        let env = processEnv(pid)
-        checkpoint(env.join("\n"))
-        let names = env.mapIt(it.split('=', maxsplit = 1)[0])
-        for n in names:
-          check n in @["HOME", PassedVar] & @SanitizerEnv
-        check (PassedVar & "=1") in env
-        check SessionEnv notin names
-        check MarkerVar notin names
-        check "PATH" notin names
-        if existsEnv("HOME"):
-          check ("HOME=" & getEnv("HOME")) in env
-        for (n, v) in want:
-          check (n & "=" & v) in env
-        # [R4] The variable reaches the Module Host.
-        let hosts = hostPids()
-        check hosts.len == 1
-        for h in hosts:
-          let henv = processEnv(h)
-          checkpoint("host: " & henv.join("\n"))
-          check (PassedVar & "=1") in henv
-          check MarkerVar notin henv.mapIt(it.split('=', maxsplit = 1)[0])
-        when defined(linux):
-          let ign = signalSet(processStatus(pid, "SigIgn"))
-          checkpoint("SigIgn " & processStatus(pid, "SigIgn"))
-          for sig in [SIGHUP, SIGINT, SIGCHLD]:
-            check (int(sig) - 1) notin ign
-        # [DAEMON.md §13] SIGHUP is logged, so it reached logosd's sigwait.
-        discard signalPid(Pid(pid), SIGHUP)
-        var until = getMonoTime() + initDuration(milliseconds = ReadyMs)
-        while "SIGHUP: configuration changes apply" notin c.logOf and
-            getMonoTime() < until:
-          sleep(20)
-        check "SIGHUP: configuration changes apply" in c.logOf
-        # A Module Host's end is seen: logosd reaps it and says so.
-        for h in hosts:
-          discard signalPid(Pid(h), SIGKILL)
-        let ended = "the Module Host of " & ChatterInstance & " ended unexpectedly"
-        until = getMonoTime() + initDuration(milliseconds = ReadyMs)
-        while ended notin c.logOf and getMonoTime() < until:
-          sleep(20)
-        check ended in c.logOf
-      check c.stoppedClean(pid)
+    when defined(posix):
+      test "[IMPL-DECISION G560] what logosd gets: HOME, module_host_env's names and the sanitizer settings, nothing else (not LOGOSCTL_SESSION_DIR), the variable reaching its Module Host too; no descriptor of the shell's; SIGHUP, SIGINT and SIGCHLD at their defaults though the shell ignored them, and a Module Host's end seen":
+        let want = deliverySettings() # this process's, so logosctl's too
+        let c = newCase()
+        var dc = baseConfig().withChatter
+        dc.runtime.module_host_env = Opt.some(@SanitizerEnv & @[PassedVar])
+        check c.initWith(dc).code == 0
+        # A pipe's write end on logosctl's fd 3, not close-on-exec there; this
+        # process keeps the read end. EOF once logosctl has ended means logosd
+        # does not hold it.
+        var fds: array[2, cint]
+        doAssert pipe(fds) == 0
+        for f in fds:
+          discard fcntl(f, F_SETFD, FD_CLOEXEC)
+        # logosctl inherits SIGHUP (nohup), SIGINT (a background job) and
+        # SIGCHLD ignored.
+        var olds: seq[(cint, typeof(SIG_IGN))]
+        for sig in [SIGHUP, SIGINT, SIGCHLD]:
+          olds.add((sig, signal(sig, SIG_IGN)))
+        let ch = spawnChild(
+          ctlExe,
+          ["--json", "daemon", "start", "--wait-ready", "--timeout", StartWait],
+          c.dir,
+          "start",
+          env = [(PassedVar, "1"), (MarkerVar, "1"), (SessionEnv, c.s.dir)],
+          channel = fds[1],
+        )
+        for (sig, old) in olds:
+          discard signal(sig, old)
+        discard posix.close(fds[1])
+        check waitExit(ch, 2 * ReadyMs) == 0
+        let j =
+          try:
+            parseJson(ch.outText)
+          except CatchableError:
+            checkpoint(ch.outText & ch.errText)
+            newJNull()
+        let pid = started(j)
+        check pid > 1
+        check j.stateIn(ChatterInstance) == "ready"
+        # The descriptor: EOF, since its only other holder, logosctl, is gone.
+        var p = TPollfd(fd: fds[0], events: POLLIN)
+        check poll(addr p, 1, 5_000 * Slow) == 1
+        var b: char
+        check posix.read(fds[0], addr b, 1) == 0
+        discard posix.close(fds[0])
+        if pid > 1:
+          let env = processEnv(pid)
+          checkpoint(env.join("\n"))
+          let names = env.mapIt(it.split('=', maxsplit = 1)[0])
+          for n in names:
+            check n in @["HOME", PassedVar] & @SanitizerEnv
+          check (PassedVar & "=1") in env
+          check SessionEnv notin names
+          check MarkerVar notin names
+          check "PATH" notin names
+          if existsEnv("HOME"):
+            check ("HOME=" & getEnv("HOME")) in env
+          for (n, v) in want:
+            check (n & "=" & v) in env
+          # [R4] The variable reaches the Module Host.
+          let hosts = hostPids()
+          check hosts.len == 1
+          for h in hosts:
+            let henv = processEnv(h)
+            checkpoint("host: " & henv.join("\n"))
+            check (PassedVar & "=1") in henv
+            check MarkerVar notin henv.mapIt(it.split('=', maxsplit = 1)[0])
+          when defined(linux):
+            let ign = signalSet(processStatus(pid, "SigIgn"))
+            checkpoint("SigIgn " & processStatus(pid, "SigIgn"))
+            for sig in [SIGHUP, SIGINT, SIGCHLD]:
+              check (int(sig) - 1) notin ign
+          # [DAEMON.md §13] SIGHUP is logged, so it reached logosd's sigwait.
+          discard signalPid(Pid(pid), SIGHUP)
+          var until = getMonoTime() + initDuration(milliseconds = ReadyMs)
+          while "SIGHUP: configuration changes apply" notin c.logOf and
+              getMonoTime() < until:
+            sleep(20)
+          check "SIGHUP: configuration changes apply" in c.logOf
+          # A Module Host's end is seen: logosd reaps it and says so.
+          for h in hosts:
+            discard signalPid(Pid(h), SIGKILL)
+          let ended = "the Module Host of " & ChatterInstance & " ended unexpectedly"
+          until = getMonoTime() + initDuration(milliseconds = ReadyMs)
+          while ended notin c.logOf and getMonoTime() < until:
+            sleep(20)
+          check ended in c.logOf
+        check c.stoppedClean(pid)
 
     test "[IMPL-DECISION G560] a session directory with spaces, in a command substitution that returns; --log-level warn reaches logosd; the non-production notice on the command's own output":
       let c = newCase("my s")
@@ -635,16 +676,27 @@ when defined(posix):
       check c.initWith(baseConfig()).code == 0
       check c.ctl("trust", "development", "on").code == 0
       # `$(...)` returns once logosctl has: logosd holds no descriptor of its.
-      let r = runOnce(
-        "/bin/sh",
-        [
-          "-c", "out=$(\"$@\"); s=$?; printf '%s\\n' \"$out\"; exit $s", "sh", ctlExe,
-          "--session-dir", c.s.dir, "--text", "daemon", "start", "--log-level", "warn",
-          "--timeout", StartWait,
-        ],
-        c.dir,
-        timeoutMs = 2 * ReadyMs,
-      )
+      when defined(posix):
+        let r = runOnce(
+          "/bin/sh",
+          [
+            "-c", "out=$(\"$@\"); s=$?; printf '%s\\n' \"$out\"; exit $s", "sh", ctlExe,
+            "--session-dir", c.s.dir, "--text", "daemon", "start", "--log-level",
+            "warn", "--timeout", StartWait,
+          ],
+          c.dir,
+          timeoutMs = 2 * ReadyMs,
+        )
+      elif defined(windows):
+        let r = runOnce(
+          ctlExe,
+          [
+            "--session-dir", c.s.dir, "--text", "daemon", "start", "--log-level",
+            "warn", "--timeout", StartWait,
+          ],
+          c.dir,
+          timeoutMs = 2 * ReadyMs,
+        )
       checkpoint(r.stdout & r.stderr)
       check r.code == 0
       let pid = pidAfter(r.stdout, "logosd started: pid ")
@@ -666,8 +718,11 @@ when defined(posix):
       # reaches the socket.
       let c = newCase()
       let d = c.dir / "sock"
-      createDir(d)
-      doAssert chmod(cstring(d), Mode(0o700)) == 0
+      when defined(posix):
+        createDir(d)
+        doAssert chmod(cstring(d), Mode(0o700)) == 0
+      elif defined(windows):
+        doAssert ensurePrivateDir(d).isOk
       var dc = baseConfig()
       dc.ctl = Opt.some(LcnDcCtl(socket_dir: Opt.some(d)))
       check c.initWith(dc).code == 0
@@ -686,59 +741,61 @@ when defined(posix):
       check c.ctl("status").code == 0
       check c.stoppedClean(first)
 
-    test "[IMPL-DECISION G560] the logosd beside logosctl (stand-ins): its exit 3 is 2 with the tail cleaned, its exit 1 is 1; three earlier logs kept; a link to logosctl resolves to its directory; none there, or one writable by its group, is refused (1, logosd-unusable); the session directory and the file mask 077":
-      let c = newCase()
-      check c.initWith(baseConfig()).code == 0
-      let printed = Escape.multiReplace(("\e", "\\033"), ("\a", "\\007"))
-      let fake = c.standIn(
-        "umask > umask.txt; printf 'starting\\n" & printed & " here\\n'; exit 3"
-      )
-      let (code, j) = ctlJsonAs(fake, c, "daemon", "start", "--timeout", StartWait)
-      check code == 2
-      check j{"code"}.getStr == "logosd-ended"
-      check j{"result", "exit"}.getInt == 3
-      let tail = j{"result", "log_tail"}.getStr
-      check "red" in tail and "here" in tail
-      check '\e' notin tail and '\a' notin tail
-      check '\e' in c.logOf # the file keeps what was written
-      let r = ctlAs(fake, c, "daemon", "start", "--timeout", StartWait)
-      check r.code == 2
-      check "logosd-ended: logosd ended during its start (exit 3)" in r.stderr
-      check '\e' notin r.stderr
-      # The working directory and the file mask.
-      check readFile(c.s.dir / "umask.txt").strip == "0077"
-      # Three earlier logs: after five starts, the first is gone.
-      for i in 3 .. 5:
-        check ctlAs(fake, c, "daemon", "start", "--timeout", StartWait).code == 2
-      for n in 1 .. OldLogs:
-        check fileExists(c.s.oldLogPath(n))
-      check not fileExists(c.s.oldLogPath(OldLogs + 1))
-      check fileExists(c.s.logPath)
-      # Its exit 1 is a refusal.
-      writeFile(c.dir / "bin" / "logosd", "#!/bin/sh\necho refused\nexit 1\n")
-      let one = ctlAs(fake, c, "daemon", "start", "--timeout", StartWait)
-      check one.code == 1
-      check "logosd ended during its start (exit 1)" in one.stderr
-      # A link to the copy: logosd is looked for beside the copy, not the link.
-      let elsewhere = c.dir / "else"
-      createDir(elsewhere)
-      createSymlink(fake, elsewhere / "logosctl")
-      let (lc, lj) =
-        ctlJsonAs(elsewhere / "logosctl", c, "daemon", "start", "--timeout", StartWait)
-      check lc == 1
-      check lj{"code"}.getStr == "logosd-ended"
-      # Group-writable: refused before anything starts.
-      doAssert chmod(cstring(c.dir / "bin" / "logosd"), Mode(0o770)) == 0
-      let (gc, gj) = ctlJsonAs(fake, c, "daemon", "start", "--timeout", StartWait)
-      check gc == 1
-      check gj{"code"}.getStr == "logosd-unusable"
-      check "is writable by its group or others" in gj{"message"}.getStr
-      # None beside it.
-      removeFile(c.dir / "bin" / "logosd")
-      let (nc, nj) = ctlJsonAs(fake, c, "daemon", "start", "--timeout", StartWait)
-      check nc == 1
-      check nj{"code"}.getStr == "logosd-unusable"
-      check "no logosd beside logosctl" in nj{"message"}.getStr
+    when defined(posix):
+      test "[IMPL-DECISION G560] the logosd beside logosctl (stand-ins): its exit 3 is 2 with the tail cleaned, its exit 1 is 1; three earlier logs kept; a link to logosctl resolves to its directory; none there, or one writable by its group, is refused (1, logosd-unusable); the session directory and the file mask 077":
+        let c = newCase()
+        check c.initWith(baseConfig()).code == 0
+        let printed = Escape.multiReplace(("\e", "\\033"), ("\a", "\\007"))
+        let fake = c.standIn(
+          "umask > umask.txt; printf 'starting\\n" & printed & " here\\n'; exit 3"
+        )
+        let (code, j) = ctlJsonAs(fake, c, "daemon", "start", "--timeout", StartWait)
+        check code == 2
+        check j{"code"}.getStr == "logosd-ended"
+        check j{"result", "exit"}.getInt == 3
+        let tail = j{"result", "log_tail"}.getStr
+        check "red" in tail and "here" in tail
+        check '\e' notin tail and '\a' notin tail
+        check '\e' in c.logOf # the file keeps what was written
+        let r = ctlAs(fake, c, "daemon", "start", "--timeout", StartWait)
+        check r.code == 2
+        check "logosd-ended: logosd ended during its start (exit 3)" in r.stderr
+        check '\e' notin r.stderr
+        # The working directory and the file mask.
+        check readFile(c.s.dir / "umask.txt").strip == "0077"
+        # Three earlier logs: after five starts, the first is gone.
+        for i in 3 .. 5:
+          check ctlAs(fake, c, "daemon", "start", "--timeout", StartWait).code == 2
+        for n in 1 .. OldLogs:
+          check fileExists(c.s.oldLogPath(n))
+        check not fileExists(c.s.oldLogPath(OldLogs + 1))
+        check fileExists(c.s.logPath)
+        # Its exit 1 is a refusal.
+        writeFile(c.dir / "bin" / "logosd", "#!/bin/sh\necho refused\nexit 1\n")
+        let one = ctlAs(fake, c, "daemon", "start", "--timeout", StartWait)
+        check one.code == 1
+        check "logosd ended during its start (exit 1)" in one.stderr
+        # A link to the copy: logosd is looked for beside the copy, not the link.
+        let elsewhere = c.dir / "else"
+        createDir(elsewhere)
+        createSymlink(fake, elsewhere / "logosctl")
+        let (lc, lj) = ctlJsonAs(
+          elsewhere / "logosctl", c, "daemon", "start", "--timeout", StartWait
+        )
+        check lc == 1
+        check lj{"code"}.getStr == "logosd-ended"
+        # Group-writable: refused before anything starts.
+        doAssert chmod(cstring(c.dir / "bin" / "logosd"), Mode(0o770)) == 0
+        let (gc, gj) = ctlJsonAs(fake, c, "daemon", "start", "--timeout", StartWait)
+        check gc == 1
+        check gj{"code"}.getStr == "logosd-unusable"
+        check "is writable by its group or others" in gj{"message"}.getStr
+        # None beside it.
+        removeFile(c.dir / "bin" / "logosd")
+        let (nc, nj) = ctlJsonAs(fake, c, "daemon", "start", "--timeout", StartWait)
+        check nc == 1
+        check nj{"code"}.getStr == "logosd-unusable"
+        check "no logosd beside logosctl" in nj{"message"}.getStr
 
     test "[IMPL-DECISION G560] usage: an argument, a bad --log-level or --timeout (1); a directory that is no session (1, not-a-session) left as it was, and init works there after; --timeout takes a duration everywhere":
       let c = newCase()
@@ -747,8 +804,11 @@ when defined(posix):
       check "is not a session: run logosctl init" in none.stderr
       check not dirExists(c.s.dir)
       # An empty directory stays empty: no lock file, no logs/.
-      createDir(c.s.dir)
-      doAssert chmod(cstring(c.s.dir), Mode(0o700)) == 0
+      when defined(posix):
+        createDir(c.s.dir)
+        doAssert chmod(cstring(c.s.dir), Mode(0o700)) == 0
+      elif defined(windows):
+        doAssert ensurePrivateDir(c.s.dir).isOk
       let (ec, ej) = c.ctlJson("daemon", "start")
       check ec == 1
       check ej{"code"}.getStr == "not-a-session"

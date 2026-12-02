@@ -60,6 +60,9 @@ testHooksMarker("lcn_call_commands") # [PKG-0555] the watch's hook (`LCN_TEST_CL
 
 when defined(posix):
   import std/posix
+elif defined(windows):
+  from std/os import sleep
+  import ../winutil
 else:
   from std/os import sleep
 
@@ -92,6 +95,8 @@ type
     msg*: LcnCliMessage
     fds*: seq[cint] ## as received: stdout, stderr, then one per `@FILE`
     cancelFd*: cint ## the launcher's connection: readable means cancel
+    when defined(windows):
+      winConn*: ptr WinCliConn
 
   Done* = object ## A command's end, for the reply and the log line.
     exit*: int
@@ -117,6 +122,8 @@ type
     pres: Presenter
     fds: seq[cint]
     cancelFd: cint
+    when defined(windows):
+      winConn: ptr WinCliConn
     deadline: Opt[int]
     started: MonoTime ## the command's start, for what remains of `deadline`
 
@@ -244,6 +251,81 @@ proc readAll(
   else:
     err(refused("@FILE is not supported on this platform"))
 
+when defined(windows):
+  proc readAllWin(
+      conn: ptr WinCliConn, fdIdx: int, what: string, limit: int, data: var seq[byte]
+  ): Result[void, Stop] =
+    ## Pulls one `@FILE` / `@-` descriptor from the launcher over the Windows
+    ## framed `lcn_call.sock` connection, wiping every buffer on error or overflow.
+    if conn == nil:
+      return err(refused(what & ": no connection"))
+    data = newSeqOfCap[byte](min(limit, ReadChunk))
+    template fail(s: Stop) =
+      wipe(data)
+      return err(s)
+
+    let lim = uint32(limit)
+    var req =
+      [byte(fdIdx), byte(lim shr 24), byte(lim shr 16), byte(lim shr 8), byte(lim)]
+    if winSendConnTagged(conn, WinTagPullFile, addr req[0], 5, 30_000).isErr:
+      conn.cancelled = true
+      fail(cancelled())
+    var tooLong = false
+    while true:
+      var hdr: array[5, byte]
+      let hr = winReadExactRaw(conn.fd, addr hdr[0], 5, -1)
+      if hr.isErr:
+        conn.cancelled = true
+        fail(cancelled())
+      let tag = hdr[0]
+      let n =
+        (uint32(hdr[1]) shl 24) or (uint32(hdr[2]) shl 16) or (uint32(hdr[3]) shl 8) or
+        uint32(hdr[4])
+      if tag == WinTagOutClosed:
+        conn.outClosed = true
+        continue
+      if tag == WinTagFileEnd:
+        break
+      if tag == WinTagFileErr:
+        var msg = newString(min(int(n), 4096))
+        if msg.len > 0:
+          let mr = winReadExactRaw(conn.fd, addr msg[0], msg.len, 10_000)
+          if mr.isErr:
+            conn.cancelled = true
+            fail(cancelled())
+        fail(refused(what & ": " & msg))
+      if tag != WinTagFileChunk:
+        conn.cancelled = true
+        fail(cancelled())
+      let chunkLen = int(n)
+      if chunkLen == 0:
+        continue
+      if tooLong or data.len + chunkLen > limit:
+        tooLong = true
+        var trash = newSeq[byte](min(chunkLen, ReadChunk))
+        var rem = chunkLen
+        while rem > 0:
+          let take = min(rem, trash.len)
+          let cr = winReadExactRaw(conn.fd, addr trash[0], take, 30_000)
+          secureZero(addr trash[0], take)
+          if cr.isErr:
+            conn.cancelled = true
+            fail(cancelled())
+          rem -= take
+        continue
+      let at = data.len
+      data.grow(at + chunkLen)
+      data.setLen(at + chunkLen)
+      let cr = winReadExactRaw(conn.fd, addr data[at], chunkLen, 30_000)
+      if cr.isErr:
+        conn.cancelled = true
+        fail(cancelled())
+    if tooLong:
+      if limit < MaxFileBytes:
+        fail(refused(what & " is longer than its field's " & $(limit - 1) & " bytes"))
+      fail(refused(what & " is larger than 16 MiB"))
+    ok()
+
 proc argInputs(
     c: Ctx, sh: RequestShape, args: openArray[LcnCliArg], marked: bool
 ): Result[seq[ArgInput], Stop] =
@@ -268,11 +350,16 @@ proc argInputs(
     of LcnCliArgKind.lcn_Cli_file_arg:
       let f = a.arm_lcn_Cli_file_arg
       let i = int(f.fd)
-      if i < 2 or i >= c.fds.len:
-        fail(refused(f.name & ": no such descriptor"))
       let limit = (if marked: sh.fileLimit(f.name, MaxFileBytes) else: MaxFileBytes)
       var data: seq[byte]
-      let r = readAll(c.fds[i], c.cancelFd, f.name & "=@FILE", limit, data)
+      when defined(windows):
+        if i < 2 or i >= MaxFds:
+          fail(refused(f.name & ": no such descriptor"))
+        let r = readAllWin(c.winConn, i, f.name & "=@FILE", limit, data)
+      else:
+        if i < 2 or i >= c.fds.len:
+          fail(refused(f.name & ": no such descriptor"))
+        let r = readAll(c.fds[i], c.cancelFd, f.name & "=@FILE", limit, data)
       if r.isErr:
         fail(r.error)
       out0.add(ArgInput(name: f.name, isFile: true, data: move data))
@@ -1154,7 +1241,10 @@ proc pump(
   ## what was queued before an end is written first. An overflow stops a
   ## write the terminal holds up (`abortFd`).
   var p = c.pres
-  p.output.abortFd = s.abortFd
+  when defined(posix):
+    p.output.abortFd = s.abortFd
+  elif defined(windows):
+    p.output.abortEv = s.abortEv
   proc overflowed(p: Presenter): Result[void, Stop] =
     # [IMPL] Said on stderr in either format, since stdout waits for the same
     # reader; given up after a second if stderr is that reader too (`2>&1`).
@@ -1216,6 +1306,15 @@ proc pump(
         return ok()
       timeout = left
     if not s.wait(c.cancelFd, timeout):
+      when defined(windows):
+        if c.winConn != nil:
+          winCheckPeerSignal(c.winConn)
+          if c.winConn.outClosed and not c.winConn.cancelled:
+            return ok()
+          if not c.winConn.cancelled:
+            continue
+      return err(c.interrupted)
+    if c.env.stopping != nil and c.env.stopping[].load:
       return err(c.interrupted)
 
 proc subscribeFailure(r: LogosResult): Stop =
@@ -1373,13 +1472,17 @@ const
     ## with no detail from a reader's method: it cannot tell the three apart
 
 proc waitCancel(cancelFd: cint, ms: int): bool =
-  ## [IMPL] Waits `ms`, or less when the launcher cancels: true then. With no
-  ## descriptor to wait on (not POSIX; Fable §17.3 point 5) a sleep of `ms`, never a
-  ## spin; lcn_call is POSIX only today.
+  ## [IMPL] Waits `ms`, or less when the launcher cancels: true then.
   when defined(posix):
     var p = TPollfd(fd: cancelFd, events: POLLIN)
     let r = poll(addr p, 1, cint(ms))
     r > 0 and cancelFd >= 0 and (p.revents and (POLLIN or POLLHUP or POLLERR)) != 0
+  elif defined(windows):
+    if cancelFd < 0:
+      sleep(ms)
+      return false
+    let polled = winWaitSocket(cancelFd, false, ms)
+    polled.isErr or polled.get[0]
   else:
     sleep(ms)
     false
@@ -1790,9 +1893,12 @@ proc operate(
         watching = false
       true
 
-    r = c.within.subCall(
-      sub, m.bare, params, Side(fd: sub.s.wakeFd, everyMs: -1, tick: drain)
-    )
+    let side =
+      when defined(windows):
+        Side(fd: -1, ev: sub.s.wakeEv, winConn: c.winConn, everyMs: -1, tick: drain)
+      else:
+        Side(fd: sub.s.wakeFd, everyMs: -1, tick: drain)
+    r = c.within.subCall(sub, m.bare, params, side)
     discard drain()
     c.closeSub(sub)
     if not (attempt == 0 and r.retryable):
@@ -1996,6 +2102,8 @@ proc runWatch(c: Ctx, cmd: LcnCliPackageCommand): Result[void, Stop] =
           return false # as a lost subscription below: the watch is made again
         if hook.deaf:
           hints = 0
+      if c.env.stopping != nil and c.env.stopping[].load:
+        return false
       if expired():
         finished = true
         return false
@@ -2012,15 +2120,20 @@ proc runWatch(c: Ctx, cmd: LcnCliPackageCommand): Result[void, Stop] =
       every =
         min(every, max(forMs.get - int(inMilliseconds(getMonoTime() - started)), 1))
     # The watch on the subscription's route: its hints are published in its own scope.
-    let call = nc.subCall(
-      sub, wm.bare, wparams, Side(fd: sub.s.wakeFd, everyMs: every, tick: tick)
-    )
+    let wside =
+      when defined(windows):
+        Side(fd: -1, ev: sub.s.wakeEv, winConn: c.winConn, everyMs: every, tick: tick)
+      else:
+        Side(fd: sub.s.wakeFd, everyMs: every, tick: tick)
+    let call = nc.subCall(sub, wm.bare, wparams, wside)
     nc.closeSub(sub)
     if failure.isSome:
       ?lose(failure) # a list's failure: made again when it is one a re-making helps
       continue
     if finished:
       return ok()
+    if c.env.stopping != nil and c.env.stopping[].load:
+      return err(nc.interrupted)
     if call.cancelled:
       return err(nc.interrupted)
     if not call.ok and not call.ended:
@@ -2464,10 +2577,22 @@ proc run*(env: Env, job: Job): Done =
       json: job.msg.isJson,
       deployment: (if env.production: "production" else: "non-production"),
       command: what0,
-      output: sinkOf(job.fds[0], job.cancelFd),
-      errors: sinkOf(job.fds[1], job.cancelFd),
+      output: (
+        when defined(windows):
+          winSinkOf(job.winConn, WinTagStdout)
+        else:
+          sinkOf(job.fds[0], job.cancelFd)
+      ),
+      errors: (
+        when defined(windows):
+          winSinkOf(job.winConn, WinTagStderr)
+        else:
+          sinkOf(job.fds[1], job.cancelFd)
+      ),
     ),
   )
+  when defined(windows):
+    c.winConn = job.winConn
   type R = Result[void, Stop]
   var r = R.ok()
   var hasLease = false

@@ -20,6 +20,9 @@ export results, ctl_types
 
 when defined(posix):
   import std/posix except Stat
+elif defined(windows):
+  import std/os
+  import ./winutil
 
 const
   CtlProtocol* = "logos-core-nim.ctl.v1"
@@ -41,6 +44,8 @@ type
   Peer* = object ## A connected peer's credentials, as provenance.
     uid*: uint32
     pid*: Opt[int32]
+    when defined(windows):
+      sid*: string
 
 func frameError(kind: FrameErrorKind, message: string): FrameError =
   FrameError(kind: kind, message: message)
@@ -65,25 +70,40 @@ when defined(posix):
       if errno != EINTR:
         return err("poll: " & $strerror(errno))
 
+elif defined(windows):
+  proc waitFd(fd: cint, writeMode: bool, deadline: MonoTime): Result[bool, string] =
+    let (ready, _) = ?winWaitSocket(fd, writeMode, remaining(deadline))
+    ok(ready)
+
 proc readExact(
     fd: cint, buf: var openArray[byte], deadline: MonoTime, started: bool
 ): Result[void, FrameError] =
   ## Fills `buf`. `started` says a frame already began, so a close or a
   ## timeout is partial.
-  when defined(posix):
+  when defined(posix) or defined(windows):
     var got = 0
     while got < buf.len:
       let n = sockRecv(fd, addr buf[got], csize_t(buf.len - got))
       if n > 0:
         got += int(n)
         continue
-      if n == 0:
+      let isEof =
+        when defined(windows):
+          n == 0 or (n < 0 and cint(-n) == sock.ECONNRESET)
+        else:
+          n == 0
+      if isEof:
         if got == 0 and not started:
           return err(frameError(feEof, "the peer closed the connection"))
         return err(frameError(fePartial, "the peer closed the connection mid-frame"))
       if not wouldBlock(n):
-        return err(frameError(feIo, "recv: " & $strerror(cint(-n))))
-      let ready = waitFd(fd, POLLIN, deadline).valueOr:
+        return err(frameError(feIo, "recv: " & errText(cint(-n))))
+      let ready = (
+        when defined(posix):
+          waitFd(fd, POLLIN, deadline)
+        else:
+          waitFd(fd, false, deadline)
+      ).valueOr:
         return err(frameError(feIo, error))
       if not ready:
         if got == 0 and not started:
@@ -117,7 +137,7 @@ proc readFrame*(
 proc writeAll(
     fd: cint, data: openArray[byte], deadline: MonoTime
 ): Result[void, string] =
-  when defined(posix):
+  when defined(posix) or defined(windows):
     var sent = 0
     while sent < data.len:
       let n = sockSend(fd, unsafeAddr data[sent], csize_t(data.len - sent))
@@ -125,8 +145,12 @@ proc writeAll(
         sent += int(n)
         continue
       if not wouldBlock(n):
-        return err("send: " & $strerror(cint(-n)))
-      let ready = ?waitFd(fd, POLLOUT, deadline)
+        return err("send: " & errText(cint(-n)))
+      let ready =
+        when defined(posix):
+          ?waitFd(fd, POLLOUT, deadline)
+        else:
+          ?waitFd(fd, true, deadline)
       if not ready:
         return err("send: the peer did not read before the deadline")
     ok()
@@ -295,8 +319,30 @@ proc decodeMessage*(bytes: openArray[byte]): Result[LcnCtlMessage, MessageError]
 # The shell's side ------------------------------------------------------------------
 
 proc peerOf*(fd: cint): Result[Peer, string] =
-  let c = ?peerCred(fd)
-  ok(Peer(uid: c.uid, pid: c.pid))
+  when defined(posix):
+    let c = ?peerCred(fd)
+    ok(Peer(uid: c.uid, pid: c.pid))
+  elif defined(windows):
+    var pid: uint32 = 0
+    let r = winPeerPid(fd, addr pid)
+    if r < 0:
+      return err("peer pid unavailable: " & errText(r))
+    let sid = ?winProcessSid(pid)
+    ok(Peer(uid: effectiveUid(), pid: Opt.some(int32(pid)), sid: sid))
+  else:
+    err("peer credentials are not supported on this platform")
+
+proc isSameOwner*(p: Peer): bool =
+  ## True iff `p` belongs to this user (POSIX uid; Windows SID + uid).
+  when defined(posix):
+    p.uid == effectiveUid()
+  elif defined(windows):
+    if p.uid != effectiveUid():
+      return false
+    let mine = winSelfSid()
+    mine.isOk and p.sid.len > 0 and p.sid == mine.get
+  else:
+    false
 
 type CredFn* = proc(fd: cint): Result[Peer, string] {.nimcall, gcsafe, raises: [].}
   ## Reads a connected peer's credentials; tests inject another.
@@ -306,37 +352,60 @@ proc connectCtl*(
 ): Result[cint, string] =
   ## [K20; P6-11] Connects to the socket at `path` and checks, before anything
   ## is sent, that the listener belongs to this user.
-  when defined(posix):
+  when defined(posix) or defined(windows):
+    if not unixStreamSupported():
+      return err("unix-stream is not supported on this OS build")
     if not fitsSunPath(path):
       return err(path & " does not fit sun_path")
+    when defined(windows):
+      var errBuf: array[256, char]
+      if winCheckAncestors(
+        cstring(path.parentDir), 1'i32, addr errBuf[0], cint(errBuf.len)
+      ) < 0:
+        return err(path & ": " & $cast[cstring](addr errBuf[0]))
+      var info: WinFileInfo
+      let fi = winFileInfo(cstring(path), addr info)
+      if fi < 0:
+        return err(path & ": " & errText(fi))
+      if info.is_af_unix == 0:
+        return err(path & " is not a unix-stream socket")
+      if info.is_owner_self == 0:
+        return err(path & " is owned by another user; nothing was sent")
     let fd = unixSocket()
     if fd < 0:
-      return err("socket: " & $strerror(cint(-fd)))
+      return err("socket: " & errText(cint(-fd)))
     let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
     let c = sockConnect(fd, cstring(path))
     if c < 0:
       if -c == sock.EINPROGRESS or wouldBlock(c):
-        let ready = waitFd(fd, POLLOUT, deadline).valueOr:
+        let ready = (
+          when defined(posix):
+            waitFd(fd, POLLOUT, deadline)
+          else:
+            waitFd(fd, true, deadline)
+        ).valueOr:
           discard fdClose(fd)
           return err(error)
         let r = connectResult(fd)
         if not ready or r < 0:
           discard fdClose(fd)
           return
-            err(path & ": " & (if ready: $strerror(cint(-r))
-              else: "connect timed out"))
+            err(path & ": " & (if ready: errText(cint(-r)) else: "connect timed out"))
       else:
         discard fdClose(fd)
-        return err(path & ": " & $strerror(cint(-c)))
+        return err(path & ": " & errText(cint(-c)))
     let peer = credOf(fd).valueOr:
       discard fdClose(fd)
       return err(path & ": " & error)
-    if peer.uid != effectiveUid():
+    if not peer.isSameOwner:
       discard fdClose(fd)
-      return err(
-        path & " is served by uid " & $peer.uid & ", not this user (uid " &
-          $effectiveUid() & "); nothing was sent"
-      )
+      when defined(posix):
+        return err(
+          path & " is served by uid " & $peer.uid & ", not this user (uid " &
+            $effectiveUid() & "); nothing was sent"
+        )
+      else:
+        return err(path & " is served by another user; nothing was sent")
     ok(fd)
   else:
     err("logosctl's socket is not supported on this platform")

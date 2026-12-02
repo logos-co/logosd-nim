@@ -16,7 +16,7 @@
 ##   provisioned or kept beside the record, never a fact, and the last cases show that.
 ##
 ## The table is `tests/facts/daemon.tsv`, written only by this suite's `--write`
-## (`factpins`). logosd and logosctl run on POSIX hosts only (DAEMON.md), so the cases need one.
+## (`factpins`).
 
 import std/[os, strutils]
 import unittest2
@@ -41,13 +41,31 @@ const
   Ones32 = "h'" & repeat("11", 32) & "'"
   CaPolicy = """{"kind": "capability-authority", "source": "test", "rules": []}"""
   AllowAll = """{"kind": "allow-all"}"""
+when defined(windows):
+  const
+    StorePath = "C:/opt/storesvc/storesvc.dll"
+    CliPath = "C:/opt/lib/lcn_call.dll"
+    CliPath2 = "C:/srv/lib/lcn_call.dll"
+    PmPath = "C:/opt/pm/logos_package_manager.dll"
+    PmPath2 = "C:/srv/pm/logos_package_manager.dll"
+    SessionDir = "C:/tmp/lcn-daemon-facts"
+      ## never created: compose and the host configuration only read the session's paths
+else:
+  const
+    StorePath = "/opt/storesvc/libstoresvc.so"
+    CliPath = "/opt/lib/liblcn_call.so"
+    CliPath2 = "/srv/lib/liblcn_call.so"
+    PmPath = "/opt/pm/liblogos_package_manager.so"
+    PmPath2 = "/srv/pm/liblogos_package_manager.so"
+    SessionDir = "/tmp/lcn-daemon-facts"
+      ## never created: compose and the host configuration only read the session's paths
+
+const
   StoreModule =
     "{\"instance\": \"st\", \"module\": \"storesvc\", \"implementation\": {\"strategy\": " &
     "\"hosted_dynamic\", \"placement\": \"process\", \"artifact\": {\"id\": \"storesvc\", " &
-    "\"local_path\": \"/opt/storesvc/libstoresvc.so\", \"hash\": " & Zero32 &
+    "\"local_path\": \"" & StorePath & "\", \"hash\": " & Zero32 &
     ", \"hash_suite\": \"logos.hash-suite.blake3-256\"}}}"
-  SessionDir = "/tmp/lcn-daemon-facts"
-    ## never created: compose and the host configuration only read the session's paths
 
   # [G685] The pinned records, in the table's order, and the bytes each one compares.
   Pinned = [
@@ -65,10 +83,9 @@ func artifact(id, path: string, hash = Zero32): string =
 type Setting = object ## One daemon-config: the pinned one by default.
   policy: string = CaPolicy
   state: string = "pm"
-  cliArtifact: string = artifact("lcn_call", "/opt/lib/liblcn_call.so")
+  cliArtifact: string = artifact("lcn_call", CliPath)
   cliExtra: string
-  pmArtifact: string =
-    artifact("logos_package_manager", "/opt/pm/liblogos_package_manager.so")
+  pmArtifact: string = artifact("logos_package_manager", PmPath)
   catalog: string =
     """{"storage": "main", "object": h'636174616c6f67', "digest": """ & Zero32 & "}"
   runtimeExtra: string
@@ -77,12 +94,12 @@ type Setting = object ## One daemon-config: the pinned one by default.
   session: string = SessionDir
 
 proc text(s: Setting): string =
+  let hostExe = getAppFilename().replace("\\", "/")
   "{\"format\": \"logos-core-nim.daemon-config.v1\", \"runtime\": {\"runtime_instance_id\": " &
-    "\"rt-1\", \"module_host\": \"" & getAppFilename() & "\"" & s.runtimeExtra &
-    "}, \"policy\": " & s.policy & ", \"modules\": [" & s.modules.join(", ") &
-    "], \"cli\": {\"artifact\": " & s.cliArtifact & s.cliExtra &
-    "}, \"package_manager\": {\"state\": \"" & s.state & "\", \"artifact\": " &
-    s.pmArtifact &
+    "\"rt-1\", \"module_host\": \"" & hostExe & "\"" & s.runtimeExtra & "}, \"policy\": " &
+    s.policy & ", \"modules\": [" & s.modules.join(", ") & "], \"cli\": {\"artifact\": " &
+    s.cliArtifact & s.cliExtra & "}, \"package_manager\": {\"state\": \"" & s.state &
+    "\", \"artifact\": " & s.pmArtifact &
     ", \"storage\": [{\"binding\": \"main\", \"instance\": \"st\"}], \"catalog\": " &
     s.catalog & "}" & s.extra & "}"
 
@@ -118,7 +135,7 @@ proc systemPins(s: Setting): Result[seq[FactPin], string] =
 proc pinned(): seq[FactPin] =
   systemPins(Setting()).expect("the pinned configuration")
 
-when defined(posix):
+when defined(posix) or defined(windows):
   if writeRequested():
     # [G685] Before any suite: unittest2 would take the flag for a test-name filter.
     writeTable(TablePath, Title, pinned())
@@ -127,7 +144,7 @@ when defined(posix):
 
 template posixTest(name: string, body: untyped) =
   test name:
-    when defined(posix):
+    when defined(posix) or defined(windows):
       body
     else:
       skip()
@@ -179,15 +196,11 @@ suite "G569's pins on the daemon's side [IMPL-DECISION G569] [IMPL-DECISION G685
       ("cli settings", Setting(cliExtra: ", \"workers\": 2, \"streams\": 3")),
       (
         "another lcn_call library",
-        Setting(cliArtifact: artifact("lcn_call", "/srv/lib/liblcn_call.so", Ones32)),
+        Setting(cliArtifact: artifact("lcn_call", CliPath2, Ones32)),
       ),
       (
         "another Package Manager library",
-        Setting(
-          pmArtifact: artifact(
-            "logos_package_manager", "/srv/pm/liblogos_package_manager.so", Ones32
-          )
-        ),
+        Setting(pmArtifact: artifact("logos_package_manager", PmPath2, Ones32)),
       ),
       (
         "another catalog",

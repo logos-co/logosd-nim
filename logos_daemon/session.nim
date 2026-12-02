@@ -28,6 +28,9 @@ when defined(posix):
   import std/posix
 
   import std/importutils
+elif defined(windows):
+  import std/importutils
+  import ./winutil
 
 export results
 
@@ -56,7 +59,11 @@ const
   LogName* = "logosd.log" ## [G560] under `logs/`, the current start's
   OldLogs* = 3 ## [G560] earlier starts' logs kept: logosd.log.1 (the last) to .3
   MaxHolderBytes = 32 ## [G560] the lock file's holder record, bounded
-  HolderPrograms = ["logosd", "logosctl"] ## [G560] the programs a record may name
+  HolderPrograms =
+    when defined(windows):
+      ["logosd.exe", "logosctl.exe", "logosd", "logosctl"]
+    else:
+      ["logosd", "logosctl"] ## [G560] the programs a record may name
   MaxConfigBytes* = 64 * 1024 * 1024 ## [IMPL] daemon-config.cbor's bound
   SessionBusy* = "another logosd or an offline logosctl command holds this session"
 
@@ -132,19 +139,27 @@ proc entryExists*(path: string): bool =
   when defined(posix):
     var st: Stat
     lstat(cstring(path), st) == 0
+  elif defined(windows):
+    winEntryExists(path)
   else:
     fileExists(path) or dirExists(path) or symlinkExists(path)
 
 proc resolveSession*(flag = ""): Result[Session, string] =
   ## [G88] `--session-dir`, else `$LOGOSCTL_SESSION_DIR`, else
-  ## `$HOME/.logos-core`; relative paths are taken from the working directory.
+  ## `$HOME/.logos-core` (Windows: `%USERPROFILE%\.logos-core` when `HOME` is
+  ## unset); relative paths are taken from the working directory.
   var dir = flag
   if dir.len == 0:
     dir = getEnv(SessionEnv)
   if dir.len == 0:
-    let home = getEnv("HOME")
+    var home = getEnv("HOME")
+    when defined(windows):
+      if home.len == 0:
+        home = getEnv("USERPROFILE")
     if home.len == 0:
-      return err("no session directory: set --session-dir, " & SessionEnv & " or HOME")
+      let envHint = when defined(windows): "HOME or USERPROFILE" else: "HOME"
+      return
+        err("no session directory: set --session-dir, " & SessionEnv & " or " & envHint)
     dir = home / DefaultSessionName
   try:
     dir = absolutePath(dir).normalizedPath
@@ -187,6 +202,18 @@ proc recordHolder(l: DurableLock) =
     let text = $getpid() & " " & getAppFilename().extractFilename & "\n"
     if ftruncate(l.fd, 0) == 0:
       discard pwrite(l.fd, unsafeAddr text[0], text.len, 0)
+  elif defined(windows):
+    privateAccess(DurableLock)
+    try:
+      var prog = getAppFilename().extractFilename
+      if prog.toLowerAscii.endsWith(".exe"):
+        prog = prog[0 ..< prog.len - 4]
+      # Byte 0 is held by `durable.acquire`'s mandatory `LockFileEx(0, 1)`.
+      # Prefix with one byte so `holderOf` reads the unlocked tail from offset 1.
+      let text = " " & $getCurrentProcessId() & " " & prog & "\n"
+      discard winWriteHandleTruncate(l.handle, text)
+    except CatchableError:
+      discard
 
 proc lockSession*(s: Session): Result[DurableLock, string] =
   ## The session's lock, held until released: logosd while it runs, an
@@ -201,10 +228,12 @@ proc lockSession*(s: Session): Result[DurableLock, string] =
 
 func parseHolder*(text: string): Opt[Holder] =
   ## [G560] A holder record, parsed strictly: decimal digits (no leading
-  ## zero), one space, `logosd` or `logosctl`, an optional newline. Anything
-  ## else is none, never shown.
+  ## zero), one space, `logosd` or `logosctl` (or `.exe` on Windows), an
+  ## optional newline. Anything else is none, never shown.
   var t = text
   if t.len > 0 and t[^1] == '\n':
+    t.setLen(t.len - 1)
+  if t.len > 0 and t[^1] == '\r':
     t.setLen(t.len - 1)
   let sp = t.find(' ')
   if sp < 1 or sp > 10 or t[0] == '0':
@@ -234,7 +263,19 @@ proc holderOf*(s: Session): Opt[Holder] =
     if bytes.len > 0:
       copyMem(addr text[0], unsafeAddr bytes[0], bytes.len)
     let h = parseHolder(text)
-    if h.isNone or (kill(Pid(h.get.pid), 0) != 0 and errno != EPERM):
+    if h.isNone:
+      return Opt.none(Holder)
+    if kill(Pid(h.get.pid), 0) != 0 and errno != EPERM:
+      return Opt.none(Holder)
+    h
+  elif defined(windows):
+    let r = winReadUnlockedTail(s.dir / LockName, 1'i64, MaxHolderBytes)
+    if r.isErr:
+      return Opt.none(Holder)
+    let h = parseHolder(r.get)
+    if h.isNone:
+      return Opt.none(Holder)
+    if not winProcessAlive(h.get.pid):
       return Opt.none(Holder)
     h
   else:
@@ -251,8 +292,8 @@ proc readSessionFile*(
     path: string, maxBytes = MaxConfigBytes
 ): Result[Opt[seq[byte]], string] =
   ## [IMPL] A session file, refused when it is not a regular file owned by
-  ## this user with mode 0600 (a link is refused, never followed). None when
-  ## the file is absent.
+  ## this user with mode 0600 (Windows: protected self-only DACL, never a
+  ## reparse point). None when the file is absent.
   when defined(posix):
     var st: Stat
     if lstat(cstring(path), st) != 0:
@@ -265,6 +306,9 @@ proc readSessionFile*(
       return err(path & " is owned by another user")
     if (int(st.st_mode) and 0o077) != 0:
       return err(path & " is accessible to group or other")
+  elif defined(windows):
+    if not ?winCheckSelfOnlyFile(path):
+      return ok(Opt.none(seq[byte]))
   readBounded(path, maxBytes)
 
 when defined(posix):
@@ -293,12 +337,15 @@ when defined(posix):
     ok()
 
 proc resetRunDir*(s: Session): Result[void, string] =
-  ## [IMPL] `run/` emptied and made again, 0700, while logosd holds the lock
-  ## and before the Runtime exists (TRANSPORT l.1101), so a socket left by a
-  ## killed daemon never blocks a restart. No link is followed. `work/` is
-  ## never emptied: it holds the Module Hosts' restart locks (G275).
+  ## [IMPL] `run/` emptied and made again, 0700 (Windows: protected self-only
+  ## DACL), while logosd holds the lock and before the Runtime exists
+  ## (TRANSPORT l.1101), so a socket left by a killed daemon never blocks a
+  ## restart. No link is followed. `work/` is never emptied: it holds the
+  ## Module Hosts' restart locks (G275).
   when defined(posix):
     ?removeTree(s.runDir)
+  elif defined(windows):
+    ?winRemoveTreeNoFollow(s.runDir)
   ensurePrivateDir(s.runDir).isOkOr:
     return err(error)
   ensurePrivateDir(s.endpointDir).isOkOr:

@@ -39,6 +39,7 @@ from logos_sdk/kit/rcclient import checkBinding, `$`
 import logos_core/runtime/bell
 import logos_core/transport/io/[peercred, sock]
 import ../logging
+from ../ctlwire import isSameOwner
 import
   ./[
     cli_types, commands, lcn_call_configuration_types, lcn_call_kit, nodes, routes,
@@ -47,6 +48,8 @@ import
 
 when defined(posix):
   import std/posix except Stat
+elif defined(windows):
+  import ../winutil
 
 export results
 
@@ -109,13 +112,19 @@ type
     cond: Cond
     env: Env
     listenFd, wakeR, wakeW: cint
-    dev, ino: uint64 ## the bound socket's identity, for the unlink
+    when defined(windows):
+      wakeEv: uint
+      volSerial: uint64
+      fileId: array[16, byte]
+    else:
+      dev, ino: uint64 ## the bound socket's identity, for the unlink
     path: SharedBuf
     idleTimeoutMs, workers, streams, threads: int
     queue: ptr UncheckedArray[Conn]
     qHead, qLen, inService: int
     oneShots, streaming: int ## commands in service, by kind
     active: ptr UncheckedArray[cint] ## per thread: its connection, or -1
+    activeStream: ptr UncheckedArray[bool] ## per thread: currently serving a stream
     serving, closing: bool
     stopping: Atomic[bool] ## set before the cancel `stop` gives every command
     acceptThread: Thread[ptr Server]
@@ -225,7 +234,10 @@ proc serve(s: ptr Server, worker: int, c: Conn) =
     wipeTyped(job.msg)
   let checked =
     if m.isOk:
-      checkMessage(job.msg, fds.len)
+      when defined(windows):
+        checkMessage(job.msg, job.msg.fds.len)
+      else:
+        checkMessage(job.msg, fds.len)
     else:
       Result[void, string].err(m.error)
   if checked.isErr:
@@ -252,7 +264,17 @@ proc serve(s: ptr Server, worker: int, c: Conn) =
     closeAll(fds)
     s.give(stream)
     return
+  withLock s.lock:
+    s.activeStream[worker] = stream
+  when defined(windows):
+    var winConn: WinCliConn
+    initWinCliConn(winConn, c.fd)
+    defer:
+      deinitWinCliConn(winConn)
+    job.winConn = addr winConn
   let d = commands.run(s.env, job)
+  withLock s.lock:
+    s.activeStream[worker] = false
   closeAll(fds) # [G344] before `done`: a reader of a pipe sees its end
   s.give(stream)
   logInfo(
@@ -260,7 +282,15 @@ proc serve(s: ptr Server, worker: int, c: Conn) =
       " pid " & pidText(c.pid) & ": exit " & $d.exit &
       (if d.code.len > 0: " " & d.code else: "")
   )
-  s.reply(c.fd, doneReply(d.exit))
+  when defined(windows):
+    let encoded = doneReply(d.exit).encode
+    if encoded.isOk and encoded.get.len > 0:
+      var bytes = encoded.get
+      discard winSendConnTagged(
+        addr winConn, WinTagReply, addr bytes[0], bytes.len, s.idleTimeoutMs
+      )
+  else:
+    s.reply(c.fd, doneReply(d.exit))
 
 proc workerMain(arg: (ptr Server, int)) {.thread.} =
   let (s, worker) = arg
@@ -281,13 +311,16 @@ proc workerMain(arg: (ptr Server, int)) {.thread.} =
     withLock s.lock:
       dec s.inService
       s.active[worker] = -1
-    discard fdClose(c.fd)
+    when defined(windows):
+      winGracefulClose(c.fd)
+    else:
+      discard fdClose(c.fd)
   releasePerThread()
 
 proc admit(s: ptr Server, fd: cint) =
-  ## [G344; BCP l.390, l.394] The owner's uid, or closed with nothing written.
+  ## [G344; BCP l.390, l.394] The owner's uid (or SID on Windows), or closed with nothing written.
   let peer = credOf(fd)
-  if peer.isErr or peer.get.uid != effectiveUid():
+  if peer.isErr or not isSameOwner(peer.get):
     let who =
       if peer.isErr:
         "a connection whose credentials are unreadable (" & peer.error & ")"
@@ -316,7 +349,10 @@ proc admit(s: ptr Server, fd: cint) =
     else:
       LcnCliRefusedReasonChoiceKind.Closing
   s.reply(fd, refusedReply(reason))
-  discard fdClose(fd)
+  when defined(windows):
+    winGracefulClose(fd)
+  else:
+    discard fdClose(fd)
 
 proc acceptMain(s: ptr Server) {.thread.} =
   when defined(posix):
@@ -337,6 +373,31 @@ proc acceptMain(s: ptr Server) {.thread.} =
           s.logRefusal("accept: " & $strerror(cint(-fd)))
         continue
       admit(s, fd)
+  elif defined(windows):
+    let acceptEv = winCreateEvent()
+    if acceptEv == 0:
+      logError("lcn_call: CreateEvent failed")
+    else:
+      defer:
+        discard winEventSelect(s.listenFd, 0'u, 0'i32)
+        discard winCloseHandle(acceptEv)
+      if winEventSelect(s.listenFd, acceptEv, WIN_FD_ACCEPT or WIN_FD_CLOSE) < 0:
+        logError("lcn_call: WSAEventSelect(FD_ACCEPT) failed")
+      else:
+        while not s.isClosing:
+          while not s.isClosing:
+            let fd = sockAccept(s.listenFd)
+            if fd < 0:
+              if not wouldBlock(fd):
+                s.logRefusal("accept: " & errText(cint(-fd)))
+              break
+            admit(s, fd)
+          if s.isClosing:
+            break
+          let idx = winWaitTwoHandles(s.wakeEv, acceptEv, WIN_INFINITE)
+          if idx == 0 or idx < 0:
+            break
+          discard winEnumEvents(s.listenFd, acceptEv, nil, nil, nil, nil, nil)
   releasePerThread()
 
 proc reaperMain(s: ptr Server) {.thread.} =
@@ -356,10 +417,16 @@ proc fail(message: string): Result[CallServer, InvocationFailure] =
   logError("lcn_call: cannot start: " & message)
   err(failure(ecModule, message))
 
-proc bindSocket(path: string): Result[(cint, uint64, uint64), string] =
-  ## [G344] The socket at `path`, 0600, listening. A socket of this uid left
-  ## there by an earlier realization of this instance is removed; anything
-  ## else is refused, never followed or removed.
+when defined(windows):
+  type BoundSocket = tuple[fd: cint, volSerial: uint64, fileId: array[16, byte]]
+else:
+  type BoundSocket = tuple[fd: cint, dev: uint64, ino: uint64]
+
+proc bindSocket(path: string): Result[BoundSocket, string] =
+  ## [G344] The socket at `path`, 0600 (Windows: protected self-only DACL),
+  ## listening. A socket of this owner left there by an earlier realization of
+  ## this instance is removed; anything else is refused, never followed or
+  ## removed.
   when defined(posix):
     if not fitsSunPath(path):
       return err(path & " does not fit sun_path (" & $(sunPathMax() - 1) & " bytes)")
@@ -390,6 +457,44 @@ proc bindSocket(path: string): Result[(cint, uint64, uint64), string] =
       discard fdClose(fd)
       return err(path & ": listen: " & $strerror(cint(-l)))
     ok((fd, st.dev, st.ino))
+  elif defined(windows):
+    if not unixStreamSupported():
+      return err("unix-stream is not supported on this Windows build")
+    if not fitsSunPath(path):
+      return err(path & " does not fit sun_path (" & $(sunPathMax() - 1) & " bytes)")
+    var stale: WinFileInfo
+    if winFileInfo(cstring(path), addr stale) == 0:
+      if stale.is_af_unix == 0 or stale.is_owner_self == 0:
+        return err(path & " exists and is not a socket of this user")
+      if winDeleteFile(cstring(path)) < 0:
+        return err(path & ": cannot remove stale socket")
+    elif winEntryExists(path):
+      return err(path & " exists and is not a socket of this user")
+    let fd = unixSocket()
+    if fd < 0:
+      return err("socket: " & errText(cint(-fd)))
+    let b = sockBind(fd, cstring(path))
+    if b < 0:
+      discard fdClose(fd)
+      return err(path & ": bind: " & errText(cint(-b)))
+    var errBuf: array[256, char]
+    if winProtectPath(cstring(path), 0'i32, addr errBuf[0], cint(errBuf.len)) < 0:
+      let e = $cast[cstring](addr errBuf[0])
+      discard winDeleteFile(cstring(path))
+      discard fdClose(fd)
+      return err(path & ": protect: " & e)
+    var info: WinFileInfo
+    if winFileInfo(cstring(path), addr info) < 0 or info.is_af_unix == 0 or
+        info.is_owner_self == 0:
+      discard winDeleteFile(cstring(path))
+      discard fdClose(fd)
+      return err(path & " is not the socket just bound")
+    let l = sockListen(fd, Backlog)
+    if l < 0:
+      discard winDeleteFile(cstring(path))
+      discard fdClose(fd)
+      return err(path & ": listen: " & errText(cint(-l)))
+    ok((fd, info.vol_serial, info.file_id))
   else:
     err("lcn_call's socket is not supported on this platform")
 
@@ -401,6 +506,12 @@ proc unlinkOwn(s: ptr Server) =
     if lstatPath(cstring(path), addr st) == 0 and st.isSocket and st.dev == s.dev and
         st.ino == s.ino:
       discard unlink(cstring(path))
+  elif defined(windows):
+    let path = textOf(s.path)
+    var info: WinFileInfo
+    if winFileInfo(cstring(path), addr info) == 0 and info.is_af_unix != 0 and
+        info.vol_serial == s.volSerial and info.file_id == s.fileId:
+      discard winDeleteFile(cstring(path))
 
 proc freeServer(s: ptr Server) =
   free(s.path)
@@ -408,6 +519,8 @@ proc freeServer(s: ptr Server) =
     deallocShared(s.queue)
   if s.active != nil:
     deallocShared(s.active)
+  if s.activeStream != nil:
+    deallocShared(s.activeStream)
   if s.workerThreads != nil:
     deallocShared(s.workerThreads)
   if s.reaperBell != nil:
@@ -425,11 +538,19 @@ proc stop(s: ptr Server) =
       if s.active[i] >= 0:
         when defined(posix):
           discard shutdown(SocketHandle(s.active[i]), SHUT_RD)
+        elif defined(windows):
+          if not s.activeStream[i]:
+            discard shutdownBoth(s.active[i])
     broadcast(s.cond)
+  when defined(windows):
+    s.env.hub.wakeAll()
   unlinkOwn(s)
   when defined(posix):
     var one = [byte(1)]
     discard write(s.wakeW, addr one[0], 1)
+  elif defined(windows):
+    if s.wakeEv != 0:
+      discard winSetEvent(s.wakeEv)
   s.reaperBell.ring()
   if s.acceptStarted:
     joinThread(s.acceptThread)
@@ -445,8 +566,13 @@ proc stop(s: ptr Server) =
       s.qHead = (s.qHead + 1) mod s.threads
       dec s.qLen
   discard fdClose(s.listenFd)
-  discard fdClose(s.wakeR)
-  discard fdClose(s.wakeW)
+  when defined(posix):
+    discard fdClose(s.wakeR)
+    discard fdClose(s.wakeW)
+  elif defined(windows):
+    if s.wakeEv != 0:
+      discard winCloseHandle(s.wakeEv)
+      s.wakeEv = 0
 
 proc initModule(
     _: type CallServer, init: ModuleInit, config: LcnCallSettings
@@ -470,8 +596,9 @@ proc initModule(
     return fail("streams is 1 to " & $MaxStreams)
   if config.idle_timeout_ms == 0 or config.route_idle_ms == 0:
     return fail("idle_timeout_ms and route_idle_ms are at least 1")
-  let (fd, dev, ino) = bindSocket(config.socket).valueOr:
+  let bound = bindSocket(config.socket).valueOr:
     return fail(error)
+  let fd = bound.fd
   var pipeFds: array[2, cint]
   when defined(posix):
     if pipe(pipeFds) != 0:
@@ -481,6 +608,12 @@ proc initModule(
       return fail("pipe: " & e)
     for f in pipeFds:
       discard fcntl(f, F_SETFD, FD_CLOEXEC)
+  elif defined(windows):
+    let wakeEv = winCreateEvent()
+    if wakeEv == 0:
+      discard winDeleteFile(cstring(config.socket))
+      discard fdClose(fd)
+      return fail("CreateEvent failed")
   let threads = workers + streams
   let s = cast[ptr Server](allocShared0(sizeof(Server)))
   initLock(s.lock)
@@ -497,10 +630,17 @@ proc initModule(
   )
   s.env.routes.setEndHook(routeEnd, hub)
   s.listenFd = fd
-  s.dev = dev
-  s.ino = ino
-  s.wakeR = pipeFds[0]
-  s.wakeW = pipeFds[1]
+  when defined(windows):
+    s.volSerial = bound.volSerial
+    s.fileId = bound.fileId
+    s.wakeEv = wakeEv
+    s.wakeR = -1
+    s.wakeW = -1
+  else:
+    s.dev = bound.dev
+    s.ino = bound.ino
+    s.wakeR = pipeFds[0]
+    s.wakeW = pipeFds[1]
   s.path = share(config.socket)
   s.idleTimeoutMs = int(config.idle_timeout_ms)
   s.workers = workers
@@ -508,6 +648,7 @@ proc initModule(
   s.threads = threads
   s.queue = cast[ptr UncheckedArray[Conn]](allocShared0(sizeof(Conn) * threads))
   s.active = cast[ptr UncheckedArray[cint]](allocShared0(sizeof(cint) * threads))
+  s.activeStream = cast[ptr UncheckedArray[bool]](allocShared0(sizeof(bool) * threads))
   for i in 0 ..< threads:
     s.active[i] = -1
   s.workerThreads = cast[ptr UncheckedArray[Thread[(ptr Server, int)]]](allocShared0(

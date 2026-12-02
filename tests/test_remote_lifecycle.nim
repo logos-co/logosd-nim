@@ -12,8 +12,21 @@
 ## that then ends (the spawning thread) needs inbound Runtime Control: it is
 ## `test_remote_rc`'s.
 
-when defined(posix):
-  import std/[os, posix, strutils]
+when defined(posix) or defined(windows):
+  import std/[net, os, strutils]
+  when defined(posix):
+    import std/posix
+    # [DECISIONS I147] hostspawn.c's spawn through hostsup's declaration, the only one: a copy here
+    # fell behind G492's `system` parameter, the pid came back unset and the harness signalled pid -1.
+    from logos_core/runtime/hostsup import lcnHostSpawn
+    var environ {.importc.}: cstringArray
+    proc flock(fd: cint, op: cint): cint {.importc, header: "<sys/file.h>".}
+  elif defined(windows):
+    import logos_core/durable
+    import logos_core/testing/modulehostbuild
+    import logos_core/transport/io/sock except OsError
+    import ../logos_daemon/winutil
+    type Pid = int
   from std/times import epochTime
   import unittest2
   import logos_sdk_common/cbor
@@ -26,16 +39,9 @@ when defined(posix):
   import logos_core/runtime/host
   from std/unicode import validateUtf8
   from logos_core/runtime/remotesup import cutMessage, ReplyMessageMax
-  # [DECISIONS I147] hostspawn.c's spawn through hostsup's declaration, the only one: a copy here
-  # fell behind G492's `system` parameter, the pid came back unset and the harness signalled pid -1.
-  from logos_core/runtime/hostsup import lcnHostSpawn
   import
     ./support/[daemonbuild, daemonproc, rchannel],
     logos_core/testing/[remotebuild, shortdir, signals, slowdown, tls_fixtures]
-
-  var environ {.importc.}: cstringArray
-
-  proc flock(fd: cint, op: cint): cint {.importc, header: "<sys/file.h>".}
 
   const
     ReadyMs = 120_000 * Slow
@@ -59,43 +65,48 @@ when defined(posix):
 
   proc freePort(): uint16 =
     ## A loopback port nothing listens on now.
-    let fd = socket(posix.AF_INET, posix.SOCK_STREAM, 0)
-    doAssert fd.cint >= 0
-    var sa: Sockaddr_in
-    sa.sin_family = TSa_Family(posix.AF_INET)
-    sa.sin_addr.s_addr = htonl(0x7f000001'u32)
-    doAssert bindSocket(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
-    var len = SockLen(sizeof(sa))
-    doAssert getsockname(fd, cast[ptr SockAddr](addr sa), addr len) == 0
-    result = ntohs(sa.sin_port)
-    discard close(fd)
+    let s = newSocket()
+    s.bindAddr(Port(0), "127.0.0.1")
+    result = uint16(s.getLocalAddr()[1])
+    s.close()
 
-  proc boundListener(): (cint, uint16) =
-    ## A listening loopback socket, close-on-exec, and its port.
-    let fd = socket(posix.AF_INET, posix.SOCK_STREAM, 0)
-    doAssert fd.cint >= 0
-    discard fcntl(fd.cint, F_SETFD, FD_CLOEXEC)
-    var sa: Sockaddr_in
-    sa.sin_family = TSa_Family(posix.AF_INET)
-    sa.sin_addr.s_addr = htonl(0x7f000001'u32)
-    doAssert bindSocket(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
-    doAssert listen(fd, 16) == 0
-    var len = SockLen(sizeof(sa))
-    doAssert getsockname(fd, cast[ptr SockAddr](addr sa), addr len) == 0
-    (fd.cint, ntohs(sa.sin_port))
+  when defined(posix):
+    proc boundListener(): (cint, uint16) =
+      ## A listening loopback socket, close-on-exec, and its port.
+      let fd = socket(posix.AF_INET, posix.SOCK_STREAM, 0)
+      doAssert fd.cint >= 0
+      discard fcntl(fd.cint, F_SETFD, FD_CLOEXEC)
+      var sa: Sockaddr_in
+      sa.sin_family = TSa_Family(posix.AF_INET)
+      sa.sin_addr.s_addr = htonl(0x7f000001'u32)
+      doAssert bindSocket(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
+      doAssert listen(fd, 16) == 0
+      var len = SockLen(sizeof(sa))
+      doAssert getsockname(fd, cast[ptr SockAddr](addr sa), addr len) == 0
+      (fd.cint, ntohs(sa.sin_port))
 
-  proc gone(pid: Pid, ms: int): bool =
-    ## `pid` no longer exists within `ms`. A child of this process is reaped.
-    requirePid(pid, "wait on")
-    let until = epochTime() + float(ms) / 1000
-    while true:
-      var status: cint
-      discard waitpid(pid, status, WNOHANG)
-      if pidGone(pid):
-        return true
-      if epochTime() > until:
-        return false
-      sleep(10)
+    proc gone(pid: Pid, ms: int): bool =
+      ## `pid` no longer exists within `ms`. A child of this process is reaped.
+      requirePid(pid, "wait on")
+      let until = epochTime() + float(ms) / 1000
+      while true:
+        var status: cint
+        discard waitpid(pid, status, WNOHANG)
+        if pidGone(pid):
+          return true
+        if epochTime() > until:
+          return false
+        sleep(10)
+
+  elif defined(windows):
+    proc gone(pid: int, ms: int): bool =
+      let until = epochTime() + float(ms) / 1000
+      while true:
+        if not winProcessAlive(pid):
+          return true
+        if epochTime() > until:
+          return false
+        sleep(10)
 
   proc closedWithin(s: TlsStream, ms: int): bool =
     ## The peer sees its connection end within `ms`: the read ends, with no
@@ -202,14 +213,22 @@ when defined(posix):
           result.add(path)
 
   proc listenerPid(c: Case): Pid =
-    ## The pid the listener process wrote into its restart lock.
-    let paths = c.lockPaths
-    if paths.len != 1:
-      return Pid(-1)
-    try:
-      Pid(parseInt(readFile(paths[0]).strip))
-    except IOError, ValueError:
+    ## The pid the listener process wrote into its restart lock (or on Windows,
+    ## where the lock handle uses `dwShareMode = 0`, the live `logos_remote.exe`
+    ## process matching `rExe`).
+    when defined(windows):
+      let pids = hostPids(rExe)
+      if pids.len == 1:
+        return Pid(pids[0])
       Pid(-1)
+    else:
+      let paths = c.lockPaths
+      if paths.len != 1:
+        return Pid(-1)
+      try:
+        Pid(parseInt(readFile(paths[0]).strip))
+      except IOError, ValueError:
+        Pid(-1)
 
   proc dial(c: Case): Result[TlsStream, string] =
     result = waitFor connect(
@@ -244,7 +263,10 @@ when defined(posix):
       let d = c.start()
       check c.ready(d)
       let pid = c.listenerPid
-      check pid > 0 and signalPid(pid, 0) == 0
+      when defined(posix):
+        check pid > 0 and signalPid(pid, 0) == 0
+      elif defined(windows):
+        check pid > 0 and winProcessAlive(pid)
       let s = c.dial()
       check s.isOk
       if s.isOk:
@@ -281,17 +303,30 @@ when defined(posix):
     test "[plan §3.1 item 3] [IMPL-DECISION G411] a restart lock another process holds: logosd refuses to start, naming the lock and the pid written in it":
       let c = newCase()
       let dir = remoteLockDir(c.s.workDir)
-      createDir(dir)
+      when defined(windows):
+        doAssert ensurePrivateDir(dir).isOk
+      else:
+        createDir(dir)
       let path = dir / "listener-00000000000000000000000000000000.lock"
       writeFile(path, "424242\n")
-      let fd = open(cstring(path), O_RDWR or O_CLOEXEC)
-      check fd >= 0
-      check flock(fd, 2) == 0 # LOCK_EX
+      when defined(posix):
+        let fd = open(cstring(path), O_RDWR or O_CLOEXEC)
+        check fd >= 0
+        check flock(fd, 2) == 0 # LOCK_EX
+      elif defined(windows):
+        var lkH: uint = 0
+        check winLockExclusiveOpen(cstring(path), 0'i32, addr lkH) == 0
       let d = c.start()
       check waitExit(d, ReadyMs) == 1
       let log = d.errText
-      check path in log and "by process 424242" in log
-      discard close(fd)
+      when defined(windows):
+        check path in log and "is held" in log
+      else:
+        check path in log and "by process 424242" in log
+      when defined(posix):
+        discard close(fd)
+      elif defined(windows):
+        discard winCloseHandle(lkH)
       let d2 = c.start()
       check c.ready(d2)
       check stopChild(d2, StopMs) == 0
@@ -306,19 +341,20 @@ when defined(posix):
       killChild(d)
       check pid.gone(EndMs)
 
-    test "[plan §3.1 items 1 and 3] a stopped process ends with logosd: on Linux by its parent-death signal, and on both systems as a stopped member of an orphaned process group (SIGHUP, then SIGCONT); the next start succeeds":
-      let c = newCase()
-      let d = c.start()
-      check c.ready(d)
-      let pid = c.listenerPid
-      require pid > 0
-      check signalPid(pid, SIGSTOP) == 0
-      killChild(d)
-      check pid.gone(EndMs)
-      check checkRemoteLocks(c.s.workDir).isOk
-      let d2 = c.start()
-      check c.ready(d2)
-      check stopChild(d2, StopMs) == 0
+    when defined(posix):
+      test "[plan §3.1 items 1 and 3] a stopped process ends with logosd: on Linux by its parent-death signal, and on both systems as a stopped member of an orphaned process group (SIGHUP, then SIGCONT); the next start succeeds":
+        let c = newCase()
+        let d = c.start()
+        check c.ready(d)
+        let pid = c.listenerPid
+        require pid > 0
+        check signalPid(pid, SIGSTOP) == 0
+        killChild(d)
+        check pid.gone(EndMs)
+        check checkRemoteLocks(c.s.workDir).isOk
+        let d2 = c.start()
+        check c.ready(d2)
+        check stopChild(d2, StopMs) == 0
 
     test "[plan §3.1 item 5] an orderly stop: every process is gone and every lock free before logosd exits, and a restart at once succeeds":
       let c = newCase()
@@ -327,7 +363,10 @@ when defined(posix):
       let pid = c.listenerPid
       require pid > 0
       check stopChild(d, StopMs) == 0
-      check pidGone(pid)
+      when defined(posix):
+        check pidGone(pid)
+      elif defined(windows):
+        check not winProcessAlive(pid)
       check checkRemoteLocks(c.s.workDir).isOk
       let d2 = c.start()
       check c.ready(d2)
@@ -339,126 +378,128 @@ when defined(posix):
 
   # logos_remote under a harness ---------------------------------------------------------------
 
-  proc spawnRemote(args: openArray[string], carrier, listener, lock: cint): Pid =
-    var strs = @["logos_remote"] & @args
-    var argv = allocCStringArray(strs)
-    defer:
-      deallocCStringArray(argv)
-    var pid: cint = -1
-    doAssert lcnHostSpawn(
-      cstring(rExe), argv, environ, carrier, listener, lock, -1, addr pid
-    ) == 0
-    requirePid(pid, "wait on") # [I147] never a wait or a signal on pid -1
-    Pid(pid)
+  when defined(posix):
+    proc spawnRemote(args: openArray[string], carrier, listener, lock: cint): Pid =
+      var strs = @["logos_remote"] & @args
+      var argv = allocCStringArray(strs)
+      defer:
+        deallocCStringArray(argv)
+      var pid: cint = -1
+      doAssert lcnHostSpawn(
+        cstring(rExe), argv, environ, carrier, listener, lock, -1, addr pid
+      ) == 0
+      requirePid(pid, "wait on") # [I147] never a wait or a signal on pid -1
+      Pid(pid)
 
-  proc exitOf(pid: Pid, ms: int): int =
-    requirePid(pid, "wait on")
-    let until = epochTime() + float(ms) / 1000
-    while true:
-      var status: cint
-      let r = waitpid(pid, status, WNOHANG)
-      if r == pid:
-        if WIFEXITED(status):
-          return int(WEXITSTATUS(status))
-        return 128 + int(WTERMSIG(status))
-      if epochTime() > until:
-        discard signalPid(pid, SIGKILL)
-        discard waitpid(pid, status, 0)
-        return -1
-      sleep(10)
+    proc exitOf(pid: Pid, ms: int): int =
+      requirePid(pid, "wait on")
+      let until = epochTime() + float(ms) / 1000
+      while true:
+        var status: cint
+        let r = waitpid(pid, status, WNOHANG)
+        if r == pid:
+          if WIFEXITED(status):
+            return int(WEXITSTATUS(status))
+          return 128 + int(WTERMSIG(status))
+        if epochTime() > until:
+          discard signalPid(pid, SIGKILL)
+          discard waitpid(pid, status, 0)
+          return -1
+        sleep(10)
 
-  suite "remote: logos_remote under a harness [plan §3.1]":
-    teardown:
-      # Leaves daemonproc's list of children empty before the program ends:
-      # under orc its exit procedure would free it a second time
-      # (build/scratch/upstream/ISSUES.md 194).
-      killAll()
-      # The case's directories: kept if it failed (`shortdir`).
-      endCaseBases(testStatusIMPL == TestStatus.FAILED)
+    suite "remote: logos_remote under a harness [plan §3.1]":
+      teardown:
+        # Leaves daemonproc's list of children empty before the program ends:
+        # under orc its exit procedure would free it a second time
+        # (build/scratch/upstream/ISSUES.md 194).
+        killAll()
+        # The case's directories: kept if it failed (`shortdir`).
+        endCaseBases(testStatusIMPL == TestStatus.FAILED)
 
-    test "[plan §3.1 item 1] the control channel closed (fd 3): the process exits at once and its peer's connection ends":
-      let server = newParty(IdB)
-      let (mine, theirs) = socketPair()
-      let (lfd, port) = boundListener()
-      let work = makeShortBase("lrh", perCase = true)
-      let lockFd =
-        open(cstring(work / "l.lock"), O_RDWR or O_CREAT or O_CLOEXEC, Mode(0o600))
-      let pid = spawnRemote(["listener", ParentFlag & $getpid()], theirs, lfd, lockFd)
-      discard close(theirs)
-      discard close(lfd)
-      discard close(lockFd)
-      let e = endOf(mine)
-      check waitFor e.send(snapshotMessage(enrolled([a])))
-      check waitFor e.send(
-        toMessage(
-          LcnRchListen(certificate: server.cert, limits: limitsOf(fastConfig()))
+      test "[plan §3.1 item 1] the control channel closed (fd 3): the process exits at once and its peer's connection ends":
+        let server = newParty(IdB)
+        let (mine, theirs) = socketPair()
+        let (lfd, port) = boundListener()
+        let work = makeShortBase("lrh", perCase = true)
+        let lockFd =
+          open(cstring(work / "l.lock"), O_RDWR or O_CREAT or O_CLOEXEC, Mode(0o600))
+        let pid = spawnRemote(["listener", ParentFlag & $getpid()], theirs, lfd, lockFd)
+        discard close(theirs)
+        discard close(lfd)
+        discard close(lockFd)
+        let e = endOf(mine)
+        check waitFor e.send(snapshotMessage(enrolled([a])))
+        check waitFor e.send(
+          toMessage(
+            LcnRchListen(certificate: server.cert, limits: limitsOf(fastConfig()))
+          )
         )
-      )
-      var listening = false
-      let pump = proc() {.async: (raises: []).} =
-        var p = newProcessSigning(tlsServer)
-        var count: SignCount
-        while true:
-          let m = (await e.receive()).valueOr:
-            return
-          case m.kind
-          of LcnRchMessageKind.lcn_Rch_listening:
-            listening = true
-          of LcnRchMessageKind.lcn_Rch_sign:
-            let q = m.arm_lcn_Rch_sign
-            let r =
-              signWith(server.key, tlsServer, q.alg, q.input, p.limit, count, monoNs())
-            if not await e.send(signAnswer(q.id, r)):
+        var listening = false
+        let pump = proc() {.async: (raises: []).} =
+          var p = newProcessSigning(tlsServer)
+          var count: SignCount
+          while true:
+            let m = (await e.receive()).valueOr:
               return
-          else:
-            discard
-      asyncSpawn pump()
-      for _ in 0 ..< ReadyMs div 10:
-        if listening:
-          break
-        waitFor sleepAsync(milliseconds(10))
-      check listening
-      let s = waitFor connect(
-        TlsTcpAddress(host: "127.0.0.1", port: port),
-        clientContext(a),
-        pinnedCheck([server]),
-        keySigner(a.key, tlsClient),
-        fastConfig(),
-      )
-      if s.isErr:
-        checkpoint(
-          "dial: " & s.error & "; the channel read " & $e.got & ", wrote " & $e.sent
+            case m.kind
+            of LcnRchMessageKind.lcn_Rch_listening:
+              listening = true
+            of LcnRchMessageKind.lcn_Rch_sign:
+              let q = m.arm_lcn_Rch_sign
+              let r = signWith(
+                server.key, tlsServer, q.alg, q.input, p.limit, count, monoNs()
+              )
+              if not await e.send(signAnswer(q.id, r)):
+                return
+            else:
+              discard
+        asyncSpawn pump()
+        for _ in 0 ..< ReadyMs div 10:
+          if listening:
+            break
+          waitFor sleepAsync(milliseconds(10))
+        check listening
+        let s = waitFor connect(
+          TlsTcpAddress(host: "127.0.0.1", port: port),
+          clientContext(a),
+          pinnedCheck([server]),
+          keySigner(a.key, tlsClient),
+          fastConfig(),
         )
-      check s.isOk
-      check readFile(work / "l.lock").strip == $pid
-      waitFor e.close()
-      check exitOf(pid, EndMs) == ExitLost
-      if s.isOk:
-        check s.get.closedWithin(EndMs)
-        waitFor s.get.close()
-      server.free()
+        if s.isErr:
+          checkpoint(
+            "dial: " & s.error & "; the channel read " & $e.got & ", wrote " & $e.sent
+          )
+        check s.isOk
+        check readFile(work / "l.lock").strip == $pid
+        waitFor e.close()
+        check exitOf(pid, EndMs) == ExitLost
+        if s.isOk:
+          check s.get.closedWithin(EndMs)
+          waitFor s.get.close()
+        server.free()
 
-    test "[plan §3.1, the macOS order] a parent already gone when the process starts: it exits at once; started without its descriptors or role, it exits 2":
-      let work = makeShortBase("lrg", perCase = true)
-      # A pid that existed and ended: a child of this process, reaped.
-      let child = spawnChild("/bin/sh", ["-c", "exit 0"], work, "gone")
-      check waitExit(child, EndMs) == 0
-      let gonePid = child.pid
-      let (mine, theirs) = socketPair()
-      let (lfd, _) = boundListener()
-      let lockFd =
-        open(cstring(work / "l.lock"), O_RDWR or O_CREAT or O_CLOEXEC, Mode(0o600))
-      let pid = spawnRemote(["listener", ParentFlag & $gonePid], theirs, lfd, lockFd)
-      discard close(theirs)
-      check exitOf(pid, EndMs) == ExitLost
-      # Not as logosd starts it.
-      let bare = spawnRemote(["listener"], mine, lfd, lockFd)
-      check exitOf(bare, EndMs) == ExitUsage
-      let noRole = spawnRemote([ParentFlag & $getpid()], mine, lfd, lockFd)
-      check exitOf(noRole, EndMs) == ExitUsage
-      discard close(mine)
-      discard close(lfd)
-      discard close(lockFd)
+      test "[plan §3.1, the macOS order] a parent already gone when the process starts: it exits at once; started without its descriptors or role, it exits 2":
+        let work = makeShortBase("lrg", perCase = true)
+        # A pid that existed and ended: a child of this process, reaped.
+        let child = spawnChild("/bin/sh", ["-c", "exit 0"], work, "gone")
+        check waitExit(child, EndMs) == 0
+        let gonePid = child.pid
+        let (mine, theirs) = socketPair()
+        let (lfd, _) = boundListener()
+        let lockFd =
+          open(cstring(work / "l.lock"), O_RDWR or O_CREAT or O_CLOEXEC, Mode(0o600))
+        let pid = spawnRemote(["listener", ParentFlag & $gonePid], theirs, lfd, lockFd)
+        discard close(theirs)
+        check exitOf(pid, EndMs) == ExitLost
+        # Not as logosd starts it.
+        let bare = spawnRemote(["listener"], mine, lfd, lockFd)
+        check exitOf(bare, EndMs) == ExitUsage
+        let noRole = spawnRemote([ParentFlag & $getpid()], mine, lfd, lockFd)
+        check exitOf(noRole, EndMs) == ExitUsage
+        discard close(mine)
+        discard close(lfd)
+        discard close(lockFd)
 
   suite "remote: the supervisor's answer to a start [IMPL]":
     test "[IMPL] a start's message is cut at 512 bytes back to the last complete code point: 511 ASCII bytes and a 3-byte character keep the 511 bytes, valid UTF-8":

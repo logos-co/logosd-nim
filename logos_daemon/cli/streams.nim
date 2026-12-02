@@ -37,6 +37,9 @@ from logos_sdk_common/base/entry import lcnCallback
 
 when defined(posix):
   import std/posix
+elif defined(windows):
+  import logos_core/transport/io/sock
+  import ../winutil
 
 export results
 
@@ -77,8 +80,13 @@ type
     ring: ptr UncheckedArray[Item]
     head, count, bytes: int
     ended: Ending
-    wakeR, wakeW: cint ## a byte per wake, read by the writer
-    abortR, abortW: cint ## written once, when the queue overflows
+    when defined(posix):
+      wakeR, wakeW: cint ## a byte per wake, read by the writer
+      abortR, abortW: cint ## written once, when the queue overflows
+    elif defined(windows):
+      wakeEv: uint
+      abortEv: uint
+      abortedFlag: bool
 
   Stream* = ptr StreamObj
 
@@ -93,11 +101,11 @@ type
     name*: int ## the index of its subscription
     data*: seq[byte]
 
-# Pipes -------------------------------------------------------------------------------------
+# Pipes / Win32 Events ----------------------------------------------------------------------
 
-proc pipePair(r, w: var cint): bool =
-  ## A close-on-exec, non-blocking pipe.
-  when defined(posix):
+when defined(posix):
+  proc pipePair(r, w: var cint): bool =
+    ## A close-on-exec, non-blocking pipe.
     var fds: array[2, cint]
     if pipe(fds) != 0:
       return false
@@ -107,14 +115,16 @@ proc pipePair(r, w: var cint): bool =
     r = fds[0]
     w = fds[1]
     true
-  else:
-    false
 
-proc poke(fd: cint) =
-  ## One byte; a full pipe already wakes its reader.
-  when defined(posix):
+  proc poke(fd: cint) =
+    ## One byte; a full pipe already wakes its reader.
     var b = 1'u8
     discard posix.write(fd, addr b, 1)
+
+elif defined(windows):
+  proc poke(ev: uint) =
+    if ev != 0:
+      discard winSetEvent(ev)
 
 # The hub -----------------------------------------------------------------------------------
 
@@ -140,7 +150,10 @@ proc noteEnd(h: Hub, key: pointer, sub: Opt[LogosSubscriptionId], reason: CError
         if hit and s.ended.kind == ekNone:
           s.ended =
             Ending(kind: (if sub.isNone: ekRoute else: ekSubscription), reason: reason)
-          poke(s.wakeW)
+          when defined(posix):
+            poke(s.wakeW)
+          elif defined(windows):
+            poke(s.wakeEv)
 
 proc routeEnd*(
     handle: pointer, sub: Opt[LogosSubscriptionId], reason: CErrorCode, data: pointer
@@ -176,6 +189,11 @@ proc freeStream*(data: pointer) {.nimcall, gcsafe, raises: [].} =
     for fd in [s.wakeR, s.wakeW, s.abortR, s.abortW]:
       if fd >= 0:
         discard posix.close(fd)
+  elif defined(windows):
+    if s.wakeEv != 0:
+      discard winCloseHandle(s.wakeEv)
+    if s.abortEv != 0:
+      discard winCloseHandle(s.abortEv)
   deinitLock(s.lock)
   deallocShared(s)
 
@@ -186,14 +204,24 @@ proc open*(h: Hub, key: pointer, names: int): Result[Stream, string] =
     return err("a stream has 1 to " & $MaxNames & " subscriptions")
   let s = cast[Stream](allocShared0(sizeof(StreamObj)))
   initLock(s.lock)
-  s.wakeR = -1
-  s.wakeW = -1
-  s.abortR = -1
-  s.abortW = -1
   s.ring = cast[ptr UncheckedArray[Item]](allocShared0(sizeof(Item) * MaxQueued))
-  if not pipePair(s.wakeR, s.wakeW) or not pipePair(s.abortR, s.abortW):
+  when defined(posix):
+    s.wakeR = -1
+    s.wakeW = -1
+    s.abortR = -1
+    s.abortW = -1
+    if not pipePair(s.wakeR, s.wakeW) or not pipePair(s.abortR, s.abortW):
+      freeStream(s)
+      return err("lcn_call cannot open a pipe for the stream")
+  elif defined(windows):
+    s.wakeEv = winCreateEvent()
+    s.abortEv = winCreateEvent()
+    if s.wakeEv == 0 or s.abortEv == 0:
+      freeStream(s)
+      return err("lcn_call cannot create events for the stream")
+  else:
     freeStream(s)
-    return err("lcn_call cannot open a pipe for the stream")
+    return err("lcn_call streams are not supported on this platform")
   s.key = key
   s.names = names
   for i in 0 ..< names:
@@ -236,7 +264,11 @@ proc onEvent(
       # provider's to send, not a terminal falling behind.
       if s.count >= MaxQueued or (s.count > 0 and s.bytes + n > MaxQueuedBytes):
         s.ended = Ending(kind: ekOverflow)
-        poke(s.abortW)
+        when defined(posix):
+          poke(s.abortW)
+        elif defined(windows):
+          s.abortedFlag = true
+          poke(s.abortEv)
       else:
         var p: ptr UncheckedArray[byte] = nil
         if n > 0:
@@ -247,7 +279,10 @@ proc onEvent(
         s.bytes += n
       wake = true
   if wake:
-    poke(s.wakeW)
+    when defined(posix):
+      poke(s.wakeW)
+    elif defined(windows):
+      poke(s.wakeEv)
 
 func handler*(): LogosEventHandler =
   ## The handler every stream subscribes with.
@@ -282,20 +317,44 @@ proc markEnded*(s: Stream, kind: EndKind, reason: CErrorCode) =
   withLock s.lock:
     if s.ended.kind == ekNone:
       s.ended = Ending(kind: kind, reason: reason)
-  poke(s.wakeW)
+  when defined(posix):
+    poke(s.wakeW)
+  elif defined(windows):
+    poke(s.wakeEv)
 
 proc ending*(s: Stream): Ending =
   withLock s.lock:
     result = s.ended
 
-proc wakeFd*(s: Stream): cint =
-  ## [G503] Readable once an event or an end woke the stream; `wait` with a
-  ## timeout of 0 empties it.
-  s.wakeR
+proc wakeAll*(h: Hub) =
+  ## Wakes every open stream (used when `lcn_call` is stopping).
+  if h == nil:
+    return
+  withLock h.lock:
+    for s in h.open:
+      if s == nil:
+        continue
+      when defined(posix):
+        poke(s.wakeW)
+      elif defined(windows):
+        poke(s.wakeEv)
 
-proc abortFd*(s: Stream): cint =
-  ## Readable once the queue has overflowed: a write to the terminal stops.
-  s.abortR
+when defined(posix):
+  proc wakeFd*(s: Stream): cint =
+    ## [G503] Readable once an event or an end woke the stream; `wait` with a
+    ## timeout of 0 empties it.
+    s.wakeR
+
+  proc abortFd*(s: Stream): cint =
+    ## Readable once the queue has overflowed: a write to the terminal stops.
+    s.abortR
+
+elif defined(windows):
+  proc wakeEv*(s: Stream): uint =
+    s.wakeEv
+
+  proc abortEv*(s: Stream): uint =
+    s.abortEv
 
 proc take*(s: Stream): seq[Event] =
   ## Everything queued, oldest first.
@@ -324,6 +383,14 @@ proc wait*(s: Stream, cancelFd: cint, timeoutMs: int): bool =
     var buf: array[64, byte]
     while posix.read(s.wakeR, addr buf[0], buf.len) > 0:
       discard
+    true
+  elif defined(windows):
+    let polled = winWaitSocket(cancelFd, false, timeoutMs, s.wakeEv)
+    if polled.isErr:
+      return false
+    let (sockReady, _) = polled.get
+    if sockReady:
+      return false
     true
   else:
     false

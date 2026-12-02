@@ -26,8 +26,8 @@
 ## logosd's integration tests, with logosd's own parts (the durable disables
 ## across a SIGKILL, `remote exposure reset`, the offline listing).
 
-when defined(posix):
-  import std/[json, os, posix, strutils]
+when defined(posix) or defined(windows):
+  import std/[json, net, os, strutils]
   import unittest2
   import logos_sdk_common/cbor
   import logos_sdk_common/crypto/blake3
@@ -92,33 +92,21 @@ when defined(posix):
 
   proc freePorts(n: int): seq[uint16] =
     ## `n` distinct loopback ports nothing listens on now.
-    var fds: seq[SocketHandle]
+    var socks: seq[Socket]
     for _ in 0 ..< n:
-      let fd = socket(posix.AF_INET, posix.SOCK_STREAM, 0)
-      doAssert fd.cint >= 0
-      var sa: Sockaddr_in
-      sa.sin_family = TSa_Family(posix.AF_INET)
-      sa.sin_addr.s_addr = htonl(0x7f000001'u32)
-      doAssert bindSocket(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
-      var len = SockLen(sizeof(sa))
-      doAssert getsockname(fd, cast[ptr SockAddr](addr sa), addr len) == 0
-      result.add(ntohs(sa.sin_port))
-      fds.add(fd)
-    for fd in fds:
-      discard close(fd)
+      let s = newSocket()
+      s.bindAddr(Port(0), "127.0.0.1")
+      result.add(uint16(s.getLocalAddr()[1]))
+      socks.add(s)
+    for s in socks:
+      s.close()
 
-  proc boundListener(): (cint, uint16) =
+  proc boundListener(): (Socket, uint16) =
     ## A listening loopback socket and its port: what a bind at it then meets.
-    let fd = socket(posix.AF_INET, posix.SOCK_STREAM, 0)
-    doAssert fd.cint >= 0
-    var sa: Sockaddr_in
-    sa.sin_family = TSa_Family(posix.AF_INET)
-    sa.sin_addr.s_addr = htonl(0x7f000001'u32)
-    doAssert bindSocket(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
-    doAssert listen(fd, 16) == 0
-    var len = SockLen(sizeof(sa))
-    doAssert getsockname(fd, cast[ptr SockAddr](addr sa), addr len) == 0
-    (fd.cint, ntohs(sa.sin_port))
+    let s = newSocket()
+    s.bindAddr(Port(0), "127.0.0.1")
+    s.listen()
+    (s, uint16(s.getLocalAddr()[1]))
 
   proc digestOfFile(path: string): seq[byte] =
     var h: Blake3Hasher
@@ -1112,7 +1100,7 @@ when defined(posix):
       check r.listeners.cborEach == beforeBind.cborEach
       let l = r.listenerAt(hport)
       check l.isNone or not l.get.enabled
-      discard close(held)
+      held.close()
       r.close()
       c.down(d)
 

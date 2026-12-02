@@ -12,6 +12,10 @@ switch("styleCheck", "usages")
 switch("styleCheck", "error")
 switch("hint", "XDeclaredButNotUsed:off")
 
+when defined(windows):
+  # [IMPL; tools/ci/windows.ps1] Windows toolchain ships Nim + MinGW-w64 without nasm.
+  switch("define", "BORINGSSL_USE_ASM=false")
+
 # Sanitizer builds [IMPL]: -d:asan (AddressSanitizer with UndefinedBehaviorSanitizer),
 # -d:tsan (ThreadSanitizer), -d:msan (MemorySanitizer, clang on Linux only). Nim's allocator
 # gives way to malloc so the sanitizer sees every allocation, the first finding aborts, and

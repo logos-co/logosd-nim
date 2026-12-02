@@ -47,6 +47,8 @@ when defined(posix):
   import std/posix
 
   var O_NOFOLLOW {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
+elif defined(windows):
+  import ./winutil
 
 export results
 
@@ -118,6 +120,8 @@ proc protectedFile(path: string): Result[bool, string] =
     if (int(st.st_mode) and 0o077) != 0:
       return err(path & " is accessible to group or other")
     ok(true)
+  elif defined(windows):
+    winCheckSelfOnlyFile(path)
   else:
     try:
       ok(fileExists(path))
@@ -205,14 +209,17 @@ proc overwriteKey(key: string, n: int) =
   ## Zeros over the key's bytes, through a descriptor that cannot read them
   ## and follows no link: logosd takes a rotation up in key-holder mode too,
   ## where it never reads the key (G410).
-  var zeros = newSeq[byte](n)
   when defined(posix):
+    var zeros = newSeq[byte](n)
     let fd = posix.open(cstring(key), O_WRONLY or O_NOFOLLOW or O_CLOEXEC)
     if fd >= 0:
       discard posix.write(fd, addr zeros[0], zeros.len)
       discard fsync(fd)
       discard posix.close(fd)
+  elif defined(windows):
+    winOverwriteRegularNoReparse(key, n)
   else:
+    var zeros = newSeq[byte](n)
     # [IMPL] Best effort, as the POSIX branch's discards: a write or a flush that
     # fails still closes the file, and the key is removed after.
     var f: File

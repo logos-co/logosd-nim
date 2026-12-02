@@ -30,6 +30,8 @@ when defined(posix):
   import std/posix
 
   proc flock(fd: cint, op: cint): cint {.importc, header: "<sys/file.h>".}
+elif defined(windows):
+  from logos_core/transport/io/sock import winLockProbe
 
 export results
 
@@ -121,7 +123,7 @@ proc onLoaderLoss*(sv: Supervisor, rt: ptr LogosRuntimeHandle): bool =
 proc heldLocks*(workDir: string): seq[string] =
   ## The restart locks in `work/hosts/` some process still holds, by file
   ## name.
-  when defined(posix):
+  when defined(posix) or defined(windows):
     let dir = workDir / "hosts"
     var names: seq[string]
     try:
@@ -131,12 +133,17 @@ proc heldLocks*(workDir: string): seq[string] =
     except OSError:
       return
     for n in names:
-      let fd = posix.open(cstring(dir / n), O_RDWR or O_CLOEXEC)
-      if fd < 0:
-        continue
-      if flock(fd, cint(2) or cint(4)) != 0:
-        result.add(n)
-      discard posix.close(fd)
+      when defined(posix):
+        let fd = posix.open(cstring(dir / n), O_RDWR or O_CLOEXEC)
+        if fd < 0:
+          continue
+        if flock(fd, cint(2) or cint(4)) != 0:
+          result.add(n)
+        discard posix.close(fd)
+      elif defined(windows):
+        # `winLockProbe` returns 1 when free, 0 when held.
+        if winLockProbe(cstring(dir / n)) == 0:
+          result.add(n)
 
 proc confirmHostsGone*(workDir: string, timeoutMs = ConfirmTimeoutMs): seq[string] =
   ## Step 4: polls until every restart lock is free; the ones still held at

@@ -30,8 +30,17 @@ when defined(macosx):
   {.passl: "-Wl,-dead_strip".}
 elif defined(linux):
   {.passl: "-Wl,--gc-sections".}
+elif defined(windows):
+  # MinGW-w64 GNU ld's default PE linker script marks .pdata/.xdata KEEP, which
+  # would pin every .text$* function in libssl's C++ objects unless unwind tables
+  # are omitted alongside -ffunction-sections -fdata-sections (G409).
+  {.
+    passc:
+      "-ffunction-sections -fdata-sections -fno-exceptions -fno-asynchronous-unwind-tables -fno-unwind-tables"
+  .}
+  {.passl: "-Wl,--gc-sections".}
 
-import std/[os, parseopt, strutils]
+import std/[os, parseopt]
 import results
 import ./logos_daemon/version
 
@@ -41,8 +50,17 @@ proc say(text: string) =
   except IOError:
     discard
 
-when defined(posix):
-  import std/[locks, posix]
+when defined(posix) or defined(windows):
+  import std/locks
+  when defined(posix):
+    import std/posix
+  elif defined(windows):
+    import std/[atomics, winlean]
+    import logos_sdk_common/base/entrymarks
+    from logos_core/transport/io/sock import
+      winCreateEvent, winSetEvent, winCloseHandle, winDeleteFile
+    from logos_core/transport/io/winhandoff import disableBackupPrivileges
+    import ./logos_daemon/winutil
   import logos_sdk_common/abi/host as abihost
   import logos_core/durable
   import logos_core/runtime/host
@@ -122,49 +140,119 @@ when defined(posix):
     )
     true
 
-  proc daemonSignals(): Sigset =
-    discard sigemptyset(result)
-    for s in [SIGTERM, SIGINT, SIGHUP, SIGUSR1, SIGUSR2]:
-      discard sigaddset(result, s)
+  when defined(posix):
+    proc daemonSignals(): Sigset =
+      discard sigemptyset(result)
+      for s in [SIGTERM, SIGINT, SIGHUP, SIGUSR1, SIGUSR2]:
+        discard sigaddset(result, s)
 
-  proc sigMain(_: int) {.thread.} =
-    var set = daemonSignals()
-    while true:
-      var s: cint = 0
-      if sigwait(set, s) != 0:
-        continue
-      withLock sig.lock:
-        if s == SIGUSR2:
+    proc sigMain(_: int) {.thread.} =
+      var set = daemonSignals()
+      while true:
+        var s: cint = 0
+        if sigwait(set, s) != 0:
+          continue
+        withLock sig.lock:
+          if s == SIGUSR2:
+            if sig.stopping:
+              break
+            continue
+          if sig.destroying:
+            logInfo("signal " & $s & " ignored: the daemon is ending")
+            continue
+          if s == SIGTERM or s == SIGINT:
+            inc sig.terms
+            let name = if s == SIGTERM: "SIGTERM" else: "SIGINT"
+            if sig.terms == 1:
+              logInfo(name & ": shutting down")
+              # [G563] The deployment's own stop prepares first; a signal
+              # before the Runtime existed is answered at step 10 instead.
+              if sig.rt != nil and not startPreparing(name):
+                requestOnce()
+            elif sig.preparing and not sig.requested:
+              # [G563] The operator's way out of a slow phase: the shutdown
+              # first, then the phase's calls cancelled, waiting on nothing.
+              logInfo(name & ": shutting down now; the preparation is cancelled")
+              requestOnce()
+              let p = prepInput()
+              if p.isSome:
+                cancelPreparation(p.get.runtimeId)
+            else:
+              logInfo(name & ": shutdown in progress")
+          elif s == SIGHUP:
+            logInfo("SIGHUP: configuration changes apply at the next start")
+          elif s == SIGUSR1:
+            if sig.supervisor != nil and sig.rt != nil:
+              discard onLoaderLoss(sig.supervisor, sig.rt)
+
+  elif defined(windows):
+    var
+      winSigEvent: Atomic[uint]
+      winCtrlPending: Atomic[int]
+      winLoaderFlag: Atomic[bool]
+
+    proc onWinCtrl(
+        ctrlType: uint32
+    ): WINBOOL {.stdcall, lcnOwnRuntime: "logosd console control handler".} =
+      if ctrlType in [WIN_CTRL_C_EVENT, WIN_CTRL_BREAK_EVENT, WIN_CTRL_CLOSE_EVENT]:
+        discard winCtrlPending.fetchAdd(1)
+        let ev = winSigEvent.load
+        if ev != 0:
+          discard winSetEvent(ev)
+        return 1
+      0
+
+    proc notifyWinLoaderLoss() {.nimcall, gcsafe, raises: [].} =
+      winLoaderFlag.store(true)
+      let ev = winSigEvent.load
+      if ev != 0:
+        discard winSetEvent(ev)
+
+    when defined(lcnTestHooks):
+      var winTestCtrlEv: Atomic[uint]
+
+    proc sigMain(_: int) {.thread.} =
+      let ev = winSigEvent.load
+      when defined(lcnTestHooks):
+        let testEv = winTestCtrlEv.load
+      while true:
+        var extraCtrl = 0
+        when defined(lcnTestHooks):
+          if testEv != 0:
+            let idx = winWaitTwoHandles(ev, testEv, WIN_INFINITE)
+            if idx == 1:
+              inc extraCtrl
+          else:
+            discard winWaitHandle(ev, WIN_INFINITE)
+        else:
+          discard winWaitHandle(ev, WIN_INFINITE)
+        let pending = winCtrlPending.exchange(0) + extraCtrl
+        let lost = winLoaderFlag.exchange(false)
+        withLock sig.lock:
           if sig.stopping:
             break
-          continue
-        if sig.destroying:
-          logInfo("signal " & $s & " ignored: the daemon is ending")
-          continue
-        if s == SIGTERM or s == SIGINT:
-          inc sig.terms
-          let name = if s == SIGTERM: "SIGTERM" else: "SIGINT"
-          if sig.terms == 1:
-            logInfo(name & ": shutting down")
-            # [G563] The deployment's own stop prepares first; a signal
-            # before the Runtime existed is answered at step 10 instead.
-            if sig.rt != nil and not startPreparing(name):
+          if sig.destroying:
+            if pending > 0:
+              logInfo("console control signal ignored: the daemon is ending")
+            continue
+          if lost:
+            if sig.supervisor != nil and sig.rt != nil:
+              discard onLoaderLoss(sig.supervisor, sig.rt)
+          for _ in 0 ..< pending:
+            inc sig.terms
+            let name = "CTRL_EVENT"
+            if sig.terms == 1:
+              logInfo(name & ": shutting down")
+              if sig.rt != nil and not startPreparing(name):
+                requestOnce()
+            elif sig.preparing and not sig.requested:
+              logInfo(name & ": shutting down now; the preparation is cancelled")
               requestOnce()
-          elif sig.preparing and not sig.requested:
-            # [G563] The operator's way out of a slow phase: the shutdown
-            # first, then the phase's calls cancelled, waiting on nothing.
-            logInfo(name & ": shutting down now; the preparation is cancelled")
-            requestOnce()
-            let p = prepInput()
-            if p.isSome:
-              cancelPreparation(p.get.runtimeId)
-          else:
-            logInfo(name & ": shutdown in progress")
-        elif s == SIGHUP:
-          logInfo("SIGHUP: configuration changes apply at the next start")
-        elif s == SIGUSR1:
-          if sig.supervisor != nil and sig.rt != nil:
-            discard onLoaderLoss(sig.supervisor, sig.rt)
+              let p = prepInput()
+              if p.isSome:
+                cancelPreparation(p.get.runtimeId)
+            else:
+              logInfo(name & ": shutdown in progress")
 
   when defined(lcnTestHooks):
     import std/[atomics, monotimes, times]
@@ -182,8 +270,12 @@ when defined(posix):
           return
         if ms >= 0 and getMonoTime() >= until:
           break
-        if file != nil and access(file, F_OK) == 0:
-          break
+        when defined(posix):
+          if file != nil and access(file, F_OK) == 0:
+            break
+        elif defined(windows):
+          if file != nil and winEntryExists($file):
+            break
         sleep(5)
       withLock sig.lock:
         if sig.destroying:
@@ -193,6 +285,8 @@ when defined(posix):
           logError("test hook: " & error)
 
   proc run(sessionFlag: string): int =
+    when defined(windows):
+      discard disableBackupPrivileges()
     # 1. The session.
     let s = resolveSession(sessionFlag).valueOr:
       logError(error)
@@ -204,16 +298,36 @@ when defined(posix):
     var lock = lockSession(s).valueOr:
       logError(error)
       return ExitRefused
-    # 3. The mask, before any thread exists, so every thread inherits it.
-    var set = daemonSignals()
-    var old: Sigset
-    discard pthread_sigmask(SIG_BLOCK, set, old)
-    discard signal(SIGPIPE, SIG_IGN)
+    # 3. Signals / console control handler.
+    when defined(posix):
+      var set = daemonSignals()
+      var old: Sigset
+      discard pthread_sigmask(SIG_BLOCK, set, old)
+      discard signal(SIGPIPE, SIG_IGN)
+    elif defined(windows):
+      let ev = winCreateEvent()
+      if ev == 0:
+        logError("cannot create signal event")
+        lock.release()
+        return ExitRefused
+      winSigEvent.store(ev)
+      when defined(lcnTestHooks):
+        let tev =
+          winCreateNamedEvent("Local\\lcn_logosd_ctrl_" & $getCurrentProcessId())
+        winTestCtrlEv.store(tev)
+      discard setConsoleCtrlHandler(onWinCtrl, true)
     var sigThread: Thread[int]
     try:
       createThread(sigThread, sigMain, 0)
     except ResourceExhaustedError as e:
       logError("cannot start the signal thread: " & e.msg)
+      when defined(windows):
+        discard setConsoleCtrlHandler(onWinCtrl, false)
+        discard winCloseHandle(winSigEvent.exchange(0))
+        when defined(lcnTestHooks):
+          let oldTev = winTestCtrlEv.exchange(0)
+          if oldTev != 0:
+            discard winCloseHandle(oldTev)
       lock.release()
       return ExitRefused
     proc stopSignals() =
@@ -222,8 +336,22 @@ when defined(posix):
       ## nothing more to request.
       withLock sig.lock:
         sig.stopping = true
-      discard kill(getpid(), SIGUSR2)
+      when defined(posix):
+        discard kill(getpid(), SIGUSR2)
+      elif defined(windows):
+        let ev = winSigEvent.load
+        if ev != 0:
+          discard winSetEvent(ev)
       joinThread(sigThread)
+      when defined(windows):
+        discard setConsoleCtrlHandler(onWinCtrl, false)
+        let oldEv = winSigEvent.exchange(0)
+        if oldEv != 0:
+          discard winCloseHandle(oldEv)
+        when defined(lcnTestHooks):
+          let oldTev = winTestCtrlEv.exchange(0)
+          if oldTev != 0:
+            discard winCloseHandle(oldTev)
       if sig.preparing:
         let p = prepInput()
         if p.isSome:
@@ -231,9 +359,10 @@ when defined(posix):
         joinThread(prepThread)
 
     # 4-9.
-    var d = assembleDaemon(
-      s, AssembleOptions(exe: getAppFilename(), version: lcnVersion)
-    ).valueOr:
+    var opts = AssembleOptions(exe: getAppFilename(), version: lcnVersion)
+    when defined(windows):
+      opts.notify = notifyWinLoaderLoss
+    var d = assembleDaemon(s, opts).valueOr:
       logError(error.message)
       stopSignals()
       lock.release()
@@ -319,7 +448,10 @@ when defined(posix):
       # runs until the process is gone, and the kernel drops the `flock` then
       # (RUNTIME l.3688, l.2568). Released earlier, an offline writer or a
       # second logosd could hold the session beside it.
-      exitnow(cint(ExitLoaderLost))
+      when defined(posix):
+        exitnow(cint(ExitLoaderLost))
+      elif defined(windows):
+        terminateCurrentProcess(ExitLoaderLost)
     withLock sig.lock:
       sig.destroying = true # [R16] before the first destroy attempt
     stopSignals()
@@ -335,7 +467,10 @@ when defined(posix):
       code = ExitShutdownError
     d.release()
     if entryExists(d.socketPath):
-      discard tryRemoveFile(d.socketPath)
+      when defined(windows):
+        discard winDeleteFile(cstring(d.socketPath))
+      else:
+        discard tryRemoveFile(d.socketPath)
     lock.release()
     if code == ExitClean:
       logInfo("stopped")
@@ -362,7 +497,7 @@ proc main(): int =
         echo "logosd " & lcnVersion
         return 0
       of "help", "h":
-        when defined(posix):
+        when defined(posix) or defined(windows):
           echo Usage
         return 0
       else:
@@ -371,7 +506,7 @@ proc main(): int =
     of cmdArgument:
       say("logosd: unexpected argument " & p.key)
       return 1
-  when defined(posix):
+  when defined(posix) or defined(windows):
     let l = parseLevel(level).valueOr:
       say("logosd: " & error)
       return ExitRefused

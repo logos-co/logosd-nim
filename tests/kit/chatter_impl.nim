@@ -45,6 +45,18 @@ proc initModule(_: type Chatter, init: ModuleInit): Result[Chatter, InvocationFa
             if existsEnv(name): "=" & getEnv(name) else: " unset"
           ) & "\n"
         discard write(2, cstring(shown), shown.len)
+  elif defined(windows):
+    try:
+      stderr.write(ChatterLine & $getCurrentProcessId() & "\n")
+      for name in getEnv(ChatterShowEnvVar).split(','):
+        if name.len > 0:
+          let shown =
+            ChatterEnvLine & name &
+            (if existsEnv(name): "=" & getEnv(name) else: " unset") & "\n"
+          stderr.write(shown)
+      flushFile(stderr)
+    except IOError:
+      discard
   when defined(asan) or defined(tsan) or defined(msan):
     if getEnv(ChatterTraceVar).len > 0:
       sanitizerPrintStackTrace()

@@ -1,6 +1,5 @@
 name: CI
 
-# POSIX only (DECISIONS I95): no Windows job.
 on:
   pull_request:
     branches: [master]
@@ -123,3 +122,45 @@ jobs:
 
       - name: nimble ${{ matrix.task }}
         run: nix develop -c nimble --useSystemNim "$TASK"
+
+  windows:
+    name: windows (${{ matrix.os }}, ${{ matrix.shard }}/4)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025]
+        shard: [1, 2, 3, 4]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      LCN_SHARD: ${{ matrix.shard }}/4
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache the toolchain archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\lcn-toolchain\archives
+          key: windows-toolchain-${{ hashFiles('tools/ci/windows.ps1') }}
+
+      - name: Toolchain
+        run: ./tools/ci/windows.ps1 toolchain
+
+      - name: Cache the locked dependencies
+        uses: actions/cache@v4
+        with:
+          path: nimbledeps/pkgs2
+          key: windows-nimbledeps-${{ hashFiles('nimble.lock') }}
+
+      - name: nimble setup
+        run: ./tools/ci/windows.ps1 setup
+
+      - name: nimble build
+        if: matrix.shard == 1
+        run: ./tools/ci/windows.ps1 build
+
+      - name: nimble test
+        run: ./tools/ci/windows.ps1 test

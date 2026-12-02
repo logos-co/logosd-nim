@@ -13,6 +13,9 @@ import ./lcn_local_store_kit
 when defined(posix):
   import std/posix
   var O_NOFOLLOW {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
+elif defined(windows):
+  import std/winlean
+  import ../winutil
 
 const
   MaxRead* = 1_048_576'u32
@@ -76,6 +79,11 @@ proc status(
           var st: Stat
           if lstat(cstring(m.root / name), st) == 0 and S_ISREG(st.st_mode):
             inc count
+        elif defined(windows):
+          let opened = winOpenRegularRead(m.root / name)
+          if opened.isOk:
+            discard closeHandle(opened.get[0])
+            inc count
         else:
           inc count
   except OSError:
@@ -119,6 +127,13 @@ proc stat_object(
     if not S_ISREG(st.st_mode) or st.st_size < 0:
       refuse(failed(C.Unavailable, "object is not a regular file"))
     let size = uint64(st.st_size)
+  elif defined(windows):
+    let opened = winOpenRegularRead(path).valueOr:
+      if error == "not-regular":
+        refuse(failed(C.Unavailable, "object is not a regular file"))
+      refuse(failed(C.Unavailable, "object not found"))
+    discard closeHandle(opened[0])
+    let size = opened[1]
   else:
     if symlinkExists(path):
       refuse(failed(C.Unavailable, "object is not a regular file"))
@@ -186,6 +201,26 @@ proc read_object(
       if r == 0:
         refuse(failed(C.Unavailable, "object truncated during read"))
       done += int(r)
+  elif defined(windows):
+    let (h, size) = winOpenRegularRead(path).valueOr:
+      if error == "not-regular":
+        refuse(failed(C.Unavailable, "object is not a regular file"))
+      refuse(failed(C.Unavailable, "object not found"))
+    defer:
+      discard closeHandle(h)
+    if request.offset > size:
+      refuse(failed(C.Out_of_range, "offset is past the object's end"))
+    let toRead = int(min(uint64(request.length), size - request.offset))
+    var data = newSeq[byte](toRead)
+    var done = 0
+    while done < toRead:
+      let r = winReadAt(
+        h, request.offset + uint64(done), addr data[done], toRead - done
+      ).valueOr:
+        refuse(failed(C.Unavailable, "object read failed"))
+      if r == 0:
+        refuse(failed(C.Unavailable, "object truncated during read"))
+      done += r
   else:
     if symlinkExists(path):
       refuse(failed(C.Unavailable, "object is not a regular file"))

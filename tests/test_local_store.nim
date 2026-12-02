@@ -13,8 +13,12 @@
 ##    empty read at EOF (`offset == size`), `out-of-range` past EOF, and
 ##    startup rejection of relative / non-existent `root` directories.
 
-when defined(posix):
-  import std/[json, monotimes, os, posix, strutils, times]
+when defined(posix) or defined(windows):
+  import std/[json, monotimes, os, strutils, times]
+  when defined(posix):
+    import std/posix
+  elif defined(windows):
+    import std/osproc
   import unittest2
   import logos_sdk_common/cbor
   import logos_sdk_common/crypto/blake3
@@ -44,6 +48,7 @@ when defined(posix):
       ("linux-aarch64", "linux", "aarch64"),
       ("darwin-aarch64", "darwin", "aarch64"),
       ("darwin-x86_64", "darwin", "x86_64"),
+      ("windows-x86_64", "windows", "x86_64"),
     ]
 
   func hexOf(bytes: openArray[byte]): string =
@@ -87,6 +92,8 @@ when defined(posix):
     let binRel =
       when defined(macosx):
         "lib/lib" & artId & ".dylib"
+      elif defined(windows):
+        "lib/" & artId & ".dll"
       else:
         "lib/lib" & artId & ".so"
     let modEntries = @[
@@ -438,10 +445,20 @@ when defined(posix):
       let samplePath = c.objectsDir / sampleHex
       writeFile(samplePath, textOf(sampleBytes))
 
-      # A symlink inside root under a valid 64-hex digest name: must be refused.
+      # A symlink (or directory junction on Windows) inside root under a valid
+      # 64-hex digest name: must be refused.
       let symDigest = @(blake3(bytesOf("symlink-key")))
       let symHex = hexOf(symDigest)
-      doAssert symlink(cstring(samplePath), cstring(c.objectsDir / symHex)) == 0
+      when defined(posix):
+        doAssert symlink(cstring(samplePath), cstring(c.objectsDir / symHex)) == 0
+      elif defined(windows):
+        let jTarget = c.dir / "junction-target"
+        createDir(jTarget)
+        let (mkOut, mkCode) = execCmdEx(
+          "cmd /c mklink /J " & quoteShell(c.objectsDir / symHex) & " " &
+            quoteShell(jTarget)
+        )
+        doAssert mkCode == 0, "mklink /J failed: " & mkOut
 
       # A subdirectory inside root under a valid 64-hex digest name: must be refused.
       let dirDigest = @(blake3(bytesOf("dir-key")))

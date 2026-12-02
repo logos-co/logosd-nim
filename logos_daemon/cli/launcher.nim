@@ -51,6 +51,11 @@ import ./[cli_types, wire]
 
 when defined(posix):
   import std/posix except Stat
+elif defined(windows):
+  import std/[locks, winlean]
+  from logos_sdk_common/base/perthread import releasePerThread
+  from logos_core/transport/io/sock import shutdownWrite
+  import ../winutil
 
 export results
 
@@ -65,6 +70,10 @@ type
     message*: LcnCliMessage ## `fds` is filled in from the descriptors below
     stdoutFd*, stderrFd*: cint
     files*: seq[cint] ## one per `@FILE` argument, at indices 2, 3, …
+    when defined(windows):
+      stdoutHandle*, stderrHandle*: Handle
+      fileHandles*: seq[Handle]
+      cancelEv*: uint
     timeoutMs*: int ## connection, activation and busy retries
     cancelFd*: cint
       ## readable: the user interrupted (130 before the command is taken, the
@@ -87,9 +96,11 @@ type Paused = enum
   psDeadline ## the pause would pass the deadline
   psCancelled ## `cancelFd` is readable: the user interrupted
 
-proc pause(ms: var int, deadline: MonoTime, cancelFd: cint): Paused =
+proc pause(
+    ms: var int, deadline: MonoTime, cancelFd: cint, cancelEv: uint = 0
+): Paused =
   ## Waits `ms` (then doubles it, at most 500) unless that passes the
-  ## deadline; a readable `cancelFd` ends the wait.
+  ## deadline; a readable `cancelFd` (or signaled `cancelEv` on Windows) ends the wait.
   if getMonoTime() + initDuration(milliseconds = ms) >= deadline:
     return psDeadline
   when defined(posix):
@@ -106,6 +117,13 @@ proc pause(ms: var int, deadline: MonoTime, cancelFd: cint): Paused =
           return psCancelled
         if n == 0 or errno != EINTR:
           return psSlept
+  elif defined(windows):
+    if cancelEv != 0:
+      let wait = ms
+      ms = min(ms * 2, 500)
+      if winWaitHandle(cancelEv, wait) == WIN_WAIT_OBJECT_0:
+        return psCancelled
+      return psSlept
   sleep(ms)
   ms = min(ms * 2, 500)
   psSlept
@@ -300,7 +318,8 @@ proc activate(l: Launch, deadline: MonoTime): Result[cint, LaunchFailure] =
     of akStart, akRecover:
       if ?l.lifecycle(act, deadline):
         acted = Opt.some(act.revision)
-    case pause(ms, deadline, l.cancelFd)
+    let ev = when defined(windows): l.cancelEv else: 0'u
+    case pause(ms, deadline, l.cancelFd, ev)
     of psSlept:
       discard
     of psCancelled:
@@ -362,6 +381,279 @@ proc waitDone(fd, cancelFd: cint): Result[int, LaunchFailure] =
   else:
     err(failure(ExitUnreachable, "not supported on this platform"))
 
+when defined(windows):
+  type WinPipeWriter = object
+    lock: Lock
+    cond: Cond
+    doneCond: Cond
+    fd: cint
+    h: Handle
+    threadHandle: Handle
+    slots: array[WinStdoutWindow, seq[byte]]
+    head, count: int
+    writing: bool
+    closing: bool
+    broken: bool
+
+  proc winPipeWriterMain(w: ptr WinPipeWriter) {.thread.} =
+    withLock w.lock:
+      w.threadHandle = winDupCurrentThread()
+    while true:
+      var chunk: seq[byte]
+      withLock w.lock:
+        while w.count == 0 and not w.closing:
+          wait(w.cond, w.lock)
+        if w.closing:
+          break
+        chunk = move w.slots[w.head]
+        w.head = (w.head + 1) mod WinStdoutWindow
+        dec w.count
+        w.writing = true
+      var broke = false
+      if chunk.len > 0:
+        let wr = winWriteAllHandle(w.h, addr chunk[0], chunk.len)
+        wipe(chunk)
+        if wr.isErr and
+            (wr.error == WIN_ERROR_BROKEN_PIPE or wr.error == WIN_ERROR_NO_DATA):
+          broke = true
+      var notifyClosed = false
+      var notifyAck = false
+      withLock w.lock:
+        w.writing = false
+        if broke and not w.broken:
+          w.broken = true
+          notifyClosed = true
+        elif not w.closing and not w.broken:
+          notifyAck = true
+        signal(w.doneCond)
+      if notifyClosed:
+        discard winSendTagged(w.fd, WinTagOutClosed, nil, 0, 1_000)
+      elif notifyAck:
+        discard winSendTagged(w.fd, WinTagOutAck, nil, 0, 1_000)
+    withLock w.lock:
+      for i in 0 ..< WinStdoutWindow:
+        wipe(w.slots[i])
+      w.count = 0
+      if w.threadHandle != 0:
+        discard closeHandle(w.threadHandle)
+        w.threadHandle = 0
+    releasePerThread()
+
+  proc waitDoneWin(fd: cint, l: Launch): Result[int, LaunchFailure] =
+    ## Windows framed `cli.v1` loop after `accepted`: forwards stdout/stderr
+    ## chunks (using a bounded credit-controlled pipe writer when stdout is a
+    ## pipe so a stalled stdout never deadlocks stderr/done delivery), serves
+    ## `@FILE` pulls (wiping every buffer immediately), handles Ctrl+C cancel
+    ## (`SD_SEND`), and returns `done.exit`.
+    var cancelled = false
+    var outClosed = false
+    var until = MonoTime()
+    let usePipeWriter = winIsPipeHandle(l.stdoutHandle)
+    var pw: WinPipeWriter
+    var pwThread: Thread[ptr WinPipeWriter]
+    var pwStarted = false
+    if usePipeWriter:
+      initLock(pw.lock)
+      initCond(pw.cond)
+      initCond(pw.doneCond)
+      pw.fd = fd
+      pw.h = l.stdoutHandle
+      try:
+        createThread(pwThread, winPipeWriterMain, addr pw)
+        pwStarted = true
+      except ResourceExhaustedError:
+        deinitCond(pw.doneCond)
+        deinitCond(pw.cond)
+        deinitLock(pw.lock)
+    proc stopPipeWriter(flushClean: bool) =
+      if not pwStarted:
+        return
+      if flushClean:
+        let flushEnd = getMonoTime() + initDuration(milliseconds = 5_000)
+        withLock pw.lock:
+          while (pw.count > 0 or pw.writing) and not pw.broken and
+              getMonoTime() < flushEnd:
+            pw.lock.release()
+            sleep(5)
+            pw.lock.acquire()
+      withLock pw.lock:
+        pw.closing = true
+        for i in 0 ..< WinStdoutWindow:
+          wipe(pw.slots[i])
+        pw.count = 0
+        signal(pw.cond)
+        while pw.writing:
+          if pw.threadHandle != 0:
+            winCancelSyncIo(pw.threadHandle)
+          pw.lock.release()
+          sleep(5)
+          pw.lock.acquire()
+      joinThread(pwThread)
+      deinitCond(pw.doneCond)
+      deinitCond(pw.cond)
+      deinitLock(pw.lock)
+      pwStarted = false
+
+    defer:
+      stopPipeWriter(false)
+    while true:
+      let watch = not cancelled and l.cancelEv != 0
+      var timeout = -1
+      if cancelled:
+        timeout = int(inMilliseconds(until - getMonoTime()))
+        if timeout <= 0:
+          return ok(ExitInterrupted)
+      var hdr: array[5, byte]
+      let hr =
+        winReadExactRaw(fd, addr hdr[0], 5, timeout, if watch: l.cancelEv else: 0'u)
+      if hr.isErr:
+        if cancelled:
+          return ok(ExitInterrupted)
+        return err(
+          failure(
+            ExitUnreachable,
+            "the outcome is unknown: lcn_call ended the connection without an answer (" &
+              hr.error.message & ")",
+          )
+        )
+      if hr.get == 2:
+        cancelled = true
+        until = getMonoTime() + initDuration(milliseconds = CancelGraceMs)
+        discard shutdownWrite(fd)
+        continue
+      let tag = hdr[0]
+      let n =
+        (uint32(hdr[1]) shl 24) or (uint32(hdr[2]) shl 16) or (uint32(hdr[3]) shl 8) or
+        uint32(hdr[4])
+      case tag
+      of WinTagStdout, WinTagStderr:
+        if n > 4'u32 * 1024'u32 * 1024'u32:
+          return err(failure(ExitUnreachable, "oversized output frame from lcn_call"))
+        var buf = newSeq[byte](int(n))
+        defer:
+          wipe(buf)
+        if buf.len > 0:
+          let rr = winReadExactRaw(fd, addr buf[0], buf.len, 30_000)
+          if rr.isErr:
+            if cancelled:
+              return ok(ExitInterrupted)
+            return err(
+              failure(
+                ExitUnreachable,
+                "the outcome is unknown: lcn_call ended the connection mid-output (" &
+                  rr.error.message & ")",
+              )
+            )
+          if tag == WinTagStdout:
+            if pwStarted:
+              var queued = false
+              withLock pw.lock:
+                if not pw.broken and pw.count < WinStdoutWindow:
+                  pw.slots[(pw.head + pw.count) mod WinStdoutWindow] = move buf
+                  inc pw.count
+                  queued = true
+                  signal(pw.cond)
+              if not queued:
+                discard winSendTagged(fd, WinTagOutClosed, nil, 0, 1_000)
+            else:
+              if not outClosed and l.stdoutHandle != 0 and
+                  l.stdoutHandle != INVALID_HANDLE_VALUE:
+                let wr = winWriteAllHandle(l.stdoutHandle, addr buf[0], buf.len)
+                if wr.isErr and
+                    (wr.error == WIN_ERROR_BROKEN_PIPE or wr.error == WIN_ERROR_NO_DATA):
+                  outClosed = true
+                  discard winSendTagged(fd, WinTagOutClosed, nil, 0, 1_000)
+                else:
+                  discard winSendTagged(fd, WinTagOutAck, nil, 0, 1_000)
+              else:
+                discard winSendTagged(fd, WinTagOutAck, nil, 0, 1_000)
+          elif l.stderrHandle != 0 and l.stderrHandle != INVALID_HANDLE_VALUE:
+            discard winWriteAllHandle(l.stderrHandle, addr buf[0], buf.len)
+        elif tag == WinTagStdout:
+          discard winSendTagged(fd, WinTagOutAck, nil, 0, 1_000)
+      of WinTagReply:
+        if n > uint32(MaxReplyBytes):
+          return err(failure(ExitUnreachable, "oversized reply from lcn_call"))
+        var buf = newSeq[byte](int(n))
+        if buf.len > 0:
+          let rr = winReadExactRaw(fd, addr buf[0], buf.len, 10_000)
+          if rr.isErr:
+            if cancelled:
+              return ok(ExitInterrupted)
+            return err(
+              failure(
+                ExitUnreachable,
+                "the outcome is unknown: lcn_call ended the connection mid-reply (" &
+                  rr.error.message & ")",
+              )
+            )
+        let r = LcnCliReply.decode(buf).valueOr:
+          return err(
+            failure(
+              ExitUnreachable, "the outcome is unknown: reply does not decode: " & error
+            )
+          )
+        case r.outcome.kind
+        of LcnCliOutcomeKind.lcn_Cli_done:
+          let exitCode = int(r.outcome.arm_lcn_Cli_done.exit)
+          stopPipeWriter(flushClean = (exitCode == ExitOk))
+          return ok(exitCode)
+        else:
+          return err(failure(ExitUnreachable, "the outcome is unknown: a second reply"))
+      of WinTagPullFile:
+        if n != 5'u32:
+          return err(failure(ExitUnreachable, "invalid file-pull frame from lcn_call"))
+        var req: array[5, byte]
+        let rr = winReadExactRaw(fd, addr req[0], 5, 10_000)
+        if rr.isErr:
+          if cancelled:
+            return ok(ExitInterrupted)
+          return err(failure(ExitUnreachable, "lcn_call closed during file pull"))
+        let idx = int(req[0]) - 2
+        let limit = int(
+          (uint32(req[1]) shl 24) or (uint32(req[2]) shl 16) or (uint32(req[3]) shl 8) or
+            uint32(req[4])
+        )
+        if idx < 0 or idx >= l.fileHandles.len:
+          let msg = "no such descriptor"
+          discard winSendTagged(fd, WinTagFileErr, unsafeAddr msg[0], msg.len, 10_000)
+          continue
+        let h = l.fileHandles[idx]
+        var chunk: array[WinFrameChunk, byte]
+        defer:
+          secureZero(addr chunk[0], chunk.len)
+        var total = 0
+        var sendErr = false
+        while total <= limit:
+          let want = min(chunk.len, limit + 1 - total)
+          let got = winReadCancelable(
+            h, addr chunk[0], want, if cancelled: 0'u else: l.cancelEv
+          )
+          if got.isErr:
+            let msg = "read error " & $got.error
+            discard winSendTagged(fd, WinTagFileErr, unsafeAddr msg[0], msg.len, 10_000)
+            sendErr = true
+            break
+          let cnt = got.get
+          if cnt < 0:
+            cancelled = true
+            until = getMonoTime() + initDuration(milliseconds = CancelGraceMs)
+            discard shutdownWrite(fd)
+            sendErr = true
+            break
+          if cnt == 0:
+            break
+          let sr = winSendTagged(fd, WinTagFileChunk, addr chunk[0], cnt, 30_000)
+          secureZero(addr chunk[0], cnt)
+          if sr.isErr:
+            sendErr = true
+            break
+          total += cnt
+        if not sendErr:
+          discard winSendTagged(fd, WinTagFileEnd, nil, 0, 10_000)
+      else:
+        return err(failure(ExitUnreachable, "unexpected frame tag from lcn_call"))
+
 proc launch*(l: Launch): Result[int, LaunchFailure] =
   ## [G344] Hands the command over and returns its exit code; a failure the
   ## launcher prints itself is an error.
@@ -370,9 +662,14 @@ proc launch*(l: Launch): Result[int, LaunchFailure] =
     wipeTyped(msg) # [N-2d] the launcher's copy of the arguments
   var fds = @[l.stdoutFd, l.stderrFd]
   msg.fds = @[role(LcnCliFdRoleKind.Stdout), role(LcnCliFdRoleKind.Stderr)]
-  for f in l.files:
-    fds.add(f)
-    msg.fds.add(role(LcnCliFdRoleKind.File))
+  when defined(windows):
+    for _ in l.fileHandles:
+      fds.add(-1)
+      msg.fds.add(role(LcnCliFdRoleKind.File))
+  else:
+    for f in l.files:
+      fds.add(f)
+      msg.fds.add(role(LcnCliFdRoleKind.File))
   if fds.len > MaxFds:
     return err(failure(ExitRefused, "at most " & $(MaxFds - 2) & " @FILE arguments"))
   let deadline = getMonoTime() + initDuration(milliseconds = l.timeoutMs)
@@ -423,7 +720,10 @@ proc launch*(l: Launch): Result[int, LaunchFailure] =
     of LcnCliOutcomeKind.lcn_Cli_accepted:
       defer:
         closeFd(fd)
-      return waitDone(fd, l.cancelFd)
+      when defined(windows):
+        return waitDoneWin(fd, l)
+      else:
+        return waitDone(fd, l.cancelFd)
     of LcnCliOutcomeKind.lcn_Cli_done:
       closeFd(fd)
       return err(failure(ExitUnreachable, "lcn_call answered done before accepting"))
@@ -438,7 +738,8 @@ proc launch*(l: Launch): Result[int, LaunchFailure] =
         # [G344; plan §3.3] `busy` is retried; `closing` goes through
         # activation again: wait on `stopping`, start from `unloaded`.
         refused = text
-        case pause(ms, deadline, l.cancelFd)
+        let ev = when defined(windows): l.cancelEv else: 0'u
+        case pause(ms, deadline, l.cancelFd, ev)
         of psSlept:
           discard
         of psCancelled:

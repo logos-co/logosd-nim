@@ -25,7 +25,7 @@
 ## module's pure parts (arguments, the wire, hops, activation decisions, the
 ## classifier) are `test_cli`'s.
 
-when defined(posix):
+when defined(posix) or defined(windows):
   const LivePrefix = "lcc" ## the short directories' prefix
   include ./support/lcncall_live
   import logos_core/testing/signals
@@ -340,7 +340,10 @@ when defined(posix):
         let (_, ofd) = outFile(l.outDir)
         let (_, efd) = outFile(l.outDir)
         let fd = connectCtl(l.cli, Timeout).expect("a connection")
-        check writeRequest(fd, encodeCbor(v), [ofd, efd], Timeout).isOk
+        when defined(windows):
+          check writeRequest(fd, encodeCbor(v), [cint(-1), cint(-1)], Timeout).isOk
+        else:
+          check writeRequest(fd, encodeCbor(v), [ofd, efd], Timeout).isOk
         let reply = readReply(fd, Timeout)
         check reply.isOk
         if reply.isOk:
@@ -349,8 +352,12 @@ when defined(posix):
             check reply.get.outcome.arm_lcn_Cli_refused.reason.kind ==
               LcnCliRefusedReasonChoiceKind.Protocol
         closeFd(fd)
-        discard posix.close(ofd)
-        discard posix.close(efd)
+        when defined(windows):
+          discard closeHandle(ofd)
+          discard closeHandle(efd)
+        else:
+          discard posix.close(ofd)
+          discard posix.close(efd)
       check l.run(meterRead(7)).exit == 0 # still serving
 
     test "L-9: lcn_call's host killed: the next command recovers it and succeeds":

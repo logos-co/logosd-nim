@@ -24,10 +24,15 @@
 ##   hosted `lcn_call` and hosted `meter_module`, proving 0 request/response/event
 ##   payload bytes cross either `logosd`'s host carrier (`hostsup.traceMarkers`).
 
-when defined(posix):
-  import std/[atomics, json, locks, monotimes, os, posix, strutils, times]
+when defined(posix) or defined(windows):
+  import std/[atomics, json, locks, monotimes, net, os, strutils, times]
+  when defined(posix):
+    import std/posix
+    import chronos/selectors2
+  elif defined(windows):
+    import std/winlean
+    import ../logos_daemon/winutil
   import chronos
-  import chronos/selectors2
   import unittest2
   import results
   import logos_sdk_common/cbor
@@ -104,16 +109,10 @@ when defined(posix):
     @(h.finish())
 
   proc freePort(): uint16 =
-    let fd = socket(posix.AF_INET, posix.SOCK_STREAM, 0)
-    doAssert fd.cint >= 0
-    var sa: Sockaddr_in
-    sa.sin_family = TSa_Family(posix.AF_INET)
-    sa.sin_addr.s_addr = htonl(0x7f000001'u32)
-    doAssert bindSocket(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
-    var slen = SockLen(sizeof(sa))
-    doAssert getsockname(fd, cast[ptr SockAddr](addr sa), addr slen) == 0
-    result = ntohs(sa.sin_port)
-    discard posix.close(fd)
+    let s = newSocket()
+    s.bindAddr(Port(0), "127.0.0.1")
+    result = uint16(s.getLocalAddr()[1])
+    s.close()
 
   func dcTlsAddr(port: uint16): LcnRcRemoteListenerAddress =
     LcnRcRemoteListenerAddress(
@@ -277,29 +276,76 @@ when defined(posix):
       sleep(50)
     err("timed out waiting for providers to become ready")
 
+  when defined(windows):
+    type CliFile = Handle
+  else:
+    type CliFile = cint
+
   proc runCliRaw(
-      s: Session, dir: string, msg: LcnCliMessage, files: seq[cint] = @[]
+      s: Session,
+      dir: string,
+      msg: LcnCliMessage,
+      files: seq[CliFile] = @[],
+      closeFiles = true,
   ): (int, string, string) =
     let outPath = dir / ("cli-out-" & $getMonoTime().ticks)
     let errPath = dir / ("cli-err-" & $getMonoTime().ticks)
-    let ofd = open(cstring(outPath), O_RDWR or O_CREAT or O_TRUNC, 0o600)
-    let efd = open(cstring(errPath), O_RDWR or O_CREAT or O_TRUNC, 0o600)
-    doAssert ofd >= 0 and efd >= 0
-    var la = Launch(
-      cliSocket: s.runDir / "lcn_call.sock",
-      ctlSocket: s.runDir / "logosctl.sock",
-      message: msg,
-      stdoutFd: ofd,
-      stderrFd: efd,
-      files: files,
-      timeoutMs: Timeout,
-      cancelFd: -1,
-    )
-    let r = launch(la)
-    discard posix.close(ofd)
-    discard posix.close(efd)
-    for f in files:
-      discard posix.close(f)
+    when defined(posix):
+      let ofd = open(cstring(outPath), O_RDWR or O_CREAT or O_TRUNC, 0o600)
+      let efd = open(cstring(errPath), O_RDWR or O_CREAT or O_TRUNC, 0o600)
+      doAssert ofd >= 0 and efd >= 0
+      var la = Launch(
+        cliSocket: s.runDir / "lcn_call.sock",
+        ctlSocket: s.runDir / "logosctl.sock",
+        message: msg,
+        stdoutFd: ofd,
+        stderrFd: efd,
+        files: files,
+        timeoutMs: Timeout,
+        cancelFd: -1,
+      )
+      let r = launch(la)
+      discard posix.close(ofd)
+      discard posix.close(efd)
+      if closeFiles:
+        for f in files:
+          discard posix.close(f)
+    elif defined(windows):
+      let ofd = createFileW(
+        newWideCString(outPath),
+        GENERIC_WRITE,
+        FILE_SHARE_READ or FILE_SHARE_WRITE,
+        nil,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        0,
+      )
+      let efd = createFileW(
+        newWideCString(errPath),
+        GENERIC_WRITE,
+        FILE_SHARE_READ or FILE_SHARE_WRITE,
+        nil,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        0,
+      )
+      doAssert ofd != INVALID_HANDLE_VALUE and efd != INVALID_HANDLE_VALUE
+      var la = Launch(
+        cliSocket: s.runDir / "lcn_call.sock",
+        ctlSocket: s.runDir / "logosctl.sock",
+        message: msg,
+        stdoutHandle: ofd,
+        stderrHandle: efd,
+        fileHandles: files,
+        timeoutMs: Timeout,
+        cancelFd: -1,
+      )
+      let r = launch(la)
+      discard closeHandle(ofd)
+      discard closeHandle(efd)
+      if closeFiles:
+        for f in files:
+          discard closeHandle(f)
     let o = readFile(outPath)
     let e = readFile(errPath)
     removeFile(outPath)
@@ -499,7 +545,8 @@ when defined(posix):
     except CatchableError:
       discard
     let disp = getThreadDispatcher()
-    discard disp.getIoHandler().close2()
+    when defined(posix):
+      discard disp.getIoHandler().close2()
     disp.callbacks.clear()
     setThreadDispatcher(nil)
 
@@ -822,13 +869,24 @@ when defined(posix):
         p.base,
         "sub-b",
       )
+      let trigDeadline = getMonoTime() + initDuration(milliseconds = 12_000 * Slow)
+      var trigCode = -1
+      var trigRaw = ""
+      var subExit = -1
       sleep(800 * Slow)
-      let (trigCode, _, trigRaw) = ctlJson(
-        p.sA, p.base, "call", "meter_module", "read", "channel=24", "--node", "b"
-      )
+      while getMonoTime() < trigDeadline:
+        let (tc, _, tr) = ctlJson(
+          p.sA, p.base, "call", "meter_module", "read", "channel=24", "--node", "b"
+        )
+        trigCode = tc
+        trigRaw = tr
+        subExit = waitExit(subChild, 1_000 * Slow)
+        if subExit >= 0:
+          break
       checkpoint trigRaw
       check trigCode == 0
-      let subExit = waitExit(subChild, 15_000 * Slow)
+      if subExit < 0:
+        subExit = waitExit(subChild, 15_000 * Slow)
       let subOut = readFile(subChild.outPath)
       checkpoint "sub out: " & subOut & "\nsub err: " & readFile(subChild.errPath)
       check subExit == 0
@@ -887,16 +945,25 @@ when defined(posix):
 
       # 5. Marked method local refusal on --node b (before any pipe is read).
       when ChannelsMove:
-        var fds: array[2, cint]
-        doAssert pipe(fds) == 0
         let secret = "remote-marked-secret-must-not-be-read"
-        doAssert posix.write(fds[1], unsafeAddr secret[0], secret.len) == secret.len
-        discard posix.close(fds[1])
-        let kept = dup(fds[0])
         let slotPath = p.base / "slot.txt"
         writeFile(slotPath, "1")
-        let slotFd = open(cstring(slotPath), O_RDONLY)
-        doAssert slotFd >= 0
+        when defined(posix):
+          var fds: array[2, cint]
+          doAssert pipe(fds) == 0
+          doAssert posix.write(fds[1], unsafeAddr secret[0], secret.len) == secret.len
+          discard posix.close(fds[1])
+          let slotFd = open(cstring(slotPath), O_RDONLY)
+          doAssert slotFd >= 0
+          let secretFd = fds[0]
+        elif defined(windows):
+          var rd, wr: Handle
+          var sa = SECURITY_ATTRIBUTES(nLength: int32(sizeof(SECURITY_ATTRIBUTES)))
+          doAssert createPipe(rd, wr, sa, 0'i32) != 0
+          doAssert winWriteAllHandle(wr, unsafeAddr secret[0], secret.len).isOk
+          discard closeHandle(wr)
+          let slotFd = winOpenReadFile(slotPath).expect("slot")
+          let secretFd = rd
         let (mkExit, mkOut, _) = runCliRaw(
           p.sA,
           p.base,
@@ -923,14 +990,21 @@ when defined(posix):
               ),
             ),
           ),
-          files = @[slotFd, fds[0]],
+          files = @[slotFd, secretFd],
+          closeFiles = false,
         )
         checkpoint mkOut
         check mkExit == 1
         check "store" in mkOut and "remote" in mkOut
         var unread = newSeq[byte](64)
-        let n = posix.read(kept, addr unread[0], unread.len)
-        discard posix.close(kept)
+        when defined(posix):
+          let n = posix.read(secretFd, addr unread[0], unread.len)
+          discard posix.close(secretFd)
+          discard posix.close(slotFd)
+        elif defined(windows):
+          let n = winReadRaw(secretFd, addr unread[0], unread.len).expect("pipe read")
+          discard closeHandle(secretFd)
+          discard closeHandle(slotFd)
         check n == secret.len
 
       # 6. Continuation follow (`hops.nim`):

@@ -1,6 +1,6 @@
 # Package
 
-version = "0.4.1"
+version = "0.5.0"
 author = "Logos Core Team"
 description = "The Logos Core daemon and its shell: logosd, logosctl and the key holder"
 license = "MIT OR Apache-2.0"
@@ -12,12 +12,10 @@ installFiles = @[
   "logosd.nim", "logosctl.nim", "lcn_call.nim", "lcn_local_store.nim",
   "logos_keyholder.nim",
 ]
-# logosd and logosctl need unix-stream sockets, peer credentials and signals: POSIX hosts
-# only (DECISIONS I95; docs/DAEMON.md). The Module Host lands beside logosd, where its
-# default lookup finds it, and so does the key holder (DECISIONS G410), which
-# `remote.key_holder` names; core's remote program (DECISIONS G411) too.
-when not defined(windows):
-  bin = @["logosd", "logosctl", "logos_keyholder"]
+# The Module Host lands beside logosd, where its default lookup finds it, and so does the
+# key holder (DECISIONS G410), which `remote.key_holder` names; core's remote program
+# (DECISIONS G411) too.
+bin = @["logosd", "logosctl", "logos_keyholder"]
 
 when (NimbleMajor, NimbleMinor) < (0, 26):
   {.error: "logos_daemon needs Nimble >= 0.26".}
@@ -33,7 +31,7 @@ requires "nim >= 2.2.14 & < 2.3.0"
 requires "results >= 0.5.0 & < 0.6.0"
 requires "https://github.com/logos-co/logos-sdk-common >= 0.1.3 & < 0.2.0"
 requires "https://github.com/logos-co/logos-sdk-nim >= 0.2.4 & < 0.3.0"
-requires "https://github.com/logos-co/logos-core-nim >= 0.4.0 & < 0.5.0"
+requires "https://github.com/logos-co/logos-core-nim >= 0.5.0 & < 0.6.0"
 
 import std/[algorithm, os, strutils]
 
@@ -107,10 +105,18 @@ task build_lcn_call, "Build liblcn_call under build/lib/ (stepW2-X-plan §3.3)":
   checkInstalls()
   let dir = "build/lib/orc" & (if defined(release): "-release" else: "")
   mkDir(dir)
-  let lib = when defined(macosx): "liblcn_call.dylib" else: "liblcn_call.so"
+  let lib =
+    when defined(windows):
+      "lcn_call.dll"
+    elif defined(macosx):
+      "liblcn_call.dylib"
+    else:
+      "liblcn_call.so"
   let srcRoot = if fileExists("lcn_call.nim"): "." else: "src"
   let linkFlags =
-    when defined(macosx):
+    when defined(windows):
+      ""
+    elif defined(macosx):
       " --passL:-Wl,-exported_symbols_list," & srcRoot &
         "/logos_daemon/cli/lcn_call_kit.exports --passL:-Wl,-install_name,@rpath/" & lib
     else:
@@ -125,10 +131,17 @@ task build_lcn_local_store, "Build liblcn_local_store under build/lib/":
   let dir = "build/lib/orc" & (if defined(release): "-release" else: "")
   mkDir(dir)
   let lib =
-    when defined(macosx): "liblcn_local_store.dylib" else: "liblcn_local_store.so"
+    when defined(windows):
+      "lcn_local_store.dll"
+    elif defined(macosx):
+      "liblcn_local_store.dylib"
+    else:
+      "liblcn_local_store.so"
   let srcRoot = if fileExists("lcn_local_store.nim"): "." else: "src"
   let linkFlags =
-    when defined(macosx):
+    when defined(windows):
+      ""
+    elif defined(macosx):
       " --passL:-Wl,-exported_symbols_list," & srcRoot &
         "/logos_daemon/local_store/lcn_local_store_kit.exports --passL:-Wl,-install_name,@rpath/" &
         lib

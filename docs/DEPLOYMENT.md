@@ -2,9 +2,9 @@
 
 This page is the deployment document BOOTSTRAP-COMPOSITION-PROFILES (BCP) §5.4 asks for, for the
 deployment that `logosd` is with its documented defaults: one Runtime per user session, composed and
-started by logosd, on Linux and macOS. A host that embeds `liblogos_runtime` itself is a different
-deployment and writes its own. On Windows logosd and logosctl are stubs that exit 2 (DECISIONS G107),
-so there is no Windows deployment to document.
+started by logosd, on Linux, macOS, and qualified Windows builds (M12; DECISIONS G333: Windows 10
+build 19041 / Windows 11 / Windows Server 2022+ with AF_UNIX `SIO_AF_UNIX_GETPEERPID`). A host that
+embeds `liblogos_runtime` itself is a different deployment and writes its own.
 
 It indexes choices; it does not restate formats. Formats and procedures are in
 [DAEMON.md](DAEMON.md) (the daemon's chapter), [HOST-CONFIG.md](../../docs/HOST-CONFIG.md) (the host
@@ -14,9 +14,14 @@ CONFORMANCE and `conformance/`.
 
 ## 0. This document
 
-- **What logosd claims.** logosd on Linux and macOS claims conformance as a **complete Logos module
-  system** (Tier 5 Step 5-13; Batch E decision E1 / TF-43; BCP §5.1 l.283-296; CONFORMANCE,
-  "Claims"). It follows BCP §5.1's bootstrap: it binds a Module Loader first (`direct_static`) and
+- **What logosd claims.** logosd on Linux, macOS, and qualified Windows builds (M12; G333) claims
+  conformance as a **complete Logos module system** (Tier 5 Step 5-13; Batch E decision E1 / TF-43;
+  BCP §5.1 l.283-296; CONFORMANCE, "Claims"). On Windows, hosted modules (`logos-module-host.exe`),
+  the hosted CLI module (`lcn_call.dll`), the hosted Package Manager (`logos_package_manager.dll`),
+  remote processes (`logos_remote.exe`), and the key holder (`logos_keyholder.exe`) run under the
+  same OS user with kill-on-close Job Objects, protected self-only DACLs on session files and
+  AF_UNIX sockets, SID-based peer authentication, and framed `cli.v1` I/O over `lcn_call.sock`
+  (wiping marked payload buffers immediately on both ends). It follows BCP §5.1's bootstrap: it binds a Module Loader first (`direct_static`) and
   realizes every other instance through it (BCP l.292-296), including the hosted Package Manager and
   its Storage providers. Its member set is: the Runtime (`logos-core-nim` engine with the reference
   orchestration module `lcn_orchestrator` as instance `orchestrator`; BCP l.286; facts
@@ -68,7 +73,7 @@ CONFORMANCE and `conformance/`.
 | 9 | l.371 | directories, state, retention, cleanup, recovery, migration | Supported | — | the session tree (`run/lcn_call.sock` included); state kept after retirement; restart lock; `state_transfers` | [§9](#9-directories-and-state) | BCP-0046 |
 | 10a | l.372 | accepted-declaration selection | Supported | — | daemon-config `modules` and `declarations`, one declaration per module name | [§10](#10-declaration-selection) | BCP-0076 |
 | 10b | l.372 | exact package/version pinning | Supported | — | configured package-backed `modules` & `declarations` (`strategy: "package"`), plus opt-in runtime pins (`allow_runtime_pins`, `state/package-pins.cbor`, `logosctl module create --package`, offline `logosctl pin`) | [§10](#10-declaration-selection) | BCP-0076 |
-| 11 | l.373 | attribute-source integration | Supported | — | the Runtime's registry, in process: instance id, module name, and `selection.package` for package-backed instances (`selection.signer` stays none, D8) | [§11](#11-the-attribute-source) | BCP-0077 |
+| 11 | l.373 | attribute-source integration | Supported | — | the Runtime's registry, in process: instance id, module name, and `selection.package` + `selection.signer` (verified signer public key, updated on equal-commitment signer rotation) for package-backed instances | [§11](#11-the-attribute-source) | BCP-0077 |
 | 24 | l.374 | Credential Store: credential, format and sealing profiles; backend durability and recovery; operation-record retention; protected delivery and activation | None | — | no Credential Store is deployed or claimed | [§25](#25-credential-store) | BCP-0101 |
 | 12a | l.375 | bounds of the Runtime, Transport, Module Loader and schema processing | Supported | — | finite, listed with their scope and exhaustion behaviour; the CLI module's in DAEMON.md §7a | [§12](#12-resource-bounds) | BCP-0047 |
 | 12b | l.375 | Package Manager bounds, dependency resolution | Supported | — | the packaged Package Manager (`logos_package_manager`, composed hosted with a `package_manager` section) enforces finite bounds, resolver limits, queues, cursor/snapshot retention limits, operation deadline and budget | [§12](#12-resource-bounds) | BCP-0047 |
@@ -225,9 +230,13 @@ Items 1, 5b, 5c, 10b, 12b and 16a.
      replacement signer under an equal `manifest_commitment`) refuses the next start, restart, or recovery.
      Under signer rotation with an equal `manifest_commitment` signed by a currently trusted anchor, recovery
      succeeds and retains the originally accepted signer in the execution summary.
-  3. **Ongoing Capability Authority policy decisions: no (D8).** The attribute source (§11) records
-     `selection.package` for package-backed instances (matching `packages` selectors) and leaves
-     `selection.signer` empty (`none`), so signer-based policy rules match nothing.
+  3. **Ongoing Capability Authority policy decisions: yes on handoff / equal-commitment signer rotation (`PKG-0423`, `RUN-0996`; D8 lifted).**
+     The attribute source (§11) records `selection.package` and `selection.signer` (the currently verified
+     signer public key) for package-backed instances, matching `packages` and `signers` selectors. When a
+     package-backed instance starts, restarts, or recovers under an equal-commitment signer rotation to a
+     new trusted signer, the Runtime updates `selection.signer` in the attribute source and invalidates
+     cached authority decisions so subsequent policy evaluations reflect the rotated signer while already-running
+     realizations are never re-verified mid-run.
   4. **Non-package instances: no.** `direct_static`, `direct_dynamic`, and explicit-artifact `hosted_dynamic`
      instances never consult package-signing trust and carry neither package nor signer in their selection.
 
@@ -485,9 +494,12 @@ Item 11 (CA l.104-106; DECISIONS G47).
 - **Source.** The Runtime's own registry, read by the in-process Capability Authority over a protected
   in-process path; not Runtime Control, not `evaluate`, not deployment input.
 - **Facts and binding.** For the consumer and the target: the instance id, the module name, and (for
-  package-backed instances, Step 5-8) `selection.package` (so CA policy `packages: [...]` selectors match).
-  `selection.signer` remains `none` for all instances (D8); signer-based policy rules match nothing.
-- **Freshness.** All recorded facts are fixed for an instance's life; the only transition is retirement.
+  package-backed instances) `selection.package` and `selection.signer` (the verified signer public key
+  from the Package Manager handoff, matching CA policy `packages: [...]` and `signers: [...]` selectors;
+  non-package instances carry neither).
+- **Freshness.** Identity, module, and package facts are fixed for an instance's life; `selection.signer`
+  is populated on the first verified Package Manager handoff and updated with decision-cache invalidation
+  on equal-commitment signer rotation (`PKG-0423`, `RUN-0996`); the only other transition is retirement.
 - **Failure.** A fact that is missing is an evaluation failure, never an allow or an invented deny.
 - **Disclosure.** The facts go to the authority only.
 

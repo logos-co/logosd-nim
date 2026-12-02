@@ -25,8 +25,8 @@
 ##    - `logosctl events module_state_changed --node b` observes start/stop of an
 ##      exported module on B and never sees an unexported module on B.
 
-when defined(posix):
-  import std/[json, locks, monotimes, os, posix, strutils, times]
+when defined(posix) or defined(windows):
+  import std/[json, locks, monotimes, net, os, strutils, times]
   import unittest2
   import results
   import logos_sdk_common/base/hex
@@ -107,16 +107,10 @@ when defined(posix):
     @(h.finish())
 
   proc freePort(): uint16 =
-    let fd = socket(posix.AF_INET, posix.SOCK_STREAM, 0)
-    doAssert fd.cint >= 0
-    var sa: Sockaddr_in
-    sa.sin_family = TSa_Family(posix.AF_INET)
-    sa.sin_addr.s_addr = htonl(0x7f000001'u32)
-    doAssert bindSocket(fd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
-    var slen = SockLen(sizeof(sa))
-    doAssert getsockname(fd, cast[ptr SockAddr](addr sa), addr slen) == 0
-    result = ntohs(sa.sin_port)
-    discard posix.close(fd)
+    let s = newSocket()
+    s.bindAddr(Port(0), "127.0.0.1")
+    result = uint16(s.getLocalAddr()[1])
+    s.close()
 
   func dcTlsAddr(port: uint16): LcnRcRemoteListenerAddress =
     LcnRcRemoteListenerAddress(
@@ -890,6 +884,8 @@ when defined(posix):
       let ttlMs =
         when defined(msan):
           30_000'u32
+        elif defined(windows):
+          uint32(15_000 * Slow)
         else:
           uint32(3_000 * Slow * Load)
       let expireWaitMs = int(ttlMs) + 500 * Slow

@@ -7,7 +7,7 @@
 ## retry rule, and the projection of an extended contract view.
 ## `test_lcn_call` runs the module itself.
 
-when defined(posix):
+when defined(posix) or defined(windows):
   import std/[algorithm, atomics, json, monotimes, os, sequtils, strutils, tempfiles]
   from std/times import inMilliseconds, initDuration
   import unittest2
@@ -29,50 +29,56 @@ when defined(posix):
   import ../logos_daemon/cli/hops
   import logos_core/testing/[shortdir, slowdown]
   import ./support/daemontree
-  import std/posix except Stat
+  when defined(posix):
+    import std/posix except Stat
 
-  discard signal(SIGPIPE, SIG_IGN) # as the Module Host does
+    discard signal(SIGPIPE, SIG_IGN) # as the Module Host does
 
-  proc pair(): array[2, cint] =
-    var p: array[2, cint]
-    doAssert socketPair(addr p) == 0
-    doAssert setNonblock(p[0]) == 0
-    doAssert setNonblock(p[1]) == 0
-    p
+    proc pair(): array[2, cint] =
+      var p: array[2, cint]
+      doAssert socketPair(addr p) == 0
+      doAssert setNonblock(p[0]) == 0
+      doAssert setNonblock(p[1]) == 0
+      p
 
-  proc mkpipe(): array[2, cint] =
-    var p: array[0 .. 1, cint]
-    doAssert pipe(p) == 0
-    [p[0], p[1]]
+    proc mkpipe(): array[2, cint] =
+      var p: array[0 .. 1, cint]
+      doAssert pipe(p) == 0
+      [p[0], p[1]]
 
-  proc closeFds(fds: varargs[cint]) =
-    for fd in fds:
-      if fd >= 0:
-        discard posix.close(fd)
+    proc closeFds(fds: varargs[cint]) =
+      for fd in fds:
+        if fd >= 0:
+          discard posix.close(fd)
 
-  proc readAvailable(fd: cint, waitMs = 1000): string =
-    ## What `fd` has within `waitMs`; "" at EOF or when nothing came.
-    var p = TPollfd(fd: fd, events: POLLIN)
-    if poll(addr p, 1, cint(waitMs)) <= 0:
-      return ""
-    var buf: array[65536, char]
-    let n = posix.read(fd, addr buf[0], buf.len)
-    if n <= 0:
-      return ""
-    result = newString(n)
-    for i in 0 ..< n:
-      result[i] = buf[i]
+    proc readAvailable(fd: cint, waitMs = 1000): string =
+      ## What `fd` has within `waitMs`; "" at EOF or when nothing came.
+      var p = TPollfd(fd: fd, events: POLLIN)
+      if poll(addr p, 1, cint(waitMs)) <= 0:
+        return ""
+      var buf: array[65536, char]
+      let n = posix.read(fd, addr buf[0], buf.len)
+      if n <= 0:
+        return ""
+      result = newString(n)
+      for i in 0 ..< n:
+        result[i] = buf[i]
 
-  proc atEof(fd: cint, waitMs = 2000): bool =
-    ## True when `fd` reports EOF within `waitMs`.
-    var p = TPollfd(fd: fd, events: POLLIN)
-    if poll(addr p, 1, cint(waitMs)) <= 0:
-      return false
-    var c: char
-    posix.read(fd, addr c, 1) == 0
+    proc atEof(fd: cint, waitMs = 2000): bool =
+      ## True when `fd` reports EOF within `waitMs`.
+      var p = TPollfd(fd: fd, events: POLLIN)
+      if poll(addr p, 1, cint(waitMs)) <= 0:
+        return false
+      var c: char
+      posix.read(fd, addr c, 1) == 0
 
-  proc cloexec(fd: cint): bool =
-    (fcntl(fd, F_GETFD) and FD_CLOEXEC) != 0
+    proc cloexec(fd: cint): bool =
+      (fcntl(fd, F_GETFD) and FD_CLOEXEC) != 0
+
+  elif defined(windows):
+    import logos_core/durable
+    import logos_core/transport/io/winhandoff
+    import ../logos_daemon/winutil
 
   func provider(module: string): LcnCliProvider =
     LcnCliProvider(module: module)
@@ -112,112 +118,114 @@ when defined(posix):
     WithFile =
       @[LcnCliFdRoleKind.Stdout, LcnCliFdRoleKind.Stderr, LcnCliFdRoleKind.File]
 
-  suite "cli.wire: the launcher's frame and its descriptors (G344) [IMPL]":
-    test "the descriptors arrive close-on-exec with the frame and reach the same file":
-      let s = pair()
-      let a = mkpipe()
-      let b = mkpipe()
-      check writeRequest(s[0], [1'u8, 2, 3], [a[1], b[1]], 2000).isOk
-      let r = readRequest(s[1], 2000)
-      check r.isOk
-      if r.isOk:
-        var got = r.get
-        check got.bytes == @[1'u8, 2, 3]
-        check got.fds.len == 2
-        for fd in got.fds:
-          check cloexec(fd)
-        check posix.write(got.fds[0], cstring("x"), 1) == 1
-        check posix.write(got.fds[1], cstring("y"), 1) == 1
-        check readAvailable(a[0]) == "x"
-        check readAvailable(b[0]) == "y"
-        closeAll(got.fds)
-        check got.fds.len == 0
-      closeFds(s[0], s[1], a[0], a[1], b[0], b[1])
-
-    test "a frame without descriptors reads as one":
-      let s = pair()
-      check writeRequest(s[0], [9'u8], [], 2000).isOk
-      let r = readRequest(s[1], 2000)
-      check r.isOk and r.get.fds.len == 0 and r.get.bytes == @[9'u8]
-      closeFds(s[0], s[1])
-
-    test "a refused frame closes every descriptor that arrived":
-      let s = pair()
-      let a = mkpipe()
-      check writeRequest(s[0], newSeq[byte](64), [a[1]], 2000).isOk
-      let r = readRequest(s[1], 2000, maxBytes = 8)
-      check r.isErr and r.error.kind == feTooLarge
-      discard posix.close(a[1])
-      check atEof(a[0]) # no copy of the write end is left open
-      closeFds(s[0], s[1], a[0])
-
-    test "more than 16 descriptors are refused and none is left open":
-      let s = pair()
-      let a = mkpipe()
-      var ten: array[10, cint]
-      for i in 0 ..< 10:
-        ten[i] = a[1]
-      let header = [0'u8, 0, 0, 2]
-      check sendFds(s[0], unsafeAddr header[0], 4, addr ten[0], 10) == 4
-      let body = [7'u8, 7]
-      check sendFds(s[0], unsafeAddr body[0], 2, addr ten[0], 10) == 2
-      let r = readRequest(s[1], 2000)
-      check r.isErr and r.error.kind == feTooLarge
-      discard posix.close(a[1])
-      check atEof(a[0])
-      closeFds(s[0], s[1], a[0])
-
-    test "the sender refuses more than 16 descriptors":
-      let s = pair()
-      let fds = newSeq[cint](17)
-      check writeRequest(s[0], [1'u8], fds, 2000).isErr
-      closeFds(s[0], s[1])
-
-    test "EOF, an idle connection and a partial frame":
-      block:
-        let s = pair()
-        discard shutdownWrite(s[0])
-        let r = readRequest(s[1], 2000)
-        check r.isErr and r.error.kind == feEof
-        closeFds(s[0], s[1])
-      block:
-        let s = pair()
-        let r = readRequest(s[1], 50)
-        check r.isErr and r.error.kind == feTimeout
-        closeFds(s[0], s[1])
-      block:
+  when defined(posix):
+    suite "cli.wire: the launcher's frame and its descriptors (G344) [IMPL]":
+      test "the descriptors arrive close-on-exec with the frame and reach the same file":
         let s = pair()
         let a = mkpipe()
-        let partial = [0'u8, 0, 0, 9, 1]
-        check sendFds(s[0], unsafeAddr partial[0], 5, unsafeAddr a[1], 1) == 5
-        discard shutdownWrite(s[0])
+        let b = mkpipe()
+        check writeRequest(s[0], [1'u8, 2, 3], [a[1], b[1]], 2000).isOk
         let r = readRequest(s[1], 2000)
-        check r.isErr and r.error.kind == fePartial
+        check r.isOk
+        if r.isOk:
+          var got = r.get
+          check got.bytes == @[1'u8, 2, 3]
+          check got.fds.len == 2
+          for fd in got.fds:
+            check cloexec(fd)
+          check posix.write(got.fds[0], cstring("x"), 1) == 1
+          check posix.write(got.fds[1], cstring("y"), 1) == 1
+          check readAvailable(a[0]) == "x"
+          check readAvailable(b[0]) == "y"
+          closeAll(got.fds)
+          check got.fds.len == 0
+        closeFds(s[0], s[1], a[0], a[1], b[0], b[1])
+
+      test "a frame without descriptors reads as one":
+        let s = pair()
+        check writeRequest(s[0], [9'u8], [], 2000).isOk
+        let r = readRequest(s[1], 2000)
+        check r.isOk and r.get.fds.len == 0 and r.get.bytes == @[9'u8]
+        closeFds(s[0], s[1])
+
+      test "a refused frame closes every descriptor that arrived":
+        let s = pair()
+        let a = mkpipe()
+        check writeRequest(s[0], newSeq[byte](64), [a[1]], 2000).isOk
+        let r = readRequest(s[1], 2000, maxBytes = 8)
+        check r.isErr and r.error.kind == feTooLarge
+        discard posix.close(a[1])
+        check atEof(a[0]) # no copy of the write end is left open
+        closeFds(s[0], s[1], a[0])
+
+      test "more than 16 descriptors are refused and none is left open":
+        let s = pair()
+        let a = mkpipe()
+        var ten: array[10, cint]
+        for i in 0 ..< 10:
+          ten[i] = a[1]
+        let header = [0'u8, 0, 0, 2]
+        check sendFds(s[0], unsafeAddr header[0], 4, addr ten[0], 10) == 4
+        let body = [7'u8, 7]
+        check sendFds(s[0], unsafeAddr body[0], 2, addr ten[0], 10) == 2
+        let r = readRequest(s[1], 2000)
+        check r.isErr and r.error.kind == feTooLarge
         discard posix.close(a[1])
         check atEof(a[0])
         closeFds(s[0], s[1], a[0])
 
-    test "replies round-trip, and a refusal's message is clipped on a character":
-      let s = pair()
-      check writeReply(s[0], acceptedReply(), 2000).isOk
-      check writeReply(s[0], doneReply(ExitProvider), 2000).isOk
-      let long = repeat("é", 400) # 800 bytes
-      check writeReply(
-        s[0], refusedReply(LcnCliRefusedReasonChoiceKind.Busy, long), 2000
-      ).isOk
-      let r1 = readReply(s[1], 2000)
-      check r1.isOk and r1.get.outcome.kind == LcnCliOutcomeKind.lcn_Cli_accepted
-      let r2 = readReply(s[1], 2000)
-      check r2.isOk and r2.get.outcome.kind == LcnCliOutcomeKind.lcn_Cli_done
-      check r2.get.outcome.arm_lcn_Cli_done.exit == uint8(ExitProvider)
-      let r3 = readReply(s[1], 2000)
-      check r3.isOk
-      if r3.isOk:
-        let m = r3.get.outcome.arm_lcn_Cli_refused.message.get
-        check m.len <= 512 and m.len == 512
-        check isValidUtf8(m)
-      closeFds(s[0], s[1])
+      test "the sender refuses more than 16 descriptors":
+        let s = pair()
+        let fds = newSeq[cint](17)
+        check writeRequest(s[0], [1'u8], fds, 2000).isErr
+        closeFds(s[0], s[1])
 
+      test "EOF, an idle connection and a partial frame":
+        block:
+          let s = pair()
+          discard shutdownWrite(s[0])
+          let r = readRequest(s[1], 2000)
+          check r.isErr and r.error.kind == feEof
+          closeFds(s[0], s[1])
+        block:
+          let s = pair()
+          let r = readRequest(s[1], 50)
+          check r.isErr and r.error.kind == feTimeout
+          closeFds(s[0], s[1])
+        block:
+          let s = pair()
+          let a = mkpipe()
+          let partial = [0'u8, 0, 0, 9, 1]
+          check sendFds(s[0], unsafeAddr partial[0], 5, unsafeAddr a[1], 1) == 5
+          discard shutdownWrite(s[0])
+          let r = readRequest(s[1], 2000)
+          check r.isErr and r.error.kind == fePartial
+          discard posix.close(a[1])
+          check atEof(a[0])
+          closeFds(s[0], s[1], a[0])
+
+      test "replies round-trip, and a refusal's message is clipped on a character":
+        let s = pair()
+        check writeReply(s[0], acceptedReply(), 2000).isOk
+        check writeReply(s[0], doneReply(ExitProvider), 2000).isOk
+        let long = repeat("é", 400) # 800 bytes
+        check writeReply(
+          s[0], refusedReply(LcnCliRefusedReasonChoiceKind.Busy, long), 2000
+        ).isOk
+        let r1 = readReply(s[1], 2000)
+        check r1.isOk and r1.get.outcome.kind == LcnCliOutcomeKind.lcn_Cli_accepted
+        let r2 = readReply(s[1], 2000)
+        check r2.isOk and r2.get.outcome.kind == LcnCliOutcomeKind.lcn_Cli_done
+        check r2.get.outcome.arm_lcn_Cli_done.exit == uint8(ExitProvider)
+        let r3 = readReply(s[1], 2000)
+        check r3.isOk
+        if r3.isOk:
+          let m = r3.get.outcome.arm_lcn_Cli_refused.message.get
+          check m.len <= 512 and m.len == 512
+          check isValidUtf8(m)
+        closeFds(s[0], s[1])
+
+  # Note: the SCM_RIGHTS wire tests above are POSIX-only; cli.request runs everywhere.
   suite "cli.request: the request's checks (G344, G347) [IMPL]":
     test "a request of the protocol decodes; another protocol or a non-map does not":
       let m = callMessage(StdRoles, @[])
@@ -737,94 +745,95 @@ cliargs.multi_response = {}
       check terminalSafe("é\xC2\xA0x") == "é\xC2\xA0x"
       check terminalSafe("") == ""
 
-    test "a pipe receives everything":
-      let p = mkpipe()
-      let s = sinkOf(p[1], -1)
-      check s.put("hello").isOk
-      check readAvailable(p[0]) == "hello"
-      closeFds(p[0], p[1])
+    when defined(posix):
+      test "a pipe receives everything":
+        let p = mkpipe()
+        let s = sinkOf(p[1], -1)
+        check s.put("hello").isOk
+        check readAvailable(p[0]) == "hello"
+        closeFds(p[0], p[1])
 
-    test "the launcher's cancel stops a write":
-      let p = mkpipe()
-      let c = pair()
-      discard posix.close(c[0])
-      let s = sinkOf(p[1], c[1])
-      let r = s.put("never")
-      check r.isErr and r.error == seCancelled
-      check readAvailable(p[0], 100) == ""
-      closeFds(p[0], p[1], c[1])
+      test "the launcher's cancel stops a write":
+        let p = mkpipe()
+        let c = pair()
+        discard posix.close(c[0])
+        let s = sinkOf(p[1], c[1])
+        let r = s.put("never")
+        check r.isErr and r.error == seCancelled
+        check readAvailable(p[0], 100) == ""
+        closeFds(p[0], p[1], c[1])
 
-    test "a closed reader ends the write":
-      let p = mkpipe()
-      discard posix.close(p[0])
-      let r = sinkOf(p[1], -1).put("x")
-      check r.isErr and r.error == seClosed
-      closeFds(p[1])
+      test "a closed reader ends the write":
+        let p = mkpipe()
+        discard posix.close(p[0])
+        let r = sinkOf(p[1], -1).put("x")
+        check r.isErr and r.error == seClosed
+        closeFds(p[1])
 
-    test "a regular file takes a large write at once":
-      let dir = createTempDir("lcn-cli", "")
-      let path = dir / "out"
-      let fd = posix.open(cstring(path), O_WRONLY or O_CREAT or O_TRUNC, 0o600)
-      check fd >= 0
-      let big = repeat('z', 200_000)
-      check sinkOf(fd, -1).put(big).isOk
-      discard posix.close(fd)
-      check readFile(path) == big
-      removeDir(dir)
+      test "a regular file takes a large write at once":
+        let dir = createTempDir("lcn-cli", "")
+        let path = dir / "out"
+        let fd = posix.open(cstring(path), O_WRONLY or O_CREAT or O_TRUNC, 0o600)
+        check fd >= 0
+        let big = repeat('z', 200_000)
+        check sinkOf(fd, -1).put(big).isOk
+        discard posix.close(fd)
+        check readFile(path) == big
+        removeDir(dir)
 
-    test "JSON: one envelope with the result as G89 renders it":
-      let p = mkpipe()
-      let e = mkpipe()
-      let pr = Presenter(
-        json: true,
-        deployment: "non-production",
-        command: "call shapes ping",
-        output: sinkOf(p[1], -1),
-        errors: sinkOf(e[1], -1),
-      )
-      check pr.doneValue(cborMap((cbor("b"), cbor(@[1'u8, 2])))).isOk
-      let line = readAvailable(p[0])
-      check line.endsWith("\n")
-      let j = parseJson(line)
-      check j["deployment"].getStr == "non-production"
-      check j["command"].getStr == "call shapes ping"
-      check j["status"].getStr == "ok"
-      check j["result"]["b"].getStr == "0102"
-      check readAvailable(e[0], 50) == ""
-      closeFds(p[0], p[1], e[0], e[1])
+      test "JSON: one envelope with the result as G89 renders it":
+        let p = mkpipe()
+        let e = mkpipe()
+        let pr = Presenter(
+          json: true,
+          deployment: "non-production",
+          command: "call shapes ping",
+          output: sinkOf(p[1], -1),
+          errors: sinkOf(e[1], -1),
+        )
+        check pr.doneValue(cborMap((cbor("b"), cbor(@[1'u8, 2])))).isOk
+        let line = readAvailable(p[0])
+        check line.endsWith("\n")
+        let j = parseJson(line)
+        check j["deployment"].getStr == "non-production"
+        check j["command"].getStr == "call shapes ping"
+        check j["status"].getStr == "ok"
+        check j["result"]["b"].getStr == "0102"
+        check readAvailable(e[0], 50) == ""
+        closeFds(p[0], p[1], e[0], e[1])
 
-    test "text: the banner first, failures on stderr, declared text labelled and escaped":
-      let p = mkpipe()
-      let e = mkpipe()
-      let pr = Presenter(
-        json: false,
-        deployment: "non-production",
-        command: "call shapes ping",
-        output: sinkOf(p[1], -1),
-        errors: sinkOf(e[1], -1),
-      )
-      check pr.doneValue(cbor("ok")).isOk
-      check readAvailable(p[0]) == Banner & "\n\"ok\"\n"
-      check pr.failed("MODULE_ERROR", "bad\x1B[2Jthing\xC2\x9B", declared = true).isOk
-      let err = readAvailable(e[0])
-      check err.startsWith(Banner & "\nlogosctl: MODULE_ERROR: ")
-      check "(declared)" in err
-      check '\x1B' notin err
-      check "\xC2\x9B" notin err
-      closeFds(p[0], p[1], e[0], e[1])
+      test "text: the banner first, failures on stderr, declared text labelled and escaped":
+        let p = mkpipe()
+        let e = mkpipe()
+        let pr = Presenter(
+          json: false,
+          deployment: "non-production",
+          command: "call shapes ping",
+          output: sinkOf(p[1], -1),
+          errors: sinkOf(e[1], -1),
+        )
+        check pr.doneValue(cbor("ok")).isOk
+        check readAvailable(p[0]) == Banner & "\n\"ok\"\n"
+        check pr.failed("MODULE_ERROR", "bad\x1B[2Jthing\xC2\x9B", declared = true).isOk
+        let err = readAvailable(e[0])
+        check err.startsWith(Banner & "\nlogosctl: MODULE_ERROR: ")
+        check "(declared)" in err
+        check '\x1B' notin err
+        check "\xC2\x9B" notin err
+        closeFds(p[0], p[1], e[0], e[1])
 
-    test "production: no banner":
-      let p = mkpipe()
-      let pr = Presenter(
-        json: false,
-        deployment: "production",
-        command: "c",
-        output: sinkOf(p[1], -1),
-        errors: sinkOf(p[1], -1),
-      )
-      check pr.doneValue(cbor(1'u64)).isOk
-      check readAvailable(p[0]) == "1\n"
-      closeFds(p[0], p[1])
+      test "production: no banner":
+        let p = mkpipe()
+        let pr = Presenter(
+          json: false,
+          deployment: "production",
+          command: "c",
+          output: sinkOf(p[1], -1),
+          errors: sinkOf(p[1], -1),
+        )
+        check pr.doneValue(cbor(1'u64)).isOk
+        check readAvailable(p[0]) == "1\n"
+        closeFds(p[0], p[1])
 
   # N-2b's pure rules -------------------------------------------------------------
 
@@ -996,9 +1005,14 @@ cliargs.multi_response = {}
     discard cliSchema()
     f.ready.store(true)
     while not f.stop.load:
-      var p = TPollfd(fd: f.listener, events: POLLIN)
-      if poll(addr p, 1, 20) <= 0:
-        continue
+      when defined(posix):
+        var p = TPollfd(fd: f.listener, events: POLLIN)
+        if poll(addr p, 1, 20) <= 0:
+          continue
+      elif defined(windows):
+        let polled = winWaitSocket(f.listener, false, 20)
+        if polled.isErr or not polled.get[0]:
+          continue
       let c = sockAccept(f.listener)
       if c < 0:
         continue
@@ -1010,8 +1024,11 @@ cliargs.multi_response = {}
         discard
           writeReply(c, refusedReply(LcnCliRefusedReasonChoiceKind.Busy), 1_000 * Slow)
       else:
-        discard atEof(c, f.holdMs)
-      discard posix.close(c)
+        when defined(posix):
+          discard atEof(c, f.holdMs)
+        elif defined(windows):
+          discard winWaitSocket(c, false, f.holdMs)
+      discard fdClose(c)
 
   proc launchAgainst(busyFor, timeoutMs: int): (Result[int, LaunchFailure], int) =
     ## The launcher against a `Fake` that refuses `busyFor` connections,
@@ -1019,9 +1036,16 @@ cliargs.multi_response = {}
     let dir = makeShortBase("lcnb", "/c.sock") # exFAT TMPDIRs hold no sockets
     defer:
       removeDir(dir)
+    when defined(windows):
+      doAssert ensurePrivateDir(dir).isOk
     var f = Fake(listener: unixSocket(), busyFor: busyFor, holdMs: 2 * timeoutMs)
     doAssert f.listener >= 0
     doAssert sockBind(f.listener, cstring(dir / "c.sock")) == 0
+    when defined(windows):
+      var errBuf: array[256, char]
+      doAssert winProtectPath(
+        cstring(dir / "c.sock"), 0'i32, addr errBuf[0], cint(errBuf.len)
+      ) == 0
     doAssert sockListen(f.listener, 4) == 0
     var t: Thread[ptr Fake]
     createThread(t, fakeMain, addr f)
@@ -1030,10 +1054,10 @@ cliargs.multi_response = {}
         break
       sleep(1)
     doAssert f.ready.load, "the fake lcn_call did not start"
-    let o = mkpipe()
-    let e = mkpipe()
-    let r = launch(
-      Launch(
+    when defined(posix):
+      let o = mkpipe()
+      let e = mkpipe()
+      let la = Launch(
         cliSocket: dir / "c.sock",
         ctlSocket: dir / "none.sock",
         message: callMessage(StdRoles, @[]),
@@ -1042,10 +1066,20 @@ cliargs.multi_response = {}
         timeoutMs: timeoutMs,
         cancelFd: -1,
       )
-    )
+    elif defined(windows):
+      let la = Launch(
+        cliSocket: dir / "c.sock",
+        ctlSocket: dir / "none.sock",
+        message: callMessage(StdRoles, @[]),
+        timeoutMs: timeoutMs,
+        cancelFd: -1,
+      )
+    let r = launch(la)
     f.stop.store(true)
     joinThread(t)
-    closeFds(f.listener, o[0], o[1], e[0], e[1])
+    discard fdClose(f.listener)
+    when defined(posix):
+      closeFds(o[0], o[1], e[0], e[1])
     (r, f.seen.load)
 
   suite "cli.launch: busy is retried until the timeout (G344; plan §3.3) [IMPL]":
@@ -1368,12 +1402,24 @@ cliargs.multi_response = {}
       var g: PmGate
       for _ in 0 ..< PmWatches:
         check enter(g.watches, PmWatches, -1, Opt.none(MonoTime)).isOk
-      let p = mkpipe()
-      defer:
-        closeFds(p[0], p[1])
-      var one = 1'u8
-      check posix.write(p[1], addr one, 1) == 1
-      let r = enter(g.watches, PmWatches, p[0], Opt.none(MonoTime))
+      when defined(posix):
+        let p = mkpipe()
+        defer:
+          closeFds(p[0], p[1])
+        var one = 1'u8
+        check posix.write(p[1], addr one, 1) == 1
+        let r = enter(g.watches, PmWatches, p[0], Opt.none(MonoTime))
+      elif defined(windows):
+        let dir = makeShortBase("lcng", "/g.sock")
+        defer:
+          removeDir(dir)
+        doAssert ensurePrivateDir(dir).isOk
+        let p = createCarrierPair(dir).expect("carrier pair")
+        defer:
+          discard fdClose(p[0])
+          discard fdClose(p[1])
+        discard shutdownWrite(p[1])
+        let r = enter(g.watches, PmWatches, p[0], Opt.none(MonoTime))
       check r.isErr
       if r.isErr:
         check r.error.exit == ExitInterrupted and r.error.silent

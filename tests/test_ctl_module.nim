@@ -8,7 +8,7 @@
 ## shutdown, waits, destroys and removes the directory, also on failure.
 ## logosd's process part (signals, exit codes) is `test_logosd`.
 
-when defined(posix):
+when defined(posix) or defined(windows):
   import std/[atomics, hashes, locks, monotimes, os, sequtils, strutils, times]
   import unittest2
   import logos_sdk_common/cbor
@@ -25,12 +25,16 @@ when defined(posix):
   from logos_core/durable import DurableLock, release
   from logos_core/loader/contract import LoaderInstanceId
   from logos_core/transport/io/peercred import effectiveUid
+  from logos_core/transport/io/sock import sockSend
   import
     ../logos_daemon/
       [assemble, ctlmodule, ctlwire, daemon_config_types, logging, session, sessioninit]
   import logos_sdk/testing/kitbuild, logos_core/testing/[shortdir, slowdown]
 
-  import std/posix
+  when defined(posix):
+    import std/posix
+  elif defined(windows):
+    import ../logos_daemon/winutil
 
   const
     Patience = 60 * Slow
@@ -323,7 +327,10 @@ when defined(posix):
       check me.consumer.module_instance_id == "logosctl"
       check me.consumer.runtime_instance_id == info.runtime_instance_id
       let log = logText()
-      check ("logosctl: get_self from uid " & $getuid() & " pid " & $getpid()) in log
+      when defined(posix):
+        check ("logosctl: get_self from uid " & $getuid() & " pid " & $getpid()) in log
+      elif defined(windows):
+        check ("logosctl: get_self from uid 0 pid " & $getCurrentProcessId()) in log
 
     test "[BCP-0094] every reply names the deployment the handoff gave":
       l = boot(newSession())
@@ -391,7 +398,7 @@ when defined(posix):
         closeFd(fd)
       let n = uint32(MaxFrameBytes + 1)
       let header = [byte(n shr 24), byte(n shr 16), byte(n shr 8), byte(n)]
-      check posix.write(fd, unsafeAddr header[0], 4) == 4
+      check sockSend(fd, unsafeAddr header[0], 4) == 4
       check readReply(fd).refusal == "too-large"
       check closedByPeer(fd)
       check "logosctl: evaluate" notin logText()
@@ -408,7 +415,7 @@ when defined(posix):
       defer:
         closeFd(fd)
       let part = [byte 0, 0, 0, 9, 0xA1]
-      check posix.write(fd, unsafeAddr part[0], part.len) == part.len
+      check sockSend(fd, unsafeAddr part[0], csize_t(part.len)) == part.len
       let t0 = getMonoTime()
       let r = readFrame(fd, Timeout)
       check r.isErr and r.error.kind == feEof
@@ -419,22 +426,33 @@ when defined(posix):
       when defined(lcnTestHooks):
         setCredOfForTests(
           proc(fd: cint): Result[Peer, string] {.nimcall, gcsafe, raises: [].} =
-            ok(Peer(uid: effectiveUid() + 1, pid: Opt.some(int32(4242))))
+            when defined(windows):
+              ok(Peer(uid: 1, pid: Opt.some(int32(4242)), sid: "S-1-5-21-0-0-0-9999"))
+            else:
+              ok(Peer(uid: effectiveUid() + 1, pid: Opt.some(int32(4242))))
         )
         let fd = l.client
         defer:
           closeFd(fd)
         check closedByPeer(fd)
+        let expectUid =
+          when defined(windows):
+            1'u32
+          else:
+            effectiveUid() + 1
         check waitUntil(
           proc(): bool =
-            "refused a connection from uid " & $(getuid() + 1) & " pid 4242" in logText()
+            "refused a connection from uid " & $expectUid & " pid 4242" in logText()
         )
         setCredOfForTests(nil)
         let other = connectCtl(
           l.d.socketPath,
           Timeout,
           proc(fd: cint): Result[Peer, string] {.nimcall, gcsafe, raises: [].} =
-            ok(Peer(uid: effectiveUid() + 1, pid: Opt.none(int32))),
+            when defined(windows):
+              ok(Peer(uid: 1, pid: Opt.none(int32), sid: "S-1-5-21-0-0-0-9999"))
+            else:
+              ok(Peer(uid: effectiveUid() + 1, pid: Opt.none(int32))),
         )
         check other.isErr
         check "nothing was sent" in other.error
@@ -786,8 +804,12 @@ when defined(posix):
           defer:
             closeFd(fd)
           sendRaw(fd, infoMessage().encode.expect("bytes"))
-          var none = TPollfd(fd: fd, events: POLLIN)
-          check poll(addr none, 1, cint(200)) == 0 # held: no answer yet
+          when defined(posix):
+            var none = TPollfd(fd: fd, events: POLLIN)
+            check poll(addr none, 1, cint(200)) == 0 # held: no answer yet
+          elif defined(windows):
+            let polled = winWaitSocket(fd, false, 200)
+            check polled.isOk and not polled.get[0] # held: no answer yet
           holdInitForTests(false)
           check readReply(fd).outcome.kind == LcnCtlOutcomeKind.lcn_Ctl_ok
           joinThread(startThread)

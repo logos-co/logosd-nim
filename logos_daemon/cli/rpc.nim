@@ -40,6 +40,10 @@ export results, types, outcome, rc_types
 
 when defined(posix):
   import std/posix except Stat
+elif defined(windows):
+  import logos_core/transport/io/sock
+  import ../winutil
+  import ./wire
 
 type
   Failure* = object ## The error channel's values, or a local failure.
@@ -92,7 +96,10 @@ type
     code: ErrorCode
     response, message, detail: SharedBuf
     hasMessage, hasDetail: bool
-    wakeW: cint ## the completion writes one byte here
+    when defined(posix):
+      wakeW: cint ## the completion writes one byte here
+    elif defined(windows):
+      wakeEv: uint ## the completion signals this event
 
 proc shareRaw(p: pointer, len: int): SharedBuf =
   if len > 0 and p != nil:
@@ -160,14 +167,21 @@ proc onComplete(
   when defined(posix):
     var one = 1'u8
     discard posix.write(slot.wakeW, addr one, 1)
+  elif defined(windows):
+    if slot.wakeEv != 0:
+      discard winSetEvent(slot.wakeEv)
 
 type Side* = object
   ## [G503] What the waiting worker serves while a call is in flight: a stream's
-  ## wake descriptor, a period, and `tick`, run once after the call is submitted and
-  ## then whenever `fd` is readable or `everyMs` has passed. `tick` returning false
-  ## cancels the call: the caller's own end, its outcome still waited for.
+  ## wake descriptor (or Win32 event), a period, and `tick`, run once after the
+  ## call is submitted and then whenever `fd`/`ev` is signaled or `everyMs` has
+  ## passed. `tick` returning false cancels the call: the caller's own end, its
+  ## outcome still waited for.
   fd*: cint ## -1: none
-  everyMs*: int ## -1: only on `fd`
+  when defined(windows):
+    ev*: uint ## 0: none
+    winConn*: ptr WinCliConn
+  everyMs*: int ## -1: only on `fd`/`ev`
   tick*: proc(): bool {.gcsafe, raises: [].} ## nil: no side
 
 func noSide*(): Side =
@@ -195,24 +209,37 @@ proc callAsync[H](
   ## waited for, then the call is released. [G503] `side.tick` runs on this
   ## thread while the call is in flight (`Side`); its false cancels the call,
   ## and the result is then `ended`, not `cancelled`.
-  when defined(posix):
-    var pipeFds: array[0 .. 1, cint]
-    if pipe(pipeFds) != 0:
-      return
-        CallResult(ok: false, failure: failure(ecModule, "pipe: " & $strerror(errno)))
-    for f in pipeFds:
-      discard fcntl(f, F_SETFD, FD_CLOEXEC)
+  when defined(posix) or defined(windows):
+    when defined(posix):
+      var pipeFds: array[0 .. 1, cint]
+      if pipe(pipeFds) != 0:
+        return
+          CallResult(ok: false, failure: failure(ecModule, "pipe: " & $strerror(errno)))
+      for f in pipeFds:
+        discard fcntl(f, F_SETFD, FD_CLOEXEC)
+    elif defined(windows):
+      let wakeEv = winCreateEvent()
+      if wakeEv == 0:
+        return CallResult(
+          ok: false, failure: failure(ecModule, "cannot create completion event")
+        )
     let slot = cast[ptr CallSlot](allocShared0(sizeof(CallSlot)))
     initLock(slot.lock)
-    slot.wakeW = pipeFds[1]
+    when defined(posix):
+      slot.wakeW = pipeFds[1]
+    elif defined(windows):
+      slot.wakeEv = wakeEv
     proc cleanup() =
       free(slot.response)
       free(slot.message)
       free(slot.detail)
       deinitLock(slot.lock)
       deallocShared(slot)
-      discard posix.close(pipeFds[0])
-      discard posix.close(pipeFds[1])
+      when defined(posix):
+        discard posix.close(pipeFds[0])
+        discard posix.close(pipeFds[1])
+      elif defined(windows):
+        discard winCloseHandle(wakeEv)
 
     var call = LogosAsyncCall()
     var options = LogosAsyncOptions(
@@ -263,24 +290,55 @@ proc callAsync[H](
         done = slot.done
       if done:
         break
-      # A negative fd is ignored by poll(2).
-      var p: array[3, TPollfd]
-      p[0] = TPollfd(fd: pipeFds[0], events: POLLIN)
-      p[1] = TPollfd(fd: (if not cancelled: cancelFd else: -1), events: POLLIN)
-      p[2] = TPollfd(fd: (if serving: side.fd else: -1), events: POLLIN)
-      let n = poll(addr p[0], 3, cint(if serving: side.everyMs else: -1))
-      if n < 0 and errno != EINTR:
-        break
-      if not cancelled and cancelFd >= 0 and
-          (p[1].revents and (POLLIN or POLLHUP or POLLERR)) != 0:
-        if not ended:
+      when defined(posix):
+        # A negative fd is ignored by poll(2).
+        var p: array[3, TPollfd]
+        p[0] = TPollfd(fd: pipeFds[0], events: POLLIN)
+        p[1] = TPollfd(fd: (if not cancelled: cancelFd else: -1), events: POLLIN)
+        p[2] = TPollfd(fd: (if serving: side.fd else: -1), events: POLLIN)
+        let n = poll(addr p[0], 3, cint(if serving: side.everyMs else: -1))
+        if n < 0 and errno != EINTR:
+          break
+        if not cancelled and cancelFd >= 0 and
+            (p[1].revents and (POLLIN or POLLHUP or POLLERR)) != 0:
+          if not ended:
+            call.vtable.cancel(addr call)
+          cancelled = true
+          serving = false
+        if serving and n >= 0 and not side.tick():
           call.vtable.cancel(addr call)
-        cancelled = true
-        serving = false
-      if serving and n >= 0 and not side.tick():
-        call.vtable.cancel(addr call)
-        ended = true
-        serving = false
+          ended = true
+          serving = false
+      elif defined(windows):
+        let watchFd = if not cancelled: cancelFd else: -1'i32
+        var waitMs = -1
+        if serving:
+          if side.ev != 0:
+            waitMs =
+              if side.everyMs >= 0:
+                min(side.everyMs, 20)
+              else:
+                20
+          else:
+            waitMs = side.everyMs
+        let polled = winWaitSocket(watchFd, false, waitMs, wakeEv)
+        if polled.isErr:
+          break
+        let (sockReady, _) = polled.get
+        if not cancelled and watchFd >= 0 and sockReady:
+          var peerCancelled = true
+          if side.winConn != nil:
+            winCheckPeerSignal(side.winConn)
+            peerCancelled = side.winConn.cancelled
+          if peerCancelled:
+            if not ended:
+              call.vtable.cancel(addr call)
+            cancelled = true
+            serving = false
+        if serving and not side.tick():
+          call.vtable.cancel(addr call)
+          ended = true
+          serving = false
     call.vtable.release(addr call) # waits for a completion that is running
     if slot.code == ecOk:
       result = CallResult(ok: true, response: bytesOf(slot.response))

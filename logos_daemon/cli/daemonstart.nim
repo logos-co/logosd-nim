@@ -46,11 +46,17 @@ when defined(posix):
 
   var O_NOFOLLOW {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
   proc cRename(src, dst: cstring): cint {.importc: "rename", header: "<stdio.h>".}
+elif defined(windows):
+  import std/winlean
+  import logos_core/transport/io/sock except OsError
+  import logos_core/transport/io/winhandoff
+  import ../winutil
 
 export results
 
 const
-  LogosdName* = "logosd" ## [G560] its file beside logosctl's
+  LogosdName* = when defined(windows): "logosd.exe" else: "logosd"
+    ## [G560] its file beside logosctl's
   TailLines* = 20 ## [IMPL] the lines of the log a failed start prints
   TailBytes = 16 * 1024 ## [IMPL] read from the log's end for them
   TailLineBytes = 400 ## [IMPL] each shown line's bound
@@ -171,6 +177,123 @@ when defined(posix):
       Opt.some(128 + int(WTERMSIG(status)))
     else:
       Opt.none(int)
+
+elif defined(windows):
+  type SpawnedDaemon* = object
+    pid*: int
+    procHandle*: uint64
+    threadHandle*: uint64
+
+  proc logosdProgram*(): Result[string, string] =
+    ## [G560; M12] `logosd.exe` beside `logosctl.exe`, both resolved via
+    ## `GetFinalPathNameByHandleW`, and checked as `module_host` is.
+    var own: string
+    try:
+      own = getAppFilename()
+    except OSError as e:
+      return err("logosctl's own program cannot be found: " & e.msg)
+    let resolved = ?winFinalPath(own).mapErr(
+      proc(e: string): string =
+        "logosctl's own program cannot be resolved: " & e
+    )
+    let beside = resolved.parentDir / LogosdName
+    let path = winFinalPath(beside).valueOr:
+      return err("no logosd beside logosctl: " & error)
+    checkProgramFile("logosd (" & path & ")", path).isOkOr:
+      return err(error)
+    ok(path)
+
+  proc rotate(s: Session): Result[void, string] =
+    for n in countdown(OldLogs - 1, 0):
+      let src =
+        if n == 0:
+          s.logPath
+        else:
+          s.oldLogPath(n)
+      if entryExists(src):
+        let dst = s.oldLogPath(n + 1)
+        if moveFileExW(
+          newWideCString(src),
+          newWideCString(dst),
+          MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH,
+        ) == 0:
+          return err(
+            "cannot keep the previous log " & src & ": Windows error " & $getLastError()
+          )
+    ok()
+
+  proc openLog*(s: Session): Result[Handle, string] =
+    ensurePrivateDir(s.logsDir).isOkOr:
+      return err("the log directory: " & error)
+    ?rotate(s)
+    winOpenExclWrite(s.logPath, inherit = true)
+
+  proc daemonEnv*(hostNames: openArray[string]): seq[string] =
+    ## [G560; M12] Preserves `SystemRoot`, `USERPROFILE`, `HOME`, `hostNames`,
+    ## and `SanitizerVars`, each once and only when set here.
+    var seen = @[SessionEnv]
+    for group in [@["SystemRoot", "USERPROFILE", "HOME"], @hostNames, @SanitizerVars]:
+      for n in group:
+        if n in seen or n.len == 0 or '=' in n:
+          continue
+        seen.add(n)
+        if existsEnv(n):
+          result.add(n & "=" & getEnv(n))
+
+  proc spawnDaemon*(
+      program: string,
+      args: openArray[string],
+      env: openArray[string],
+      dir: string,
+      log: Handle,
+  ): Result[SpawnedDaemon, string] =
+    let nullH = ?winOpenNullRead(inherit = true)
+    defer:
+      discard closeHandle(nullH)
+    var all = @[program]
+    all.add(@args)
+    let cmdline = winQuoteCmdLine(all)
+    let spawned = spawnProcessEx(
+      program,
+      cmdline,
+      env,
+      inheritEnv = false,
+      handles = @[uint64(nullH), uint64(log)],
+      workdir = dir,
+      useStdHandles = true,
+      stdinH = uint64(nullH),
+      stdoutH = uint64(log),
+      stderrH = uint64(log),
+      extraFlags = WIN_DETACHED_PROCESS or WIN_CREATE_NEW_PROCESS_GROUP,
+    )
+    if spawned.isErr:
+      return err("cannot start " & program & ": " & spawned.error)
+    let sp = spawned.get
+    if sp.pid <= 1'u32:
+      var tmp = sp
+      closeProcess(tmp)
+      return err("cannot start " & program & ": no pid")
+    ok(
+      SpawnedDaemon(
+        pid: int(sp.pid), procHandle: sp.procHandle, threadHandle: sp.threadHandle
+      )
+    )
+
+  proc reaped*(d: SpawnedDaemon): Opt[int] =
+    if d.procHandle == 0'u64:
+      return Opt.none(int)
+    var code: uint32 = 0
+    if winWaitProcess(uint(d.procHandle), 0'u32, addr code) == 0:
+      return Opt.some(int(code))
+    Opt.none(int)
+
+  proc closeSpawned*(d: var SpawnedDaemon) =
+    if d.threadHandle != 0'u64:
+      discard winCloseHandle(uint(d.threadHandle))
+      d.threadHandle = 0'u64
+    if d.procHandle != 0'u64:
+      discard winCloseHandle(uint(d.procHandle))
+      d.procHandle = 0'u64
 
 func cleanTail*(text: string, lines = TailLines): string =
   ## [G560] The last `lines` lines of `text`, each made one line with no

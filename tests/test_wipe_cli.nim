@@ -20,7 +20,7 @@
 ## (`test_wipe_cli.nims`); elsewhere the hit counts are not checked, and every
 ## other check runs.
 
-when defined(posix):
+when defined(posix) or defined(windows):
   const LivePrefix = "lcw" ## the short directories' prefix
   include ./support/lcncall_live
   import std/sysrand
@@ -29,6 +29,9 @@ when defined(posix):
   from logos_sdk_common/codegen/nimrt import wipeTyped
   from logos_core/runtime/hostsup import hostEnds, setWipeAudit
   import ../logos_daemon/cli/present
+  when defined(windows):
+    import logos_core/transport/io/[sock, winhandoff]
+    import ../logos_daemon/cli/wire
 
   # The patterns ---------------------------------------------------------------------
 
@@ -124,9 +127,16 @@ when defined(posix):
   proc launchOne(
       l: Live,
       msg: var LcnCliMessage,
-      files: seq[cint] = @[],
-      stdoutFd = cint(-1),
+      files: seq[LiveFile] = @[],
+      stdoutFd: LiveFile = (
+        when defined(windows):
+          Handle(0)
+        else:
+          cint(-1)
+      ),
       cancelFd = cint(-1),
+      cancelEv = 0'u,
+      closeFiles = true,
   ): Out =
     ## As `run`: the message wiped after, and the launcher's copy of it.
     let (op, ofd) = outFile(l.outDir)
@@ -135,19 +145,33 @@ when defined(posix):
       cliSocket: l.cli,
       ctlSocket: l.d.socketPath,
       message: msg,
-      stdoutFd: (if stdoutFd >= 0: stdoutFd else: ofd),
-      stderrFd: efd,
       timeoutMs: Timeout,
       cancelFd: cancelFd,
-      files: files,
     )
+    when defined(windows):
+      la.stdoutHandle = (if stdoutFd != 0: stdoutFd else: ofd)
+      la.stderrHandle = efd
+      la.fileHandles = files
+      la.cancelEv = cancelEv
+    else:
+      la.stdoutFd = (if stdoutFd >= 0: stdoutFd else: ofd)
+      la.stderrFd = efd
+      la.files = files
     let r = launch(la)
     wipeTyped(la.message)
     wipeTyped(msg)
-    discard posix.close(ofd)
-    discard posix.close(efd)
-    for f in files:
-      discard posix.close(f)
+    when defined(windows):
+      discard closeHandle(ofd)
+      discard closeHandle(efd)
+      if closeFiles:
+        for f in files:
+          discard closeHandle(f)
+    else:
+      discard posix.close(ofd)
+      discard posix.close(efd)
+      if closeFiles:
+        for f in files:
+          discard posix.close(f)
     result.output = readFile(op)
     result.errors = readFile(ep)
     removeFile(op)
@@ -158,19 +182,30 @@ when defined(posix):
       result.exit = r.error.exit
       result.failure = r.error.message
 
-  proc pipeWith(data: string, close = true): (cint, cint) =
-    ## A pipe holding `data`: its read end, and its write end or -1 once
+  proc pipeWith(data: string, close = true): (LiveFile, LiveFile) =
+    ## A pipe holding `data`: its read end, and its write end or -1/0 once
     ## closed.
-    var p: array[2, cint]
-    doAssert pipe(p) == 0
-    for f in p:
-      discard fcntl(f, F_SETFD, FD_CLOEXEC)
-    if data.len > 0:
-      doAssert posix.write(p[1], unsafeAddr data[0], data.len) == data.len
-    if close:
-      discard posix.close(p[1])
-      return (p[0], cint(-1))
-    (p[0], p[1])
+    when defined(posix):
+      var p: array[2, cint]
+      doAssert pipe(p) == 0
+      for f in p:
+        discard fcntl(f, F_SETFD, FD_CLOEXEC)
+      if data.len > 0:
+        doAssert posix.write(p[1], unsafeAddr data[0], data.len) == data.len
+      if close:
+        discard posix.close(p[1])
+        return (p[0], cint(-1))
+      (p[0], p[1])
+    elif defined(windows):
+      var rd, wr: Handle
+      var sa = SECURITY_ATTRIBUTES(nLength: int32(sizeof(SECURITY_ATTRIBUTES)))
+      doAssert createPipe(rd, wr, sa, 0'i32) != 0
+      if data.len > 0:
+        doAssert winWriteAllHandle(wr, unsafeAddr data[0], data.len).isOk
+      if close:
+        discard closeHandle(wr)
+        return (rd, Handle(0))
+      (rd, wr)
 
   func store(slot, secret: int, note = -1): LcnCliCommand =
     ## `store` with each field from the file at that descriptor index.
@@ -189,8 +224,9 @@ when defined(posix):
   type Bg = object
     l: ptr Live
     msg: LcnCliMessage
-    files: seq[cint]
+    files: seq[LiveFile]
     cancelFd: cint
+    cancelEv: uint
     res: Out
 
   var
@@ -199,15 +235,17 @@ when defined(posix):
 
   proc bgRun(b: ptr Bg) {.thread.} =
     {.cast(gcsafe).}:
-      b.res = b.l[].launchOne(b.msg, b.files, cancelFd = b.cancelFd)
+      b.res =
+        b.l[].launchOne(b.msg, b.files, cancelFd = b.cancelFd, cancelEv = b.cancelEv)
     releasePerThread()
 
-  proc cancelPipe(): (cint, cint) =
-    var p: array[2, cint]
-    doAssert pipe(p) == 0
-    for f in p:
-      discard fcntl(f, F_SETFD, FD_CLOEXEC)
-    (p[0], p[1])
+  when defined(posix):
+    proc cancelPipe(): (cint, cint) =
+      var p: array[2, cint]
+      doAssert pipe(p) == 0
+      for f in p:
+        discard fcntl(f, F_SETFD, FD_CLOEXEC)
+      (p[0], p[1])
 
   proc vaultHeld(l: Live): int =
     ## The calls the vault has held on slot 14 (its `held` file's lines).
@@ -316,21 +354,25 @@ when defined(posix):
         check finds(logText()) == 0
         # Mixed: the file's secret never enters lcn_call.
         let (r, _) = pipeWith(canaryText)
-        let kept = dup(r)
         m = messageOf(
           callWith(
             "vault_module", "store", @[textArg("slot", "3"), fileArg("secret", 2)]
           )
         )
-        o = wl.launchOne(m, @[r])
+        o = wl.launchOne(m, @[r], closeFiles = false)
         check o.exit == 1
         check o.quiet and finds(o.output) == 0
         o.wipe
         var left = newSeq[byte](64)
-        let n = posix.read(kept, addr left[0], left.len)
-        check n == canary.len
+        when defined(posix):
+          let n = posix.read(r, addr left[0], left.len)
+          check n == canary.len
+          discard posix.close(r)
+        elif defined(windows):
+          let n = winReadRaw(r, addr left[0], left.len).expect("pipe read")
+          check n == canary.len
+          discard closeHandle(r)
         wipe(left)
-        discard posix.close(kept)
         # A value the rule rejects: an empty note, after the secret was read.
         m = messageOf(store(2, 3, note = 4))
         o = wl.launchOne(m, @[wl.inFile("4"), wl.inFile(canaryText), wl.inFile("")])
@@ -363,53 +405,97 @@ when defined(posix):
       test "[IFC-0575] W-13e: cancelled while @- is half read, and while the call is held, leaves no copy":
         # The pipe holds the secret and stays open: lcn_call is still reading.
         let (r, w) = pipeWith(canaryText, close = false)
-        var (cr, cw) = cancelPipe()
-        bg = Bg(
-          l: addr wl,
-          msg: messageOf(store(2, 3)),
-          files: @[wl.inFile("5"), r],
-          cancelFd: cr,
-        )
+        when defined(posix):
+          var (cr, cw) = cancelPipe()
+          bg = Bg(
+            l: addr wl,
+            msg: messageOf(store(2, 3)),
+            files: @[wl.inFile("5"), r],
+            cancelFd: cr,
+          )
+        elif defined(windows):
+          var cev = winCreateEvent()
+          doAssert cev != 0
+          bg = Bg(
+            l: addr wl,
+            msg: messageOf(store(2, 3)),
+            files: @[wl.inFile("5"), r],
+            cancelFd: -1,
+            cancelEv: cev,
+          )
         createThread(bgThread, bgRun, addr bg)
         sleep(500 * Slow)
-        var one = 1'u8
-        discard posix.write(cw, addr one, 1)
+        when defined(posix):
+          var one = 1'u8
+          discard posix.write(cw, addr one, 1)
+        elif defined(windows):
+          discard winSetEvent(cev)
         joinThread(bgThread)
         check bg.res.exit == 130
         check bg.res.quiet
         bg.res.wipe
-        discard posix.close(w)
-        discard posix.close(cr)
-        discard posix.close(cw)
+        when defined(posix):
+          discard posix.close(w)
+          discard posix.close(cr)
+          discard posix.close(cw)
+        elif defined(windows):
+          discard closeHandle(w)
+          discard winCloseHandle(cev)
         # `exchange` on slot 14 waits in the vault until cancelled.
         let before = wl.vaultHeld
-        (cr, cw) = cancelPipe()
-        bg = Bg(
-          l: addr wl,
-          msg: messageOf(exchange(2, 3)),
-          files: @[wl.inFile("14"), wl.inFile(canaryText)],
-          cancelFd: cr,
-        )
+        when defined(posix):
+          (cr, cw) = cancelPipe()
+          bg = Bg(
+            l: addr wl,
+            msg: messageOf(exchange(2, 3)),
+            files: @[wl.inFile("14"), wl.inFile(canaryText)],
+            cancelFd: cr,
+          )
+        elif defined(windows):
+          cev = winCreateEvent()
+          doAssert cev != 0
+          bg = Bg(
+            l: addr wl,
+            msg: messageOf(exchange(2, 3)),
+            files: @[wl.inFile("14"), wl.inFile(canaryText)],
+            cancelFd: -1,
+            cancelEv: cev,
+          )
         createThread(bgThread, bgRun, addr bg)
         let until = getMonoTime() + initDuration(seconds = Patience)
         while wl.vaultHeld == before and getMonoTime() < until:
           sleep(10)
         check wl.vaultHeld > before
-        discard posix.write(cw, addr one, 1)
+        when defined(posix):
+          discard posix.write(cw, addr one, 1)
+        elif defined(windows):
+          discard winSetEvent(cev)
         joinThread(bgThread)
         check bg.res.exit == 130
         check bg.res.quiet
         bg.res.wipe
-        discard posix.close(cr)
-        discard posix.close(cw)
+        when defined(posix):
+          discard posix.close(cr)
+          discard posix.close(cw)
+        elif defined(windows):
+          discard winCloseHandle(cev)
         check hits() == 0
 
       test "[IFC-0575] W-13f: a reader that closed stdout before the marked response leaves no copy":
-        let (r, w) = cancelPipe()
-        discard posix.close(r)
+        when defined(posix):
+          let (r, w) = cancelPipe()
+          discard posix.close(r)
+        elif defined(windows):
+          var r, w: Handle
+          var sa = SECURITY_ATTRIBUTES(nLength: int32(sizeof(SECURITY_ATTRIBUTES)))
+          doAssert createPipe(r, w, sa, 0'i32) != 0
+          discard closeHandle(r)
         var m = messageOf(callOf("vault_module", "fetch", [("slot", "1")]))
         var o = wl.launchOne(m, stdoutFd = w)
-        discard posix.close(w)
+        when defined(posix):
+          discard posix.close(w)
+        elif defined(windows):
+          discard closeHandle(w)
         check o.exit == 0
         check o.quiet and finds(o.output) == 0
         o.wipe
@@ -418,15 +504,28 @@ when defined(posix):
       test "[IFC-0575] W-13f2: marked-aware present.failed erases provider failure message and detail in JSON and text":
         for isJson in [true, false]:
           for decl in [true, false]:
-            let (op, ofd) = outFile(wl.outDir)
-            let (ep, efd) = outFile(wl.outDir)
-            let p = Presenter(
-              json: isJson,
-              deployment: "production",
-              command: "call vault_module.store",
-              output: sinkOf(ofd, -1),
-              errors: sinkOf(efd, -1),
-            )
+            var gotOut, gotErr: string
+            when defined(posix):
+              let (op, ofd) = outFile(wl.outDir)
+              let (ep, efd) = outFile(wl.outDir)
+              let p = Presenter(
+                json: isJson,
+                deployment: "production",
+                command: "call vault_module.store",
+                output: sinkOf(ofd, -1),
+                errors: sinkOf(efd, -1),
+              )
+            elif defined(windows):
+              let pair = createCarrierPair(wl.outDir).expect("carrier pair")
+              var winConn: WinCliConn
+              initWinCliConn(winConn, pair[0])
+              let p = Presenter(
+                json: isJson,
+                deployment: "production",
+                command: "call vault_module.store",
+                output: winSinkOf(addr winConn, WinTagStdout),
+                errors: winSinkOf(addr winConn, WinTagStderr),
+              )
             var msg = newStringOfCap(64)
             msg.add("bad: ")
             msg.add(canaryText)
@@ -439,13 +538,36 @@ when defined(posix):
             wipe(msg)
             if detOpt.isSome:
               wipe(detOpt.value)
-            discard posix.close(ofd)
-            discard posix.close(efd)
-            check wRes.isOk
-            var gotOut = readFile(op)
-            var gotErr = readFile(ep)
-            removeFile(op)
-            removeFile(ep)
+            when defined(posix):
+              discard posix.close(ofd)
+              discard posix.close(efd)
+              check wRes.isOk
+              gotOut = readFile(op)
+              gotErr = readFile(ep)
+              removeFile(op)
+              removeFile(ep)
+            elif defined(windows):
+              deinitWinCliConn(winConn)
+              closeFd(pair[0])
+              check wRes.isOk
+              while true:
+                var hdr: array[5, byte]
+                let hr = winReadExactRaw(pair[1], addr hdr[0], 5, 2_000)
+                if hr.isErr:
+                  break
+                let n = int(
+                  (uint32(hdr[1]) shl 24) or (uint32(hdr[2]) shl 16) or
+                    (uint32(hdr[3]) shl 8) or uint32(hdr[4])
+                )
+                var chunk = newString(n)
+                if n > 0:
+                  doAssert winReadExactRaw(pair[1], addr chunk[0], n, 2_000).isOk
+                if hdr[0] == WinTagStdout:
+                  gotOut.add(chunk)
+                elif hdr[0] == WinTagStderr:
+                  gotErr.add(chunk)
+                wipe(chunk)
+              closeFd(pair[1])
             if isJson:
               check gotErr.len == 0
               check gotOut.holds("\"status\":\"error\"", "", "")

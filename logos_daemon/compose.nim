@@ -67,6 +67,8 @@ import ./[config, remoteexposure, session, trustfile]
 
 when defined(posix):
   import std/posix
+elif defined(windows):
+  import ./winutil
 
 export results, config
 
@@ -77,9 +79,11 @@ const
   AmbientConstraints* = [0xA0'u8] ## host-ambient's constraints: the empty map
   OrchestratorState* = "orchestrator"
   AuthorityState* = "authority"
-  ModuleHostName* = "logos-module-host" ## [G264]
+  ModuleHostName* =
+    when defined(windows): "logos-module-host.exe" else: "logos-module-host" ## [G264]
   LibexecHost* = ".." / "libexec" / "logos-core" / ModuleHostName
-  RemoteProgramName* = "logos_remote" ## [G411]
+  RemoteProgramName* = when defined(windows): "logos_remote.exe" else: "logos_remote"
+    ## [G411]
   LibexecRemote* = ".." / "libexec" / "logos-core" / RemoteProgramName
   LibDir* = ".." / "lib" / "logos-core" ## [G343] the companion library's directory
   CliLibrary* = DynlibFormat.replace("$1", CliModule) ## `liblcn_call.so` or `.dylib`
@@ -827,6 +831,10 @@ proc realPath(p: string): string =
     var buf: array[4096, char]
     if realpath(cstring(p), cast[cstring](addr buf[0])) != nil:
       return $cast[cstring](addr buf[0])
+  elif defined(windows):
+    let fin = winFinalPath(p)
+    if fin.isOk:
+      return fin.get
   p
 
 proc defaultModuleHost*(exe: string): Opt[string] =
@@ -896,8 +904,12 @@ proc standInPmArtifact(exe: string): LcnAppArtifact =
   ## [G491] What logosctl's checks compose for the companion library: its place
   ## beside `exe` (an absolute path whatever `exe` is) and an all-zero digest. It
   ## is only checked, never started.
-  let path =
-    companionLibrary(exe, PmLibrary).get("/" & "lib" / "logos-core" / PmLibrary)
+  let fallback =
+    when defined(windows):
+      "C:\\lib\\logos-core\\" & PmLibrary
+    else:
+      "/" & "lib" / "logos-core" / PmLibrary
+  let path = companionLibrary(exe, PmLibrary).get(fallback)
   LcnAppArtifact(id: PmArtifactId, local_path: path, hash: newSeq[byte](32))
 
 func pmRecord(

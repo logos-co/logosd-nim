@@ -43,6 +43,13 @@ when defined(posix):
   proc flock(fd: cint, op: cint): cint {.importc, header: "<sys/file.h>".}
 
   var ONoFollow {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
+elif defined(windows):
+  import std/[monotimes, os, strutils, times]
+  import logos_sdk_common/base/parentwatch
+  import logos_core/transport/io/sock except OsError
+  import logos_core/transport/io/winhandoff
+  import logos_core/transport/tls/p256
+  import ./[logging, winutil]
 
 const
   LockRetryMs = 2_000 ## [IMPL; plan §3.1 item 3]
@@ -61,6 +68,9 @@ type
     relay: HolderRelay
     holderFd: cint ## rsKeyHolder: logosd's end of the holder's channel; -1: gone
     holderPid: cint
+    when defined(windows):
+      holderProc: WinSpawnedProcess
+      holderJob: WinJob
     asked: uint64
     reader: FrameReader
     readerMade: bool ## `reader` made, on the sign thread
@@ -68,7 +78,7 @@ type
 
   RemoteSide* = ptr RemoteSideObj
 
-when defined(posix):
+when defined(posix) or defined(windows):
   # Restart locks ----------------------------------------------------------------------------
 
   proc lockHolderPid(path: string): string =
@@ -91,19 +101,30 @@ when defined(posix):
     except OSError:
       return err("cannot read " & dir)
     for path in paths:
-      let fd = posix.open(cstring(path), O_RDWR or O_CLOEXEC or ONoFollow)
-      if fd < 0:
-        continue # gone in between
       let until = getMonoTime() + initDuration(milliseconds = LockRetryMs)
       var taken = false
-      while true:
-        if flock(fd, 2 or 4) == 0: # LOCK_EX | LOCK_NB
-          taken = true
-          break
-        if getMonoTime() >= until:
-          break
-        sleep(100)
-      discard posix.close(fd) # which frees the lock
+      when defined(posix):
+        let fd = posix.open(cstring(path), O_RDWR or O_CLOEXEC or ONoFollow)
+        if fd < 0:
+          continue # gone in between
+        while true:
+          if flock(fd, 2 or 4) == 0: # LOCK_EX | LOCK_NB
+            taken = true
+            break
+          if getMonoTime() >= until:
+            break
+          sleep(100)
+        discard posix.close(fd) # which frees the lock
+      elif defined(windows):
+        while true:
+          # `winLockProbe` returns 1 when free, 0 when held.
+          let pr = winLockProbe(cstring(path))
+          if pr != 0:
+            taken = true
+            break
+          if getMonoTime() >= until:
+            break
+          sleep(100)
       if not taken:
         let pid = lockHolderPid(path)
         return err(
@@ -115,40 +136,96 @@ when defined(posix):
 
   # The key holder ----------------------------------------------------------------------------
 
-  proc spawnKeyHolder(
-      program: string, s: Session
-  ): Result[tuple[fd: cint, pid: cint], string] =
-    ## [G410] `logos_keyholder --session=<dir> --parent=<pid>`, its fd 3 one
-    ## end of a socket pair whose other end logosd keeps.
-    var pair: array[2, cint]
-    if socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0:
-      return err("no socket pair: " & $strerror(errno))
-    for fd in pair:
-      discard fcntl(fd, F_SETFD, FD_CLOEXEC)
-    let session = "--session=" & s.dir
-    let parent = ParentFlag & $getpid()
-    var argv = [cstring("logos_keyholder"), cstring(session), cstring(parent), nil]
-    var envp = [cstring(nil)]
-    var pid: cint = -1
-    let r = lcnHostSpawn(
-      cstring(program),
-      cast[cstringArray](addr argv[0]),
-      cast[cstringArray](addr envp[0]),
-      pair[1],
-      -1,
-      -1,
-      -1, # no system endpoint (G492)
-      addr pid,
-    )
-    discard posix.close(pair[1])
-    if r != 0:
-      discard posix.close(pair[0])
-      return err("cannot start " & program & ": " & spawnErrorText(r))
-    ok((pair[0], pid))
+  when defined(posix):
+    proc spawnKeyHolder(
+        program: string, s: Session
+    ): Result[tuple[fd: cint, pid: cint], string] =
+      ## [G410] `logos_keyholder --session=<dir> --parent=<pid>`, its fd 3 one
+      ## end of a socket pair whose other end logosd keeps.
+      var pair: array[2, cint]
+      if socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0:
+        return err("no socket pair: " & $strerror(errno))
+      for fd in pair:
+        discard fcntl(fd, F_SETFD, FD_CLOEXEC)
+      let session = "--session=" & s.dir
+      let parent = ParentFlag & $getpid()
+      var argv = [cstring("logos_keyholder"), cstring(session), cstring(parent), nil]
+      var envp = [cstring(nil)]
+      var pid: cint = -1
+      let r = lcnHostSpawn(
+        cstring(program),
+        cast[cstringArray](addr argv[0]),
+        cast[cstringArray](addr envp[0]),
+        pair[1],
+        -1,
+        -1,
+        -1, # no system endpoint (G492)
+        addr pid,
+      )
+      discard posix.close(pair[1])
+      if r != 0:
+        discard posix.close(pair[0])
+        return err("cannot start " & program & ": " & spawnErrorText(r))
+      ok((pair[0], pid))
+
+  elif defined(windows):
+    proc spawnKeyHolder(
+        program: string, s: Session
+    ): Result[tuple[fd: cint, pid: cint, child: WinSpawnedProcess, job: WinJob], string] =
+      ## [G410; M12] `logos_keyholder.exe --session=<dir> --parent=<pid>
+      ## --parent-handle=<h> --carrier=<fd>`, inside a kill-on-close Job Object.
+      let pair = ?createCarrierPair(s.workDir)
+      var job = createKillOnCloseJob().valueOr:
+        discard fdClose(pair[0])
+        discard fdClose(pair[1])
+        return err(error)
+      let parentH = duplicateRuntimeHandle(0, 0, inherit = true).valueOr:
+        closeJob(job)
+        discard fdClose(pair[0])
+        discard fdClose(pair[1])
+        return err(error)
+      if winSetInherit(uint(pair[1]), 1'i32) < 0:
+        discard winCloseHandle(uint(parentH))
+        closeJob(job)
+        discard fdClose(pair[0])
+        discard fdClose(pair[1])
+        return err("cannot mark key holder carrier inheritable")
+      let cmdline = winQuoteCmdLine(
+        [
+          program,
+          "--session=" & s.dir,
+          ParentFlag & $getCurrentProcessId(),
+          "--parent-handle=" & $parentH,
+          "--carrier=" & $pair[1],
+        ]
+      )
+      # Preserve SystemRoot so Winsock/DLL loading succeeds in the minimal env.
+      var env: seq[string]
+      if existsEnv("SystemRoot"):
+        env.add("SystemRoot=" & getEnv("SystemRoot"))
+      let spawned = spawnProcessEx(
+        program,
+        cmdline,
+        env,
+        inheritEnv = false,
+        handles = @[parentH, uint64(pair[1])],
+        job = job,
+        useStdHandles = false,
+      )
+      discard winCloseHandle(uint(parentH))
+      discard fdClose(pair[1])
+      if spawned.isErr:
+        closeJob(job)
+        discard fdClose(pair[0])
+        return err("cannot start " & program & ": " & spawned.error)
+      ok((pair[0], cint(spawned.get.pid), spawned.get, job))
 
   proc holderGone(side: RemoteSide) =
     if side.holderFd >= 0:
-      discard posix.close(side.holderFd)
+      when defined(posix):
+        discard posix.close(side.holderFd)
+      elif defined(windows):
+        discard fdClose(side.holderFd)
       side.holderFd = -1
       {.cast(gcsafe).}:
         logWarn("remote signing: the key holder is gone; signing is unavailable")
@@ -160,38 +237,69 @@ when defined(posix):
       return unavailable()
     let f = frameOf(req).valueOr:
       return unavailable()
+    let until = getMonoTime() + initDuration(milliseconds = HolderAnswerMs)
     var off = 0
     while off < f.len:
-      let n = posix.write(side.holderFd, unsafeAddr f[off], f.len - off)
-      if n < 0:
-        if errno == EINTR:
+      when defined(posix):
+        let n = posix.write(side.holderFd, unsafeAddr f[off], f.len - off)
+        if n < 0:
+          if errno == EINTR:
+            continue
+          side.holderGone()
+          return unavailable()
+        off += n
+      elif defined(windows):
+        let n = sockSend(side.holderFd, unsafeAddr f[off], csize_t(f.len - off))
+        if n > 0:
+          off += int(n)
           continue
-        side.holderGone()
-        return unavailable()
-      off += n
+        if not wouldBlock(n):
+          side.holderGone()
+          return unavailable()
+        let left = int((until - getMonoTime()).inMilliseconds)
+        if left <= 0:
+          side.relay.forget(process)
+          return unavailable()
+        let w = winWaitSocket(side.holderFd, true, left)
+        if w.isErr:
+          side.holderGone()
+          return unavailable()
     var buf: array[4096, byte]
-    let until = getMonoTime() + initDuration(milliseconds = HolderAnswerMs)
     while true:
       let left = int((until - getMonoTime()).inMilliseconds)
       if left <= 0:
         side.relay.forget(process)
         return unavailable()
-      var pfd = TPollfd(fd: side.holderFd, events: POLLIN)
-      let p = poll(addr pfd, 1, cint(left))
-      if p < 0 and errno == EINTR:
-        continue
-      if p == 0:
-        continue # the deadline, checked above
-      if p < 0:
-        side.holderGone()
-        return unavailable()
-      let n = posix.read(side.holderFd, addr buf[0], buf.len)
-      if n < 0 and errno == EINTR:
-        continue
-      if n <= 0:
-        side.holderGone()
-        return unavailable()
-      let frames = side.reader.feed(buf.toOpenArray(0, n - 1)).valueOr:
+      when defined(posix):
+        var pfd = TPollfd(fd: side.holderFd, events: POLLIN)
+        let p = poll(addr pfd, 1, cint(left))
+        if p < 0 and errno == EINTR:
+          continue
+        if p == 0:
+          continue # the deadline, checked above
+        if p < 0:
+          side.holderGone()
+          return unavailable()
+        let n = posix.read(side.holderFd, addr buf[0], buf.len)
+        if n < 0 and errno == EINTR:
+          continue
+        if n <= 0:
+          side.holderGone()
+          return unavailable()
+      elif defined(windows):
+        let w = winWaitSocket(side.holderFd, false, left)
+        if w.isErr:
+          side.holderGone()
+          return unavailable()
+        if not w.get[0]:
+          continue
+        let n = sockRecv(side.holderFd, addr buf[0], csize_t(buf.len))
+        if n < 0 and wouldBlock(n):
+          continue
+        if n <= 0:
+          side.holderGone()
+          return unavailable()
+      let frames = side.reader.feed(buf.toOpenArray(0, int(n) - 1)).valueOr:
         side.holderGone()
         return unavailable()
       for body in frames:
@@ -264,17 +372,26 @@ when defined(posix):
       persist: sink.persist,
       persistData: sink,
     )
-    var holder = (fd: cint(-1), pid: cint(-1))
+    var holderFd = cint(-1)
+    var holderPid = cint(-1)
+    when defined(windows):
+      var holderProc = WinSpawnedProcess()
+      var holderJob = WinJob()
     case settings.signing
     of rsLogosd:
       if service == nil:
         closeExposureSink(sink)
         return err("no signing service")
     of rsKeyHolder:
-      holder = spawnKeyHolder(settings.keyHolder, s).valueOr:
+      let holder = spawnKeyHolder(settings.keyHolder, s).valueOr:
         closeExposureSink(sink)
         return err(error)
-      logInfo("remote signing: the key holder runs as process " & $holder.pid)
+      holderFd = holder.fd
+      holderPid = holder.pid
+      when defined(windows):
+        holderProc = holder.child
+        holderJob = holder.job
+      logInfo("remote signing: the key holder runs as process " & $holderPid)
     of rsProcessCopy:
       when defined(logosTestSigning):
         let key = loadCredentialKey(cred.dir).valueOr:
@@ -291,8 +408,11 @@ when defined(posix):
     let side = createShared(RemoteSideObj)
     side.signing = settings.signing
     side.service = cast[pointer](service)
-    side.holderFd = holder.fd
-    side.holderPid = holder.pid
+    side.holderFd = holderFd
+    side.holderPid = holderPid
+    when defined(windows):
+      side.holderProc = holderProc
+      side.holderJob = holderJob
     side.exposure = sink
     if settings.signing != rsProcessCopy:
       hooks.sign = signHook
@@ -306,23 +426,36 @@ when defined(posix):
     if side == nil:
       return
     if side.holderFd >= 0:
-      discard posix.close(side.holderFd)
+      when defined(posix):
+        discard posix.close(side.holderFd)
+      elif defined(windows):
+        discard fdClose(side.holderFd)
       side.holderFd = -1
-    if side.holderPid > 0:
-      var status: cint
-      let until = getMonoTime() + initDuration(seconds = 2)
-      while waitpid(Pid(side.holderPid), status, WNOHANG) == 0:
-        if getMonoTime() >= until:
-          # [I147] A pid of 1 or less is never signalled: -1 would reach every
-          # process the user owns.
-          if signalGroup(side.holderPid, SIGKILL) == GroupSignal.gsRefused:
-            logWarn(
-              "remote signing: refused to signal the process group of pid " &
-                $side.holderPid & " (the key holder)"
-            )
-          discard waitpid(Pid(side.holderPid), status, 0)
-          break
-        sleep(20)
+    when defined(posix):
+      if side.holderPid > 0:
+        var status: cint
+        let until = getMonoTime() + initDuration(seconds = 2)
+        while waitpid(Pid(side.holderPid), status, WNOHANG) == 0:
+          if getMonoTime() >= until:
+            # [I147] A pid of 1 or less is never signalled: -1 would reach every
+            # process the user owns.
+            if signalGroup(side.holderPid, SIGKILL) == GroupSignal.gsRefused:
+              logWarn(
+                "remote signing: refused to signal the process group of pid " &
+                  $side.holderPid & " (the key holder)"
+              )
+            discard waitpid(Pid(side.holderPid), status, 0)
+            break
+          sleep(20)
+        side.holderPid = -1
+    elif defined(windows):
+      if side.holderProc.procHandle != 0'u64:
+        let waited = waitProcess(side.holderProc, 2_000'u32)
+        if waited.isErr:
+          discard terminateJob(side.holderJob, 1'u32)
+          discard waitProcess(side.holderProc, 2_000'u32)
+        closeProcess(side.holderProc)
+      closeJob(side.holderJob)
       side.holderPid = -1
     closeExposureSink(side.exposure)
     reset(side[])

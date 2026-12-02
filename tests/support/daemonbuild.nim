@@ -35,7 +35,8 @@ proc logosdProgram*(): string =
   builtD
 
 proc linkLogosd(ctl: string): string =
-  ## [G560] `logosd` beside `ctl`, a link to this suite's logosd, replaced
+  ## [G560] `logosd` beside `ctl`, a link (or copy on Windows, where standard
+  ## accounts may lack symlink privilege) to this suite's logosd, replaced
   ## atomically: suites of other modes build their own directories.
   when defined(posix):
     let link = ctl.parentDir / "logosd"
@@ -44,6 +45,11 @@ proc linkLogosd(ctl: string): string =
     doAssert symlink(cstring(logosdProgram()), cstring(fresh)) == 0,
       "linking logosd: " & osErrorMsg(osLastError())
     moveFile(fresh, link) # rename(2): the link itself, replacing the old one
+  elif defined(windows):
+    let dst = ctl.parentDir / "logosd.exe"
+    let fresh = dst & ".tmp-" & $getCurrentProcessId()
+    copyFile(logosdProgram(), fresh)
+    moveFile(fresh, dst)
   ctl
 
 proc logosctlProgram*(): string =
