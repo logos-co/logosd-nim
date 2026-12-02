@@ -199,10 +199,20 @@ when defined(posix) or defined(windows):
           "--carrier=" & $pair[1],
         ]
       )
-      # Preserve SystemRoot so Winsock/DLL loading succeeds in the minimal env.
-      var env: seq[string]
+      # SystemRoot for Winsock. `PATH` empty: core's spawn would add the user's
+      # (for a hosted module's libraries), and the holder, which has the TLS key,
+      # needs none of it: it is linked with its libgcc.
+      var env = @["PATH="]
       if existsEnv("SystemRoot"):
         env.add("SystemRoot=" & getEnv("SystemRoot"))
+      # Its stderr is logosd's, as on POSIX. A console's works on that console
+      # only, so there the holder is on it, in a group of its own that a Ctrl+C
+      # does not reach; else it has a console of its own, without a window.
+      let flags =
+        if winIsTty(WIN_STD_ERROR_HANDLE):
+          WIN_CREATE_NEW_PROCESS_GROUP
+        else:
+          WIN_CREATE_NO_WINDOW
       let spawned = spawnProcessEx(
         program,
         cmdline,
@@ -210,7 +220,8 @@ when defined(posix) or defined(windows):
         inheritEnv = false,
         handles = @[parentH, uint64(pair[1])],
         job = job,
-        useStdHandles = false,
+        useStdHandles = true,
+        extraFlags = flags,
       )
       discard winCloseHandle(uint(parentH))
       discard fdClose(pair[1])

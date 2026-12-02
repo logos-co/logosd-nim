@@ -264,7 +264,9 @@ elif defined(windows):
       stdinH = uint64(nullH),
       stdoutH = uint64(log),
       stderrH = uint64(log),
-      extraFlags = WIN_DETACHED_PROCESS or WIN_CREATE_NEW_PROCESS_GROUP,
+      # A console with no window: logosd is off the starter's, and what it starts
+      # shares this one, where without any each would open a window of its own.
+      extraFlags = WIN_CREATE_NO_WINDOW or WIN_CREATE_NEW_PROCESS_GROUP,
     )
     if spawned.isErr:
       return err("cannot start " & program & ": " & spawned.error)

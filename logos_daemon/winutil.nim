@@ -39,7 +39,8 @@ when defined(windows):
     WIN_CTRL_C_EVENT* = 0'u32
     WIN_CTRL_BREAK_EVENT* = 1'u32
     WIN_CTRL_CLOSE_EVENT* = 2'u32
-    WIN_DETACHED_PROCESS* = 0x0000_0008'u32
+    WIN_CTRL_LOGOFF_EVENT* = 5'u32
+    WIN_CTRL_SHUTDOWN_EVENT* = 6'u32
     WIN_CREATE_NEW_PROCESS_GROUP* = 0x0000_0200'u32
     WIN_CREATE_NO_WINDOW* = 0x0800_0000'u32 ## a console of its own, with no window
     WIN_FD_READ = 0x01'i32
