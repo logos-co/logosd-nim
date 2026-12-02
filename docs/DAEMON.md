@@ -74,6 +74,15 @@ marked field, as the library does (G277).
 
 - Every directory is owner-only. A session directory that group or other can access is refused, as is a
   path component that is a link where a directory is expected.
+- **On Windows** each mode above is an access list that names the session's user, who owns the directory
+  or file, and nobody else. A directory's is protected, so that nothing is inherited from above the
+  session; a file may inherit its directory's. A file that others may read, or a link, is refused. So is
+  a directory that others may change; one made beforehand that they may only read (a session directory,
+  `ctl.socket_dir`) is accepted with core 0.5.0 and refused by a core with G742. A directory above
+  `run/` or `ctl.socket_dir` that others may change is refused too, by logosd at its start (exit 1) and
+  by logosctl before it speaks (which places pass: [DEPLOYMENT.md](DEPLOYMENT.md) §0). `lock` is a lock
+  on the file's first byte (`LockFileEx`), ended by Windows with its holder; the record is after it, so
+  it can be read.
 - `lock` is an advisory lock (`flock`). logosd holds it for its whole life. Every offline `logosctl`
   command that writes (`init`, `daemon config set`, `trust anchor …`, `trust development`,
   `trust reestablish`, `trust evidence-keys rotate`, `remote trust …` and `remote credential …` except
@@ -93,7 +102,7 @@ marked field, as the library does (G277).
   `run/ep/<8 hex>/logos_.sock` (the session path plus 28 bytes) fails the start (exit 2) when the
   Runtime serves endpoints, as it does with a Module Host: "start: the endpoint directory: … does not
   fit sun_path …: the base leaves no room for an endpoint". So the session directory's path may be at
-  most 75 bytes on macOS and 79 on Linux (`sun_path` is 104 and 108 bytes, its NUL included); the next
+  most 75 bytes on macOS and 79 on Linux and Windows (`sun_path` is 104 and 108 bytes, its NUL included); the next
   tightest bound is the control socket, `run/logosctl.sock`, at plus 18 (85 and 89) unless `ctl.socket_dir`
   moves it. logosd always
   sets the endpoint directory itself; there is no setting for it.
@@ -1683,6 +1692,10 @@ lcn.cli_refused = {
   does not carry `SCM_RIGHTS`), after `accepted` the authenticated `lcn_call.sock` carries framed I/O
   messages (`stdout`, `stderr`, `reply`, and lazy `pull-file` chunks for `@FILE`/`@-` with immediate
   buffer wiping on both ends), preserving marked-payload erasure and Ctrl+C cancellation (`SD_SEND`).
+  The launcher writes the output to its own stdout and acknowledges each chunk once it is written; at
+  most two are unacknowledged. `lcn_call` answers `done` only when every chunk is acknowledged, or the
+  launcher says that its reader closed, so what a pipe gets and the exit status are the POSIX ones however
+  slow its reader is. A stdout that cannot be written (a full disk) ends the command with 2.
 - `lcn_call` answers `accepted` once it has taken the command, then one `done` with the exit status; or
   `refused` (`protocol`, `too-large`, `busy` or `closing`, with a message) instead of both. A reply
   carries no payload, argument or provider text.
@@ -2101,7 +2114,8 @@ process (DECISIONS G411; [REMOTE.md](../../docs/REMOTE.md)): logosd binds the ad
 the record is enabled once the process listens. The process authenticates each peer against this
 start's trust snapshot, with logosd's certificate and signer (§6b), and relays what Runtime Control
 needs to logosd: no module payload crosses logosd. It ends with logosd however logosd ends (a SIGKILL
-included), and a lock another process holds refuses the start, naming the pid written in it.
+included), and a lock another process holds refuses the start, naming the pid written in it (on Windows
+only that it is held: the holder opens the file for itself alone, so the pid cannot be read).
 
 - **Runtime Control to another Runtime** (G413): a listener with `runtime_control_enabled` serves the
   `logos_runtime_control` endpoint to enrolled Runtimes' consumers, including Runtime Control event
@@ -2149,7 +2163,8 @@ included), and a lock another process holds refuses the start, naming the pid wr
 
 ## 11. State protection
 
-- **At rest**, the session is protected by file modes only: 0700 directories, 0600 files. There is no
+- **At rest**, the session is protected by file modes only: 0700 directories, 0600 files (on Windows by
+  access lists for the one user, §2, which an administrator can pass). There is no
   secret store and no encryption. Backups see everything, the evidence key's secret half included.
 - **Same-uid processes** can read everything, and write the policy, the trust file with its switch, and
   the evidence key (§8).
@@ -2178,7 +2193,7 @@ included), and a lock another process holds refuses the start, naming the pid wr
      `state/store`, kept even after `b` is retired: with logosd stopped, `logosctl state list` shows
      `b`'s assignment "from a (a-state), move" and `a`'s "to b, move".
 
-  `mode: "copy"` instead leaves `a`'s directory as it was (not on Windows): the copy is the
+  `mode: "copy"` instead leaves `a`'s directory as it was: the copy is the
   rollback, and a later `{from: "a", to: "c", mode: "copy"}` gives a new `c` `a`'s state again.
   **A `copy` reads `a`'s state in logosd's process**: the Runtime thread reads and writes every
   byte through one 64 KiB buffer, zeroed before it is freed, and keeps, logs and records nothing
@@ -2301,6 +2316,28 @@ once, with no preparation: a signal before the Runtime existed, a start that fai
 loss (§15), another consumer's `shutdown_runtime`, and a C host's request. When the preparation service is
 unavailable (RUN-1079), the line says so and the shutdown is requested at once.
 
+**On Windows** there are no signals. A logosd that runs in a console takes the console's events, and
+logs each as `CTRL_EVENT: …` where the lines above say `SIGTERM: …`:
+
+| Event | logosd |
+|---|---|
+| Ctrl+C, Ctrl+Break | as SIGTERM and SIGINT above, the later ones included, until the process ends |
+| the console window is closed | Windows ends the process about 5 s after the event, whatever it is doing. logosd takes it as a first event and, 2 s later, as a second: the preparation phase has 2 s, and the rest is the shutdown's. A shutdown that needs longer is an unclean end (§11) |
+| logoff, system shutdown | as the window's close where the event arrives. Windows sends it to services only, so a logosd of a login session is ended without it: an unclean end |
+
+- `logosctl daemon stop --wait` is the one clean stop of a logosd that has no console of its own to type in,
+  one started by `daemon start` included. Run it before logging off or restarting the machine.
+- With core 0.5.0 the Module Hosts and remote processes share logosd's console, so Ctrl+C and the window's
+  close reach them too, and they end before a preparation or an orderly stop can reach them. Until core
+  starts them apart, stop a logosd in a console with `daemon stop --wait` as well. Ctrl+C does not reach
+  the key holder; Ctrl+Break and the window's close end it.
+- `taskkill /PID` without `/F` does nothing to a console program. `taskkill /F /PID`, the Task Manager and
+  PowerShell's `Stop-Process` (its `kill`) end logosd at once: an unclean end. What it started ends with
+  it, by its kill-on-close Job Object. It is the one way to end a logosd whose socket never answered.
+- A process started from an ssh session or a CI job may be in a Job Object that ends all it holds when the
+  session does; logosd leaves no such job, so it ends there too.
+- There is no unit in `contrib/` for Windows, and logosd is no Windows service: nothing restarts it.
+
 `contrib/` has a systemd user unit (`contrib/systemd/logosd.service`) and a launchd agent
 (`contrib/launchd/org.logos-core.logosd.plist`). Both run one logosd per user session, never as root, and
 restart it after a failure exit, exit 4 included; the systemd unit does not restart after exit 1, which a
@@ -2338,18 +2375,24 @@ logosd directly.
   directory and the file mask 077, fd 0 from `/dev/null`, fds 1 and 2 the log, no other descriptor of the
   shell's (a command substitution around `daemon start` returns), an empty signal mask and every signal at
   its default action, whatever the shell ignored. Its arguments are `--session-dir=<session>` and the
-  `--log-level` given.
+  `--log-level` given. On Windows it has a console of its own without a window, which its Module Hosts
+  share, and a process group of its own, stdin from `NUL`, the log as stdout and stderr, and no other handle
+  of the shell's.
 - **The log.** `<session>/logs/logosd.log`, made new at each start; the three before it are kept as
   `logosd.log.1` (the newest) to `.3`. A refused start never moves the running logosd's log. Module Hosts
   write there too. The file only rotates at a start; logosd does not reopen it, so a long-running node
-  belongs under a unit, whose manager keeps its log.
+  belongs under a unit, whose manager keeps its log. On Windows a program that has the log open without
+  delete sharing keeps it from being renamed: logosctl tries for 2 s, then refuses the start (1), saying so.
 - **The environment.** What logosd takes from its environment: `HOME` and `LOGOSCTL_SESSION_DIR` (the
   session, the table above); the names `runtime.module_host_env` lists, which it copies to its Module
   Hosts ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md)); and the sanitizer settings (`ASAN_OPTIONS`, `LSAN_OPTIONS`,
   `MSAN_OPTIONS`, `TSAN_OPTIONS`, `UBSAN_OPTIONS`), which it passes to its remote program (§10).
   `daemon start` gives it `HOME`, those names (read under the lock) and those settings, each when set;
   not `LOGOSCTL_SESSION_DIR`, since `--session-dir=` names the session; nothing else, `PATH` included. A
-  test-hook variable cannot reach logosd through this command, on purpose.
+  test-hook variable cannot reach logosd through this command, on purpose. On Windows it also gives
+  `SystemRoot`, which Windows' libraries need, and `USERPROFILE`, where the session is when `HOME` is
+  unset; and core adds `SystemRoot` and `PATH` to every process it starts, this logosd, its Module Hosts
+  and remote processes alike. Only the key holder (§6b) gets an empty `PATH`.
 - **Up.** It waits until three things hold together: the logosd it started is alive, the socket answers
   `status`, and the socket's listener is that logosd (an answer from another logosd on the same path is
   not this start's). It then prints logosd's pid, its log and the status.
@@ -2368,7 +2411,8 @@ logosd directly.
   log's last 20 lines, control characters replaced and each line cut, and puts them in
   `result.log_tail`. **Exit 2 after a timeout, or 4, does not mean nothing runs:** logosd still runs and
   holds the session, and the message names its pid, its log and how to end it (`logosctl daemon stop
-  --wait`, or a signal to that pid when the socket never answered). logosctl does not end it on its own clock: a start
+  --wait`, or a signal to that pid when the socket never answered; on Windows `taskkill /F`, which is an
+  unclean end). logosctl does not end it on its own clock: a start
   may be in the middle of a state transfer. Ctrl+C during the wait ends logosctl (130), not logosd, which
   is in its own session; logosctl prints the pid and the log.
 - **Non-production.** The output names the deployment as every command's does (§12): the running daemon's

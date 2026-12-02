@@ -1,6 +1,6 @@
 # logosd-nim
 
-The Logos Core daemon (`logosd`), shell (`logosctl`), hosted CLI provider (`lcn_call`), and remote key holder (`logos_keyholder`) in Nim. POSIX hosts only (DECISIONS I95).
+The Logos Core daemon (`logosd`), shell (`logosctl`), hosted CLI provider (`lcn_call`), and remote key holder (`logos_keyholder`) in Nim, for Linux, macOS and the Windows builds of DECISIONS G333 (docs/DEPLOYMENT.md).
 
 Depends on `logos-sdk-nim` and `logos-core-nim`.
 

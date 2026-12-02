@@ -2,8 +2,10 @@
 
 This page is the deployment document BOOTSTRAP-COMPOSITION-PROFILES (BCP) §5.4 asks for, for the
 deployment that `logosd` is with its documented defaults: one Runtime per user session, composed and
-started by logosd, on Linux, macOS, and qualified Windows builds (M12; DECISIONS G333: Windows 10
-build 19041 / Windows 11 / Windows Server 2022+ with AF_UNIX `SIO_AF_UNIX_GETPEERPID`). A host that
+started by logosd, on Linux, macOS, and the three Windows builds DECISIONS G333 qualifies (M12), each by
+its OS build and its `afunix.sys` build: Windows 11 25H2 (26200 with 26100), Windows Server 2025 (26100
+with 26100) and Windows Server 2022 (20348 with 20348). On every other Windows build, Windows 10 and the
+other Windows 11 releases included, the local transport is refused and logosd does not start. A host that
 embeds `liblogos_runtime` itself is a different deployment and writes its own.
 
 It indexes choices; it does not restate formats. Formats and procedures are in
@@ -14,15 +16,18 @@ CONFORMANCE and `conformance/`.
 
 ## 0. This document
 
-- **What logosd claims.** logosd on Linux, macOS, and qualified Windows builds (M12; G333) claims
+- **What logosd claims.** logosd on Linux, macOS, and the three Windows builds above (M12; G333) claims
   conformance as a **complete Logos module system** (Tier 5 Step 5-13; Batch E decision E1 / TF-43;
   BCP §5.1 l.283-296; CONFORMANCE, "Claims"). On Windows, hosted modules (`logos-module-host.exe`),
   the hosted CLI module (`lcn_call.dll`), the hosted Package Manager (`logos_package_manager.dll`),
   remote processes (`logos_remote.exe`), and the key holder (`logos_keyholder.exe`) run under the
   same OS user with kill-on-close Job Objects, protected self-only DACLs on session files and
   AF_UNIX sockets, SID-based peer authentication, and framed `cli.v1` I/O over `lcn_call.sock`
-  (wiping marked payload buffers immediately on both ends). It follows BCP §5.1's bootstrap: it binds a Module Loader first (`direct_static`) and
-  realizes every other instance through it (BCP l.292-296), including the hosted Package Manager and
+  (wiping marked payload buffers immediately on both ends). The Windows claim rests on this repository's
+  suites, debug orc builds, run by CI on Windows Server 2025 and by hand on Windows 11 25H2. On Windows
+  Server 2022 only core's probe of the local transport has run: there the claim rests on the same code
+  and the probe's facts. It follows BCP §5.1's bootstrap: it binds a Module Loader first
+  (`direct_static`) and realizes every other instance through it (BCP l.292-296), including the hosted Package Manager and
   its Storage providers. Its member set is: the Runtime (`logos-core-nim` engine with the reference
   orchestration module `lcn_orchestrator` as instance `orchestrator`; BCP l.286; facts
   `runtime_claim`), the Module Loader (`logos_module_loader`), the Capability Authority
@@ -32,6 +37,16 @@ CONFORMANCE and `conformance/`.
   (optional per BCP l.287-290; §25). Optional profiles not selected (`logos.remote.quic`, `nix`
   realization, package provenance profiles, and `sandbox`/`container` placements; Batch E decision
   E2) are refused fail-closed (§1, §4, §5, §6, §8). This document answers every BCP §5.4 item.
+- **Where programs and sessions may be on Windows.** The programs and libraries a configuration names
+  (`logos-module-host.exe`, `logos_remote.exe`, each `artifact`) and the `logosd.exe` beside
+  `logosctl.exe` are refused when anyone but the owner, SYSTEM, Administrators or TrustedInstaller may
+  write them. So is a session with a directory above its control or CLI socket that others may delete,
+  change the access list of or, for the socket's own directory, write to: logosd does not start there,
+  and logosctl does not speak to a socket there. The user's profile and `C:\Program Files` pass. A second
+  drive usually does not: its root gives Authenticated Users or Users *modify*, and every file made below
+  inherits it. Put the files on such a drive in a directory of their own, and take the inherited entries
+  away once, before anything is in it:
+  `icacls D:\logos /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" SYSTEM:(OI)(CI)F`.
 - **The item table** has one row per §5.4 item, split where one part is supported and another is not.
   *Verdict* says what this deployment does: `Supported` (it makes the choice and implements it), `None`
   (it has no subject for the item), `Not supported` (it offers nothing, and an operation that needs it
@@ -185,10 +200,10 @@ Items 1, 5b, 5c, 10b, 12b and 16a.
   `nix` is not, and a request that selects it is answered `unsupported-source` (PKG-0190). No
   provenance profile is selected (below).
 - **The target platform** (PM l.950; DECISIONS G453, G73). The Package Manager installs for the host it
-  runs on, since the Loader that uses the artifacts runs there too. The values: `os` `linux` or
-  `darwin`, `architecture` `x86_64` or `aarch64`, `abi` `gnu` or `musl` on Linux (as the build) and
-  none on Darwin. The values the profile defines are those and `windows`, `android`, `ios`, `mingw`
-  and `msvc`. The rules: each field a variant names matches a defined value byte for byte, a value with
+  runs on, since the Loader that uses the artifacts runs there too. The values: `os` `linux`,
+  `darwin` or `windows`, `architecture` `x86_64` or `aarch64` (`x86_64` only on Windows), `abi` `gnu` or
+  `musl` on Linux (as the build), none on Darwin and `mingw` on Windows. The values the profile defines
+  are those and `android`, `ios` and `msvc`. The rules: each field a variant names matches a defined value byte for byte, a value with
   no defined rule never matches, a field it leaves out constrains nothing, and the first compatible
   variant in declared order is selected; with none, `incompatible-platform`.
 - **The installation root** (PM l.924-934; DECISIONS G444). Step 5-5-2 builds it and step 5-5-4's
