@@ -304,6 +304,9 @@ when defined(posix) or defined(windows):
           logError("test hook: " & error)
 
   proc run(sessionFlag: string): int =
+    # [IMPL] The first line before any work, so that a start that takes longer
+    # than `daemon start --timeout` leaves no empty log.
+    logInfo("logosd " & lcnVersion & " starting")
     when defined(windows):
       # [G332] No access list of the session may be passed over with them.
       disableBackupPrivileges().isOkOr:

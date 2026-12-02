@@ -511,9 +511,10 @@ when defined(posix) or defined(windows):
       check c.ctl("trust", "development", "on").code == 0
       # [G300] Each socket command waits ten times the timeout first.
       # Under ASan/MSan on a busy CI runner, logosd's own start-up can take more
-      # than 9 s before its first log line reaches logosd.log.
+      # than 9 s before its first log line reaches logosd.log. On Windows a debug
+      # build takes 2.1 to 2.3 s on an idle machine (winvm.lan, 2 cores).
       let timeoutMs =
-        when defined(asan) or defined(msan):
+        when defined(asan) or defined(msan) or defined(windows):
           10_000 * Slow
         else:
           3_000 * Slow
