@@ -1617,6 +1617,20 @@ suite "dc.package_manager: the Package Manager's section, its input and S9 to S1
       checkpoint want
       check refusal(text) == want
 
+  test "[PKG-0460] the section is closed: a limit it has no field for fails check 1, in the section and in its limits":
+    # The member's name is this test's own.
+    for extra in [
+      "\"max_envelope_bytes\": 1", "\"limits\": {\"max_envelope_bytes\": 1}"
+    ]:
+      checkpoint extra
+      let r = decodeDaemonConfig(dcBytes(pmText(pmSection(extra = extra))))
+      check r.isErr
+      if r.isErr:
+        check "does not match lcn.daemon_config" in r.error
+    # The same text decodes with a limit the section has.
+    let known = "\"limits\": {\"catalog_entries\": 1}"
+    check decodeDaemonConfig(dcBytes(pmText(pmSection(extra = known)))).isOk
+
   test "[ruling C1] resolver_limits holds all four limits or is absent: a partial one fails check 1":
     let text = pmText(
       pmSection(
