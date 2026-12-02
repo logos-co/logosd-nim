@@ -114,6 +114,16 @@ jobs:
             echo "NIX_CONFIG=substituters = https://cache.nixos.org/" >> "$GITHUB_ENV"
           fi
 
+      # [DECISIONS G436, G457, G765] Regenerated from scratch, as the lock is made, and compared: byte
+      # for byte, but for a package of ours locked at another of its tags in range. Once per OS. No
+      # cache of ~/.nimble: a runner starts empty, so nothing an earlier run fetched or installed
+      # decides this run's lock or packages.
+      - name: nimble.lock matches logos_daemon.nimble
+        if: matrix.task == 'test'
+        run: |
+          nix develop -c python3 -I tools/ci/lock_check.py --self-test
+          nix develop -c python3 -I tools/ci/lock_check.py
+
       - name: nimble setup
         run: nix develop -c nimble --useSystemNim setup -l
 
