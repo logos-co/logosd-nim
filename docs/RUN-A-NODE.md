@@ -1376,11 +1376,18 @@ logosctl call blockchain_module leader_claim request_id="$LEADER_ID"
 
 #### Optional: Blend Core Node Participation
 
+> **Warning: joining locks the stake, and nothing can withdraw it with the library this module runs.** `blend_withdraw` fails (it answers `library-error`), and the module does not start the library's HTTP API, whose `POST /sdp/withdrawal` was the other way out (the module's README, "The library's limits at 0.4.0"; `ISSUES.md` 217). Do not join unless the stake may stay locked until the module moves to a library version that fixes this.
+
 Ensure UDP port `3400` (`blend.port`) is reachable from the internet and your Blend ZK key holds a note meeting `blend_requirements`:
 
 ```sh
-# Check Blend stake requirements, join as a core node, and inspect status & rewards:
+# Check Blend stake requirements first; this locks nothing:
 logosctl call blockchain_module blend_requirements
+```
+
+Only if the stake may stay locked (the warning above), join as a core node and inspect status and rewards:
+
+```sh
 JOIN_ID=$(openssl rand -hex 16)
 logosctl call blockchain_module blend_join_as_core_node \
   request_id="$JOIN_ID" \
@@ -1388,8 +1395,6 @@ logosctl call blockchain_module blend_join_as_core_node \
 logosctl call blockchain_module blend_status
 logosctl call blockchain_module blend_rewards
 ```
-
-> **The stake stays locked:** `blend_withdraw` fails with the library this module runs (it answers `library-error`; the module's README, "Spends"). A declaration made here is withdrawn through the node's own HTTP API, `POST /sdp/withdrawal`.
 
 ### 7.5 Metrics & Prometheus (`openmetrics_module`)
 
@@ -1461,7 +1466,7 @@ Both units use a 90 s stop timeout, which comfortably exceeds the node's `shutdo
 
 - **Single instance per process:** `lez_rln_module`, `rln_module`, `membership_allocation_client_module`, `delivery_module`, `blockchain_module`, and `openmetrics_module` must always run with `placement: "process"` (`strategy: "package"` or `hosted_dynamic`), never `direct_dynamic`.
 - **RLN keystore custody:** By default `rln_module` auto-unlocks its keystore using `rln_autounlock.secret` (mode `0600`) inside its state directory. To use an operator-supplied password instead, provision the keystore with a custom password and unlock it after each restart via `logosctl call rln_module unlock_keystore password=@pw.txt` (marked field — must be passed via `@FILE` or `@-`).
-- **Blockchain local HTTP API:** The underlying blockchain node starts an unauthenticated HTTP API on `127.0.0.1:<ephemeral-port>`. Run the node only on a host where all local users are trusted (see [DEPLOYMENT.md §26](DEPLOYMENT.md#26-payload-modules)).
+- **Blockchain local HTTP API:** `blockchain_module` does not start the library's HTTP API, which has no authentication, so the node opens no TCP port for it. What only that API offered, such as the Blend withdrawal (§7.4), is not available (see [DEPLOYMENT.md §26](DEPLOYMENT.md#26-payload-modules)).
 - **Blockchain Tokio threads:** By default `blockchain_module` starts one Tokio worker per CPU core. To cap workers, pass `"module_host_env": ["TOKIO_WORKER_THREADS"]` in `daemon-config.diag`'s `runtime` section and set `TOKIO_WORKER_THREADS` in `logosd`'s environment. Never pass any of the 24 blockchain config env vars or `LOGOS_RLN_DISABLE_AUTO_UNLOCK` in `module_host_env`.
 - **OpenMetrics port exposure:** Never expose `openmetrics_module`'s port (`9464/tcp`) publicly without firewall/VPN/auth controls; keep `listen_host: "127.0.0.1"`.
 
