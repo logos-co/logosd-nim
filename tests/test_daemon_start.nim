@@ -25,6 +25,11 @@ when defined(posix) or defined(windows):
   elif defined(windows):
     import logos_core/durable
     import ../logos_daemon/winutil
+    from std/osproc import execCmdEx
+    from std/winlean import
+      Handle, closeHandle, createFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
+      FILE_SHARE_READ, FILE_SHARE_WRITE, GENERIC_READ, INVALID_HANDLE_VALUE,
+      OPEN_EXISTING
   import unittest2
   import logos_sdk_common/crypto/blake3
   import logos_sdk_common/testing/testdirs, logos_sdk/testing/kitbuild
@@ -427,6 +432,55 @@ when defined(posix) or defined(windows):
       check ("pid " & $getCurrentProcessId()) notin w.stderr
       held.release()
       check not fileExists(c.s.oldLogPath(1))
+
+    when defined(windows):
+      test "[IMPL-DECISION G560] a program that reads the log: one without delete sharing delays a start, which waits for it and then refuses (1); one with it does not":
+        proc reader(path: string, share: int32): Handle =
+          result = createFileW(
+            newWideCString(path),
+            GENERIC_READ,
+            share or FILE_SHARE_READ or FILE_SHARE_WRITE,
+            nil,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            0,
+          )
+          doAssert result != INVALID_HANDLE_VALUE
+
+        let c = newCase()
+        check c.initWith(baseConfig()).code == 0
+        # [G192] Each start ends at once: its Runtime store is gone.
+        removeFile(c.s.storeDir / "runtime-state.cbor")
+        check c.ctl("daemon", "start", "--timeout", StartWait).code == 1
+        check fileExists(c.s.logPath)
+        # Held throughout.
+        var h = reader(c.s.logPath, 0)
+        let (hc, hj) = c.ctlJson("daemon", "start", "--timeout", StartWait)
+        check hc == 1
+        check "another program may have it open" in hj{"message"}.getStr
+        check not fileExists(c.s.oldLogPath(1))
+        # Held for a moment, as an indexer does.
+        let ch = spawnChild(
+          ctlExe,
+          [
+            "--session-dir", c.s.dir, "--json", "daemon", "start", "--timeout",
+            StartWait,
+          ],
+          c.dir,
+          "held",
+        )
+        sleep(500)
+        discard closeHandle(h)
+        check waitExit(ch, 2 * ReadyMs) == 1
+        check "logosd-ended" in ch.outText
+        check fileExists(c.s.oldLogPath(1))
+        # Open with delete sharing: renamed under the reader.
+        h = reader(c.s.logPath, FILE_SHARE_DELETE)
+        let (sc, sj) = c.ctlJson("daemon", "start", "--timeout", StartWait)
+        discard closeHandle(h)
+        check sc == 1
+        check sj{"code"}.getStr == "logosd-ended"
+        check fileExists(c.s.oldLogPath(2))
 
     test "[IMPL-DECISION G560] logosd that ends during its start with 1: exit 1 (logosd-ended) with its exit code and the log's last lines, text and JSON; the session lock free":
       let c = newCase()

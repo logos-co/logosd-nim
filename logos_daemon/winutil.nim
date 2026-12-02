@@ -146,6 +146,18 @@ when defined(windows):
     sid: pointer, strSid: ptr cstring
   ): WINBOOL {.stdcall, dynlib: "advapi32", importc: "ConvertSidToStringSidA".}
 
+  proc cSddlToDescriptorA(
+    sddl: cstring, revision: DWORD, sd: ptr pointer, size: ptr DWORD
+  ): WINBOOL {.
+    stdcall,
+    dynlib: "advapi32",
+    importc: "ConvertStringSecurityDescriptorToSecurityDescriptorA"
+  .}
+
+  proc cGetFinalPathNameByHandleW(
+    h: Handle, buf: ptr Utf16Char, n: DWORD, flags: DWORD
+  ): DWORD {.stdcall, dynlib: "kernel32", importc: "GetFinalPathNameByHandleW".}
+
   proc cLocalFree(
     hMem: pointer
   ): pointer {.stdcall, dynlib: "kernel32", importc: "LocalFree".}
@@ -611,16 +623,29 @@ when defined(windows):
       return err("Windows error " & $e)
     ok(int(got))
 
-  proc winOpenExclWrite*(path: string, inherit = false): Result[Handle, string] =
+  proc winOpenExclWrite*(
+      path: string, inherit = false, shareDelete = false
+  ): Result[Handle, string] =
+    ## A new file of this user's only, from its creation (`winProtectPath`'s
+    ## DACL). `shareDelete`: it can be renamed while open.
+    let sddl = "D:P(A;;FA;;;" & ?winSelfSid() & ")"
+    var sd: pointer = nil
+    if cSddlToDescriptorA(cstring(sddl), 1, addr sd, nil) == 0:
+      return err("cannot make " & path & ": Windows error " & $getLastError())
+    defer:
+      discard cLocalFree(sd)
     var sa = SECURITY_ATTRIBUTES(
       nLength: int32(sizeof(SECURITY_ATTRIBUTES)),
-      lpSecurityDescriptor: nil,
+      lpSecurityDescriptor: sd,
       bInheritHandle: if inherit: 1 else: 0,
     )
     let h = createFileW(
       newWideCString(path),
       GENERIC_WRITE,
-      FILE_SHARE_READ,
+      if shareDelete:
+        FILE_SHARE_READ or FILE_SHARE_DELETE
+      else:
+        FILE_SHARE_READ,
       addr sa,
       CREATE_NEW,
       FILE_ATTRIBUTE_NORMAL,
