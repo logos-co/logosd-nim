@@ -843,6 +843,25 @@ Item 21.
   encryption, no secret store.
 - **Other principals:** other operating-system users are kept out by the modes. Processes of the same
   user can read everything, and write the policy, the trust file and the evidence key.
+- **Core dumps** ([DAEMON.md](DAEMON.md) §3, §13; DECISIONS G795): off by default in logosd, its Module
+  Hosts, `logos_remote`, `logos_keyholder`, `logosctl` and `lcn-pkg`, so that a crash does not write
+  marked payloads or keys to disk or to the system's crash collector. `runtime.allow_core_dumps` allows
+  them in logosd, its Module Hosts and `logos_remote`, for debugging.
+  - **Linux:** each process has `RLIMIT_CORE` 1, soft and hard, and `coredump_filter` 0. When one crashes
+    and `core_pattern` pipes to a program (systemd-coredump, apport), the kernel logs one line that says
+    the process has `RLIMIT_CORE` set to 1 and that the core is aborted. That line is intended, and its
+    wording depends on the kernel. The value 1 is a kernel convention that core(5) does not document.
+    Should a kernel dump anyway, the filter keeps heap, stack and static data out of the dump; the
+    registers stay in it. Child processes of a module inherit both. Do not set `LimitCORE=0` in a unit or
+    `ulimit -Hc 0`: the limit is then 0, which a piped `core_pattern` ignores, and only the filter is left.
+    A `core_pattern` that names a socket was not tested.
+  - **macOS:** `RLIMIT_CORE` is 0, soft and hard. The crash reports macOS writes itself are outside this
+    and were not checked.
+  - **Windows:** nothing is set. The dumps of Windows Error Reporting are the operator's setting.
+  - **Not covered:** root, which can raise the limits of a running process (`prlimit`) and read its
+    memory; a debugger of the same user; swap; an application that embeds `liblogos_runtime` or
+    `liblcn_call`, which decides for itself ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md)).
+  - A deployment with a Credential Store must leave the switch off (CS l.449); this one has none (§25).
 - **Backup and synchronization:** no synchronization facility exists. A backup or a synchronized copy
   of the session holds everything, the evidence key's secret half included, and a payload module's
   keys (§26).
