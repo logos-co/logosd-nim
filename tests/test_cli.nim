@@ -79,6 +79,51 @@ when defined(posix) or defined(windows):
     import logos_core/durable
     import logos_core/transport/io/winhandoff
     import ../logos_daemon/winutil
+    from ../logos_daemon/cli/commands import readAllWin
+
+    proc pair(): array[2, cint] =
+      ## A connected AF_UNIX pair, as an accepted launcher connection is.
+      let dir = getTempDir() / ("lcn-cli-" & $getCurrentProcessId())
+      doAssert ensurePrivateDir(dir).isOk
+      createCarrierPair(dir).expect("a carrier pair")
+
+    proc closeFds(fds: varargs[cint]) =
+      for fd in fds:
+        if fd >= 0:
+          discard fdClose(fd)
+
+    type Frame = tuple[tag: uint8, data: string]
+
+    proc frame(fd: cint, waitMs = 2000): Frame =
+      ## The next tagged frame on `fd`; tag 0 when none came or the peer closed.
+      var hdr: array[5, byte]
+      if winReadExactRaw(fd, addr hdr[0], 5, waitMs).isErr:
+        return (0'u8, "")
+      var data = newString(
+        (int(hdr[1]) shl 24) or (int(hdr[2]) shl 16) or (int(hdr[3]) shl 8) or
+          int(hdr[4])
+      )
+      if data.len > 0 and winReadExactRaw(fd, addr data[0], data.len, waitMs).isErr:
+        return (0'u8, "")
+      (hdr[0], data)
+
+    proc sendFrame(fd: cint, tag: uint8, data = "") =
+      let p =
+        if data.len > 0:
+          unsafeAddr data[0]
+        else:
+          nil
+      doAssert winSendTagged(fd, tag, p, data.len, 2000).isOk
+
+    var twoLengths: array[2, int]
+
+    proc readTwo(fd: cint) {.thread.} =
+      for n in twoLengths.mitems:
+        n = fd.frame.data.len
+
+    proc endPeer(fd: cint) {.thread.} =
+      sleep(200)
+      discard fdClose(fd)
 
   func provider(module: string): LcnCliProvider =
     LcnCliProvider(module: module)
@@ -204,28 +249,276 @@ when defined(posix) or defined(windows):
           check atEof(a[0])
           closeFds(s[0], s[1], a[0])
 
-      test "replies round-trip, and a refusal's message is clipped on a character":
+  suite "cli.wire: the replies (G344) [IMPL]":
+    test "replies round-trip, and a refusal's message is clipped on a character":
+      let s = pair()
+      check writeReply(s[0], acceptedReply(), 2000).isOk
+      check writeReply(s[0], doneReply(ExitProvider), 2000).isOk
+      let long = repeat("é", 400) # 800 bytes
+      check writeReply(
+        s[0], refusedReply(LcnCliRefusedReasonChoiceKind.Busy, long), 2000
+      ).isOk
+      let r1 = readReply(s[1], 2000)
+      check r1.isOk and r1.get.outcome.kind == LcnCliOutcomeKind.lcn_Cli_accepted
+      let r2 = readReply(s[1], 2000)
+      check r2.isOk and r2.get.outcome.kind == LcnCliOutcomeKind.lcn_Cli_done
+      check r2.get.outcome.arm_lcn_Cli_done.exit == uint8(ExitProvider)
+      let r3 = readReply(s[1], 2000)
+      check r3.isOk
+      if r3.isOk:
+        let m = r3.get.outcome.arm_lcn_Cli_refused.message.get
+        check m.len <= 512 and m.len == 512
+        check isValidUtf8(m)
+      closeFds(s[0], s[1])
+
+  when defined(windows):
+    suite "cli.wire on Windows: the request frame (G344) [IMPL]":
+      test "a frame whole and in parts, one too large, EOF, an idle connection, a partial frame":
+        block:
+          let s = pair()
+          check writeRequest(s[0], [1'u8, 2, 3], [], 2000).isOk
+          let r = readRequest(s[1], 2000)
+          check r.isOk and r.get.bytes == @[1'u8, 2, 3] and r.get.fds.len == 0
+          let parts = [0'u8, 0, 0, 2, 7, 8]
+          check sockSend(s[0], unsafeAddr parts[0], 3) == 3
+          check readRequest(s[1], 50).error.kind == fePartial
+          closeFds(s[0], s[1])
+        block:
+          let s = pair()
+          check writeRequest(s[0], newSeq[byte](64), [], 2000).isOk
+          let r = readRequest(s[1], 2000, maxBytes = 8)
+          check r.isErr and r.error.kind == feTooLarge
+          closeFds(s[0], s[1])
+        block:
+          let s = pair()
+          check readRequest(s[1], 50).error.kind == feTimeout
+          discard fdClose(s[0])
+          check readRequest(s[1], 2000).error.kind == feEof
+          closeFds(s[1])
+        block:
+          let s = pair()
+          let partial = [0'u8, 0, 0, 9, 1]
+          check sockSend(s[0], unsafeAddr partial[0], 5) == 5
+          discard fdClose(s[0])
+          check readRequest(s[1], 2000).error.kind == fePartial
+          closeFds(s[1])
+
+      test "the server's stop ends the wait for a request, not the answer to it":
         let s = pair()
-        check writeReply(s[0], acceptedReply(), 2000).isOk
-        check writeReply(s[0], doneReply(ExitProvider), 2000).isOk
-        let long = repeat("é", 400) # 800 bytes
+        let stop = winCreateManualEvent()
+        check stop != 0
+        # A request that is there is read though the stop is set.
+        check writeRequest(s[0], [5'u8], [], 2000).isOk
+        discard winSetEvent(stop)
+        check readRequest(s[1], 60_000, stopEv = stop).get.bytes == @[5'u8]
+        let t0 = getMonoTime()
+        check readRequest(s[1], 60_000, stopEv = stop).error.kind == feEof
+        check inMilliseconds(getMonoTime() - t0) < 30_000
         check writeReply(
-          s[0], refusedReply(LcnCliRefusedReasonChoiceKind.Busy, long), 2000
+          s[1], refusedReply(LcnCliRefusedReasonChoiceKind.Closing), 2000
         ).isOk
-        let r1 = readReply(s[1], 2000)
-        check r1.isOk and r1.get.outcome.kind == LcnCliOutcomeKind.lcn_Cli_accepted
-        let r2 = readReply(s[1], 2000)
-        check r2.isOk and r2.get.outcome.kind == LcnCliOutcomeKind.lcn_Cli_done
-        check r2.get.outcome.arm_lcn_Cli_done.exit == uint8(ExitProvider)
-        let r3 = readReply(s[1], 2000)
-        check r3.isOk
-        if r3.isOk:
-          let m = r3.get.outcome.arm_lcn_Cli_refused.message.get
-          check m.len <= 512 and m.len == 512
-          check isValidUtf8(m)
+        check readReply(s[0], 2000).get.outcome.kind == LcnCliOutcomeKind.lcn_Cli_refused
+        discard winCloseHandle(stop)
         closeFds(s[0], s[1])
 
-  # Note: the SCM_RIGHTS wire tests above are POSIX-only; cli.request runs everywhere.
+    suite "cli.wire on Windows: the frames after accepted (DAEMON.md §7a) [IMPL]":
+      setup:
+        let s = pair()
+        let stop = winCreateManualEvent()
+        doAssert stop != 0
+        var conn: WinCliConn
+        initWinCliConn(conn, s[0], stop)
+        var output = winSinkOf(addr conn, WinTagStdout)
+        output.waitMs = 200
+        var errors = winSinkOf(addr conn, WinTagStderr)
+        errors.waitMs = 200
+
+      teardown:
+        serveConn(nil)
+        deinitWinCliConn(conn)
+        discard winCloseHandle(stop)
+        closeFds(s[0], s[1])
+
+      test "two chunks of stdout go unacknowledged, a third waits for an acknowledgement; stderr needs none":
+        for i in 1 .. WinStdoutWindow:
+          check output.put("o" & $i).isOk
+        check conn.inflightStdout == WinStdoutWindow
+        let third = output.put("o3")
+        check third.isErr and third.error == seStalled
+        check errors.put("e").isOk
+        check s[1].frame == (WinTagStdout, "o1")
+        check s[1].frame == (WinTagStdout, "o2")
+        check s[1].frame == (WinTagStderr, "e")
+        s[1].sendFrame(WinTagOutAck)
+        check output.put("o3").isOk # the refused put sent no part of it
+        check s[1].frame == (WinTagStdout, "o3")
+        # A write longer than a frame is cut into frames.
+        s[1].sendFrame(WinTagOutAck)
+        s[1].sendFrame(WinTagOutAck)
+        output.waitMs = -1
+        var peer: Thread[cint]
+        createThread(peer, readTwo, s[1])
+        check output.put(repeat('x', WinFrameChunk) & "y").isOk
+        joinThread(peer)
+        check twoLengths == [WinFrameChunk, 1]
+
+      test "settle waits for the last acknowledgement, and ends at the reader's close, the launcher's end and the stop":
+        check output.put("a").isOk
+        s[1].sendFrame(WinTagOutAck)
+        check output.settle.isOk
+        check conn.inflightStdout == 0
+        check output.put("b").isOk
+        s[1].sendFrame(WinTagOutClosed)
+        check output.settle.error == seClosed
+        let closed = output.put("c")
+        check closed.isErr and closed.error == seClosed
+        check errors.put("still").isOk # only stdout's reader is gone
+        conn.outClosed = false
+        discard winSetEvent(stop)
+        let t0 = getMonoTime()
+        check output.settle.error == seCancelled
+        let took = inMilliseconds(getMonoTime() - t0)
+        check took >= StopGraceMs - 50 and took < 30_000
+
+      test "an acknowledgement is no cancel; the launcher's end and an unknown frame are":
+        # [ruling 4] `enter` waits for a place until the deadline or the cancel.
+        serveConn(addr conn)
+        var slot: Atomic[int]
+        check enter(slot, 1, s[0], Opt.none(MonoTime)).isOk
+        check output.put("a").isOk
+        s[1].sendFrame(WinTagOutAck)
+        let late = enter(
+          slot, 1, s[0], Opt.some(getMonoTime() + initDuration(milliseconds = 300))
+        )
+        check late.isErr and late.error.exit == ExitUnreachable
+        check conn.inflightStdout == 0 and not conn.cancelled
+        s[1].sendFrame(0x7F'u8)
+        let gone = enter(
+          slot, 1, s[0], Opt.some(getMonoTime() + initDuration(milliseconds = 30_000))
+        )
+        check gone.isErr and gone.error.exit == ExitInterrupted
+        check conn.cancelled
+
+      test "the launcher's end stops a write that waits for it":
+        for i in 1 .. WinStdoutWindow:
+          check output.put("o").isOk
+        output.waitMs = -1
+        var peer: Thread[cint]
+        createThread(peer, endPeer, s[1])
+        let r = output.put("never")
+        joinThread(peer) # its end is closed: teardown closes -1
+        check r.isErr and r.error == seCancelled
+
+      test "a frame sent in part is the last one":
+        # Nobody reads, so the sends come to stall, at a frame's header or in the
+        # frame, which depends on its length and the socket's buffer.
+        var cuts = 0
+        for n in 1 .. 6:
+          let p = pair()
+          var c: WinCliConn
+          initWinCliConn(c, p[0])
+          var data = newString(n)
+          var r = Result[void, int].ok()
+          while r.isOk:
+            r = winSendConnTagged(addr c, WinTagStderr, addr data[0], n, 50)
+          check r.error == 3
+          let again = winSendConnTagged(addr c, WinTagStderr, addr data[0], n, 50)
+          check again.isErr
+          if again.isErr and again.error == 1:
+            inc cuts
+          deinitWinCliConn(c)
+          closeFds(p[0], p[1])
+        check cuts > 0
+
+      test "a file is pulled in chunks up to its limit; its error, a longer one and a launcher that ends":
+        template answered(body: untyped): untyped =
+          ## `readAllWin` of descriptor 2, with the launcher's frames already sent.
+          body
+          var data {.inject.}: seq[byte]
+          let r {.inject.} = readAllWin(addr conn, 2, "f=@FILE", 8, data)
+
+        block:
+          answered:
+            s[1].sendFrame(WinTagFileChunk, "abc")
+            s[1].sendFrame(WinTagFileChunk, "")
+            s[1].sendFrame(WinTagFileChunk, "defgh")
+            s[1].sendFrame(WinTagFileEnd)
+          check r.isOk and data == @[byte 97, 98, 99, 100, 101, 102, 103, 104]
+          check s[1].frame == (WinTagPullFile, "\x02\x00\x00\x00\x08")
+        block:
+          answered:
+            s[1].sendFrame(WinTagFileChunk, "abc")
+            s[1].sendFrame(WinTagFileChunk, "defghi")
+            s[1].sendFrame(WinTagFileEnd)
+          check r.isErr and r.error.exit == ExitRefused and data.len == 0
+          check "longer than its field's 7 bytes" in r.error.message
+        block:
+          answered:
+            s[1].sendFrame(WinTagFileErr, "cannot be read")
+          check r.isErr and r.error.exit == ExitRefused
+          check r.error.message == "f=@FILE: cannot be read"
+        block:
+          answered:
+            let cut = [WinTagFileChunk, 0'u8, 0, 0, 9, 1]
+            check sockSend(s[1], unsafeAddr cut[0], 6) == 6
+            discard shutdownWrite(s[1])
+          check r.isErr and r.error.exit == ExitInterrupted and data.len == 0
+
+    suite "cli.present on Windows: output framed to the launcher (G89, G349) [IMPL]":
+      proc shown(
+          json: bool, deployment: string, body: proc(p: Presenter)
+      ): tuple[output, errors: string] =
+        let s = pair()
+        var conn: WinCliConn
+        initWinCliConn(conn, s[0])
+        body(
+          Presenter(
+            json: json,
+            deployment: deployment,
+            command: "call shapes ping",
+            output: winSinkOf(addr conn, WinTagStdout),
+            errors: winSinkOf(addr conn, WinTagStderr),
+          )
+        )
+        deinitWinCliConn(conn)
+        discard fdClose(s[0])
+        while true:
+          let f = s[1].frame
+          case f.tag
+          of WinTagStdout:
+            result.output.add(f.data)
+          of WinTagStderr:
+            result.errors.add(f.data)
+          else:
+            break
+        closeFds(s[1])
+
+      test "JSON: one envelope with the result as G89 renders it":
+        let r = shown(true, "non-production") do(p: Presenter):
+          check p.doneValue(cborMap((cbor("b"), cbor(@[1'u8, 2])))).isOk
+        check r.output.endsWith("\n")
+        let j = parseJson(r.output)
+        check j["deployment"].getStr == "non-production"
+        check j["command"].getStr == "call shapes ping"
+        check j["status"].getStr == "ok"
+        check j["result"]["b"].getStr == "0102"
+        check r.errors == ""
+
+      test "text: the banner first, failures on stderr, declared text labelled and escaped":
+        let ok = shown(false, "non-production") do(p: Presenter):
+          check p.doneValue(cbor("ok")).isOk
+        check ok.output == Banner & "\n\"ok\"\n"
+        let bad = shown(false, "non-production") do(p: Presenter):
+          check p.failed("MODULE_ERROR", "bad\x1B[2Jthing\xC2\x9B", declared = true).isOk
+        check bad.errors.startsWith(Banner & "\nlogosctl: MODULE_ERROR: ")
+        check "(declared)" in bad.errors
+        check '\x1B' notin bad.errors
+        check "\xC2\x9B" notin bad.errors
+
+      test "production: no banner":
+        let r = shown(false, "production") do(p: Presenter):
+          check p.doneValue(cbor(1'u64)).isOk
+        check r.output == "1\n"
   suite "cli.request: the request's checks (G344, G347) [IMPL]":
     test "a request of the protocol decodes; another protocol or a non-map does not":
       let m = callMessage(StdRoles, @[])
