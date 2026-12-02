@@ -286,7 +286,10 @@ when defined(posix) or defined(windows):
 
   proc run(sessionFlag: string): int =
     when defined(windows):
-      discard disableBackupPrivileges()
+      # [G332] No access list of the session may be passed over with them.
+      disableBackupPrivileges().isOkOr:
+        logError(error)
+        return ExitRefused
     # 1. The session.
     let s = resolveSession(sessionFlag).valueOr:
       logError(error)

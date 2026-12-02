@@ -86,6 +86,7 @@ when defined(windows):
     WIN_DACL_SECURITY_INFORMATION = 0x0000_0004'u32
     WIN_ACL_SIZE_INFORMATION = 2'i32
     WIN_ACCESS_ALLOWED_ACE_TYPE = 0'u8
+    WIN_ACCESS_DENIED_ACE_TYPE = 1'u8
     WIN_TOKEN_OWNER = 4'i32
 
   proc cGetNamedSecurityInfoW(
@@ -465,6 +466,8 @@ when defined(windows):
           sawSelf = true
         else:
           return false
+      elif hdr.aceType != WIN_ACCESS_DENIED_ACE_TYPE:
+        return false # a conditional or object entry may grant someone else
     sawSelf
 
   proc winSelfDefaultOwnerSid(): Result[string, string] =

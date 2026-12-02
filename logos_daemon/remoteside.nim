@@ -117,8 +117,12 @@ when defined(posix) or defined(windows):
         discard posix.close(fd) # which frees the lock
       elif defined(windows):
         while true:
-          # `winLockProbe` returns 1 when free, 0 when held.
+          # `winLockProbe` returns 1 when free, 0 when held, an error below 0.
           let pr = winLockProbe(cstring(path))
+          if pr < 0:
+            return err(
+              "the remote restart lock " & path & " cannot be checked: " & errText(pr)
+            )
           if pr != 0:
             taken = true
             break

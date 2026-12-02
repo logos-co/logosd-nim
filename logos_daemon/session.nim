@@ -233,8 +233,6 @@ func parseHolder*(text: string): Opt[Holder] =
   var t = text
   if t.len > 0 and t[^1] == '\n':
     t.setLen(t.len - 1)
-  if t.len > 0 and t[^1] == '\r':
-    t.setLen(t.len - 1)
   let sp = t.find(' ')
   if sp < 1 or sp > 10 or t[0] == '0':
     return Opt.none(Holder)

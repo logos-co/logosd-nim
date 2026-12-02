@@ -44,6 +44,7 @@ when defined(posix):
 elif defined(windows):
   import std/winlean
   import logos_core/transport/io/sock except OsError
+  from logos_core/transport/io/winhandoff import disableBackupPrivileges
   import ./winutil
 
 testHooksMarker("keyholder")
@@ -153,6 +154,8 @@ proc runKeyHolder*() {.noreturn.} =
       ended("no channel on fd 3", 2)
     discard fcntl(chanFd, F_SETFD, FD_CLOEXEC)
   elif defined(windows):
+    disableBackupPrivileges().isOkOr: # [G332] as logosd and a Module Host do
+      ended(error)
     let carrierOpt = uintArg(args, CarrierFlag)
     if carrierOpt.isNone:
       ended("no --carrier=<fd> argument", 2)

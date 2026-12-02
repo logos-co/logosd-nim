@@ -321,6 +321,7 @@ when defined(posix) or defined(windows):
         "-5 logosd",
         "99999999999 logosd",
         "123 logosd\n\n",
+        "123 logosd\r\n",
         "123 " & Escape,
       ]:
         checkpoint(bad.escape)
