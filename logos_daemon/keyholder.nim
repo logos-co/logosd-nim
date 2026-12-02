@@ -26,8 +26,8 @@
 ## `LCN_TEST_HOLDER_LIMIT_FROZEN=1` in its environment, the holder's limit reads
 ## one time, its start's, for every answer, so a burst over the limit is exact
 ## however slowly the build serves it [IMPL]. logosd starts the holder with an
-## empty environment (`remoteside.spawnKeyHolder`), so only a test that is the
-## holder's parent can select it.
+## empty environment (`remoteside.spawnKeyHolder`; on Windows `SystemRoot` and an
+## empty `PATH`), so only a test that is the holder's parent can select it.
 
 {.push raises: [].}
 

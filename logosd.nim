@@ -24,8 +24,7 @@
 # that imports it. Dead stripping leaves logosd with no libssl code (checked on
 # the binary: test_logosd and the flake check `logosd-no-ssl`), while its link
 # line still names libssl's objects. Nothing resolves symbols from logosd: it is
-# linked without -rdynamic or -export_dynamic. Not on Windows, where logosd is
-# not built.
+# linked without -rdynamic or -export_dynamic.
 when defined(macosx):
   {.passl: "-Wl,-dead_strip".}
 elif defined(linux):

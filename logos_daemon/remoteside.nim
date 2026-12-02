@@ -19,8 +19,8 @@
 ##   - `process-copy` (tests only): the key itself, handed to each process.
 ## - **Its log**: each remote process's end and restart, as a log line.
 ##
-## On Windows logosd has no remote side (TRANSPORT l.1133): the lock check
-## finds nothing and no hooks are made.
+## On Windows the locks are files opened for one process alone, and the holder's
+## channel is a carrier pair in `work/` (DAEMON.md §6b, §10).
 
 {.push raises: [].}
 
