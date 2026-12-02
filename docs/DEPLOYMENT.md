@@ -2,9 +2,9 @@
 
 This page is the deployment document BOOTSTRAP-COMPOSITION-PROFILES (BCP) §5.4 asks for, for the
 deployment that `logosd` is with its documented defaults: one Runtime per user session, composed and
-started by logosd, on Linux, macOS, and qualified Windows builds (M12; DECISIONS G333: Windows 10
-build 19041 / Windows 11 / Windows Server 2022+ with AF_UNIX `SIO_AF_UNIX_GETPEERPID`). A host that
-embeds `liblogos_runtime` itself is a different deployment and writes its own.
+started by logosd, on Linux and macOS. It also describes the Windows builds logosd runs on (M12), which the
+complete-system claim does not cover (§0). A host that embeds `liblogos_runtime` itself is a different
+deployment and writes its own.
 
 It indexes choices; it does not restate formats. Formats and procedures are in
 [DAEMON.md](DAEMON.md) (the daemon's chapter), [HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md) (the host
@@ -14,17 +14,12 @@ CONFORMANCE and `conformance/`.
 
 ## 0. This document
 
-- **What logosd claims.** A logosd session whose daemon-config has a `package_manager` section claims
-  conformance as a **complete Logos module system** (Tier 5 Step 5-13; Batch E decision E1 / TF-43;
-  BCP §5.1 l.283-296; CONFORMANCE, "Claims"), on Linux, macOS, and qualified Windows builds (M12; G333).
-  The section is optional ([DAEMON.md](DAEMON.md) §3) and `logosctl init` without `--config` writes
-  none. A session without it deploys no Package Manager, so it makes no complete-system claim: it
-  claims the individual specifications only (BCP l.283-284). On Windows, hosted modules (`logos-module-host.exe`),
-  the hosted CLI module (`lcn_call.dll`), the hosted Package Manager (`logos_package_manager.dll`),
-  remote processes (`logos_remote.exe`), and the key holder (`logos_keyholder.exe`) run under the
-  same OS user with kill-on-close Job Objects, protected self-only DACLs on session files and
-  AF_UNIX sockets, SID-based peer authentication, and framed `cli.v1` I/O over `lcn_call.sock`
-  (wiping marked payload buffers immediately on both ends). It follows BCP §5.1's bootstrap: it binds a Module Loader first (`direct_static`) and
+- **What logosd claims.** A logosd session on Linux or macOS whose daemon-config has a `package_manager`
+  section claims conformance as a **complete Logos module system** (Tier 5 Step 5-13; Batch E decision E1 /
+  TF-43; BCP §5.1 l.283-296; CONFORMANCE, "Claims"). The section is optional ([DAEMON.md](DAEMON.md) §3) and
+  `logosctl init` without `--config` writes none. A session without it deploys no Package Manager, so it
+  makes no complete-system claim: it claims the individual specifications only (BCP l.283-284).
+  The claiming session follows BCP §5.1's bootstrap: it binds a Module Loader first (`direct_static`) and
   realizes every other instance through it (BCP l.292-296), including the hosted Package Manager and
   its Storage providers. Its member set is: the Runtime (`logos-core-nim` engine with the reference
   orchestration module `lcn_orchestrator` as instance `orchestrator`; BCP l.286; facts
@@ -35,6 +30,16 @@ CONFORMANCE and `conformance/`.
   (optional per BCP l.287-290; §25). Optional profiles not selected (`logos.remote.quic`, `nix`
   realization, package provenance profiles, and `sandbox`/`container` placements; Batch E decision
   E2) are refused fail-closed (§1, §4, §5, §6, §8). This document answers every BCP §5.4 item.
+- **Windows, outside that claim.** A session on Windows makes no complete-system claim: the owner's answer of
+  2026-12-02 is "not yet", and a claim for Windows is a later decision of its own (DECISIONS G768). logosd
+  runs on the builds DECISIONS G333 qualifies (M12), each named by its OS build and its `afunix.sys` build
+  and by the probe facts committed for it: 26200 with 26100, 26100 with 26100, and 20348 with 20348. On any
+  other Windows build, Windows 10 included, the local transport is refused (T l.1152). On the qualified
+  builds, hosted modules (`logos-module-host.exe`), the hosted CLI module (`lcn_call.dll`), the hosted
+  Package Manager (`logos_package_manager.dll`), remote processes (`logos_remote.exe`), and the key holder
+  (`logos_keyholder.exe`) run under the same OS user with kill-on-close Job Objects, protected self-only
+  DACLs on session files and AF_UNIX sockets, SID-based peer authentication, and framed `cli.v1` I/O over
+  `lcn_call.sock` (wiping marked payload buffers immediately on both ends).
 - **The item table** has one row per §5.4 item, split where one part is supported and another is not.
   *Verdict* says what this deployment does: `Supported` (it makes the choice and implements it), `None`
   (it has no subject for the item), `Not supported` (it offers nothing, and an operation that needs it
