@@ -39,7 +39,7 @@ from logos_sdk/kit/rcclient import checkBinding, `$`
 import logos_core/runtime/bell
 import logos_core/transport/io/[peercred, sock]
 import ../logging
-from ../ctlwire import isSameOwner
+from ../ctlwire import isSameOwner, userText
 import
   ./[
     cli_types, commands, lcn_call_configuration_types, lcn_call_kit, nodes, routes,
@@ -332,7 +332,7 @@ proc admit(s: ptr Server, fd: cint) =
       if peer.isErr:
         "a connection whose credentials are unreadable (" & peer.error & ")"
       else:
-        "a connection from uid " & $peer.get.uid & " pid " &
+        "a connection from " & peer.get.userText & " pid " &
           pidText(peer.get.pid.get(-1))
     discard fdClose(fd)
     s.logRefusal("refused " & who)

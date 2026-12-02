@@ -37,6 +37,7 @@ when defined(posix):
 elif defined(windows):
   from logos_core/transport/io/sock import
     WinFileInfo, winFileInfo, winDeleteFile, errText
+  from ./ctlwire import checkSocketParents
 
 when defined(lcnTestHooks):
   from logos_core/runtime/plumbing import LoaderFaults
@@ -200,6 +201,8 @@ proc prepareRunDir(s: Session, socketDir: string): Result[string, string] =
       "the socket path " & path & " is longer than sun_path (" & $(sunPathMax() - 1) &
         " bytes): choose a shorter " & what & " (ctl.socket_dir)"
     )
+  when defined(windows):
+    ?checkSocketParents(path)
   if socketDir.len > 0:
     ?removeStaleSocket(path)
   ok(path)
@@ -369,6 +372,9 @@ proc assembleDaemon*(
             $(sunPathMax() - 1) & " bytes): choose a shorter cli.socket_dir",
         )
       )
+    when defined(windows):
+      checkSocketParents(cliPath).isOkOr:
+        return err(startError(ExitRefused, "the CLI socket: " & error))
     logInfo(
       "lcn_call: the CLI module is " & cliArt.get.local_path &
         (if c.cli.artifact.isSome: " (cli.artifact)" else: " (installed with logosd)")

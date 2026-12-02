@@ -44,6 +44,7 @@ when defined(posix) or defined(windows):
     const StopSigName = "SIGTERM"
   elif defined(windows):
     import ../logos_daemon/winutil
+    from std/osproc import execCmdEx
     const StopSigName = "CTRL_EVENT"
 
   const
@@ -1114,7 +1115,11 @@ when defined(posix) or defined(windows):
       let c = newCase()
       check c.initDefault().code == 0
       let long = c.dir / repeat("d", 120)
-      doAssert ensurePrivateDir(long).isOk
+      when defined(posix):
+        createDir(long)
+        discard chmod(cstring(long), 0o700)
+      elif defined(windows):
+        doAssert ensurePrivateDir(long).isOk
       c.editConfig(
         proc(dc: var LcnDaemonConfig) =
           dc.ctl = Opt.some(LcnDcCtl(socket_dir: Opt.some(long)))
@@ -1122,17 +1127,38 @@ when defined(posix) or defined(windows):
       var d = c.start()
       check waitExit(d, ReadyMs) == 1
       check "ctl.socket_dir" in d.errText
+      let open = c.dir / "open"
       when defined(posix):
-        let open = c.dir / "open"
         createDir(open)
         discard chmod(cstring(open), 0o750)
-        c.editConfig(
-          proc(dc: var LcnDaemonConfig) =
-            dc.ctl = Opt.some(LcnDcCtl(socket_dir: Opt.some(open)))
-        )
-        d = c.start("logosd2")
+      elif defined(windows):
+        # As 0750: another group may read it (S-1-5-32-545 is BUILTIN\Users).
+        doAssert ensurePrivateDir(open).isOk
+        let (output, rc) =
+          execCmdEx("icacls " & quoteShell(open) & " /grant *S-1-5-32-545:(RX)")
+        doAssert rc == 0, output
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          dc.ctl = Opt.some(LcnDcCtl(socket_dir: Opt.some(open)))
+      )
+      d = c.start("logosd2")
+      check waitExit(d, ReadyMs) == 1
+      check "ctl.socket_dir" in d.errText
+
+    when defined(windows):
+      test "a directory above the control socket that others may change: the start is refused (1), as logosctl refuses the socket (DAEMON.md §2)":
+        let base = newCase().dir / "shared"
+        doAssert ensurePrivateDir(base).isOk
+        let c = Case(dir: base, s: Session(dir: base / "s"))
+        check c.initDefault().code == 0
+        # What a second drive's root gives everyone who is signed in.
+        let (output, rc) =
+          execCmdEx("icacls " & quoteShell(base) & " /grant *S-1-5-11:(OI)(CI)M")
+        doAssert rc == 0, output
+        let d = c.start()
         check waitExit(d, ReadyMs) == 1
-        check "ctl.socket_dir" in d.errText
+        checkpoint d.errText
+        check "writable by others" in d.errText
 
     test "[IMPL-DECISION G58] a session directory that leaves an endpoint no room in sun_path: the start fails (2) naming the endpoint path":
       # [G58 amended 2026-11-21] An endpoint's socket name is shortened down to
