@@ -66,7 +66,7 @@ Supported systems: `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`.
 
 ### 2.1 One-Command Local Devnet Launcher (`logos-node-nim`)
 
-To boot a self-contained local 5-module Logos devnet (`storage`, `lez_rln`, `rln`, `delivery`, `blockchain`) on loopback with zero manual configuration:
+To boot a self-contained local seven-module Logos devnet (`storage`, `lez_rln`, `rln`, `membership_alloc`, `delivery`, `blockchain`, `openmetrics`) on loopback with zero manual configuration:
 
 ```sh
 nix run github:logos-co/logos-node-nim
@@ -366,7 +366,12 @@ STORAGE_FETCH_ROOT="09f784c92559ee90dcbf3a47248fdaaf64abbfc29b766dc511edbd9587e7
 METRICS_SOURCE_ROOT="3ada1c27f23d15cce47a06364185cf528b5131f94025a5ba4e66434b4b381cd3"
 
 mkdir -p cfg/desc
-lcn-common describe --out:cfg/desc out/storage/storage_module.cddl
+# The interface contracts storage_module implements, from the logos-sdk-common source:
+CONTRACTS=$(nix flake metadata --json github:logos-co/logos-sdk-common | jq -r .path)/logos_sdk_common/contracts
+lcn-common describe --out:cfg/desc \
+  --interface:"$CONTRACTS/lcn_storage_fetch.cddl" \
+  --interface:"$CONTRACTS/lcn_metrics_source.cddl" \
+  out/storage/storage_module.cddl
 STORAGE_ROOT=$(nix run 'nixpkgs#python3.withPackages(p: [p.cbor2])' -- -c \
   'import cbor2; print(cbor2.load(open("cfg/desc/storage_module.lcnbd","rb"))["documents"][0]["root"].hex())')
 STORAGE_CFG_DECL=$(nix run 'nixpkgs#python3' -- -c \
@@ -1045,6 +1050,8 @@ If you built individual module outputs from source (see [Appendix A.1](#a1-build
 
 ```sh
 EXT=$( [ "$(uname -s)" = "Darwin" ] && echo dylib || echo so )
+# The interface contracts, from the logos-sdk-common source (as in §4.1):
+CONTRACTS=$(nix flake metadata --json github:logos-co/logos-sdk-common | jq -r .path)/logos_sdk_common/contracts
 
 # Example 1: delivery_module (with lcn.metrics_source interface + configuration declaration)
 lcn-pkg pack \
@@ -1053,7 +1060,7 @@ lcn-pkg pack \
   --module:delivery_module \
   --binary:"out/delivery/lib/liblogos_delivery_module.$EXT" \
   --contract:out/delivery/delivery_module.cddl \
-  --implements:out/delivery/lcn_metrics_source.cddl \
+  --implements:"$CONTRACTS/lcn_metrics_source.cddl" \
   --config-decl:out/delivery/configuration-declaration.cbor \
   --permission:host-ambient \
   --kid:dev \
@@ -1093,42 +1100,35 @@ nix bundle --bundler 'github:logos-co/logos-core-nim#lgx' \
 On a Storage seeder node (or on your node's own `storage` instance configured with `"files": {"import_roots": ["$PWD/pkgs"]}` in `cfg/storage.diag`), upload each `.lgx` file via `storage.upload_file`, build the canonical catalog with `lcn-pkg catalog-from`, and upload `catalog.cbor`:
 
 ```sh
-# 1. Upload each signed .lgx file and capture its Storage CID locator (hex bytes):
+# 1. Upload each signed .lgx file and capture its lcn.storage_fetch locator (in hex, as the response
+#    gives it; the `cid` beside it is the CID's text, which a catalog does not take):
 upload_lgx() {
-  local f="$1"
-  logosctl --json call storage_module upload_file \
-    path="$(realpath "$f")" \
-    filename="$(basename "$f")" \
-    mimetype=application/octet-stream | jq -r '.result.cid'
+  logosctl --json call storage_module upload_file path="$(realpath "$1")" | jq -r '.result.locator'
 }
 
-CID_LEZ_RLN=$(upload_lgx pkgs/logos.lez_rln-0.4.0.lgx)
-CID_RLN=$(upload_lgx pkgs/logos.rln-0.4.0.lgx)
-CID_MAC=$(upload_lgx pkgs/logos.membership_alloc-0.4.0.lgx)
-CID_DELIVERY=$(upload_lgx pkgs/logos.delivery-0.4.0.lgx)
-CID_BLOCKCHAIN=$(upload_lgx pkgs/logos.blockchain-0.4.0.lgx)
-CID_OPENMETRICS=$(upload_lgx pkgs/logos.openmetrics-0.4.0.lgx)
-
-# Convert each Storage CID string to its hex-encoded locator bytes (as lcn.storage_fetch expects):
-hex_of() { printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; }
+LOC_LEZ_RLN=$(upload_lgx pkgs/logos.lez_rln-0.4.0.lgx)
+LOC_RLN=$(upload_lgx pkgs/logos.rln-0.4.0.lgx)
+LOC_MAC=$(upload_lgx pkgs/logos.membership_alloc-0.4.0.lgx)
+LOC_DELIVERY=$(upload_lgx pkgs/logos.delivery-0.4.0.lgx)
+LOC_BLOCKCHAIN=$(upload_lgx pkgs/logos.blockchain-0.4.0.lgx)
+LOC_OPENMETRICS=$(upload_lgx pkgs/logos.openmetrics-0.4.0.lgx)
 
 # 2. Build canonical catalog.cbor directly from the .lgx manifests and Storage locators:
 lcn-pkg catalog-from \
   --storage:main \
   --sequence:1 \
-  --entry:"pkgs/logos.lez_rln-0.4.0.lgx=$(hex_of "$CID_LEZ_RLN")" \
-  --entry:"pkgs/logos.rln-0.4.0.lgx=$(hex_of "$CID_RLN")" \
-  --entry:"pkgs/logos.membership_alloc-0.4.0.lgx=$(hex_of "$CID_MAC")" \
-  --entry:"pkgs/logos.delivery-0.4.0.lgx=$(hex_of "$CID_DELIVERY")" \
-  --entry:"pkgs/logos.blockchain-0.4.0.lgx=$(hex_of "$CID_BLOCKCHAIN")" \
-  --entry:"pkgs/logos.openmetrics-0.4.0.lgx=$(hex_of "$CID_OPENMETRICS")" \
+  --entry:"pkgs/logos.lez_rln-0.4.0.lgx=$LOC_LEZ_RLN" \
+  --entry:"pkgs/logos.rln-0.4.0.lgx=$LOC_RLN" \
+  --entry:"pkgs/logos.membership_alloc-0.4.0.lgx=$LOC_MAC" \
+  --entry:"pkgs/logos.delivery-0.4.0.lgx=$LOC_DELIVERY" \
+  --entry:"pkgs/logos.blockchain-0.4.0.lgx=$LOC_BLOCKCHAIN" \
+  --entry:"pkgs/logos.openmetrics-0.4.0.lgx=$LOC_OPENMETRICS" \
   --out:pkgs/catalog.cbor | tee pkgs/catalog.txt
 
 CATALOG_DIGEST=$(awk '/^digest:/ {print $2}' pkgs/catalog.txt)
 
 # 3. Upload catalog.cbor itself to Storage and record its locator hex:
-CATALOG_CID=$(upload_lgx pkgs/catalog.cbor)
-CATALOG_OBJECT=$(hex_of "$CATALOG_CID")
+CATALOG_OBJECT=$(upload_lgx pkgs/catalog.cbor)
 
 echo "CATALOG_OBJECT=$CATALOG_OBJECT"
 echo "CATALOG_DIGEST=$CATALOG_DIGEST"
@@ -1283,14 +1283,16 @@ logosctl describe membership_allocation_client_module
 logosctl call membership_allocation_client_module peer_id
 
 # Discover allocators advertising the testnet RLN registry over libp2p service discovery:
-logosctl call membership_allocation_client_module discover \
-  config=fd322d32a46ddf57eece9db8d68e9b722262d1f770760fca63b8cb9e7775b971 \
-  auth_type=none \
-  bootstrap_peers='["/dns4/<allocator-bootstrap>/tcp/30303/p2p/<peerId>"]'
+# (a list is given in the whole request, as JSON):
+logosctl call membership_allocation_client_module discover --request '{
+  "config": "fd322d32a46ddf57eece9db8d68e9b722262d1f770760fca63b8cb9e7775b971",
+  "auth_type": "none",
+  "bootstrap_peers": ["/dns4/<allocator-bootstrap>/tcp/30303/p2p/<peerId>"]
+}'
 
 # Request a sponsored membership for your 32-byte RLN identity commitment:
 logosctl call membership_allocation_client_module request \
-  identity_commitment=h'<64-hex-identity-commitment>' \
+  identity_commitment='<64-hex-identity-commitment>' \
   config=fd322d32a46ddf57eece9db8d68e9b722262d1f770760fca63b8cb9e7775b971 \
   rate=20 \
   auth_type=none \
@@ -1338,7 +1340,7 @@ logosctl call blockchain_module network_info
 logosctl call blockchain_module known_addresses
 
 # Wallet addresses, balance, and spendable notes:
-ADDR=$(logosctl --json call blockchain_module wallet_addresses | jq -r '.result.addresses[0]')
+ADDR=$(logosctl --json call blockchain_module known_addresses | jq -r '.result.addresses[0]')
 logosctl call blockchain_module balance address="$ADDR"
 logosctl call blockchain_module wallet_notes address="$ADDR"
 
@@ -1354,8 +1356,11 @@ logosctl call blockchain_module pow_start_mining
 logosctl call blockchain_module pow_status
 logosctl call blockchain_module pow_claimable_rewards
 
-# Claim accrued PoW rewards (idempotent per request_id; omit claim_address to use auto-claim target):
-logosctl call blockchain_module pow_claim request_id=pow-claim-0001 claim_address="$ADDR"
+# Claim accrued PoW rewards (omit claim_address to use the auto-claim target). request_id is 16 random
+# bytes, in hex: keep it, since the same id never claims twice, and `spend_status` answers for it:
+CLAIM_ID=$(openssl rand -hex 16)
+logosctl call blockchain_module pow_claim request_id="$CLAIM_ID" claim_address="$ADDR"
+logosctl call blockchain_module spend_status request_id="$CLAIM_ID"
 
 logosctl call blockchain_module pow_stop_mining
 ```
@@ -1363,9 +1368,10 @@ logosctl call blockchain_module pow_stop_mining
 #### Leader Rewards (Block Production Vouchers)
 
 ```sh
-# Inspect claimable leader vouchers and claim them (idempotent per request_id):
+# Inspect claimable leader vouchers and claim them (a new 16-byte request_id per claim):
 logosctl call blockchain_module claimable_vouchers
-logosctl call blockchain_module leader_claim request_id=leader-claim-0001
+LEADER_ID=$(openssl rand -hex 16)
+logosctl call blockchain_module leader_claim request_id="$LEADER_ID"
 ```
 
 #### Optional: Blend Core Node Participation
@@ -1373,15 +1379,17 @@ logosctl call blockchain_module leader_claim request_id=leader-claim-0001
 Ensure UDP port `3400` (`blend.port`) is reachable from the internet and your Blend ZK key holds a note meeting `blend_requirements`:
 
 ```sh
-# Check Blend stake requirements, join as a core node, inspect status & rewards, and withdraw:
+# Check Blend stake requirements, join as a core node, and inspect status & rewards:
 logosctl call blockchain_module blend_requirements
+JOIN_ID=$(openssl rand -hex 16)
 logosctl call blockchain_module blend_join_as_core_node \
-  request_id=blend-join-0001 \
+  request_id="$JOIN_ID" \
   locator=/ip4/<public-ip>/udp/3400/quic-v1
 logosctl call blockchain_module blend_status
 logosctl call blockchain_module blend_rewards
-logosctl call blockchain_module blend_withdraw request_id=blend-withdraw-0001
 ```
+
+> **The stake stays locked:** `blend_withdraw` fails with the library this module runs (it answers `library-error`; the module's README, "Spends"). A declaration made here is withdrawn through the node's own HTTP API, `POST /sdp/withdrawal`.
 
 ### 7.5 Metrics & Prometheus (`openmetrics_module`)
 
@@ -1619,8 +1627,15 @@ BLOCKCHAIN_HASH=$(nix run nixpkgs#b3sum -- --no-names "$BLOCKCHAIN_LIB")
 OPENMETRICS_HASH=$(nix run nixpkgs#b3sum -- --no-names "$OPENMETRICS_LIB")
 
 mkdir -p cfg/desc
-./out/lcn-common/bin/lcn-common describe --out:cfg/desc out/storage/storage_module.cddl
-./out/lcn-common/bin/lcn-common describe --out:cfg/desc out/delivery/delivery_module.cddl
+# The interface contracts the two modules implement, from the logos-sdk-common source:
+CONTRACTS=$(nix flake metadata --json github:logos-co/logos-sdk-common | jq -r .path)/logos_sdk_common/contracts
+./out/lcn-common/bin/lcn-common describe --out:cfg/desc \
+  --interface:"$CONTRACTS/lcn_storage_fetch.cddl" \
+  --interface:"$CONTRACTS/lcn_metrics_source.cddl" \
+  out/storage/storage_module.cddl
+./out/lcn-common/bin/lcn-common describe --out:cfg/desc \
+  --interface:"$CONTRACTS/lcn_metrics_source.cddl" \
+  out/delivery/delivery_module.cddl
 
 nix run 'nixpkgs#python3.withPackages(p: [p.cbor2])' -- - <<'PY' > cfg/roots.env
 import cbor2, pathlib
