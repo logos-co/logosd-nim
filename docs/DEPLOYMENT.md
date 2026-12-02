@@ -14,7 +14,7 @@ CONFORMANCE and `conformance/`.
 
 ## 0. This document
 
-- **What logosd claims.** logosd on Linux, macOS, and qualified Windows builds (M12; G333) claims
+- **What logosd claims.** A logosd session whose daemon-config has a `package_manager` section claims
   conformance as a **complete Logos module system** (Tier 5 Step 5-13; Batch E decision E1 / TF-43;
   BCP §5.1 l.283-296; CONFORMANCE, "Claims"), on Linux, macOS, and qualified Windows builds (M12; G333).
   The section is optional ([DAEMON.md](DAEMON.md) §3) and `logosctl init` without `--config` writes
@@ -30,7 +30,7 @@ CONFORMANCE and `conformance/`.
   orchestration module `lcn_orchestrator` as instance `orchestrator`; BCP l.286; facts
   `runtime_claim`), the Module Loader (`logos_module_loader`), the Capability Authority
   (`logos_capability_authority`), and the Package Manager (`logos_package_manager`, composed hosted
-  when `package_manager` is configured, realizing `lgx` sources and exact package-backed selection —
+  by the `package_manager` section, realizing `lgx` sources and exact package-backed selection —
   configured entries and opt-in runtime pins, Step 5-8). No Credential Store is deployed or claimed
   (optional per BCP l.287-290; §25). Optional profiles not selected (`logos.remote.quic`, `nix`
   realization, package provenance profiles, and `sandbox`/`container` placements; Batch E decision
@@ -110,10 +110,10 @@ over the lines the revision changed: it added IF l.1473 and PM l.1727, the Crede
 |---|---|---|---|---|
 | R | l.178, l.182 | bind the orchestration role to a local instance and identify it | instance `orchestrator`, module `lcn_orchestrator`, `direct_static` in logosd ([DAEMON.md](DAEMON.md) §4) | RUN-0023, RUN-0784 |
 | R | l.1317 | verify retained signed package declarations of a static module | none retained: logosd registers two native bindings and keeps no package declaration ([§10](#10-declaration-selection)) | RUN-0844 |
-| R | l.2946 | the time assurance authority and certificate policies need | the host's wall clock, each validity also held on a monotonic clock, no skew tolerance; no certificate policy ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "Under `capability-authority`") | RUN-0940 |
-| R | l.3252, l.3255 | snapshot capacity, retention, reclamation and overload | [HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "Observation", Limits | RUN-0965, RUN-0967 |
-| R | l.3632 | resumption after a restart apart from retries after a failure | [§9](#9-directories-and-state), recovery; [HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "The reference orchestration module" | RUN-1064 |
-| R | l.3900 | each configuration format and how protected inputs are supplied | `logos-core-nim.app-config.v1` ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md)); logosd derives it from `daemon-config.v1` ([DAEMON.md](DAEMON.md) §3) | RUN-0740 |
+| R | l.2946 | the time assurance authority and certificate policies need | the host's wall clock, each validity also held on a monotonic clock, no skew tolerance ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "Under `capability-authority`"); the certificates and enrollments of remote sessions, the same wall clock ([REMOTE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/REMOTE.md), "The model") | RUN-0940 |
+| R | l.3252, l.3255 | snapshot capacity, retention, reclamation and overload | [HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "Observation", Limits | RUN-0965, RUN-0967 |
+| R | l.3632 | resumption after a restart apart from retries after a failure | [§9](#9-directories-and-state), recovery; [HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "The reference orchestration module" | RUN-1064 |
+| R | l.3900 | each configuration format and how protected inputs are supplied | `logos-core-nim.app-config.v1` ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md)); logosd derives it from `daemon-config.v1` ([DAEMON.md](DAEMON.md) §3) | RUN-0740 |
 | IF | l.853 | code-generation tooling's identifier-length and resource limits | lcn-gen's usage text, `Limits`, for both directions (`lcn-gen cddl` included) | IFC-0624 |
 | IF | l.1473 | the bound on a subscription's pending deliveries at which a binding ends it | a direct route's subscription: `eventQueue`, 1,024 deliveries or 16 MiB, then it ends with `LOGOS_ERR_MODULE` ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "Runtime limits"; DECISIONS G176); a Runtime Control subscription: 256 queued events ("Runtime Control subscriptions", Limits; G178, G225) | IFC-0964 |
 | IF | l.3104 | a documented, finite, configurable payload depth | `max_payload_depth`, 128 to 1024, default 1024 ([§12](#12-resource-bounds)) | IFC-0923, IFC-0924, IFC-0925 |
