@@ -10,7 +10,7 @@
 {.push raises: [], gcsafe.}
 
 when defined(windows):
-  import std/[os, strutils, winlean]
+  import std/[monotimes, os, strutils, times, winlean]
   import results
   import logos_core/transport/io/sock except OsError
 
@@ -41,6 +41,9 @@ when defined(windows):
     WIN_CTRL_CLOSE_EVENT* = 2'u32
     WIN_DETACHED_PROCESS* = 0x0000_0008'u32
     WIN_CREATE_NEW_PROCESS_GROUP* = 0x0000_0200'u32
+    WIN_CREATE_NO_WINDOW* = 0x0800_0000'u32 ## a console of its own, with no window
+    WIN_FD_READ = 0x01'i32
+    WIN_FD_WRITE = 0x02'i32
     WIN_FD_ACCEPT* = 0x08'i32
     WIN_FD_CLOSE* = 0x20'i32
 
@@ -290,6 +293,14 @@ when defined(windows):
     if w == WIN_WAIT_OBJECT_0 + 1'u32:
       return 1
     -1
+
+  proc winCreateManualEvent*(): uint =
+    ## An event that stays set, for every waiter: `winCreateEvent`'s wakes one. 0: none.
+    uint(createEvent(nil, 1, 0, nil))
+
+  proc winIsSet*(ev: uint): bool =
+    ## Whether a manual-reset event is set; false for no event.
+    ev != 0 and winWaitHandle(ev, 0) == WIN_WAIT_OBJECT_0
 
   proc winEntryExists*(path: string): bool =
     if path.len == 0:
@@ -724,10 +735,50 @@ when defined(windows):
     ok()
 
   proc winWaitSocket*(
-      fd: cint, writeMode: bool, timeoutMs: int, wakeEv: uint = 0
+      fd: cint, writeMode: bool, timeoutMs: int, wakeEv: uint = 0, stopEv: uint = 0
   ): Result[(bool, bool), string] =
     ## Polls one AF_UNIX socket (plus optional `wakeEv`) using `winPollSockets`.
-    ## Returns `(socketReady, wakeSignaled)`.
+    ## Returns `(socketReady, wakeSignaled)`. `stopEv`, a manual-reset event, ends
+    ## the wait too and is in neither: the caller asks it (`winIsSet`).
+    if stopEv != 0:
+      let (ready, woken) = ?winWaitSocket(fd, writeMode, 0, wakeEv)
+      if ready or woken or timeoutMs == 0 or winIsSet(stopEv):
+        return ok((ready, woken))
+      if fd < 0 or wakeEv == 0:
+        # `winPollSockets` waits for one event beside the socket.
+        if fd < 0 and wakeEv != 0:
+          return ok((false, winWaitTwoHandles(wakeEv, stopEv, timeoutMs) == 0))
+        let (r, _) = ?winWaitSocket(fd, writeMode, timeoutMs, stopEv)
+        return ok((r, false))
+      let ev = winCreateEvent()
+      if ev == 0:
+        return err("CreateEvent failed")
+      defer:
+        discard winCloseHandle(ev)
+      let mask = (if writeMode: WIN_FD_WRITE else: WIN_FD_READ) or WIN_FD_CLOSE
+      let es = winEventSelect(fd, ev, mask) # what is ready already sets `ev` too
+      if es < 0:
+        return err("WSAEventSelect: " & errText(es))
+      var hs: WOHandleArray
+      hs[0] = Handle(wakeEv)
+      hs[1] = Handle(ev)
+      hs[2] = Handle(stopEv)
+      let w = uint32(
+        waitForMultipleObjects(
+          3,
+          addr hs,
+          0,
+          if timeoutMs < 0:
+            DWORD(-1'i32)
+          else:
+            DWORD(timeoutMs),
+        )
+      )
+      discard winEventSelect(fd, 0'u, 0'i32)
+      if w > WIN_WAIT_OBJECT_0 + 2'u32 and w != WIN_WAIT_TIMEOUT:
+        return err("WaitForMultipleObjects failed")
+      let (now, _) = ?winWaitSocket(fd, writeMode, 0)
+      return ok((now, w == WIN_WAIT_OBJECT_0))
     var sockArr: array[1, cint] = [fd]
     var readyOut: array[1, uint8] = [0'u8]
     var wakeOut: cint = 0
@@ -763,8 +814,11 @@ when defined(windows):
       return
     discard shutdownWrite(fd)
     var buf: array[512, byte]
-    var waited = 0
-    while waited < waitMs:
+    let until = getMonoTime() + initDuration(milliseconds = waitMs)
+    while true:
+      let left = int(inMilliseconds(until - getMonoTime()))
+      if left <= 0:
+        break
       let r = sockRecv(fd, addr buf[0], csize_t(buf.len))
       if r == 0:
         break
@@ -772,11 +826,8 @@ when defined(windows):
         continue
       if not wouldBlock(r):
         break
-      let slice = min(10, waitMs - waited)
-      let p = winWaitSocket(fd, false, slice)
-      if p.isErr:
+      if winWaitSocket(fd, false, left).isErr:
         break
-      waited += slice
     discard fdClose(fd)
 
   proc winQuoteArg*(arg: string): string =

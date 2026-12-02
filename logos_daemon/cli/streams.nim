@@ -40,6 +40,7 @@ when defined(posix):
 elif defined(windows):
   import logos_core/transport/io/sock
   import ../winutil
+  import ./wire
 
 export results
 
@@ -86,7 +87,6 @@ type
     elif defined(windows):
       wakeEv: uint
       abortEv: uint
-      abortedFlag: bool
 
   Stream* = ptr StreamObj
 
@@ -215,7 +215,7 @@ proc open*(h: Hub, key: pointer, names: int): Result[Stream, string] =
       return err("lcn_call cannot open a pipe for the stream")
   elif defined(windows):
     s.wakeEv = winCreateEvent()
-    s.abortEv = winCreateEvent()
+    s.abortEv = winCreateManualEvent() # stays, as the pipe's byte does on POSIX
     if s.wakeEv == 0 or s.abortEv == 0:
       freeStream(s)
       return err("lcn_call cannot create events for the stream")
@@ -267,7 +267,6 @@ proc onEvent(
         when defined(posix):
           poke(s.abortW)
         elif defined(windows):
-          s.abortedFlag = true
           poke(s.abortEv)
       else:
         var p: ptr UncheckedArray[byte] = nil
@@ -326,19 +325,6 @@ proc ending*(s: Stream): Ending =
   withLock s.lock:
     result = s.ended
 
-proc wakeAll*(h: Hub) =
-  ## Wakes every open stream (used when `lcn_call` is stopping).
-  if h == nil:
-    return
-  withLock h.lock:
-    for s in h.open:
-      if s == nil:
-        continue
-      when defined(posix):
-        poke(s.wakeW)
-      elif defined(windows):
-        poke(s.wakeEv)
-
 when defined(posix):
   proc wakeFd*(s: Stream): cint =
     ## [G503] Readable once an event or an end woke the stream; `wait` with a
@@ -385,13 +371,13 @@ proc wait*(s: Stream, cancelFd: cint, timeoutMs: int): bool =
       discard
     true
   elif defined(windows):
-    let polled = winWaitSocket(cancelFd, false, timeoutMs, s.wakeEv)
+    # A readable socket may be an acknowledgement (`connOf`): the caller asks.
+    let stopEv = connOf(cancelFd).stopEvOf
+    let polled = winWaitSocket(cancelFd, false, timeoutMs, s.wakeEv, stopEv)
     if polled.isErr:
       return false
     let (sockReady, _) = polled.get
-    if sockReady:
-      return false
-    true
+    not sockReady and not winIsSet(stopEv)
   else:
     false
 

@@ -180,7 +180,6 @@ type Side* = object
   fd*: cint ## -1: none
   when defined(windows):
     ev*: uint ## 0: none
-    winConn*: ptr WinCliConn
   everyMs*: int ## -1: only on `fd`/`ev`
   tick*: proc(): bool {.gcsafe, raises: [].} ## nil: no side
 
@@ -224,6 +223,8 @@ proc callAsync[H](
           ok: false, failure: failure(ecModule, "cannot create completion event")
         )
     let slot = cast[ptr CallSlot](allocShared0(sizeof(CallSlot)))
+    # Not ecOk, which is 0: a wait that fails ends with no completion.
+    slot.code = ecModule
     initLock(slot.lock)
     when defined(posix):
       slot.wakeW = pipeFds[1]
@@ -321,20 +322,23 @@ proc callAsync[H](
                 20
           else:
             waitMs = side.everyMs
-        let polled = winWaitSocket(watchFd, false, waitMs, wakeEv)
+        let conn = connOf(watchFd)
+        let polled = winWaitSocket(watchFd, false, waitMs, wakeEv, conn.stopEvOf)
         if polled.isErr:
           break
         let (sockReady, _) = polled.get
-        if not cancelled and watchFd >= 0 and sockReady:
-          var peerCancelled = true
-          if side.winConn != nil:
-            winCheckPeerSignal(side.winConn)
-            peerCancelled = side.winConn.cancelled
-          if peerCancelled:
-            if not ended:
-              call.vtable.cancel(addr call)
-            cancelled = true
-            serving = false
+        var peerCancelled = winIsSet(conn.stopEvOf)
+        if sockReady and watchFd >= 0 and not peerCancelled:
+          if conn == nil:
+            peerCancelled = true
+          else:
+            winCheckPeerSignal(conn)
+            peerCancelled = conn.cancelled
+        if peerCancelled:
+          if not ended:
+            call.vtable.cancel(addr call)
+          cancelled = true
+          serving = false
         if serving and not side.tick():
           call.vtable.cancel(addr call)
           ended = true

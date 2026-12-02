@@ -252,7 +252,7 @@ proc readAll(
     err(refused("@FILE is not supported on this platform"))
 
 when defined(windows):
-  proc readAllWin(
+  proc readAllWin*(
       conn: ptr WinCliConn, fdIdx: int, what: string, limit: int, data: var seq[byte]
   ): Result[void, Stop] =
     ## Pulls one `@FILE` / `@-` descriptor from the launcher over the Windows
@@ -273,7 +273,7 @@ when defined(windows):
     var tooLong = false
     while true:
       var hdr: array[5, byte]
-      let hr = winReadExactRaw(conn.fd, addr hdr[0], 5, -1)
+      let hr = winReadExactRaw(conn.fd, addr hdr[0], 5, -1, stopEv = conn.stopEv)
       if hr.isErr:
         conn.cancelled = true
         fail(cancelled())
@@ -1310,7 +1310,7 @@ proc pump(
       timeout = left
     if not s.wait(c.cancelFd, timeout):
       when defined(windows):
-        if c.winConn != nil:
+        if c.winConn != nil and not winIsSet(c.winConn.stopEv):
           winCheckPeerSignal(c.winConn)
           if c.winConn.outClosed and not c.winConn.cancelled:
             return ok()
@@ -1484,8 +1484,20 @@ proc waitCancel(cancelFd: cint, ms: int): bool =
     if cancelFd < 0:
       sleep(ms)
       return false
-    let polled = winWaitSocket(cancelFd, false, ms)
-    polled.isErr or polled.get[0]
+    let conn = connOf(cancelFd)
+    let until = getMonoTime() + initDuration(milliseconds = ms)
+    while true:
+      let left = max(0, int(inMilliseconds(until - getMonoTime())))
+      let polled = winWaitSocket(cancelFd, false, left, 0'u, conn.stopEvOf)
+      if polled.isErr or winIsSet(conn.stopEvOf):
+        return true
+      if not polled.get[0]:
+        return false
+      if conn == nil:
+        return true
+      winCheckPeerSignal(conn) # an acknowledgement is no cancel: the pause goes on
+      if conn.cancelled:
+        return true
   else:
     sleep(ms)
     false
@@ -1898,7 +1910,7 @@ proc operate(
 
     let side =
       when defined(windows):
-        Side(fd: -1, ev: sub.s.wakeEv, winConn: c.winConn, everyMs: -1, tick: drain)
+        Side(fd: -1, ev: sub.s.wakeEv, everyMs: -1, tick: drain)
       else:
         Side(fd: sub.s.wakeFd, everyMs: -1, tick: drain)
     r = c.within.subCall(sub, m.bare, params, side)
@@ -2125,7 +2137,7 @@ proc runWatch(c: Ctx, cmd: LcnCliPackageCommand): Result[void, Stop] =
     # The watch on the subscription's route: its hints are published in its own scope.
     let wside =
       when defined(windows):
-        Side(fd: -1, ev: sub.s.wakeEv, winConn: c.winConn, everyMs: every, tick: tick)
+        Side(fd: -1, ev: sub.s.wakeEv, everyMs: every, tick: tick)
       else:
         Side(fd: sub.s.wakeFd, everyMs: every, tick: tick)
     let call = nc.subCall(sub, wm.bare, wparams, wside)

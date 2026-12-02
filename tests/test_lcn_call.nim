@@ -29,6 +29,8 @@ when defined(posix) or defined(windows):
   const LivePrefix = "lcc" ## the short directories' prefix
   include ./support/lcncall_live
   import logos_core/testing/signals
+  when defined(windows):
+    from logos_core/transport/io/sock import sockSend
 
   # How long this host takes for the stack [IMPL] ------------------------------------------
 
@@ -703,6 +705,41 @@ when defined(posix) or defined(windows):
       checkpoint saidStream()
       check "lcn_call is stopping; the stream ended" in streamErrors()
       check l.reaches(CliInstance, LogosNSRuntimeControlStateKind.Unloaded)
+
+    test "L-11: lcn_call stopping ends what waits for a launcher: a command whose reader is stalled (130), a stalled stream (6), and on Windows a request still being sent is refused closing":
+      l = boot(newSession(Shape(providers: @[MeterInstance, ShapesInstance])))
+      check l.run(meterRead(7)).exit == 0
+      discard l.stream(describeOf("meter_module"), stalled = true, filled = true)
+      sleep(500)
+      check not streamEnded()
+      l.stop("lcn_call", CliInstance)
+      check endStream() == 130
+      check l.reaches(CliInstance, LogosNSRuntimeControlStateKind.Unloaded)
+      # Several events, so the stream's writes wait and not only its queue.
+      discard l.stream(eventsOf(), text = true, stalled = true, filled = true)
+      for _ in 0 ..< 3:
+        l.restart("shapes_module", ShapesInstance)
+      check not streamEnded()
+      l.stop("lcn_call", CliInstance)
+      check endStream() == 6
+      checkpoint saidStream()
+      check "lcn_call is stopping; the stream ended" in streamErrors()
+      check l.reaches(CliInstance, LogosNSRuntimeControlStateKind.Unloaded)
+      when defined(windows):
+        # On POSIX `SHUT_RD` cuts such a frame, which is a protocol refusal.
+        check l.run(meterRead(7)).exit == 0
+        let fd = connectCtl(l.s.cliSocketPath(""), Timeout).expect("lcn_call's socket")
+        var begun = [0'u8, 0, 16, 0] # a frame of 4096 bytes, none of them sent
+        check sockSend(fd, addr begun[0], csize_t(begun.len)) == clong(begun.len)
+        sleep(500)
+        l.stop("lcn_call", CliInstance)
+        let reply = readReply(fd, Timeout)
+        closeFd(fd)
+        check reply.isOk
+        if reply.isOk:
+          check reply.get.outcome.kind == LcnCliOutcomeKind.lcn_Cli_refused
+          check reply.get.outcome.arm_lcn_Cli_refused.reason.kind ==
+            LcnCliRefusedReasonChoiceKind.Closing
 
     test "[TRN-0392] [RUN-1095] L-11: a revoked grant ends a stream through the subscription-end observer (6) [IMPL-DECISION G349]":
       l = boot(newSession(Shape(meterGrant: true, providers: @[MeterInstance])))
