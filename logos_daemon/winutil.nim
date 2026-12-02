@@ -447,7 +447,7 @@ when defined(windows):
     result = ok($sidStr)
     discard cLocalFree(cast[pointer](sidStr))
 
-  proc winOwnerIsCurrentDefault(path: string): bool =
+  proc winOwnerIsCurrentDefault*(path: string): bool =
     let defOwner = winSelfDefaultOwnerSid().valueOr:
       return false
     var pOwner: pointer = nil
