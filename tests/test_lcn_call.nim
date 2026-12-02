@@ -193,6 +193,50 @@ when defined(posix) or defined(windows):
       check peText.exit == 5
       check "(declared)" in peText.errors
 
+    test "L-3: output to a pipe whose reader is slow arrives whole, with the command's exit code, for a failure as for a result; the reader's close is 0, the interrupt 130":
+      # A pipe no reader drains, full before the command starts: whoever writes
+      # (lcn_call on POSIX, the launcher on Windows) waits, for as long as it
+      # takes, and the exit code comes after the last byte.
+      l = share()
+      check l.run(meterRead(7)).exit == 0 # lcn_call is up
+      let plain = l.run(describeOf("meter_module"))
+      check plain.exit == 0
+      for (cmd, pauseMs, want) in [
+        (meterRead(13), 1_500, 5), # the provider's error channel, JSON on stdout
+        (callOf("meter_module", "nosuch"), 300, 1),
+        (describeOf("meter_module"), 6_000, 0),
+      ]:
+        checkpoint "exit " & $want
+        let filler = l.stream(cmd, stalled = true, filled = true)
+        sleep(pauseMs)
+        check not streamEnded() # its output is still to be written
+        var got = ""
+        check within(streamEnded(), got.add(readStalled()))
+        got.add(readStalled())
+        check endStream() == want
+        check got.len > filler
+        try:
+          let e = parseJson(got[min(filler, got.len) .. ^1].strip)
+          check e{"status"}.getStr == (if want == 0: "ok" else: "error")
+          if want == 0:
+            check e == plain.env
+        except CatchableError as e:
+          checkpoint("not one envelope: " & e.msg)
+          fail()
+      # A reader that goes away is the end it asked for (`| head`).
+      discard l.stream(describeOf("meter_module"), stalled = true, filled = true)
+      sleep(300)
+      check not streamEnded()
+      closeStalled()
+      check endStream() == 0
+      # The user's interrupt ends the wait; what is not written is dropped.
+      discard l.stream(describeOf("meter_module"), stalled = true, filled = true)
+      sleep(300)
+      check not streamEnded()
+      interrupt()
+      check endStream() == 130
+      check l.run(meterRead(7)).exit == 0 # its worker serves the next command
+
     test "[IFC-0942] L-4: describe prints the provider's contracts, roots and methods":
       l = share()
       for (module, instance, root, meth) in [

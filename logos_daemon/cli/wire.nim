@@ -253,6 +253,7 @@ when defined(windows):
     writeLock*: Lock
     cancelled*: bool
     outClosed*: bool
+    abandoned*: bool ## stdout given up on: what is in flight is not waited for
     inflightStdout*: int
 
   proc initWinCliConn*(c: var WinCliConn, fd: cint) =
@@ -355,6 +356,23 @@ when defined(windows):
         return err(2)
       if not ready:
         return err(3)
+    ok()
+
+  proc winFlushStdout*(c: ptr WinCliConn): Result[void, int] =
+    ## Until the launcher acknowledged every stdout chunk: each is then written
+    ## to its stdout, as on POSIX once `put` returns. No limit, as there: it ends
+    ## early when the launcher cancels (1) or its reader closed (5).
+    while c.inflightStdout > 0 and not c.abandoned:
+      winCheckPeerSignal(c)
+      if c.cancelled:
+        return err(1)
+      if c.outClosed:
+        return err(5)
+      if c.inflightStdout == 0:
+        break
+      let polled = winWaitSocket(c.fd, false, -1)
+      if polled.isErr:
+        return err(4)
     ok()
 
   proc winSendConnTagged*(

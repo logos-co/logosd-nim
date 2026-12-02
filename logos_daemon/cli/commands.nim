@@ -1249,6 +1249,9 @@ proc pump(
     # [IMPL] Said on stderr in either format, since stdout waits for the same
     # reader; given up after a second if stderr is that reader too (`2>&1`).
     let st = endStop(Ending(kind: ekOverflow))
+    when defined(windows):
+      if p.output.winConn != nil:
+        p.output.winConn.abandoned = true # `settle` does not wait for that reader
     var q = p
     q.errors.waitMs = OverflowNoticeMs
     q.output = q.errors
@@ -2640,11 +2643,20 @@ proc run*(env: Env, job: Job): Done =
       r = runGrant(c, job.msg.command.arm_lcn_Cli_grant_command)
     of LcnCliCommandKind.lcn_Cli_rc_command:
       r = runRc(c, job.msg.command.arm_lcn_Cli_rc_command)
+  when defined(windows):
+    # POSIX's `put` returned once the reader took the output; here the launcher
+    # writes it, and `done` waits for that (DAEMON.md §7a).
+    if r.isOk:
+      let w = c.pres.output.settle()
+      if w.isErr:
+        r = R.err(outputStop(w.error))
   if r.isOk:
     return Done(exit: ExitOk, what: what0)
   var s = r.error
   if not s.silent:
     discard c.pres.failed(s.code, s.message, s.detail, s.declared, s.marked)
+  when defined(windows):
+    discard c.pres.output.settle()
   if s.marked:
     wipe(s.message)
     wipe(s.detail)
