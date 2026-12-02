@@ -1245,7 +1245,7 @@ suite "dc.policy: the system rules S1 to S5, decided by the Capability Authority
     check e.allows(rcReq(CtlInstance, "shutdown_runtime"))
     for m in [
       "start_module", "stop_module", "recover_module", "retire_module",
-      "update_configuration", "apply_configuration", "update_permission_settings",
+      "update_configuration", "apply_configuration",
     ]:
       checkpoint m
       check e.allows(rcReq(CtlInstance, m, "a"))
@@ -1263,6 +1263,42 @@ suite "dc.policy: the system rules S1 to S5, decided by the Capability Authority
     check not e.allows(rcReq(CtlInstance, "list_remote_listeners"))
     check not e.allows(eventReq(CtlInstance, "module_state_changed"))
     e.close()
+
+  test "[IMPL-DECISION G729] update_permission_settings needs an operator rule: not S3's, allowed by one at its modules, never against the system instances":
+    const method0 = "update_permission_settings"
+    var e = openPolicy(policyText())
+    check e.allows(rcReq(CtlInstance, "get_permission_settings", "a"))
+    check e.denial(rcReq(CtlInstance, method0, "a")) == DenialKind.Scope_denied
+    e.close()
+
+    proc withRule(targets: string): string =
+      dcText(
+        policy =
+          "{\"kind\": \"capability-authority\", \"source\": \"test\", \"rules\": [" &
+          """{"kind": "allow", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["update_permission_settings"]""" &
+          targets & "}]}]}",
+        extra = "\"modules\": [" & hostedModule("a") & ", " & hostedModule("b") & "]",
+      )
+
+    let system = [
+      LoaderInstanceId, AuthorityInstance, CtlInstance, OrchestratorInstance,
+      CliInstance,
+    ]
+    for (targets, allowed) in [
+      ("", true),
+      (""", "targets": {"modules": ["svc"]}""", true),
+      (""", "targets": {"modules": ["other"]}""", false),
+      # A request that changes one instance names its module only (DAEMON.md §5).
+      (""", "targets": {"instances": ["a"]}""", false),
+    ]:
+      checkpoint targets
+      e = openPolicy(withRule(targets), cli = true)
+      check e.allows(rcReq(CtlInstance, method0, "a")) == allowed
+      check not e.allows(rcReq("a", method0, "b"))
+      for s in system:
+        checkpoint s
+        check e.denial(rcReq(CtlInstance, method0, s)) == DenialKind.Target_denied
+      e.close()
 
   test "S5: orchestration is restored only by recover_module and configured only by daemon-config":
     var e = openPolicy(policyText())
@@ -1421,7 +1457,7 @@ suite "dc.policy.cli: lcn_call's system rules S6 to S8 and the events rule [IMPL
     ]:
       checkpoint m
       check e.denial(rcReq(CtlInstance, m, CliInstance)) == DenialKind.Target_denied
-      check e.allows(rcReq(CtlInstance, m, "a"))
+      check e.allows(rcReq(CtlInstance, m, "a")) == (m != "update_permission_settings")
     e.close()
 
   test "without lcn_call, none of S6 to S8":
@@ -2193,7 +2229,7 @@ suite "dc.package_manager: the Package Manager's section, its input and S9 to S1
     ]:
       checkpoint m
       check e.denial(rcReq(CtlInstance, m, PmInstance)) == DenialKind.Target_denied
-      check e.allows(rcReq(CtlInstance, m, "a"))
+      check e.allows(rcReq(CtlInstance, m, "a")) == (m != "update_permission_settings")
     e.close()
 
 suite "dc.trust: the trust file's continuity [IMPL-DECISION G137] [IMPL-DECISION G299] [D27]":

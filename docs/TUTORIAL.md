@@ -1362,7 +1362,9 @@ logosctl trust show
 logosctl trust anchor add --kid release --key @release.pub example.counter
 logosctl trust evidence-keys ls
 
-# Inspect or update permission settings live (operator instances only; system instances are protected)
+# Inspect or update permission settings live (operator instances only; system instances are protected).
+# `permissions set` needs an operator rule in policy.diag:
+#   {"kind": "allow", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["update_permission_settings"]}]}
 logosctl permissions get "$COUNTER_INST"
 logosctl permissions set "$COUNTER_INST" --clear
 logosctl permissions set "$COUNTER_INST" --permission logos-core-nim.host-ambient

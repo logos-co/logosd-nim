@@ -26,6 +26,7 @@ when defined(posix) or defined(windows):
   from logos_core/loader/contract import LoaderInstanceId
   from logos_core/transport/io/peercred import effectiveUid
   from logos_core/transport/io/sock import sockSend
+  from ../logos_daemon/config import CtlInstance
   import
     ../logos_daemon/
       [assemble, ctlmodule, ctlwire, daemon_config_types, logging, session, sessioninit]
@@ -599,7 +600,33 @@ when defined(posix) or defined(windows):
       check decoded.command.arm_lcn_Ctl_rc_command.`method`.kind ==
         LcnCtlMethodKind.Update_permission_settings
 
-      l = boot(newSession())
+      # [IMPL-DECISION G729] S3 does not allow the method: an operator rule does.
+      l = boot(
+        newSession(
+          proc(dc: var LcnDaemonConfig) =
+            dc.policy.arm_Capability_authority.rules.add LcnApRule(
+              kind: LcnApRuleKind.lcn_Ap_allow,
+              arm_lcn_Ap_allow: LcnApAllow(
+                subject: LcnApSubject(instances: Opt.some(@[CtlInstance])),
+                scopes: @[
+                  LcnApScope(
+                    kind: LcnApScopeKind.lcn_Ap_runtime_control,
+                    arm_lcn_Ap_runtime_control: LcnApRuntimeControl(
+                      methods: Opt.some(
+                        @[
+                          LcnApDecl(
+                            kind: LcnApDeclKind.Tstr,
+                            arm_Tstr: "update_permission_settings",
+                          )
+                        ]
+                      )
+                    ),
+                  )
+                ],
+              ),
+            )
+        )
+      )
       let fd = l.client
       defer:
         closeFd(fd)
