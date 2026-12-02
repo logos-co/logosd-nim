@@ -379,6 +379,29 @@ when defined(windows):
       copyMem(addr s[0], addr buf[0], n)
     ok(s)
 
+  proc winResolvedPath*(path: string): Result[string, string] =
+    ## `winFinalPath` through a link at the last component too, as `realpath`.
+    let h = createFileW(
+      newWideCString(path),
+      0,
+      FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE,
+      nil,
+      OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS,
+      0,
+    )
+    if h == INVALID_HANDLE_VALUE:
+      return err(path & ": Windows error " & $getLastError())
+    defer:
+      discard closeHandle(h)
+    var buf: array[4096, Utf16Char]
+    let n = cGetFinalPathNameByHandleW(h, addr buf[0], DWORD(buf.len), 0)
+    if n <= 0 or n >= buf.len:
+      return err(path & ": Windows error " & $getLastError())
+    var s = $cast[WideCString](addr buf[0])
+    s.removePrefix("\\\\?\\")
+    ok(s)
+
   proc winProtectPath*(path: string, isDir = false): Result[void, string] =
     ## Sets a protected self-only DACL on `path` (`sock.winProtectPath`).
     var errBuf: array[256, char]

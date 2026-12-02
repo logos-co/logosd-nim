@@ -185,19 +185,19 @@ elif defined(windows):
     threadHandle*: uint64
 
   proc logosdProgram*(): Result[string, string] =
-    ## [G560; M12] `logosd.exe` beside `logosctl.exe`, both resolved via
-    ## `GetFinalPathNameByHandleW`, and checked as `module_host` is.
+    ## [G560; M12] `logosd.exe` beside `logosctl.exe`, once links are
+    ## resolved, and checked as `module_host` is.
     var own: string
     try:
       own = getAppFilename()
     except OSError as e:
       return err("logosctl's own program cannot be found: " & e.msg)
-    let resolved = ?winFinalPath(own).mapErr(
+    let resolved = ?winResolvedPath(own).mapErr(
       proc(e: string): string =
         "logosctl's own program cannot be resolved: " & e
     )
     let beside = resolved.parentDir / LogosdName
-    let path = winFinalPath(beside).valueOr:
+    let path = winResolvedPath(beside).valueOr:
       return err("no logosd beside logosctl: " & error)
     checkProgramFile("logosd (" & path & ")", path).isOkOr:
       return err(error)

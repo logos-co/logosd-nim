@@ -850,6 +850,39 @@ when defined(posix) or defined(windows):
         check nc == 1
         check nj{"code"}.getStr == "logosd-unusable"
         check "no logosd beside logosctl" in nj{"message"}.getStr
+    elif defined(windows):
+      test "[IMPL-DECISION G560] the logosd beside logosctl: none there, or one others may write, is refused (1, logosd-unusable); a link to logosctl resolves to its directory":
+        let c = newCase()
+        check c.initWith(baseConfig()).code == 0
+        # [G192] The logosd that is used ends at once: its Runtime store is gone.
+        removeFile(c.s.storeDir / "runtime-state.cbor")
+        let bin = c.dir / "bin"
+        doAssert ensurePrivateDir(bin).isOk
+        let ctlCopy = bin / extractFilename(ctlExe)
+        copyFile(ctlExe, ctlCopy)
+        let (nc, nj) = ctlJsonAs(ctlCopy, c, "daemon", "start", "--timeout", StartWait)
+        check nc == 1
+        check nj{"code"}.getStr == "logosd-unusable"
+        check "no logosd beside logosctl" in nj{"message"}.getStr
+        let beside = bin / "logosd.exe"
+        copyFile(dExe, beside)
+        let elsewhere = c.dir / "else"
+        createDir(elsewhere)
+        createSymlink(ctlCopy, elsewhere / "logosctl.exe")
+        for exe in [ctlCopy, elsewhere / "logosctl.exe"]:
+          checkpoint(exe)
+          let (code, j) = ctlJsonAs(exe, c, "daemon", "start", "--timeout", StartWait)
+          checkpoint($j)
+          check code == 1
+          # The only logosd.exe is the one in `bin`.
+          check j{"code"}.getStr == "logosd-ended"
+        let (output, rc) =
+          execCmdEx("icacls " & quoteShell(beside) & " /grant *S-1-5-11:M")
+        doAssert rc == 0, output
+        let (wc, wj) = ctlJsonAs(ctlCopy, c, "daemon", "start", "--timeout", StartWait)
+        check wc == 1
+        check wj{"code"}.getStr == "logosd-unusable"
+        check "writable by" in wj{"message"}.getStr
 
     test "[IMPL-DECISION G560] usage: an argument, a bad --log-level or --timeout (1); a directory that is no session (1, not-a-session) left as it was, and init works there after; --timeout takes a duration everywhere":
       let c = newCase()
