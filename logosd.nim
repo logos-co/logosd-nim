@@ -57,8 +57,7 @@ when defined(posix) or defined(windows):
   elif defined(windows):
     import std/[atomics, winlean]
     import logos_sdk_common/base/entrymarks
-    from logos_core/transport/io/sock import
-      winCreateEvent, winSetEvent, winCloseHandle, winDeleteFile
+    from logos_core/transport/io/sock import winCreateEvent, winSetEvent, winDeleteFile
     from logos_core/transport/io/winhandoff import disableBackupPrivileges
     import ./logos_daemon/winutil
   import logos_sdk_common/abi/host as abihost
@@ -101,11 +100,13 @@ when defined(posix) or defined(windows):
     ## `prepare_grace_ms` and 1 s of handoff, and answers `available: false`
     ## at once when the orchestrator is not there (RUN-1079).
     # Wait for `startPreparing` to release `sig.lock` after logging
-    # "preparing first", so the phase's own lines always follow it.
+    # "preparing first", so the phase's own lines always follow it. A second
+    # signal may have come first: nothing is prepared then.
+    var overtaken = false
     withLock sig.lock:
-      discard
+      overtaken = sig.requested
     let p = preparing()
-    if p.isSome:
+    if p.isSome and not overtaken:
       let r = prepareForShutdown(p.get.runtimeId, p.get.entries, p.get.graceMs)
       logInfo("shutdown preparation: " & r.summary)
     withLock sig.lock:
@@ -191,16 +192,35 @@ when defined(posix) or defined(windows):
       winCtrlPending: Atomic[int]
       winLoaderFlag: Atomic[bool]
 
+    const WinPrepareOnCloseMs = 2_000'i32
+      ## [IMPL] Of the 5 s Windows gives a process whose console closes: the
+      ## preparation phase's part; what is left is for the shutdown and destroy.
+
+    proc winCtrlSignal() =
+      discard winCtrlPending.fetchAdd(1)
+      discard winSetEvent(winSigEvent.load)
+
     proc onWinCtrl(
         ctrlType: uint32
     ): WINBOOL {.stdcall, lcnOwnRuntime: "logosd console control handler".} =
-      if ctrlType in [WIN_CTRL_C_EVENT, WIN_CTRL_BREAK_EVENT, WIN_CTRL_CLOSE_EVENT]:
-        discard winCtrlPending.fetchAdd(1)
-        let ev = winSigEvent.load
-        if ev != 0:
-          discard winSetEvent(ev)
-        return 1
-      0
+      ## Registered until the process ends: while it is destroying, an event is
+      ## taken and changes nothing, as a signal then is on POSIX.
+      case ctrlType
+      of WIN_CTRL_C_EVENT, WIN_CTRL_BREAK_EVENT:
+        winCtrlSignal()
+      of WIN_CTRL_CLOSE_EVENT, WIN_CTRL_LOGOFF_EVENT, WIN_CTRL_SHUTDOWN_EVENT:
+        # Windows ends the process when this handler returns, or at its own
+        # limit. So it does not return: the stop runs meanwhile, with a second
+        # signal for a preparation that is still going, and the main thread's
+        # exit ends the process, with logosd's own exit code.
+        winCtrlSignal()
+        winlean.sleep(WinPrepareOnCloseMs)
+        winCtrlSignal()
+        while true:
+          winlean.sleep(WIN_INFINITE)
+      else:
+        return 0
+      1
 
     proc notifyWinLoaderLoss() {.nimcall, gcsafe, raises: [].} =
       winLoaderFlag.store(true)
@@ -231,14 +251,14 @@ when defined(posix) or defined(windows):
         withLock sig.lock:
           if sig.stopping:
             break
-          if sig.destroying:
-            if pending > 0:
-              logInfo("console control signal ignored: the daemon is ending")
-            continue
-          if lost:
+          if lost and not sig.destroying:
             if sig.supervisor != nil and sig.rt != nil:
               discard onLoaderLoss(sig.supervisor, sig.rt)
-          for _ in 0 ..< pending:
+        for _ in 0 ..< pending:
+          withLock sig.lock: # each alone, as `sigwait` gives them
+            if sig.destroying:
+              logInfo("console control signal ignored: the daemon is ending")
+              continue
             inc sig.terms
             let name = "CTRL_EVENT"
             if sig.terms == 1:
@@ -324,13 +344,6 @@ when defined(posix) or defined(windows):
       createThread(sigThread, sigMain, 0)
     except ResourceExhaustedError as e:
       logError("cannot start the signal thread: " & e.msg)
-      when defined(windows):
-        discard setConsoleCtrlHandler(onWinCtrl, false)
-        discard winCloseHandle(winSigEvent.exchange(0))
-        when defined(lcnTestHooks):
-          let oldTev = winTestCtrlEv.exchange(0)
-          if oldTev != 0:
-            discard winCloseHandle(oldTev)
       lock.release()
       return ExitRefused
     proc stopSignals() =
@@ -345,16 +358,9 @@ when defined(posix) or defined(windows):
         let ev = winSigEvent.load
         if ev != 0:
           discard winSetEvent(ev)
+      # On Windows the console handler and its event stay until the process
+      # ends, as the signals stay blocked on POSIX.
       joinThread(sigThread)
-      when defined(windows):
-        discard setConsoleCtrlHandler(onWinCtrl, false)
-        let oldEv = winSigEvent.exchange(0)
-        if oldEv != 0:
-          discard winCloseHandle(oldEv)
-        when defined(lcnTestHooks):
-          let oldTev = winTestCtrlEv.exchange(0)
-          if oldTev != 0:
-            discard winCloseHandle(oldTev)
       if sig.preparing:
         let p = prepInput()
         if p.isSome:

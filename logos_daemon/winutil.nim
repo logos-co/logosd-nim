@@ -759,12 +759,19 @@ when defined(windows):
       return err(e)
     ok(int(got))
 
+  const ConsoleCancelMs = 1_000
+    ## [IMPL] How long a console read that gave nothing waits for Ctrl+C's
+    ## handler, which comes after the read (0.4 to 0.6 ms on winvm.lan). An end
+    ## typed with Ctrl+Z takes this much longer.
+
   proc winReadCancelable*(
       h: Handle, p: pointer, n: int, cancelEv: uint
   ): Result[int, uint32] =
     ## Reads up to `n` bytes from `h`. If `cancelEv != 0` and `h` is a pipe,
     ## polls with `PeekNamedPipe` so `cancelEv` interrupts a blocked pipe read
-    ## (returning `ok(-1)` when cancelled).
+    ## (returning `ok(-1)` when cancelled). Ctrl+C ends a console's `ReadFile`
+    ## with success, no bytes and no last error, as Ctrl+Z does: only `cancelEv`,
+    ## set by the handler a moment later, tells them apart.
     if n <= 0:
       return ok(0)
     if cancelEv != 0:
@@ -782,7 +789,13 @@ when defined(windows):
           return winReadRaw(h, p, min(n, int(avail)))
         if winWaitHandle(cancelEv, 10) == WIN_WAIT_OBJECT_0:
           return ok(-1)
-    winReadRaw(h, p, n)
+    let got = winReadRaw(h, p, n)
+    if cancelEv != 0 and got.isOk and got.get == 0:
+      var mode: DWORD = 0
+      if getConsoleMode(h, addr mode) != 0 and
+          winWaitHandle(cancelEv, ConsoleCancelMs) == WIN_WAIT_OBJECT_0:
+        return ok(-1)
+    got
 
   proc winWriteAllHandle*(h: Handle, p: pointer, n: int): Result[void, uint32] =
     var off = 0

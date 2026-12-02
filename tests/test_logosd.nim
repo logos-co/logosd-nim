@@ -45,6 +45,7 @@ when defined(posix) or defined(windows):
   elif defined(windows):
     import ../logos_daemon/winutil
     from std/osproc import execCmdEx
+    from logos_core/testing/childbuild import buildChild
     const StopSigName = "CTRL_EVENT"
 
   const
@@ -1828,6 +1829,200 @@ when defined(posix) or defined(windows):
       check not isBoringObject("@mlogos_daemon@sconfig.nim.c.o")
       check not isBoringObject("._@pboringssl@scrypto@ssha.c.o")
       check not isBoringObject("@pboringssl@scrypto@ssha.c")
+
+  when defined(windows):
+    import ./support/conpty
+
+    suite "daemon.logosd: the console's events on Windows (DAEMON.md §13)":
+      # The other cases stop logosd through a test build's event, which reaches
+      # no other process: the console handler itself runs only here.
+      teardown:
+        endCase()
+
+      proc logText(path: string): string =
+        try:
+          readFile(path)
+        except IOError:
+          ""
+
+      proc onConsole(c: Case, pty: ConPty): tuple[child: PtyChild, log: string] =
+        ## logosd on the console, serving.
+        let log = c.dir / "console.err"
+        result = (
+          pty.spawn([dExe, "--session-dir", c.s.dir], c.dir, c.dir / "console.out", log),
+          log,
+        )
+        let until = getMonoTime() + initDuration(milliseconds = ReadyMs)
+        while "logosctl: serving" notin logText(log) and result.child.waitExit(0) < 0 and
+            getMonoTime() < until:
+          sleep(20)
+        check c.ctl("status").code == 0
+
+      test "Ctrl+C ends logosd cleanly, and every further one until its process ends changes nothing (exit 0)":
+        let c = newCase()
+        check c.initDefault().code == 0
+        var pty: ConPty
+        pty.open()
+        var (d, log) = c.onConsole(pty)
+        defer:
+          d.finish()
+          pty.closeConsole()
+        var code = -1
+        let until = getMonoTime() + initDuration(milliseconds = StopMs)
+        while code < 0 and getMonoTime() < until:
+          pty.typeKeys("\x03")
+          code = d.waitExit(1)
+        checkpoint("exit " & $code & ":\n" & logText(log))
+        check code == 0
+        check logText(log).inOrder(
+          ["CTRL_EVENT: shutting down", "CTRL_EVENT: shutdown in progress", "stopped"]
+        )
+        # Started again, the session has no unclean end to clear.
+        let again = c.start("logosd2")
+        c.expectReady(again)
+        check again.stopped == 0
+
+      test "Ctrl+C while destroy waits for module code that still runs: it changes nothing, and logosd ends with its own code (3)":
+        let c = newCase()
+        let hold = c.dir / "chatter-hold"
+        defer:
+          try:
+            writeFile(hold, "")
+          except IOError:
+            discard
+        var dc = defaultDaemonConfig("assigned-by-init")
+        dc.runtime.stop_deadline_ms = Opt.some(1_000'u32)
+        dc.runtime.shutdown_grace_ms = Opt.some(1_000'u32)
+        dc.modules = Opt.some(
+          @[
+            providerModule(
+              ChatterInstance, "beacon_module", chatterLib, beaconRoot, hosted = false
+            )
+          ]
+        )
+        check c.initWith(dc).code == 0
+        var pty: ConPty
+        pty.open()
+        putEnv(ChatterHoldVar, hold) # its `_MODULE_init` runs in logosd until `hold`
+        var (d, log) = c.onConsole(pty)
+        delEnv(ChatterHoldVar)
+        defer:
+          d.finish()
+          pty.closeConsole()
+        proc reached(text: string): bool =
+          let until = getMonoTime() + initDuration(milliseconds = ReadyMs)
+          while text notin logText(log) and getMonoTime() < until and d.waitExit(0) < 0:
+            sleep(20)
+          text in logText(log)
+
+        children.add(
+          spawnChild(
+            ctlExe,
+            [
+              "--session-dir", c.s.dir, "--text", "module", "start", "beacon_module",
+              "--instance", ChatterInstance,
+            ],
+            c.dir,
+            "start",
+          )
+        )
+        check reached(ChatterLine)
+        pty.typeKeys("\x03")
+        # What logosd says once the shutdown's wait is over, before it destroys.
+        check reached("error: shutdown: ")
+        for _ in 0 ..< 5:
+          pty.typeKeys("\x03")
+          sleep(100)
+        checkpoint("exit " & $d.waitExit(0) & ":\n" & logText(log))
+        check d.waitExit(0) < 0
+        writeFile(hold, "")
+        let code = d.waitExit(StopMs)
+        checkpoint("exit " & $code & ":\n" & logText(log))
+        check code == 3
+
+      test "the console's window closed: logosd stops in order within the time Windows leaves it (exit 0)":
+        let c = newCase()
+        check c.initDefault().code == 0
+        var pty: ConPty
+        pty.open()
+        var (d, log) = c.onConsole(pty)
+        defer:
+          d.finish()
+        pty.closeConsole()
+        let code = d.waitExit(StopMs)
+        checkpoint("exit " & $code & ":\n" & logText(log))
+        check code == 0
+        check logText(log).inOrder(["CTRL_EVENT: shutting down", "stopped"])
+        check not entryExists(c.socketOf)
+        check c.lockFree
+
+      test "a console read that Ctrl+C ends is a cancelled one, not the end of what was typed, as Ctrl+Z's is":
+        let c = newCase()
+        let reader =
+          buildChild("tests/support/consoleread.nim", "consoleread", "console")
+        var pty: ConPty
+        pty.open()
+        let outPath = c.dir / "answers"
+        var d = pty.spawn([reader, outPath], c.dir)
+        defer:
+          d.finish()
+          pty.closeConsole()
+        proc answers(): string =
+          try:
+            readFile(outPath)
+          except IOError:
+            ""
+
+        var expected = ""
+        for (keys, answer) in [("22\r", "4 "), ("\x1a\r", "0 "), ("22\x03", "-1 ")]:
+          pty.typeKeys(keys)
+          expected.add(answer)
+          let until = getMonoTime() + initDuration(milliseconds = StopMs)
+          while answers().len < expected.len and getMonoTime() < until:
+            sleep(20)
+          check answers() == expected
+        check d.waitExit(StopMs) == 0
+
+      test "Ctrl+C while @- reads the console: exit 130, and the call is not made with what was typed so far":
+        let c = newCase()
+        var meter = providerModule(MeterInstance, "meter_module", meterLib, meterRoot)
+        meter.state_assignment = Opt.some("meter-state") # for channel 22's file
+        check c.initCli(meter).code == 0
+        let d = c.start()
+        c.expectReady(d)
+        check c.startMeter().code == 0
+        check c.ctl("module", "wait", "meter_module", "--instance", MeterInstance).code ==
+          0
+        check c.lcn("call", "meter_module", "read", "channel=7").code == 0
+        var pty: ConPty
+        pty.open()
+        # Channel 22: the meter writes a line to its `held` file for each call.
+        var ctl = pty.spawn(
+          [
+            ctlExe, "--session-dir", c.s.dir, "call", "meter_module", "read",
+            "channel=@-",
+          ],
+          c.dir,
+          c.dir / "typed.out",
+          c.dir / "typed.err",
+        )
+        defer:
+          ctl.finish()
+          pty.closeConsole()
+        # It asks lcn_call, which asks for the file: a debug build's load alone takes
+        # 2 s, and a console it cannot read ends it.
+        check ctl.waitExit(6_000 * Slow) < 0
+        pty.typeKeys("22\r")
+        check ctl.waitExit(1_000) < 0 # the console's input has not ended
+        pty.typeKeys("\x03")
+        let code = ctl.waitExit(StopMs)
+        checkpoint(logText(c.dir / "typed.out") & logText(c.dir / "typed.err"))
+        check code == 130
+        for f in walkDirRec(c.s.modulesDir):
+          check f.extractFilename != "held"
+        check c.lcn("call", "meter_module", "read", "channel=7").code == 0
+        check d.stopped == 0
+        check hostsGone()
 
   suite "daemon.logosd: the preparations before a stop or a shutdown (DAEMON.md §7, §13; W3-S.3) [IMPL-DECISION G568] [IMPL-DECISION G563] [IMPL-DECISION G564]":
     teardown:
