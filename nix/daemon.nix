@@ -404,6 +404,25 @@ let
         touch $out
       '';
 
+      # [DECISIONS I147, G765] Core's tools/lint/cimports.py over the daemon's tree beside its three
+      # upstreams': one `importc` of each function our C sources define, in whichever package.
+      coreLint = core.tree.root + "/tools/lint";
+      lintCimports = pkgs.runCommand "lint-cimports" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+        cd ${tree.nimSources}
+        python3 -I ${coreLint + "/cimports.py"} . \
+          ${common.tree.nimSources} ${sdk.tree.nimSources} \
+          ${core.tree.nimSources}/${core.tree.src} ${core.tree.nimSources}/${core.tree.tests}
+        touch $out
+      '';
+      # [DECISIONS G442, G765] The same for core's tools/lint/sanitizerenv.py: every environment a
+      # daemon test gives a Module Host names the sanitizer variables
+      # (logos_core/testing/sanitizerenv).
+      lintSanitizerEnv = pkgs.runCommand "lint-sanitizer-env" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+        cd ${tree.nimSources}
+        python3 -I ${coreLint + "/sanitizerenv.py"} ${tree.tests}
+        touch $out
+      '';
+
       # [stepW2-X-plan §3.3, §8] logos-module-host re-exported from core, so a module
       # repository needs only the SDK and the daemon as inputs.
       packages = {
@@ -442,6 +461,8 @@ let
           no-test-hooks = t.noTestHooks (t.deployedOf packages apps);
           logosd-smoke = logosdSmoke;
           logosd-no-ssl = logosdNoSsl;
+          lint-cimports = lintCimports;
+          lint-sanitizer-env = lintSanitizerEnv;
           # [DECISIONS G670, G672, G673] The daemon's spec checks, its upstreams through --sdk-root
           # and --core-root: its owners and gate; the deployment document; and the implementation
           # gate, the top package's, over all three trees.
