@@ -30,6 +30,11 @@ nix build 'github:logos-co/logos-sdk-common#lcn-common' -o out/lcn-common
 
 export PATH="$PWD/out/logosctl/bin:$PWD/out/lcn-pkg/bin:$PWD/out/lcn-common/bin:$PATH"
 
+# Python with cbor2, which §3.4, §4.4 and Appendix A read descriptors with:
+lcn_python() {
+  nix shell --impure --expr 'with builtins.getFlake "nixpkgs"; legacyPackages.${builtins.currentSystem}.python3.withPackages (p: [ p.cbor2 ])' -c python3 "$@"
+}
+
 logosctl version
 lcn-pkg --help | head -n 5
 ```
@@ -419,7 +424,7 @@ The C++ SDK (`github:logos-co/logos-sdk-cpp`) generates header-only C++20 provid
    ./out/logos-sdk-cpp/bin/logos-cpp-gen render generated/relay_module.lcnbd   --out:cpp-relay/generated
    ./out/logos-sdk-cpp/bin/logos-cpp-gen client generated/counter_module.lcnbd --out:cpp-relay/generated
 
-   nix run 'nixpkgs#python3.withPackages(p: [p.cbor2])' -- - <<'PY' > cpp-relay/generated/counter_contract.hpp
+   lcn_python - <<'PY' > cpp-relay/generated/counter_contract.hpp
    import cbor2, pathlib
    root = cbor2.load(open("generated/counter_module.lcnbd", "rb"))["documents"][0]["root"]
    schema = cbor2.dumps({
@@ -966,7 +971,7 @@ LOCAL_STORE_HASH=$(nix run nixpkgs#b3sum -- --no-names "$LOCAL_STORE_LIB")
 STORAGE_FETCH_ROOT="09f784c92559ee90dcbf3a47248fdaaf64abbfc29b766dc511edbd9587e72429"
 
 read -r LOCAL_STORE_ROOT LOCAL_STORE_CFG_DECL COUNTER_ROOT < <(
-  nix run 'nixpkgs#python3.withPackages(p: [p.cbor2])' -- - <<'PY'
+  lcn_python - <<'PY'
 import cbor2, pathlib
 ls_root = cbor2.load(open("out/logosd/share/logos-core/lcn_local_store/lcn_local_store.lcnbd", "rb"))["documents"][0]["root"].hex()
 ls_decl = pathlib.Path("out/logosd/share/logos-core/lcn_local_store/configuration-declaration.cbor").read_bytes().hex()
@@ -1424,9 +1429,9 @@ RELAY_LIB=$(realpath "out/nim-relay/lib/librelay_module.$EXT")
 COUNTER_HASH=$(nix run nixpkgs#b3sum -- --no-names "$COUNTER_LIB")
 RELAY_HASH=$(nix run nixpkgs#b3sum -- --no-names "$RELAY_LIB")
 
-COUNTER_ROOT=$(nix run 'nixpkgs#python3.withPackages(p: [p.cbor2])' -- -c \
+COUNTER_ROOT=$(lcn_python -c \
   'import cbor2; print(cbor2.load(open("generated/counter_module.lcnbd","rb"))["documents"][0]["root"].hex())')
-RELAY_ROOT=$(nix run 'nixpkgs#python3.withPackages(p: [p.cbor2])' -- -c \
+RELAY_ROOT=$(lcn_python -c \
   'import cbor2; print(cbor2.load(open("generated/relay_module.lcnbd","rb"))["documents"][0]["root"].hex())')
 ```
 
