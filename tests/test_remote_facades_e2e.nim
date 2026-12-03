@@ -884,9 +884,10 @@ when defined(posix) or defined(windows):
       let ttlMs =
         when defined(msan):
           30_000'u32
-        elif defined(windows):
+        elif defined(windows) or defined(asan):
           # The readiness after a call is a second logosctl's, and a debug build's
-          # load alone takes 2.1 s there: with 3 s the state was stale each time.
+          # load alone takes 2.1 s on Windows: with 3 s the state was stale each
+          # time. An ASan build on a CI runner took longer than 9 s.
           uint32(15_000 * Slow)
         else:
           uint32(3_000 * Slow * Load)
