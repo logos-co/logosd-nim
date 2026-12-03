@@ -1052,7 +1052,9 @@ refusal, which fails that handshake.
   binds itself to logosd first and exits once logosd is gone (its channel ends, or its parent changes).
   It keeps its own count in `remote/keyholder.count` (two lines, `signed N` and `refused N`, carried
   across its runs, written every 60 s while it changes and at its exit), which logosd neither writes nor
-  reads. logosd starts the holder at its start in key-holder mode, before any listener process.
+  reads. On Windows a logosd that is killed takes the holder with it at once, and what it counted since
+  the last write is lost. logosd starts the holder at its start in key-holder mode, before any listener
+  process.
 
 **logosd holds no TLS code** (G409). It signs through BoringSSL's libcrypto
 (`transport/tls/p256.nim`) and imports no libssl binding (lint `daemon-no-ssl`). The binding compiles

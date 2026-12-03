@@ -16,8 +16,10 @@
 ##    then a rate limit of its own, 100 a second with bursts of 200 [IMPL]);
 ## 4. keeps its own count of signatures and refusals in
 ##    `<session>/remote/keyholder.count`, carried over from its earlier runs,
-##    written every 60 s while it changes and at its exit [IMPL]. logosd neither
-##    writes nor reads it; `logosctl remote credential show` prints it.
+##    written every 60 s while it changes and at its exit [IMPL]. On Windows the
+##    Job Object ends it at once with a logosd that is killed or crashes, and what
+##    it counted since the last write is lost. logosd neither writes nor reads the
+##    file; `logosctl remote credential show` prints it.
 ##
 ## What the mode gives, and what it does not: docs/REMOTE.md. Any other message
 ## on fd 3, or one that does not decode, ends the holder (exit 1).
