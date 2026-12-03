@@ -42,6 +42,11 @@ when defined(posix) or defined(windows):
   import
     ./support/[daemonbuild, daemonproc, rchannel],
     logos_core/testing/[remotebuild, shortdir, signals, slowdown, tls_fixtures]
+  when defined(linux):
+    import logos_core/coredumps
+    import logos_core/testing/corelimits
+    from logos_core/durable import writeAtomic
+    from logos_core/testing/modulehostbuild import hostPids
 
   const
     ReadyMs = 120_000 * Slow
@@ -299,6 +304,26 @@ when defined(posix) or defined(windows):
       let log = d.errText
       check "remote signing: the key holder runs as process" in log
       check "signed by key-holder" in log
+
+    when defined(linux):
+      test "[IMPL] [IMPL-DECISION G795] runtime.allow_core_dumps on: the listener's process gets the argument, keeps what it inherited and warns; logos_keyholder's core dumps stay off":
+        let inherited = inheritedSettings()
+        let c = newCase(holder = true)
+        var (dc, _) = readDaemonConfig(c.s).expect("the daemon-config")
+        dc.runtime.allow_core_dumps = Opt.some(true)
+        check writeAtomic(c.s.dir, DaemonConfigName, dc.encode.expect("bytes")).isOk
+        let d = c.start()
+        check c.ready(d)
+        let pid = int(c.listenerPid)
+        check commandLine(pid) ==
+          @["logos_remote", "listener", "--parent=" & $d.pid, AllowCoreDumpsFlag]
+        check coreSettings(pid).restored(inherited)
+        let holders = hostPids(keyholderProgram())
+        check holders.len == 1
+        for holder in holders:
+          check coreSettings(holder) == inherited.offUnder
+        check stopChild(d, StopMs) == 0
+        check d.errText.count("logos_remote: " & CoreDumpsAllowed) == 1
 
     test "[plan §3.1 item 3] [IMPL-DECISION G411] a restart lock another process holds: logosd refuses to start, naming the lock and the pid written in it":
       let c = newCase()

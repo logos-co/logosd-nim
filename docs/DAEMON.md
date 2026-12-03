@@ -164,7 +164,11 @@ lcn.dc_runtime = {
   ? module_host: lcn.app_path,
   ? module_host_env: [* lcn.app_env_name],
   ? remote_program: lcn.app_path,
+  ? allow_core_dumps: bool,
 }
+
+; allow_core_dumps: logosd, its Module Hosts and its remote processes may dump
+; core, for debugging (DECISIONS G795; DAEMON.md section 3). Absent or false: off.
 
 ; allow-all needs the development switch in the trust file (decision 11).
 ; capability-authority: the authority instance is logosd's own; rules are the
@@ -393,6 +397,7 @@ them ([PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/maste
 | `runtime.*_deadline_ms`, `shutdown_grace_ms`, `max_payload_depth` | As in the host configuration (§14). |
 | `runtime.module_host` | The `logos-module-host` program. Default: `<d>/../libexec/logos-core/logos-module-host` if it exists, else `<d>/logos-module-host`, where `<d>` is the directory of logosd's executable with links resolved. |
 | `runtime.module_host_env` | As in the host configuration. |
+| `runtime.allow_core_dumps` | Default false: logosd, its Module Hosts and its `logos_remote` processes turn their own core dumps off (§13; DECISIONS G795). True allows them, for debugging: each process keeps the limits it was started with and logs or writes one warning line, "core dumps are allowed (runtime.allow_core_dumps): marked values can reach a core image". It applies at the next start. No effect on Windows, nor on `logosctl`, `logos_keyholder` and `lcn-pkg`, which never allow them. What an operator sees is in [DEPLOYMENT.md](DEPLOYMENT.md) §19. |
 | `policy` | `allow-all`, which needs the development switch (§6), or `capability-authority`: `source`, the operator's `rules`, and the policy options; logosd adds the system rules (§5). `recovery` absent is off; `init` writes `true` (RUNTIME l.1592). |
 | `modules` | Operator instances: `lcn.app_module` with `direct_dynamic` or `hosted_dynamic`. logosd registers no operator binding, so `direct_static` is refused. |
 | `declarations` | Modules `module create` may instantiate (RUNTIME l.3481-3490), with the same strategies. |
@@ -1042,7 +1047,8 @@ refusal, which fails that handshake.
   binds itself to logosd first and exits once logosd is gone (its channel ends, or its parent changes).
   It keeps its own count in `remote/keyholder.count` (two lines, `signed N` and `refused N`, carried
   across its runs, written every 60 s while it changes and at its exit), which logosd neither writes nor
-  reads. logosd starts the holder at its start in key-holder mode, before any listener process.
+  reads. logosd starts the holder at its start in key-holder mode, before any listener process. The
+  holder's core dumps are always off, whatever `runtime.allow_core_dumps` says (G795).
 
 **logosd holds no TLS code** (G409). It signs through BoringSSL's libcrypto
 (`transport/tls/p256.nim`) and imports no libssl binding (lint `daemon-no-ssl`). The binding compiles
@@ -2301,6 +2307,14 @@ once, with no preparation: a signal before the Runtime existed, a start that fai
 loss (§15), another consumer's `shutdown_runtime`, and a C host's request. When the preparation service is
 unavailable (RUN-1079), the line says so and the shutdown is requested at once.
 
+**Core dumps** (DECISIONS G795). logosd's first act sets its soft core limit and, on Linux, its
+`coredump_filter` to off, and leaves the hard limit. Right after it decodes the daemon-config, before it
+reads a trust file or a key, it lowers the hard limit too, or with `runtime.allow_core_dumps` restores the
+soft limit and the filter it was started with. A start refused before that point ran with core dumps off.
+A unit must not set `LimitCORE=0`: on Linux logosd's own value is 1, which a hard limit of 0 does not
+allow, and 0 does not stop a dump that `core_pattern` pipes to a program ([DEPLOYMENT.md](DEPLOYMENT.md)
+§19). The units in `contrib/` set none.
+
 `contrib/` has a systemd user unit (`contrib/systemd/logosd.service`) and a launchd agent
 (`contrib/launchd/org.logos-core.logosd.plist`). Both run one logosd per user session, never as root, and
 restart it after a failure exit, exit 4 included; the systemd unit does not restart after exit 1, which a
@@ -2338,7 +2352,8 @@ logosd directly.
   directory and the file mask 077, fd 0 from `/dev/null`, fds 1 and 2 the log, no other descriptor of the
   shell's (a command substitution around `daemon start` returns), an empty signal mask and every signal at
   its default action, whatever the shell ignored. Its arguments are `--session-dir=<session>` and the
-  `--log-level` given.
+  `--log-level` given. Its core limits are the ones logosctl was started with, not logosctl's own, so that
+  `runtime.allow_core_dumps` can work; logosd turns them off first (G795).
 - **The log.** `<session>/logs/logosd.log`, made new at each start; the three before it are kept as
   `logosd.log.1` (the newest) to `.3`. A refused start never moves the running logosd's log. Module Hosts
   write there too. The file only rotates at a start; logosd does not reopen it, so a long-running node

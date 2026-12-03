@@ -18,6 +18,9 @@ when defined(posix) or defined(windows):
   import std/[json, monotimes, os, sequtils, strutils, times]
   import unittest2
   import logos_core/testing/sanitizerenv
+  when defined(linux):
+    import logos_core/coredumps
+    import logos_core/testing/corelimits
   import logos_sdk_common/cbor
   import logos_sdk_common/crypto/blake3
   import
@@ -1255,6 +1258,80 @@ when defined(posix) or defined(windows):
       check hostsGone()
       check heldLocks(c.s.workDir).len == 0
       check c.lockFree
+
+    when defined(linux):
+      test "[IMPL] [IMPL-DECISION G795] runtime.allow_core_dumps, from outside: off, logosd and its Module Host have core limit 1 and no memory in a dump, and say nothing; on, they have what they inherited and warn":
+        let inherited = inheritedSettings()
+        let c = newCase()
+        check c.initHosted(start = true).code == 0
+        for allowed in [false, true]:
+          if allowed:
+            c.editConfig(
+              proc(dc: var LcnDaemonConfig) =
+                dc.runtime.allow_core_dumps = Opt.some(true)
+            )
+          let d = c.start("logosd-" & $allowed)
+          c.expectReady(d)
+          check c.reaches(ChatterInstance, "ready")
+          let pids = d.chatterLogged(1)
+          check pids.len == 1
+          for pid in @[int(d.pid)] & pids:
+            if allowed:
+              check coreSettings(pid).restored(inherited)
+            else:
+              check coreSettings(pid) == inherited.offUnder
+          check d.stopped == 0
+          check hostsGone()
+          let log = d.errText
+          let said = [
+            "logosd[" & $d.pid & "]: warn: " & CoreDumpsAllowed,
+            "logos-module-host: " & CoreDumpsAllowed,
+          ]
+          for line in said:
+            check log.count(line) == (if allowed: 1 else: 0)
+
+      test "[IMPL] [IMPL-DECISION G795] logosd's two steps: before it reads the configuration, the soft limit and the filter off and the hard limit as inherited; the second step before the evidence key is read":
+        let inherited = inheritedSettings()
+        # It ends at its first line of output, which a full pipe holds back.
+        var held = startChild(dExe, ["--log-level=bogus"], stuck = true)
+        check held.pid.becomes(inherited.heldUnder) == inherited.heldUnder
+        check held.finish()[1] == 1
+        # A key that cannot be used, with the switch on: the warning came first.
+        let c = newCase()
+        check c.initDefault().code == 0
+        c.editConfig(
+          proc(dc: var LcnDaemonConfig) =
+            dc.runtime.allow_core_dumps = Opt.some(true)
+            dc.call_audit = Opt.some(
+              LcnDcCallAudit(
+                evidence: Opt.some(
+                  LcnAppEvidenceKey(
+                    kid: @[1'u8, 2], secret_key_file: c.s.keysDir / "missing.key"
+                  )
+                )
+              )
+            )
+        )
+        let d = c.start()
+        check waitExit(d, ReadyMs) == 1
+        let log = d.errText
+        let warned = log.find(CoreDumpsAllowed)
+        let refused = log.find("error: ")
+        check warned >= 0 and warned < refused
+
+      test "[IMPL] [IMPL-DECISION G795] logosctl and logos_keyholder have no switch: off before their first output, with the argument too":
+        let inherited = inheritedSettings()
+        for (exe, args) in [
+          (ctlExe, @["--session-dir", "/nonexistent", "status"]),
+          (keyholderProgram(), newSeq[string]()),
+          (keyholderProgram(), @[AllowCoreDumpsFlag]),
+        ]:
+          checkpoint(exe & " " & args.join(" "))
+          var child = startChild(exe, args, stuck = true)
+          check child.pid.becomes(inherited.offUnder) == inherited.offUnder
+          let (text, code) = child.finish()
+          check code in [1, 2]
+          check CoreDumpsAllowed notin text
 
     test "[IMPL-DECISION G442] a daemon's Module Host gets the five sanitizer variables with logosd's values; under a sanitizer, its stack trace lands in the check's report directory (the canary)":
       let want = deliverySettings()

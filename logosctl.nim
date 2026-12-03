@@ -48,6 +48,7 @@
 
 import std/[algorithm, json, os, parseopt, sets, strutils, sysrand, tables]
 import results
+import logos_core/coredumps
 import logos_sdk_common/base/entrymarks
 import ./logos_daemon/version
 
@@ -1407,7 +1408,14 @@ fields); --provider names an export of that listener."""
     when defined(posix):
       let fd = log.valueOr:
         return err(fail(ExitUsage, error))
+      # [G795] logosd inherits the limits logosctl found, not its own: a hard
+      # limit it inherited lowered could not be raised, and
+      # `runtime.allow_core_dumps` could not work. It turns its own off first.
+      settleCoreDumps(allow = true).isOkOr:
+        say("logosctl: " & error)
       let spawned = spawnDaemon(program, args, daemonEnv(hostEnv), s.dir, fd)
+      coreDumpsOff().isOkOr:
+        say("logosctl: " & error)
       discard posix.close(fd)
       let childPid = spawned.valueOr:
         return err(fail(ExitUsage, error, "logosd-unusable"))
@@ -3521,9 +3529,16 @@ fields); --provider names an export of that listener."""
       say("logosctl: " & (if f.code.len > 0: f.code & ": " else: "") & f.message)
 
   proc main(): int =
+    # [G795] Off before anything else. Only `daemon start` keeps the hard limit,
+    # for the logosd it starts (`cmdDaemonStart`).
+    holdCoreDumps().isOkOr:
+      say("logosctl: " & error)
     let c = parse().valueOr:
       say("logosctl: " & error.message)
       return error.exit
+    if c.args.len < 2 or c.args[0] != "daemon" or c.args[1] != "start":
+      settleCoreDumps(allow = false).isOkOr:
+        say("logosctl: " & error)
     if "version" in c.flags or (c.args.len > 0 and c.args[0] == "version"):
       show("logosctl " & lcnVersion)
       return ExitOk

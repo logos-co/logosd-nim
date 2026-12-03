@@ -22,6 +22,7 @@ daemon_tls_forbidden = [
 
 daemon_allowlist = [
   "authority/scopes",
+  "coredumps",
   "crypto/slhdsa",
   "durable",
   "loader/contract",

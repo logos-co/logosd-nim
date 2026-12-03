@@ -42,6 +42,7 @@ elif defined(windows):
 
 import std/[os, parseopt]
 import results
+import logos_core/coredumps
 import ./logos_daemon/version
 
 proc say(text: string) =
@@ -284,6 +285,14 @@ when defined(posix) or defined(windows):
         failLoaderForTests(rt).isOkOr:
           logError("test hook: " & error)
 
+  proc settle(allow: bool) {.nimcall, gcsafe, raises: [].} =
+    ## [G795] The second step; `main` took the first.
+    settleCoreDumps(allow).isOkOr:
+      logWarn(error)
+    when defined(posix):
+      if allow:
+        logWarn(CoreDumpsAllowed)
+
   proc run(sessionFlag: string): int =
     when defined(windows):
       discard disableBackupPrivileges()
@@ -359,7 +368,8 @@ when defined(posix) or defined(windows):
         joinThread(prepThread)
 
     # 4-9.
-    var opts = AssembleOptions(exe: getAppFilename(), version: lcnVersion)
+    var opts =
+      AssembleOptions(exe: getAppFilename(), version: lcnVersion, coreDumps: settle)
     when defined(windows):
       opts.notify = notifyWinLoaderLoss
     var d = assembleDaemon(s, opts).valueOr:
@@ -477,6 +487,10 @@ when defined(posix) or defined(windows):
     code
 
 proc main(): int =
+  # [G795] Off before anything else. The hard limit stays until the
+  # configuration says whether core dumps are allowed (`settle`).
+  holdCoreDumps().isOkOr:
+    say("logosd: " & error)
   var sessionFlag = ""
   var level = "info"
   var p = initOptParser(

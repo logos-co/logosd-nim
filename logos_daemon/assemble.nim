@@ -62,6 +62,10 @@ type
     version*: string
     hooksBuild*: bool = HooksBuild
     notify*: NotifyFn ## the supervisor's notification; nil: SIGUSR1
+    coreDumps*: proc(allow: bool) {.nimcall, gcsafe, raises: [].}
+      ## [G795] called once, with `runtime.allow_core_dumps`, when the
+      ## configuration is read and before any key is. It acts on the process, so
+      ## only logosd's own program gives one; nil: nothing
 
   Daemon* = object ## An assembled logosd: a created Runtime, not started.
     session*: Session
@@ -210,6 +214,8 @@ proc assembleDaemon*(
   ## Steps 4 to 9. The caller holds the session lock.
   let (raw, bytes) = readDaemonConfig(s).valueOr:
     return err(startError(ExitRefused, error))
+  if opts.coreDumps != nil:
+    opts.coreDumps(raw.runtime.allow_core_dumps.get(false))
   # [RUNTIME l.2557-2559; I95] `init` made the store; logosd never makes one.
   # A new store under this session's fixed Runtime id would give the old
   # instances' addresses to unrelated ones.
