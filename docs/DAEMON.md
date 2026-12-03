@@ -2410,7 +2410,9 @@ logs each as `CTRL_EVENT: …` where the lines above say `SIGTERM: …`:
   one started by `daemon start` included. Run it before logging off or restarting the machine.
 - The Module Hosts, the remote processes and the key holder are on logosd's console when its output goes
   there. Ctrl+C and Ctrl+Break are logosd's alone; they do nothing to the others (core's G746). Closing the
-  window ends them with it, so before that, stop the logosd with Ctrl+C or with `daemon stop --wait`.
+  window ends the Module Hosts and the remote processes at once, so a hosted module gets neither a preparation
+  nor an orderly stop then (the key holder still writes its count). Before closing it, stop the logosd with
+  Ctrl+C or with `daemon stop --wait`.
 - `taskkill /PID` without `/F` does nothing to a console program. `taskkill /F /PID`, the Task Manager and
   PowerShell's `Stop-Process` (its `kill`) end logosd at once: an unclean end. What it started ends with
   it, by its kill-on-close Job Object. It is the one way to end a logosd whose socket never answered.

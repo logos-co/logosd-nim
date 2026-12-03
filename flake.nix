@@ -23,8 +23,8 @@
   # tools/extract/lift.py: nix/daemon.nix is the daemon's flake body, unchanged from the monorepo,
   # called with this repository's tree and the inputs, which also stand in for their Nimble
   # fetches (`overrides`). The sources sit at the root (option (c)). This file adds CI's groups (no
-  # shards, §7) and the SDK's shells and formatter; the daemon is POSIX only, so it has no mobile
-  # runners (I95).
+  # shards, §7) and the SDK's shells and formatter; the daemon is for Linux, macOS and Windows, so
+  # it has no mobile runners (I95).
   outputs =
     {
       self,
