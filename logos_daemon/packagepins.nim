@@ -45,6 +45,8 @@ type
 
   PinManagerObj = object
     lock: Lock
+    issueLock: Lock
+      ## One automatic issuance at a time; taken before `lock`, never under it
     rt: ptr LogosRuntimeHandle
     sessionDir: cstring
     runtimeId: cstring
@@ -209,6 +211,8 @@ proc readPackagePins*(s: Session): Result[LcnPackagePins, string] =
   ok(doc)
 
 proc writePackagePins*(s: Session, doc: LcnPackagePins): Result[void, string] =
+  ## Refuses a document over `MaxPackagePinsBytes`, so a file that was written
+  ## can be read: logosd does not start with one it cannot.
   var sorted = doc
   sorted.format = PackagePinsFormat
   sorted.pins.sort(
@@ -218,6 +222,9 @@ proc writePackagePins*(s: Session, doc: LcnPackagePins): Result[void, string] =
   ?checkPinsDoc(sorted)
   let bytes = sorted.encode.valueOr:
     return err("package-pins.cbor does not encode: " & error)
+  if bytes.len > MaxPackagePinsBytes:
+    return
+      err("package-pins.cbor would be larger than " & $MaxPackagePinsBytes & " bytes")
   ensurePrivateDir(s.stateDir).isOkOr:
     return err("state directory: " & error)
   writeAtomic(s.stateDir, PackagePinsName, bytes)
@@ -430,6 +437,7 @@ proc newPinManager*(
   let ctxBytes = encodeContext(pinContext(dc))
   let mgr = cast[PinManager](allocShared0(sizeof(PinManagerObj)))
   initLock(mgr.lock)
+  initLock(mgr.issueLock)
   mgr.rt = rt
   mgr.sessionDir = allocText(s.dir)
   mgr.runtimeId = allocText(dc.runtime.runtime_instance_id)
@@ -444,6 +452,7 @@ proc freePinManager*(mgr: PinManager) =
   freeBuf(mgr.ctxCbor)
   freeText(mgr.sessionDir)
   freeText(mgr.runtimeId)
+  deinitLock(mgr.issueLock)
   deinitLock(mgr.lock)
   deallocShared(mgr)
 
@@ -567,32 +576,35 @@ proc onInstanceCreated*(mgr: PinManager, instance: string) =
   ## first, recorded second: a crash between the two leaves grants that a
   ## repeat issues once more, never an instance without them. With an index
   ## that cannot be read nothing tells a first create from a repeat, so
-  ## nothing is issued and the file stays as it is.
+  ## nothing is issued and the file stays as it is. Several workers serve
+  ## creates, and two may carry one request key: the second waits for the
+  ## first's record and issues nothing.
   if mgr == nil or not mgr.authorityEnabled:
     return
   let hRes = runtimeInstanceHandoff(mgr.rt, instance)
   if hRes.isErr or not hRes.get.resolved:
     return
   let s = Session(dir: $mgr.sessionDir)
-  var alreadyTracked = false
-  withLock mgr.lock:
-    let cur = readAutoGrants(s).valueOr:
-      logWarn(
-        "package auto-grant: issued nothing for " & instance & ", the index cannot be " &
-          "read: " & error
-      )
+  withLock mgr.issueLock:
+    var alreadyTracked = false
+    withLock mgr.lock:
+      let cur = readAutoGrants(s).valueOr:
+        logWarn(
+          "package auto-grant: issued nothing for " & instance & ", the index cannot be " &
+            "read: " & error
+        )
+        return
+      alreadyTracked = cur.getOrDefault(instance).len > 0
+    if alreadyTracked:
       return
-    alreadyTracked = cur.getOrDefault(instance).len > 0
-  if alreadyTracked:
-    return
-  let grantIds = issueAutoGrantsFor(mgr.rt, $mgr.runtimeId, mgr.cliComposed, hRes.get)
-  if grantIds.len == 0:
-    return
-  withLock mgr.lock:
-    recordAutoGrants(s, instance, grantIds).isOkOr:
-      logWarn(
-        "package auto-grant: failed to persist grant tracking for " & instance & ": " &
-          error
-      )
+    let grantIds = issueAutoGrantsFor(mgr.rt, $mgr.runtimeId, mgr.cliComposed, hRes.get)
+    if grantIds.len == 0:
+      return
+    withLock mgr.lock:
+      recordAutoGrants(s, instance, grantIds).isOkOr:
+        logWarn(
+          "package auto-grant: failed to persist grant tracking for " & instance & ": " &
+            error
+        )
 
 {.pop.}

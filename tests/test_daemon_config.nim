@@ -3375,6 +3375,36 @@ suite "dc.pkg: package-backed modules/declarations, PM-first ordering, allow_run
     check policyNamedModules(dc) ==
       toHashSet(["sub_m", "prov_m", "rc_m", "exec_m", "iss_t", "rev_t", "gr_t", "au_t"])
 
+  test "the pin file: what was written can be read; a document over 4 MiB is refused and the file stays as it is":
+    let s = freshSession()
+    let path = s.packagePinsPath
+    proc pins(n: int): LcnPackagePins =
+      result = LcnPackagePins(format: PackagePinsFormat, revision: uint64(n))
+      for i in 0 ..< n:
+        result.pins.add LcnPackagePinEntry(
+          module: "m" & align($i, 63, '0'),
+          package: repeat('p', 128),
+          version: "1.0.0",
+          requested_by: LcnPackagePinPeer(uid: 1000, pid: 1),
+          recorded_at_ms: 1,
+        )
+
+    let one = block:
+      check s.writePackagePins(pins(1)).isOk
+      let a = getFileSize(path)
+      check s.writePackagePins(pins(2)).isOk
+      int(getFileSize(path) - a)
+    let fits = MaxPackagePinsBytes div one - 1
+    check s.writePackagePins(pins(fits)).isOk
+    let good = readFile(path)
+    check good.len > MaxPackagePinsBytes - 3 * one
+    check s.readPackagePins.get.pins.len == fits
+    let refused = s.writePackagePins(pins(fits + 3))
+    check refused.isErr
+    if refused.isErr:
+      check "larger than" in refused.error
+    check readFile(path) == good
+
   test "[IMPL-DECISION G728] the index of automatic grants: what was written can be read, 4 MiB included; one byte more is refused, and so is any write over a file that cannot be read; the file stays as it is":
     let s = freshSession()
     let path = s.packageAutoGrantsPath
