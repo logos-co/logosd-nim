@@ -75,12 +75,11 @@ addExitProc(killAll)
 
 when defined(windows):
   proc protectedSelfOnly*(path: string): bool =
-    ## The counterpart of mode 0600 or 0700: this user owns `path`, its DACL is
-    ## its own (protected, so none of the parent's entries) and names nobody
-    ## else, and it is no link.
+    ## The counterpart of mode 0600 or 0700: no other user owns `path`
+    ## (`winOwnerTrusted`), its DACL is its own (protected, so none of the parent's
+    ## entries) and names nobody else, and it is no link.
     var info: WinFileInfo
-    winFileInfo(cstring(path), addr info) == 0 and
-      (info.is_owner_self != 0 or winOwnerIsCurrentDefault(path)) and
+    winFileInfo(cstring(path), addr info) == 0 and winOwnerTrusted(path) and
       info.dacl_protected_self_only != 0 and info.is_reparse == 0
 
 proc envWith(overrides: openArray[(string, string)]): seq[string] =

@@ -74,10 +74,11 @@ marked field, as the library does (G277).
 
 - Every directory is owner-only. A session directory that group or other can access is refused, as is a
   path component that is a link where a directory is expected.
-- **On Windows** each mode above is an access list that names the session's user, who owns the directory
-  or file, and nobody else. A directory's is protected, so that nothing is inherited from above the
-  session; a file may inherit its directory's. A file that others may read, or a link, is refused. So is
-  a directory that others may change; one made beforehand that they may only read (a session directory,
+- **On Windows** each mode above is an access list that names the session's user and nobody else, and an
+  owner that is this user, Administrators (to whom the files of an elevated process belong), SYSTEM or
+  TrustedInstaller. A directory's is protected, so that nothing is inherited from above the session; a
+  file may inherit its directory's. A file that others may read, or a link, is refused. So is a
+  directory that others may change; one made beforehand that they may only read (a session directory,
   `ctl.socket_dir`) is accepted with core 0.5.0 and refused by a core with G742. A directory above
   `run/` or `ctl.socket_dir` that others may change is refused too, by logosd at its start (exit 1) and
   by logosctl before it speaks (which places pass: [DEPLOYMENT.md](DEPLOYMENT.md) §0). `lock` is a lock

@@ -87,7 +87,12 @@ when defined(windows):
     WIN_ACL_SIZE_INFORMATION = 2'i32
     WIN_ACCESS_ALLOWED_ACE_TYPE = 0'u8
     WIN_ACCESS_DENIED_ACE_TYPE = 1'u8
-    WIN_TOKEN_OWNER = 4'i32
+    TrustedOwners = [
+      "S-1-5-18", # SYSTEM
+      "S-1-5-32-544", # BUILTIN\Administrators
+      "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+        # NT SERVICE\TrustedInstaller
+    ]
 
   proc cGetNamedSecurityInfoW(
     pObjectName: WideCString,
@@ -470,31 +475,12 @@ when defined(windows):
         return false # a conditional or object entry may grant someone else
     sawSelf
 
-  proc winSelfDefaultOwnerSid(): Result[string, string] =
-    ## Queries `TokenOwner` of the current process: equals `TokenUser` for
-    ## standard tokens, or `BUILTIN\Administrators` for elevated tokens (which
-    ## Windows assigns as owner of files created by `CreateFileW`).
-    var hTok: Handle = 0
-    if cOpenProcessToken(getCurrentProcess(), DWORD(WIN_TOKEN_QUERY), addr hTok) == 0:
-      return err("OpenProcessToken failed")
-    defer:
-      discard closeHandle(hTok)
-    var needed: DWORD = 0
-    discard cGetTokenInformation(hTok, WIN_TOKEN_OWNER, nil, 0, addr needed)
-    if needed == 0 or needed > 65_536:
-      return err("GetTokenInformation(TokenOwner) failed")
-    var buf = newSeq[byte](int(needed))
-    if cGetTokenInformation(hTok, WIN_TOKEN_OWNER, addr buf[0], needed, addr needed) == 0:
-      return err("GetTokenInformation(TokenOwner) failed")
-    let pSid = cast[ptr pointer](addr buf[0])[]
-    var sidStr: cstring = nil
-    if cConvertSidToStringSidA(pSid, addr sidStr) == 0 or sidStr == nil:
-      return err("ConvertSidToStringSidA failed")
-    result = ok($sidStr)
-    discard cLocalFree(cast[pointer](sidStr))
-
-  proc winOwnerIsCurrentDefault*(path: string): bool =
-    let defOwner = winSelfDefaultOwnerSid().valueOr:
+  proc winOwnerTrusted*(path: string): bool =
+    ## [IMPL; as core's G742] Whether `path` is owned by this user or by SYSTEM,
+    ## Administrators or TrustedInstaller, which have every right anyway: an
+    ## elevated process' files belong to Administrators. Any other owner may
+    ## change the DACL at any time.
+    let selfSid = winSelfSid().valueOr:
       return false
     var pOwner: pointer = nil
     var pSd: pointer = nil
@@ -517,14 +503,14 @@ when defined(windows):
     var sidStr: cstring = nil
     if cConvertSidToStringSidA(pOwner, addr sidStr) == 0 or sidStr == nil:
       return false
-    let s = $sidStr
+    let owner = $sidStr
     discard cLocalFree(cast[pointer](sidStr))
-    s == defOwner
+    owner == selfSid or owner in TrustedOwners
 
   proc winCheckSelfOnlyFile*(path: string): Result[bool, string] =
-    ## Verifies `path` is a regular non-reparse file owned by the current user
-    ## (or the current token's default owner on elevated admin tokens) with a
-    ## self-only DACL (never following links). `ok(false)` when absent.
+    ## Verifies `path` is a regular non-reparse file that nobody else owns
+    ## (`winOwnerTrusted`), with a self-only DACL (never following links).
+    ## `ok(false)` when absent.
     var info: WinFileInfo
     let r = winFileInfo(cstring(path), addr info)
     if r < 0:
@@ -533,7 +519,7 @@ when defined(windows):
       return err(path & " cannot be read: " & errText(r))
     if info.is_reparse != 0 or info.is_dir != 0:
       return err(path & " is not a regular file")
-    if info.is_owner_self == 0 and not winOwnerIsCurrentDefault(path):
+    if not winOwnerTrusted(path):
       return err(path & " is owned by another user")
     if info.dacl_protected_self_only == 0:
       if not winDaclSelfOnly(path):
