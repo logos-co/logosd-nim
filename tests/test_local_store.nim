@@ -41,6 +41,13 @@ when defined(posix) or defined(windows):
     StopDeadlineMs = 10_000 * Slow
     StopMs = 3 * StopDeadlineMs
     HostsGoneMs = 10_000 * Slow
+    CtlRunMs = 120_000 * Slow ## one logosctl run, ended past it
+    CtlTimeout = $(100_000 * Slow)
+      ## [IMPL] logosctl's --timeout, scaled as the waits here are and under
+      ## `CtlRunMs`, so a late command ends with logosctl's own answer. Its 65 s
+      ## default is the command's whole call deadline (DAEMON.md §7a, §14): the
+      ## install of logos.meter, five variants of the meter library (21 MB under
+      ## MSan), ran past it on CI's MSan runner.
     StoreInstance = "local_store"
     PmState = "pm"
     Hosts = [
@@ -219,17 +226,17 @@ when defined(posix) or defined(windows):
   proc ctl(c: Case, args: varargs[string]): Ran =
     runOnce(
       ctlExe,
-      @["--session-dir", c.s.dir, "--text"] & @args,
+      @["--session-dir", c.s.dir, "--text", "--timeout", CtlTimeout] & @args,
       c.dir,
-      timeoutMs = 120_000 * Slow,
+      timeoutMs = CtlRunMs,
     )
 
   proc ctlJson(c: Case, args: varargs[string]): (int, JsonNode, string) =
     let r = runOnce(
       ctlExe,
-      @["--session-dir", c.s.dir, "--json"] & @args,
+      @["--session-dir", c.s.dir, "--json", "--timeout", CtlTimeout] & @args,
       c.dir,
-      timeoutMs = 120_000 * Slow,
+      timeoutMs = CtlRunMs,
     )
     var j = newJNull()
     try:
