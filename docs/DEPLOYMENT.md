@@ -888,7 +888,7 @@ Item 21.
   - **Windows:** nothing is set. The dumps of Windows Error Reporting are the operator's setting.
   - **Not covered:** root, which can raise the limits of a running process (`prlimit`) and read its
     memory; a debugger of the same user; swap; an application that embeds `liblogos_runtime` or
-    `liblcn_call`, which decides for itself ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md)).
+    `liblcn_call`, which decides for itself ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md)).
   - A deployment with a Credential Store must leave the switch off (CS l.449); this one has none (§25).
 - **Backup and synchronization:** no synchronization facility exists. A backup or a synchronized copy
   of the session holds everything, the evidence key's secret half included, and a payload module's
