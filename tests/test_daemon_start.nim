@@ -261,9 +261,19 @@ when defined(posix) or defined(windows):
 
   elif defined(windows):
     proc inodeOf(path: string): (uint64, int64) =
-      if not fileExists(path):
-        return (0'u64, -1'i64)
-      (1'u64, getFileSize(path))
+      ## The file's index on its volume, and its size.
+      try:
+        let info = getFileInfo(path)
+        (cast[uint64](info.id.file), int64(info.size))
+      except OSError:
+        (0'u64, -1'i64)
+
+    proc askToStop(pid: int) =
+      ## SIGTERM's counterpart, the test build's named event (DAEMON.md §13): a
+      ## logosd still starting may not have it yet.
+      let until = getMonoTime() + initDuration(seconds = 10)
+      while not winSignalDaemon(pid) and processLives(pid) and getMonoTime() < until:
+        sleep(50)
 
   proc stateIn(j: JsonNode, instance: string): string =
     for m in j{"result", "instances"}.getElems:
@@ -287,8 +297,10 @@ when defined(posix) or defined(windows):
               discard signalPid(Pid(pid), SIGKILL)
               discard gone(pid, 10_000)
           elif defined(windows):
-            discard signalPid(pid, SIGKILL)
-            discard gone(pid, 10_000)
+            askToStop(pid)
+            if not gone(pid):
+              discard signalPid(pid, SIGKILL)
+              discard gone(pid, 10_000)
       adopted = @[]
       killAll()
       if not hostsGone():
@@ -373,8 +385,8 @@ when defined(posix) or defined(windows):
         check modeOf(c.s.logsDir) == 0o700
         check modeOf(c.s.logPath) == 0o600
       elif defined(windows):
-        check dirExists(c.s.logsDir)
-        check winCheckSelfOnlyFile(c.s.logPath).isOk
+        check protectedSelfOnly(c.s.logsDir)
+        check protectedSelfOnly(c.s.logPath)
       check "ready: runtime " & dc.runtime.runtime_instance_id in c.logOf
       check c.ctl("status").code == 0
       check c.stoppedClean(pid)
@@ -390,7 +402,7 @@ when defined(posix) or defined(windows):
       when defined(posix):
         check modeOf(c.s.oldLogPath(1)) == 0o600
       elif defined(windows):
-        check winCheckSelfOnlyFile(c.s.oldLogPath(1)).isOk
+        check protectedSelfOnly(c.s.oldLogPath(1))
       check ("logosd[" & $pid & "]: info: stopped") in c.logOf(c.s.oldLogPath(1))
       check ("logosd[" & $pid & "]") notin c.logOf
       check ("logosd[" & $again & "]: info: ready") in c.logOf
@@ -512,7 +524,7 @@ when defined(posix) or defined(windows):
       # [G300] Each socket command waits ten times the timeout first.
       # Under ASan/MSan on a busy CI runner, logosd's own start-up can take more
       # than 9 s before its first log line reaches logosd.log. On Windows a debug
-      # build takes 2.1 to 2.3 s on an idle machine (winvm.lan, 2 cores).
+      # build's load takes 2.2 s (winvm.lan, 2 cores), a release build's 0.2 s.
       let timeoutMs =
         when defined(asan) or defined(msan) or defined(windows):
           10_000 * Slow
@@ -549,7 +561,7 @@ when defined(posix) or defined(windows):
       when defined(posix):
         discard signalPid(Pid(pid), SIGTERM)
       elif defined(windows):
-        discard signalPid(pid, SIGKILL)
+        askToStop(pid)
       check gone(pid, 10 * timeoutMs + StopMs)
 
     test "[IMPL-DECISION G560] --wait-ready: a hosted instance ready, one whose library fails its digest failed (4, instance-failed), logosd still running, text and JSON":
@@ -747,11 +759,16 @@ when defined(posix) or defined(windows):
           timeoutMs = 2 * ReadyMs,
         )
       elif defined(windows):
+        # PowerShell's reads a pipe to its end.
         let r = runOnce(
-          ctlExe,
+          getEnv("SystemRoot", "C:\\Windows") /
+            "System32\\WindowsPowerShell\\v1.0\\powershell.exe",
           [
-            "--session-dir", c.s.dir, "--text", "daemon", "start", "--log-level",
-            "warn", "--timeout", StartWait,
+            "-NoProfile",
+            "-Command",
+            "$o = & '" & ctlExe & "' --session-dir '" & c.s.dir &
+              "' --text daemon start --log-level warn --timeout " & StartWait &
+              "; $s = $LASTEXITCODE; $o; exit $s",
           ],
           c.dir,
           timeoutMs = 2 * ReadyMs,

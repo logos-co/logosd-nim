@@ -885,6 +885,8 @@ when defined(posix) or defined(windows):
         when defined(msan):
           30_000'u32
         elif defined(windows):
+          # The readiness after a call is a second logosctl's, and a debug build's
+          # load alone takes 2.1 s there: with 3 s the state was stale each time.
           uint32(15_000 * Slow)
         else:
           uint32(3_000 * Slow * Load)

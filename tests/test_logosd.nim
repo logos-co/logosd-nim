@@ -623,8 +623,13 @@ when defined(posix) or defined(windows):
           var st: Stat
           check stat(cstring(c.s.dir / d), st) == 0
           check (int(st.st_mode) and 0o777) == 0o700
-        else:
-          check dirExists(c.s.dir / d)
+        elif defined(windows):
+          check protectedSelfOnly(
+            if d == "":
+              c.s.dir
+            else:
+              c.s.dir / d
+          )
       let (dc, _) = readDaemonConfig(c.s).expect("the daemon-config")
       let id = dc.runtime.runtime_instance_id
       check id.len == 36 and id[14] == '4' and id[19] in {'8', '9', 'a', 'b'}

@@ -74,6 +74,7 @@ when defined(posix) or defined(windows):
   elif defined(windows):
     import logos_core/transport/io/sock
     import ../logos_daemon/winutil
+    from ./support/daemonproc import protectedSelfOnly
 
   const
     Patience = 20 * Slow ## seconds a bounding wait allows
@@ -498,7 +499,13 @@ when defined(posix) or defined(windows):
       check l.d.prepared.composition.appConfig.runtime.endpoint_dir ==
         Opt.some(l.s.endpointDir)
       var sockets: seq[string]
-      for path in walkDirRec(l.s.endpointDir, yieldFilter = {pcFile, pcLinkToFile}):
+      # A socket is a reparse point on Windows, which `os` takes for a link.
+      const SocketKinds =
+        when defined(windows):
+          {pcFile, pcLinkToFile}
+        else:
+          {pcFile}
+      for path in walkDirRec(l.s.endpointDir, yieldFilter = SocketKinds):
         when defined(posix):
           var st: Stat
           if lstat(cstring(path), st) == 0 and S_ISSOCK(st.st_mode):
@@ -584,9 +591,22 @@ when defined(posix) or defined(windows):
         for path in [l.s.configPath, l.s.trustPath]:
           check modeOf(path) == (fileMode, uid)
       elif defined(windows):
-        var dInfo: WinFileInfo
-        check winFileInfo(cstring(l.s.dir), addr dInfo) == 0 and dInfo.is_owner_self != 0
+        # No mode bits: the owner is this user and nobody else is in the DACL.
+        check l.s.dir.protectedSelfOnly
+        for path in walkDirRec(
+          l.s.dir, yieldFilter = {pcDir, pcFile, pcLinkToFile}, relative = false
+        ):
+          checkpoint(path)
+          var info: WinFileInfo
+          check winFileInfo(cstring(path), addr info) == 0
+          check winOwnerTrusted(path)
+          check info.dacl_protected_self_only != 0 or winDaclSelfOnly(path)
+        for path in [l.s.keysDir, l.s.stateDir, l.s.runDir, l.s.modulesDir]:
+          checkpoint(path)
+          check path.protectedSelfOnly
+        # A file may have the entries of its directory, which are this user's.
         for path in [l.s.configPath, l.s.trustPath]:
+          checkpoint(path)
           check winCheckSelfOnlyFile(path).isOk
       check dirExists(l.s.modulesDir / ChatterState)
       # An instance the host configuration names cannot be retired, so the
@@ -636,10 +656,7 @@ when defined(posix) or defined(windows):
         when defined(posix):
           check modeOf(kept) == (dirMode, uid)
         elif defined(windows):
-          var info: WinFileInfo
-          check winFileInfo(cstring(kept), addr info) == 0
-          check info.is_dir != 0 and info.is_reparse == 0
-          check info.dacl_protected_self_only != 0 or winDaclSelfOnly(kept)
+          check kept.protectedSelfOnly
 
     test "[BCP-0078] the five deadlines' defaults are the facts', and init's configuration leaves each to its default":
       let f = facts["deadlines"]
@@ -711,7 +728,7 @@ when defined(posix) or defined(windows):
       check f["instance"].getStr == CliInstance
       check f["socket"].getStr == "run/lcn_call.sock"
       let s = Session(dir: makeShortBase("dpcli", perCase = true) / "s")
-      check cliSocketPath(s, "") == normalizedPath(s.dir / f["socket"].getStr)
+      check cliSocketPath(s, "") == s.dir / f["socket"].getStr.replace('/', DirSep)
       check f["workers"].getInt == DefaultCliWorkers
       check f["streams"].getInt == DefaultCliStreams
       check f["idle_timeout"].getInt == DefaultIdleTimeoutMs
