@@ -46,7 +46,8 @@ when defined(posix):
 elif defined(windows):
   import std/winlean
   import logos_core/transport/io/sock except OsError
-  from logos_core/transport/io/winhandoff import disableBackupPrivileges
+  from logos_core/transport/io/winhandoff import
+    disableBackupPrivileges, ignoreConsoleSignals
   import ./winutil
 
 testHooksMarker("keyholder")
@@ -75,7 +76,8 @@ elif defined(windows):
   proc onWinCtrl(
       ctrlType: uint32
   ): WINBOOL {.stdcall, lcnOwnRuntime: "this program's console control handler".} =
-    if ctrlType in [WIN_CTRL_C_EVENT, WIN_CTRL_BREAK_EVENT, WIN_CTRL_CLOSE_EVENT]:
+    # Ctrl+C and Ctrl+Break are logosd's (G746): `ignoreConsoleSignals` takes them.
+    if ctrlType == WIN_CTRL_CLOSE_EVENT:
       stopFlag.store(true)
       let ev = winStopEv.load
       if ev != 0:
@@ -157,6 +159,8 @@ proc runKeyHolder*() {.noreturn.} =
     discard fcntl(chanFd, F_SETFD, FD_CLOEXEC)
   elif defined(windows):
     disableBackupPrivileges().isOkOr: # [G332] as logosd and a Module Host do
+      ended(error)
+    ignoreConsoleSignals().isOkOr: # [G746] as a Module Host does
       ended(error)
     let carrierOpt = uintArg(args, CarrierFlag)
     if carrierOpt.isNone:

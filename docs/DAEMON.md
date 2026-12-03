@@ -78,8 +78,8 @@ marked field, as the library does (G277).
   owner that is this user, Administrators (to whom the files of an elevated process belong), SYSTEM or
   TrustedInstaller. A directory's is protected, so that nothing is inherited from above the session; a
   file may inherit its directory's. A file that others may read, or a link, is refused. So is a
-  directory that others may change; one made beforehand that they may only read (a session directory,
-  `ctl.socket_dir`) is accepted with core 0.5.0 and refused by a core with G742. A directory above
+  directory that others may read or change (core's G742), one made beforehand (a session directory,
+  `ctl.socket_dir`) included. A directory above
   `run/` or `ctl.socket_dir` that others may change is refused too, by logosd at its start (exit 1) and
   by logosctl before it speaks (which places pass: [DEPLOYMENT.md](DEPLOYMENT.md) §0). `lock` is a lock
   on the file's first byte (`LockFileEx`), ended by Windows with its holder; the record is after it, so
@@ -2405,10 +2405,9 @@ logs each as `CTRL_EVENT: …` where the lines above say `SIGTERM: …`:
 
 - `logosctl daemon stop --wait` is the one clean stop of a logosd that has no console of its own to type in,
   one started by `daemon start` included. Run it before logging off or restarting the machine.
-- With core 0.5.0 the Module Hosts and remote processes share logosd's console, so Ctrl+C and the window's
-  close reach them too, and they end before a preparation or an orderly stop can reach them. Until core
-  starts them apart, stop a logosd in a console with `daemon stop --wait` as well. Ctrl+C does not reach
-  the key holder; Ctrl+Break and the window's close end it.
+- The Module Hosts, the remote processes and the key holder are on logosd's console when its output goes
+  there. Ctrl+C and Ctrl+Break are logosd's alone; they do nothing to the others (core's G746). Closing the
+  window ends them with it, so before that, stop the logosd with Ctrl+C or with `daemon stop --wait`.
 - `taskkill /PID` without `/F` does nothing to a console program. `taskkill /F /PID`, the Task Manager and
   PowerShell's `Stop-Process` (its `kill`) end logosd at once: an unclean end. What it started ends with
   it, by its kill-on-close Job Object. It is the one way to end a logosd whose socket never answered.
