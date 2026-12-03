@@ -26,6 +26,8 @@ when defined(posix) or defined(windows):
     import logos_core/testing/modulehostbuild
     import logos_core/transport/io/sock except OsError
     import ../logos_daemon/winutil
+    import ./support/conpty
+    from ../logos_daemon/signsvc import readHolderCount
     type Pid = int
   from std/times import epochTime
   import unittest2
@@ -290,6 +292,28 @@ when defined(posix) or defined(windows):
       check stopChild(d2, StopMs) == 0
       if s.isOk:
         waitFor s.get.close()
+
+    when defined(windows):
+      test "[IMPL-DECISION G410] the window of logosd's console closed: the key holder, which is on that console, writes its count before it ends":
+        let c = newCase(holder = true)
+        var pty: ConPty
+        pty.open()
+        var d = pty.spawn([dExe, "--session-dir", c.s.dir], c.dir)
+        defer:
+          d.finish()
+          pty.closeConsole()
+        let until = epochTime() + float(ReadyMs) / 1000
+        while c.ctl("status").code != 0 and d.waitExit(0) < 0 and epochTime() < until:
+          sleep(20)
+        let s = c.dial()
+        check s.isOk # one signature, before the first minute's write
+        if s.isOk:
+          waitFor s.get.close()
+        pty.closeConsole()
+        check d.waitExit(StopMs) >= 0
+        check hostPids(keyholderProgram()).len == 0
+        let count = readHolderCount(c.s)
+        check count.isOk and count.get.isSome and count.get.get.signed == 1
 
     test "[IMPL-DECISION G410] the key-holder mode: logosd starts logos_keyholder and relays the listener's sign requests to it; the holder ends with logosd":
       let c = newCase(holder = true)

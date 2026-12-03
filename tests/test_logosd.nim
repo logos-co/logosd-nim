@@ -1952,7 +1952,7 @@ when defined(posix) or defined(windows):
         var code = -1
         let until = getMonoTime() + initDuration(milliseconds = StopMs)
         while code < 0 and getMonoTime() < until:
-          pty.typeKeys("\x03")
+          pty.typeKeys(CtrlC)
           code = d.waitExit(1)
         checkpoint("exit " & $code & ":\n" & logText(log))
         check code == 0
@@ -2009,11 +2009,11 @@ when defined(posix) or defined(windows):
           )
         )
         check reached(ChatterLine)
-        pty.typeKeys("\x03")
+        pty.typeKeys(CtrlC)
         # What logosd says once the shutdown's wait is over, before it destroys.
         check reached("error: shutdown: ")
         for _ in 0 ..< 5:
-          pty.typeKeys("\x03")
+          pty.typeKeys(CtrlC)
           sleep(100)
         checkpoint("exit " & $d.waitExit(0) & ":\n" & logText(log))
         check d.waitExit(0) < 0
@@ -2037,6 +2037,52 @@ when defined(posix) or defined(windows):
         check logText(log).inOrder(["CTRL_EVENT: shutting down", "stopped"])
         check not entryExists(c.socketOf)
         check c.lockFree
+
+      test "[IMPL-DECISION G746] Ctrl+C and Ctrl+Break on the console that logosd and its processes share are logosd's alone: the Module Host answers its preparation, the key holder stays, and the stop in order ends both (exit 0)":
+        const HoldMs = 4_000 * Slow
+        let holder = keyholderProgram()
+        let c = newCase()
+        check c.initStopper(@[stopperPrep(holdMs = HoldMs)]).code == 0
+        check c.ctl("remote", "trust", "init").code == 0
+        check c.ctl("remote", "credential", "new").code == 0
+        c.editConfig(
+          proc(dc: var LcnDaemonConfig) =
+            dc.remote = Opt.some(
+              LcnDcRemote(
+                enabled: true,
+                signing:
+                  Opt.some(LcnDcRemoteSigning(kind: LcnDcRemoteSigningKind.Key_holder)),
+                key_holder: Opt.some(holder),
+              )
+            )
+        )
+        for (name, keys) in [("Ctrl+C", CtrlC), ("Ctrl+Break", CtrlBreak)]:
+          checkpoint(name)
+          var pty: ConPty
+          pty.open()
+          # No file: both its outputs are the console, and its processes are on it.
+          var d = pty.spawn([dExe, "--session-dir", c.s.dir], c.dir)
+          defer:
+            d.finish()
+            pty.closeConsole()
+          let until = getMonoTime() + initDuration(milliseconds = ReadyMs)
+          while c.ctl("status").code != 0 and d.waitExit(0) < 0 and getMonoTime() < until:
+            sleep(20)
+          check c.reaches(StopperInstance, "ready")
+          let
+            host = hostPids()
+            signer = hostPids(holder)
+          check host.len == 1 and signer.len == 1
+          let t0 = getMonoTime()
+          pty.typeKeys(keys)
+          sleep(HoldMs div 2)
+          check hostPids() == host
+          check hostPids(holder) == signer
+          check d.waitExit(StopMs) == 0
+          # The phase waited for the answer: a host that is gone ends it at once.
+          check (getMonoTime() - t0).inMilliseconds >= HoldMs
+          check hostsGone()
+          check hostPids(holder).len == 0
 
       test "a console read that Ctrl+C ends is a cancelled one, not the end of what was typed, as Ctrl+Z's is":
         let c = newCase()
@@ -2096,7 +2142,7 @@ when defined(posix) or defined(windows):
         check ctl.waitExit(6_000 * Slow) < 0
         pty.typeKeys("22\r")
         check ctl.waitExit(1_000) < 0 # the console's input has not ended
-        pty.typeKeys("\x03")
+        pty.typeKeys(CtrlC)
         let code = ctl.waitExit(StopMs)
         checkpoint(logText(c.dir / "typed.out") & logText(c.dir / "typed.err"))
         check code == 130

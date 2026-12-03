@@ -82,7 +82,10 @@ elif defined(windows):
       let ev = winStopEv.load
       if ev != 0:
         discard winSetEvent(ev)
-      return 1
+      # Windows ends the process when this returns for the window's close, so it
+      # does not: the main thread writes the count, and its exit is the process's.
+      while true:
+        winlean.sleep(WIN_INFINITE)
     0
 
   proc parentWatchMain(h: uint) {.thread.} =

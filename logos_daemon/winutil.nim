@@ -521,9 +521,9 @@ when defined(windows):
       return err(path & " is not a regular file")
     if not winOwnerTrusted(path):
       return err(path & " is owned by another user")
-    if info.dacl_protected_self_only == 0:
-      if not winDaclSelfOnly(path):
-        return err(path & " is accessible to group or other")
+    # Not `info.dacl_protected_self_only`: core 0.5.0 passes over a conditional entry.
+    if not winDaclSelfOnly(path):
+      return err(path & " is accessible to group or other")
     ok(true)
 
   proc winWriteHandleTruncate*(h: Handle, text: string): bool =
