@@ -324,13 +324,27 @@ when defined(posix) or defined(windows):
             check checkedRemoteTrust(s).error.contains("group or other")
           check winProtectPath(path).isOk
         check checkedRemoteTrust(s).isOk
+        # A conditional entry may let others in as well, whatever its condition.
+        let self = winSelfSid().expect("this user's SID")
+        let (aclOut, aclRc) = execCmdEx(
+          "powershell -NoProfile -Command \"$a = Get-Acl -LiteralPath '" &
+            s.remoteTrustPath & "'; $a.SetSecurityDescriptorSddlForm('D:P(A;;FA;;;" &
+            self &
+            ")(XA;;FR;;;BU;(Member_of {SID(BU)}))', 'Access'); Set-Acl -LiteralPath '" &
+            s.remoteTrustPath & "' $a\""
+        )
+        checkpoint(aclOut)
+        check aclRc == 0
+        check checkedRemoteTrust(s).error.contains("group or other")
+        check winProtectPath(s.remoteTrustPath).isOk
+        check checkedRemoteTrust(s).isOk
         # The owner may change the DACL: this user, SYSTEM, Administrators or
         # TrustedInstaller [as core's G742], and LocalService (S-1-5-19) is another.
         for (owner, other) in [
           ("S-1-5-19", true),
           ("S-1-5-18", false),
           ("S-1-5-32-544", false),
-          (winSelfSid().expect("this user's SID"), false),
+          (self, false),
         ]:
           let (output, rc) = execCmdEx(
             "icacls " & quoteShell(s.remoteTrustPath) & " /setowner *" & owner
