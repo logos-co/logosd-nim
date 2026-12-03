@@ -237,7 +237,7 @@ EOF
 
 **Testnet v0.4 Kernel-Only Relay Mode (infrastructure / headless relay):**
 
-When operating a dedicated Testnet v0.4 Delivery relay node without the higher-level messaging/channels client stack, set `"entry_layer": "kernel"` and `"relay": true`, pin the public discv5/libp2p ports (`9000/udp`, `30303/tcp+udp`), and advertise your public IP via `nat`. With the kernel entry layer, the delivery module refuses `mode`, `reliability` and `rate_limit` at its start, since they configure the messaging layer: leave them out.
+When operating a dedicated Testnet v0.4 Delivery relay node without the higher-level messaging/channels client stack, set `"entry_layer": "kernel"` and `"relay": true`, pin the public discv5/libp2p ports (`9000/udp`, `30303/tcp+udp`), and advertise your public IP via `nat`. With the kernel entry layer, the delivery module refuses `mode`, `reliability` and `rate_limit` at its start, since they configure the messaging layer: leave them out ([§4.3](#43-initialize-authorize-trust-start-logosd-and-install-signed-lgx-packages) says where the refusal is logged).
 
 ```sh
 cat > cfg/delivery-relay.diag <<EOF
@@ -997,6 +997,8 @@ logosctl module summary delivery
 ```
 
 Expected: `storage`, `package_manager`, `lez_rln`, `rln`, `membership_alloc`, `delivery`, `blockchain`, and `openmetrics` all appear in state `ready`, with `module summary` reporting each instance's verified package identity and signer fingerprint, and an active route from `rln` -> `lez_rln` (`delivery` -> `rln` opens lazily on the first RLN operation, and `openmetrics` -> `{blockchain, storage, delivery}` open lazily on the first scrape). On subsequent restarts (`logosctl daemon start --wait-ready`), all packages are already installed and every instance boots straight to `ready`.
+
+An instance shown as `initialization-failed` has its reason in logosd's log (`<session>/logs/logosd.log` after `logosctl daemon start`), such as the configuration field the module refused; `logosctl` does not show the message. The line is `runtime: the initialization of <instance> failed: <code>: "<message>" (text from <instance>)`.
 
 #### Optional: Launching Modules Dynamically at Runtime (`logosctl module create --package`)
 
