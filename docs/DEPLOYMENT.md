@@ -1080,8 +1080,21 @@ gives the same answers. Nothing here changes a row of the item table.
 
 ### blockchain_module
 
-The Logos blockchain node as a module (DECISIONS G419–G424; contract v2, frozen, G469–G476, G479 and G481; the
-library's `logos_module/README.md`).
+The Logos blockchain node as a module (DECISIONS G419–G424; contract v3, which extends v2 and v1, both frozen,
+G469–G476, G479 and G481; the library's `logos_module/README.md`).
+
+- **Contract v3 and an instance of an earlier version** (DECISIONS G469). A consumer of v1 or v2 keeps
+  working: the module still offers both as exact contract views. The record of an operator's instance
+  changes, though: `primary_contract` is v3's root, `extends` holds v1's and v2's, and the configuration
+  schema is v3 (it adds the optional `metrics`). A value retained under another schema commitment is not
+  eligible for startup (CONFIGURATION l.145), and a changed schema binding, comments included, or a changed
+  record makes a new instance (CONFIGURATION l.255), so an instance that ran an earlier version is not moved
+  in place. Replace it ([DAEMON.md](DAEMON.md), "Replacing an instance"): read its value with
+  `logosctl config get`, stop logosd, back up `state/`, and configure an instance with an id and a state
+  assignment of its own, the v3 record, the complete value as `provisioned_configuration`, and a
+  `state_transfers` entry from the old instance with `"mode": "move"`. The keys, the chain state and the
+  spend records go with the state directory. A rule or grant that names the old instance does not cover the
+  new one.
 
 - **Placement** (DECISIONS G421): `hosted_dynamic` with placement `process` only, one node per
   process. The library's threads outlive `_MODULE_destroy`, so a host must never unload the library and
@@ -1099,7 +1112,9 @@ library's `logos_module/README.md`).
 - **No HTTP API** (the owner's decision O5 of 2026-12-02). The library's HTTP API has no authentication:
   any local process that found its port could spend from the node's wallet, sign any payload and post SDP
   declarations, past the Runtime, the policy classes and the Capability Authority. No setting of the
-  library turns it off, so the module starts the library's services itself and leaves the API's out. The
+  library turns it off, so the module starts the library's services itself and leaves the API's out. It stays
+  off, and there is no switch (the owner, 2026-12-02): no configuration member, environment variable or call
+  starts it. The
   node has no TCP listener. What only the API offered is not available. One loss matters to funds: with
   the library at 0.4.0, `blend_withdraw` fails and the API's `POST /sdp/withdrawal` was the other way out,
   so **a stake locked by `blend_join_as_core_node` stays locked until the module moves to a library
@@ -1112,7 +1127,9 @@ library's `logos_module/README.md`).
   that init checks (DECISIONS G441). Its circuits are compiled in, and it logs to standard error, which
   its Module Host inherits (§23). It runs one tokio worker per CPU; `TOKIO_WORKER_THREADS` in
   `runtime.module_host_env` sets fewer. Mining and auto-claim are configuration (`pow`), applied at
-  start: turning mining on or off is a new value and a restart (DECISIONS G474). On Linux its prover
+  every start (DECISIONS G474). `pow_start_mining` and `pow_stop_mining` (v3) toggle the running node only:
+  a toggle lasts until the next start, a restart policy's included, and changes no configuration, so a
+  lasting change is a new value. `pow_status` reports the running state. On Linux its prover
   (rapidsnark, as the circuits' prebuilt archive ships it) also logs each proof, about 1.4 KB of phase
   names, to `MyLogFile.log` in the working directory. While the node runs, the module's process works
   in its state directory's `prover/`, and the module empties that file in place past 1 MiB (DECISIONS
@@ -1131,15 +1148,17 @@ library's `logos_module/README.md`).
   overwrite of `key-import` is best effort: an operator who needs more puts the state directory on an
   encrypted volume. A `state_transfers` entry with `copy` clones it: two instances then hold one identity
   and spend the same funds. `move` hands it over. The key methods change the keystore the node reads at
-  its next start, never the running node; they and the spends are local only (the `keys` and `spend`
-  classes, `remote: never`, DECISIONS G476).
+  its next start, never the running node; they, the spends and the mining toggles are local only (the
+  `keys`, `spend` and `pow-mining` classes, `remote: never`, DECISIONS G476).
 - **Stop figure** (DECISIONS G423): `_MODULE_init` starts the node and `_MODULE_destroy` stops it,
   joins its work before returning and awaits no posted callback. Measured unprepared destroys: 1.2 ms on
   macOS and 1.3 ms on Linux for an idle node, 0.5 to 670 ms under logosd in a Module Host. A library call
   in flight holds destroy until it returns. Destroy starts no new spend, records the queued ones
   cancelled, and waits for the running one and the spend records' writes (DECISIONS G471); the slowest
   spend measured took 425 ms (G475), and a spend cut by a kill reads `interrupted`, its outcome
-  unknown until the chain is read (G472). The default `runtime.stop_deadline_ms` (10000) holds, so it
+  unknown until the chain is read (G472). So does a spend whose call panicked, or whose answer was lost
+  because the node stopped by itself: read the chain before sending it again. An interrupted record is
+  never dropped. The default `runtime.stop_deadline_ms` (10000) holds, so it
   needs no `stop_deadlines` entry, and no preparation: its destroy is its stop. A
   daemon-config that runs the node sets `runtime.shutdown_grace_ms` to 20000, the node's figure (§13);
   the node profile (Tier 5 step N-6a) will. An inner node that stops by itself makes

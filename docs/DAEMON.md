@@ -1846,14 +1846,17 @@ these grants, as with the logosctl instance (§7): grant it what the session's u
 
 **Example: a payload module** (`blockchain_module`; [DEPLOYMENT.md](DEPLOYMENT.md) §26; DECISIONS
 G424, G469, G476). It calls no other module, and `report_failure` needs no grant. Its module record
-names contract v2's root as `primary_contract` and v1's under `extends` (G393); without v1's the start
-ends `initialization-failed`. Three rules are all it needs. The first two are the rule above for
-`lcn_call`, with `subscribe-event` added, once on v2's root and once on v1's: the Runtime describes a
-provider only if each of its contracts may be discovered, so without v1's rule every call is
-`NOT_AUTHORISED`. With them `logosctl call`, `describe` and `subscribe` reach it. A rule that narrows
+names contract v3's root as `primary_contract`, v1's and v2's under `extends`, and `lcn.metrics_source`'s
+under `implements`; the Runtime compares the sets exactly (G393), so with one missing the start ends
+`initialization-failed`. `contracts/roots` in the module's repository holds the three contract roots. The
+rules it needs are two. The first is the rule above for `lcn_call`, with `subscribe-event` added, with one
+scope on each of the four roots (v3's, v2's, v1's and `lcn.metrics_source`'s): the Runtime describes a
+provider only if each of its contracts may be discovered, so with one missing every call is
+`NOT_AUTHORISED`. With it `logosctl call`, `describe` and `subscribe` reach the module, on v3 by default
+and on an earlier view with `--contract <its root>`. A rule that narrows
 `access.methods` names the methods of the module's policy classes the session's user may call (the
-module's `policy-classes.json`); its `spend` and `keys` classes are for local subjects only. The third
-allows the `blockchain_module` instance its own `publish-event` on v2's root; without it every
+module's `policy-classes.json`); its `spend`, `keys` and `pow-mining` classes are for local subjects only.
+The second allows the `blockchain_module` instance its own `publish-event` on v3's root; without it every
 `chain_progress_event`, `new_block_event` and `lib_event` is skipped (Streams). Its permission
 settings must hold the profile's minimum, `logos-core-nim.host-ambient` with the empty constraints. With
 no `permissions.initial` entry for the module, logosd writes that entry itself ("Permission settings"
