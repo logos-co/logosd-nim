@@ -718,6 +718,31 @@ when defined(posix) or defined(windows):
       checkpoint again.stdout & "\n" & again.stderr
       check again.code == 0 and inst2 in again.stdout
       check d.autoGrantsOf(inst2).len == 0
+
+      # With an index logosd cannot read, a create and a repeat issue nothing and
+      # leave the file alone; with the file back, the repeat issues what is missing.
+      let index = c.s.packageAutoGrantsPath
+      let whole = readFile(index)
+      writeFile(index, whole[0 .. ^2])
+      for key in ["pkg-e2e-k3", "pkg-e2e-k3", "pkg-e2e-k2"]:
+        let (code, j, raw) =
+          c.ctlJson("module", "create", "meter_module", "--request-key", key)
+        checkpoint raw
+        check code == 0
+        let inst = j{"result"}{"instance"}.getStr
+        check inst.len > 0
+        check d.autoGrantsOf(inst).len == 0
+        check "issued nothing for " & inst & ", the index cannot be read" in d.errText
+        check readFile(index) == whole[0 .. ^2]
+      writeFile(index, whole)
+      let (c3, j3, raw3) =
+        c.ctlJson("module", "create", "meter_module", "--request-key", "pkg-e2e-k3")
+      checkpoint raw3
+      check c3 == 0
+      check d.autoGrantsOf(j3{"result"}{"instance"}.getStr).len == 2
+      check c.ctl("module", "create", "meter_module", "--request-key", "pkg-e2e-k2").code ==
+        0
+      check d.autoGrantsOf(inst2).len == 0
       check c.ctl("grant", "revoke").code == 1
       check c.ctl("grant", "revoke", "a", "b").code == 1
       check stopDaemonProc(d) == 0

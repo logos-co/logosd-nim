@@ -245,7 +245,9 @@ proc removePackagePin*(
 
 # Durable auto-grant index (`state/package-auto-grants.cbor`) -----------------
 
-proc readAutoGrants(s: Session): Result[Table[string, seq[string]], string] =
+proc readAutoGrants*(s: Session): Result[Table[string, seq[string]], string] =
+  ## Each instance's grant ids; empty when the file is absent; an error for a
+  ## file it cannot take whole.
   var res = initTable[string, seq[string]]()
   let raw = ?readSessionFile(s.packageAutoGrantsPath, MaxAutoGrantsBytes)
   if raw.isNone:
@@ -271,9 +273,12 @@ proc readAutoGrants(s: Session): Result[Table[string, seq[string]], string] =
       res[entry.key.text] = gids
   ok(res)
 
-proc writeAutoGrants(
+proc writeAutoGrants*(
     s: Session, entries: Table[string, seq[string]]
 ): Result[void, string] =
+  ## [IMPL-DECISION G728] Refuses a document over `MaxAutoGrantsBytes`, so a
+  ## file that was written can be read: logosd does not start with one it
+  ## cannot.
   var keys = entries.keys.toSeq
   keys.sort()
   var mapEntries: seq[CborEntry]
@@ -289,9 +294,21 @@ proc writeAutoGrants(
     (cbor("format"), cbor(AutoGrantsFormat)), (cbor("entries"), cborMap(mapEntries))
   )
   let bytes = encodeCbor(doc)
+  if bytes.len > MaxAutoGrantsBytes:
+    return err(
+      "package-auto-grants.cbor would be larger than " & $MaxAutoGrantsBytes & " bytes"
+    )
   ensurePrivateDir(s.stateDir).isOkOr:
     return err("state directory: " & error)
   writeAtomic(s.stateDir, PackageAutoGrantsName, bytes)
+
+proc recordAutoGrants*(
+    s: Session, instance: string, grantIds: seq[string]
+): Result[void, string] =
+  ## Adds `instance` to the index. A file that cannot be read stays as it is.
+  var entries = ?readAutoGrants(s)
+  entries[instance] = grantIds
+  writeAutoGrants(s, entries)
 
 # Option 2 auto-grant construction --------------------------------------------
 
@@ -548,7 +565,9 @@ proc onInstanceCreated*(mgr: PinManager, instance: string) =
   ## records them durably, so that a repeat of the create (its request key)
   ## issues none again, revoked ones included. [IMPL-DECISION G728] Issued
   ## first, recorded second: a crash between the two leaves grants that a
-  ## repeat issues once more, never an instance without them.
+  ## repeat issues once more, never an instance without them. With an index
+  ## that cannot be read nothing tells a first create from a repeat, so
+  ## nothing is issued and the file stays as it is.
   if mgr == nil or not mgr.authorityEnabled:
     return
   let hRes = runtimeInstanceHandoff(mgr.rt, instance)
@@ -557,27 +576,23 @@ proc onInstanceCreated*(mgr: PinManager, instance: string) =
   let s = Session(dir: $mgr.sessionDir)
   var alreadyTracked = false
   withLock mgr.lock:
-    let cur = readAutoGrants(s)
-    if cur.isOk and instance in cur.get and cur.get.getOrDefault(instance).len > 0:
-      alreadyTracked = true
+    let cur = readAutoGrants(s).valueOr:
+      logWarn(
+        "package auto-grant: issued nothing for " & instance & ", the index cannot be " &
+          "read: " & error
+      )
+      return
+    alreadyTracked = cur.getOrDefault(instance).len > 0
   if alreadyTracked:
     return
   let grantIds = issueAutoGrantsFor(mgr.rt, $mgr.runtimeId, mgr.cliComposed, hRes.get)
   if grantIds.len == 0:
     return
   withLock mgr.lock:
-    let cur = readAutoGrants(s)
-    var tbl =
-      if cur.isOk:
-        cur.get
-      else:
-        initTable[string, seq[string]]()
-    tbl[instance] = grantIds
-    let wr = writeAutoGrants(s, tbl)
-    if wr.isErr:
+    recordAutoGrants(s, instance, grantIds).isOkOr:
       logWarn(
         "package auto-grant: failed to persist grant tracking for " & instance & ": " &
-          wr.error
+          error
       )
 
 {.pop.}

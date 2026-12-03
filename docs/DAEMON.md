@@ -1212,7 +1212,8 @@ package-backed entries or `package_manager.allow_runtime_pins = true` are config
   - `<session>/state/package-auto-grants.cbor` (0600) maps each instance to its grant ids. A repeated
     create (`--request-key`) finds its instance there and issues nothing, not even in place of a revoked
     grant. logosd issues first and writes second: after a crash between the two, the repeat issues the
-    same grants once more.
+    same grants once more. If the file cannot be read at a create, logosd logs that, leaves the file as it
+    is and issues nothing; a write that would pass 4 MiB, the most it reads, is refused and logged.
 
 ```cddl
 ; logos-core-nim.package-pins.v1: logosd's durable runtime package pins (Tier 5

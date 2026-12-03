@@ -17,8 +17,10 @@ import logos_sdk_common/cbor
 import logos_sdk_common/base/hex
 import logos_sdk_common/crypto/blake3
 import
-  ../logos_daemon/
-    [compose, daemon_config_types, evkey, session, sessioninit, trust_types, trustfile]
+  ../logos_daemon/[
+    compose, daemon_config_types, evkey, packagepins, session, sessioninit, trust_types,
+    trustfile,
+  ]
 import logos_core/runtime/authz
 from logos_core/runtime/store import openStore, close
 from logos_core/runtime/authscopes import evaluateRequest, AuthorityModule
@@ -3333,6 +3335,45 @@ suite "dc.pkg: package-backed modules/declarations, PM-first ordering, allow_run
     check configuredModuleNames(dc) == toHashSet(["storesvc", "decl_m"])
     check policyNamedModules(dc) ==
       toHashSet(["sub_m", "prov_m", "rc_m", "exec_m", "iss_t", "rev_t", "gr_t", "au_t"])
+
+  test "[IMPL-DECISION G728] the index of automatic grants: what was written can be read, 4 MiB included; one byte more is refused, and so is any write over a file that cannot be read; the file stays as it is":
+    let s = freshSession()
+    let path = s.packageAutoGrantsPath
+    proc withId(size: int): Table[string, seq[string]] =
+      result["i-1"] = @["g-1", repeat('g', size)]
+
+    # Procs, so that a failed check does not print 4 MiB.
+    proc reads(entries: Table[string, seq[string]]): bool =
+      s.readAutoGrants.get == entries
+
+    proc still(bytes: string): bool =
+      readFile(path) == bytes
+
+    check s.readAutoGrants.get.len == 0
+    check s.writeAutoGrants(withId(1 shl 20)).isOk
+    let fits = (1 shl 20) + MaxAutoGrantsBytes - int(getFileSize(path))
+    check s.writeAutoGrants(withId(fits)).isOk
+    check getFileSize(path) == MaxAutoGrantsBytes
+    check reads(withId(fits))
+
+    let full = readFile(path)
+    check "larger than" in s.writeAutoGrants(withId(fits + 1)).error
+    check "larger than" in s.recordAutoGrants("i-2", @["g-2"]).error
+    check still(full)
+    check reads(withId(fits))
+
+    check s.writeAutoGrants(withId(1)).isOk
+    check s.recordAutoGrants("i-2", @["g-2", "g-3"]).isOk
+    var both = withId(1)
+    both["i-2"] = @["g-2", "g-3"]
+    check reads(both)
+
+    let good = readFile(path)
+    for bad in [good[0 .. ^2], full & "g", ""]:
+      writeFile(path, bad)
+      check s.readAutoGrants.isErr
+      check s.recordAutoGrants("i-3", @["g-4"]).isErr
+      check still(bad)
 
   test "[5-8] [IMPL-DECISION G728] S15, decided by the Capability Authority: lcn_call discovers authority and calls issue_grant and revoke_grant only; no other method or caller":
     let caInfo = caContractInfo()
