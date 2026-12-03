@@ -52,6 +52,8 @@ from logos_core/package/resolver import
   attempts
 when defined(windows):
   from ../logos_daemon/winutil import winProtectPath
+  # `module_host` is this program in some cases: protected, as in test_daemon_facts.
+  winProtectPath(getAppFilename()).expect("the suite's program protected")
 
 let work =
   currentSourcePath().parentDir.parentDir / "build" / "daemon-config" / kitVariant
@@ -85,8 +87,8 @@ func dq(path: string): string =
   path.replace("\\", "\\\\")
 
 template posixTest(name: string, body: untyped) =
-  ## A test of what only a POSIX host has (file modes, links, hosted modules,
-  ## POSIX paths): logosd and logosctl run on POSIX hosts only (DAEMON.md).
+  ## A test written for a POSIX host (file modes, links, POSIX paths): skipped on
+  ## Windows.
   test name:
     when defined(posix):
       body

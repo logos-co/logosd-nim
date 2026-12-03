@@ -344,8 +344,27 @@ proc isSameOwner*(p: Peer): bool =
   else:
     false
 
+func userText*(p: Peer): string =
+  ## Who a refused peer is, for a log: "uid 501", or the SID on Windows.
+  when defined(windows):
+    "user " & p.sid
+  else:
+    "uid " & $p.uid
+
 type CredFn* = proc(fd: cint): Result[Peer, string] {.nimcall, gcsafe, raises: [].}
   ## Reads a connected peer's credentials; tests inject another.
+
+when defined(windows):
+  proc checkSocketParents*(path: string): Result[void, string] =
+    ## No directory above the socket may be one that others can change: they
+    ## could put a socket of their own in its place. logosctl checks it before it
+    ## speaks, and logosd before it serves there.
+    var errBuf: array[256, char]
+    if winCheckAncestors(
+      cstring(path.parentDir), 1'i32, addr errBuf[0], cint(errBuf.len)
+    ) < 0:
+      return err(path & ": " & $cast[cstring](addr errBuf[0]))
+    ok()
 
 proc connectCtl*(
     path: string, timeoutMs: int, credOf: CredFn = peerOf
@@ -358,11 +377,7 @@ proc connectCtl*(
     if not fitsSunPath(path):
       return err(path & " does not fit sun_path")
     when defined(windows):
-      var errBuf: array[256, char]
-      if winCheckAncestors(
-        cstring(path.parentDir), 1'i32, addr errBuf[0], cint(errBuf.len)
-      ) < 0:
-        return err(path & ": " & $cast[cstring](addr errBuf[0]))
+      ?checkSocketParents(path)
       var info: WinFileInfo
       let fi = winFileInfo(cstring(path), addr info)
       if fi < 0:
@@ -405,7 +420,8 @@ proc connectCtl*(
             $effectiveUid() & "); nothing was sent"
         )
       else:
-        return err(path & " is served by another user; nothing was sent")
+        return
+          err(path & " is served by " & peer.userText & ", another; nothing was sent")
     ok(fd)
   else:
     err("logosctl's socket is not supported on this platform")

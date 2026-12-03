@@ -62,6 +62,8 @@ before build:
     checkInstalls()
 
 proc runSuites(flags, outDir: string, sanitizer = false) =
+  ## Every suite of the shard runs, whatever failed before it, and the task ends with the list of
+  ## those that did: one failing suite hides no other (a suite that does not compile included).
   checkInstalls()
   var suites: seq[string]
   for file in listFiles("tests"):
@@ -72,16 +74,26 @@ proc runSuites(flags, outDir: string, sanitizer = false) =
   let (k, n) = shardOf(getEnv("LCN_SHARD"))
   if n > 1:
     echo "Shard " & $k & "/" & $n & " of " & $suites.len & " suites"
+  var ran = 0
+  var failed: seq[string]
   for i, file in suites:
     if i mod n == k - 1:
+      let suite = file.extractFilename.changeFileExt("")
       let command = "nim c -r " & flags & " --outdir:build/tests/" & outDir & " " & file
-      if sanitizer:
-        let suite = file.extractFilename.changeFileExt("")
-        exec "bash tools/sanitizer/reports.sh run --suite " & suite &
-          " --dir build/tests/" & outDir & "/sanitizer-reports/" & suite & " -- " &
-          command
-      else:
-        exec command
+      inc ran
+      try:
+        if sanitizer:
+          exec "bash tools/sanitizer/reports.sh run --suite " & suite &
+            " --dir build/tests/" & outDir & "/sanitizer-reports/" & suite & " -- " &
+            command
+        else:
+          exec command
+      except OSError: # what `exec` raises for a non-zero exit
+        failed.add suite
+  if failed.len > 0:
+    echo $failed.len & " of " & $ran & " suites failed: " & failed.join(", ")
+    quit(QuitFailure)
+  echo "All " & $ran & " suites passed"
 
 task test, "Run every daemon test suite under --mm:orc":
   runSuites("--mm:orc", "orc")

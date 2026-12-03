@@ -20,6 +20,8 @@ import logos_core/testing/childbuild
 
 when defined(posix):
   import std/posix
+elif defined(windows):
+  import ../../logos_daemon/winutil
 
 var builtD, builtCtl, builtHolder, builtHookedHolder: string
 
@@ -49,6 +51,7 @@ proc linkLogosd(ctl: string): string =
     let dst = ctl.parentDir / "logosd.exe"
     let fresh = dst & ".tmp-" & $getCurrentProcessId()
     copyFile(logosdProgram(), fresh)
+    winProtectPath(fresh).expect("a protected copy") # as `buildChild` protects its own
     moveFile(fresh, dst)
   ctl
 

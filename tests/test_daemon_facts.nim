@@ -29,6 +29,9 @@ from logos_core/runtime/host_config import parseHostConfig
 import logos_core/runtime/[records, store]
 import logos_core/testing/factpins
 
+when defined(windows):
+  from ../logos_daemon/winutil import winProtectPath
+
 const
   TablePath = currentSourcePath().parentDir / "facts" / "daemon.tsv"
   Command = "nim c -r tests/test_daemon_facts.nim --write"
@@ -134,6 +137,12 @@ proc systemPins(s: Setting): Result[seq[FactPin], string] =
 
 proc pinned(): seq[FactPin] =
   systemPins(Setting()).expect("the pinned configuration")
+
+when defined(windows):
+  # `module_host` is this program here, and the host configuration refuses one
+  # that others may write: a checkout on another drive inherits just that, so
+  # the suite's own program is protected as core's `childbuild` does its children.
+  winProtectPath(getAppFilename()).expect("the suite's program protected")
 
 when defined(posix) or defined(windows):
   if writeRequested():

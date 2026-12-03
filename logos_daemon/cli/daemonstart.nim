@@ -47,7 +47,7 @@ when defined(posix):
   var O_NOFOLLOW {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
   proc cRename(src, dst: cstring): cint {.importc: "rename", header: "<stdio.h>".}
 elif defined(windows):
-  import std/winlean
+  import std/[monotimes, times, winlean]
   import logos_core/transport/io/sock except OsError
   import logos_core/transport/io/winhandoff
   import ../winutil
@@ -185,25 +185,34 @@ elif defined(windows):
     threadHandle*: uint64
 
   proc logosdProgram*(): Result[string, string] =
-    ## [G560; M12] `logosd.exe` beside `logosctl.exe`, both resolved via
-    ## `GetFinalPathNameByHandleW`, and checked as `module_host` is.
+    ## [G560; M12] `logosd.exe` beside `logosctl.exe`, once links are
+    ## resolved, and checked as `module_host` is.
     var own: string
     try:
       own = getAppFilename()
     except OSError as e:
       return err("logosctl's own program cannot be found: " & e.msg)
-    let resolved = ?winFinalPath(own).mapErr(
+    let resolved = ?winResolvedPath(own).mapErr(
       proc(e: string): string =
         "logosctl's own program cannot be resolved: " & e
     )
     let beside = resolved.parentDir / LogosdName
-    let path = winFinalPath(beside).valueOr:
+    let path = winResolvedPath(beside).valueOr:
       return err("no logosd beside logosctl: " & error)
     checkProgramFile("logosd (" & path & ")", path).isOkOr:
       return err(error)
     ok(path)
 
+  const
+    ErrorAccessDenied = 5'i32
+    ErrorSharingViolation = 32'i32
+    RotateRetryMs = 2_000
+      ## [IMPL] as core's `durable` waits (`ReplaceRetryMs`): a file that a
+      ## reader, an indexer or a virus scanner has open without delete sharing
+      ## cannot be renamed until it closes it.
+
   proc rotate(s: Session): Result[void, string] =
+    let until = getMonoTime() + initDuration(milliseconds = RotateRetryMs)
     for n in countdown(OldLogs - 1, 0):
       let src =
         if n == 0:
@@ -212,21 +221,27 @@ elif defined(windows):
           s.oldLogPath(n)
       if entryExists(src):
         let dst = s.oldLogPath(n + 1)
-        if moveFileExW(
+        while moveFileExW(
           newWideCString(src),
           newWideCString(dst),
           MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH,
-        ) == 0:
-          return err(
-            "cannot keep the previous log " & src & ": Windows error " & $getLastError()
-          )
+        ) == 0
+        :
+          let e = getLastError()
+          let busy = e in [ErrorAccessDenied, ErrorSharingViolation]
+          if not busy or getMonoTime() >= until:
+            return err(
+              "cannot keep the previous log " & src & ": Windows error " & $e &
+                (if busy: " (another program may have it open)" else: "")
+            )
+          sleep(20)
     ok()
 
   proc openLog*(s: Session): Result[Handle, string] =
     ensurePrivateDir(s.logsDir).isOkOr:
       return err("the log directory: " & error)
     ?rotate(s)
-    winOpenExclWrite(s.logPath, inherit = true)
+    winOpenExclWrite(s.logPath, inherit = true, shareDelete = true)
 
   proc daemonEnv*(hostNames: openArray[string]): seq[string] =
     ## [G560; M12] Preserves `SystemRoot`, `USERPROFILE`, `HOME`, `hostNames`,
@@ -264,7 +279,9 @@ elif defined(windows):
       stdinH = uint64(nullH),
       stdoutH = uint64(log),
       stderrH = uint64(log),
-      extraFlags = WIN_DETACHED_PROCESS or WIN_CREATE_NEW_PROCESS_GROUP,
+      # A console with no window: logosd is off the starter's, and what it starts
+      # shares this one, where without any each would open a window of its own.
+      extraFlags = WIN_CREATE_NO_WINDOW or WIN_CREATE_NEW_PROCESS_GROUP,
     )
     if spawned.isErr:
       return err("cannot start " & program & ": " & spawned.error)

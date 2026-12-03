@@ -15,8 +15,8 @@
 ##     logs/                    0700  `logosctl daemon start`'s logosd.log, logosd.log.1 to .3
 ##
 ## Every directory is owner-only (`durable.ensurePrivateDir`); a session that
-## group or other may access is refused. Not for Windows: logosd and logosctl
-## run on POSIX hosts only (DAEMON.md).
+## group or other may access is refused. On Windows each mode is a protected DACL
+## for this user alone (DAEMON.md §2).
 
 {.push raises: [].}
 
@@ -232,8 +232,6 @@ func parseHolder*(text: string): Opt[Holder] =
   ## optional newline. Anything else is none, never shown.
   var t = text
   if t.len > 0 and t[^1] == '\n':
-    t.setLen(t.len - 1)
-  if t.len > 0 and t[^1] == '\r':
     t.setLen(t.len - 1)
   let sp = t.find(' ')
   if sp < 1 or sp > 10 or t[0] == '0':

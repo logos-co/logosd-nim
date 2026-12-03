@@ -309,6 +309,60 @@ when defined(posix) or defined(windows):
         check checkedRemoteTrust(s).error.contains("not a regular file")
         check removeIfPresent(s.remoteTrustPath).isOk
         moveFile(moved, s.remoteTrustPath)
+      elif defined(windows):
+        for (path, isMark) in [
+          (s.remoteTrustPath, false), (s.remoteTrustMarkPath, true)
+        ]:
+          checkpoint(path)
+          let (output, rc) =
+            execCmdEx("icacls " & quoteShell(path) & " /grant *S-1-5-32-545:R")
+          checkpoint(output)
+          check rc == 0
+          if isMark:
+            check s.refused("group or other")
+          else:
+            check checkedRemoteTrust(s).error.contains("group or other")
+          check winProtectPath(path).isOk
+        check checkedRemoteTrust(s).isOk
+        # A conditional entry may let others in as well, whatever its condition.
+        let self = winSelfSid().expect("this user's SID")
+        let (aclOut, aclRc) = execCmdEx(
+          "powershell -NoProfile -Command \"$a = Get-Acl -LiteralPath '" &
+            s.remoteTrustPath & "'; $a.SetSecurityDescriptorSddlForm('D:P(A;;FA;;;" &
+            self &
+            ")(XA;;FR;;;BU;(Member_of {SID(BU)}))', 'Access'); Set-Acl -LiteralPath '" &
+            s.remoteTrustPath & "' $a\""
+        )
+        checkpoint(aclOut)
+        check aclRc == 0
+        check checkedRemoteTrust(s).error.contains("group or other")
+        check winProtectPath(s.remoteTrustPath).isOk
+        check checkedRemoteTrust(s).isOk
+        # The owner may change the DACL: this user, SYSTEM, Administrators or
+        # TrustedInstaller [as core's G742], and LocalService (S-1-5-19) is another.
+        for (owner, other) in [
+          ("S-1-5-19", true),
+          ("S-1-5-18", false),
+          ("S-1-5-32-544", false),
+          (self, false),
+        ]:
+          let (output, rc) = execCmdEx(
+            "icacls " & quoteShell(s.remoteTrustPath) & " /setowner *" & owner
+          )
+          if rc != 0: # only an elevated shell may give a file away
+            echo "not elevated, so no file of another owner: ", output.strip
+            break
+          checkpoint(owner)
+          if other:
+            check checkedRemoteTrust(s).error.contains("owned by another user")
+          else:
+            check checkedRemoteTrust(s).isOk
+        let moved = s.dir / "elsewhere.cbor"
+        moveFile(s.remoteTrustPath, moved)
+        createSymlink(moved, s.remoteTrustPath)
+        check checkedRemoteTrust(s).error.contains("not a regular file")
+        check removeIfPresent(s.remoteTrustPath).isOk
+        moveFile(moved, s.remoteTrustPath)
       let first = checkedRemoteTrust(s).get
       s.put(2, @[a.anchor], @[a.active(1)])
       check confirmRemoteTrust(s, Opt.some(first.digest)).error.contains(

@@ -882,8 +882,74 @@ when defined(posix):
       discard fcntl(fd, F_SETFD, FD_CLOEXEC)
     (p[0], p[1])
 
-proc stream(l: var Live, cmd: LcnCliCommand, text = false, stalled = false) =
-  ## Starts `cmd`; with `stalled` its stdout is a pipe nothing reads.
+const Filler = 4096
+  ## bytes `fillStalled` puts into the pipe on Windows, its whole buffer
+
+when defined(windows):
+  proc cPeekNamedPipe(
+    h: Handle, buf: pointer, n: DWORD, got, avail, left: ptr DWORD
+  ): WINBOOL {.stdcall, dynlib: "kernel32", importc: "PeekNamedPipe".}
+
+proc fillStalled(): int =
+  ## Fills `watch`'s stalled pipe, so the launcher's first write waits for a
+  ## reader: how many bytes that took.
+  var junk: array[Filler, char]
+  for c in junk.mitems:
+    c = '#'
+  when defined(windows):
+    var n: int32 = 0
+    doAssert writeFile(watch.outHandle, addr junk[0], int32(junk.len), addr n, nil) != 0
+    int(n)
+  else:
+    let flags = fcntl(watch.outFd, F_GETFL)
+    doAssert fcntl(watch.outFd, F_SETFL, flags or O_NONBLOCK) == 0
+    while true:
+      let n = posix.write(watch.outFd, addr junk[0], junk.len)
+      if n <= 0:
+        break
+      result += n
+    doAssert fcntl(watch.outFd, F_SETFL, flags) == 0
+
+proc readStalled(): string =
+  ## What `watch`'s stalled pipe holds now.
+  when defined(windows):
+    while true:
+      var avail: DWORD = 0
+      if cPeekNamedPipe(watch.stalledHandle, nil, 0, nil, addr avail, nil) == 0 or
+          avail == 0:
+        break
+      var chunk = newString(int(avail))
+      var n: int32 = 0
+      if readFile(watch.stalledHandle, addr chunk[0], int32(avail), addr n, nil) == 0:
+        break
+      chunk.setLen(int(n))
+      result.add(chunk)
+  else:
+    while true:
+      var p = TPollfd(fd: watch.stalled, events: POLLIN)
+      if poll(addr p, 1, 0) <= 0 or (p.revents and POLLIN) == 0:
+        break
+      var chunk = newString(65536)
+      let n = posix.read(watch.stalled, addr chunk[0], chunk.len)
+      if n <= 0:
+        break
+      chunk.setLen(n)
+      result.add(chunk)
+
+proc closeStalled() =
+  ## The reader of `watch`'s stalled pipe goes away.
+  when defined(windows):
+    discard closeHandle(watch.stalledHandle)
+    watch.stalledHandle = 0
+  else:
+    discard posix.close(watch.stalled)
+    watch.stalled = -1
+
+proc stream(
+    l: var Live, cmd: LcnCliCommand, text = false, stalled = false, filled = false
+): int {.discardable.} =
+  ## Starts `cmd`; with `stalled` its stdout is a pipe nothing reads, and with
+  ## `filled` one that is full already: how many bytes it holds.
   watch.msg = LcnCliMessage(
     command: cmd,
     output:
@@ -915,6 +981,8 @@ proc stream(l: var Live, cmd: LcnCliCommand, text = false, stalled = false) =
       (watch.outPath, watch.outFd) = outFile(l.outDir)
     (watch.errPath, watch.errFd) = outFile(l.outDir)
     (watch.cancelR, watch.cancelW) = cloexecPipe()
+  if filled:
+    result = fillStalled()
   watch.exit.store(-1)
   createThread(watch.thread, streamed, (addr l, addr watch))
   watching = true

@@ -102,6 +102,27 @@ func terminalSafe*(s: string): string =
       result.add(c)
       inc i
 
+when defined(windows):
+  func sinkError(e: int): SinkError =
+    ## A `winSendConnTagged` or `winFlushStdout` failure.
+    case e
+    of 1: seCancelled
+    of 2: seAborted
+    of 3: seStalled
+    of 5: seClosed
+    else: seIo
+
+  proc settle*(s: Sink): Result[void, SinkError] =
+    ## What was put is written by the launcher, or will never be: the cancel and
+    ## the closed reader `put` reports on POSIX, where it writes itself, may
+    ## still come here. Not waited for after an abort (a stream's overflow).
+    if s.winConn == nil:
+      return ok()
+    let r = winFlushStdout(s.winConn)
+    if r.isErr:
+      return err(sinkError(r.error))
+    ok()
+
 proc put*(s: Sink, data: string): Result[void, SinkError] =
   ## Writes all of `data`, or stops at the launcher's cancel or a closed reader.
   when defined(posix):
@@ -151,6 +172,7 @@ proc put*(s: Sink, data: string): Result[void, SinkError] =
     if s.winTag == WinTagStdout and s.winConn.outClosed:
       return err(seClosed)
     if s.abortEv != 0 and winWaitHandle(s.abortEv, 0) == WIN_WAIT_OBJECT_0:
+      s.winConn.abandoned = true
       return err(seAborted)
     var off = 0
     while off < data.len:
@@ -164,17 +186,10 @@ proc put*(s: Sink, data: string): Result[void, SinkError] =
         s.winConn, s.winTag, unsafeAddr data[off], chunk, s.waitMs, s.abortEv
       )
       if r.isErr:
-        case r.error
-        of 1:
-          return err(seCancelled)
-        of 2:
-          return err(seAborted)
-        of 3:
-          return err(seStalled)
-        of 5:
-          return err(seClosed)
-        else:
-          return err(seIo)
+        let e = sinkError(r.error)
+        if e == seAborted:
+          s.winConn.abandoned = true
+        return err(e)
       off += chunk
     ok()
   else:

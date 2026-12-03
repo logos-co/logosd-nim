@@ -54,7 +54,8 @@ when defined(posix):
 elif defined(windows):
   import std/[locks, winlean]
   from logos_sdk_common/base/perthread import releasePerThread
-  from logos_core/transport/io/sock import shutdownWrite
+  from logos_core/transport/io/sock import
+    shutdownWrite, winCloseHandle, winCreateEvent, winSetEvent
   import ../winutil
 
 export results
@@ -382,18 +383,33 @@ proc waitDone(fd, cancelFd: cint): Result[int, LaunchFailure] =
     err(failure(ExitUnreachable, "not supported on this platform"))
 
 when defined(windows):
+  const DrainMs = 1_000
+    ## [IMPL] How long logosctl still writes what lcn_call gave up on (a stream's
+    ## overflow, lcn_call stopping) to a reader that may be gone.
+
   type WinPipeWriter = object
-    lock: Lock
-    cond: Cond
-    doneCond: Cond
+    ## The launcher's stdout when it is a pipe: written by a thread of its own,
+    ## so a stalled reader holds up neither stderr nor `done`.
     fd: cint
     h: Handle
+    sendLock: Lock ## one frame at a time on `fd`: the thread's and the loop's
+    lock: Lock ## what follows
+    cond: Cond
+    idleEv: uint ## set after each write, and when the reader is gone
     threadHandle: Handle
     slots: array[WinStdoutWindow, seq[byte]]
     head, count: int
     writing: bool
     closing: bool
-    broken: bool
+    broken: bool ## nothing more is written: the reader closed, or a write failed
+    failed: bool ## a write failed otherwise (a full disk behind the pipe, say)
+
+  proc tell(w: var WinPipeWriter, tag: uint8, data: pointer = nil, n = 0): bool =
+    withLock w.sendLock:
+      result = winSendTagged(w.fd, tag, data, n, if n > 0: 30_000 else: 10_000).isOk
+
+  func readerClosed(e: uint32): bool =
+    e == WIN_ERROR_BROKEN_PIPE or e == WIN_ERROR_NO_DATA
 
   proc winPipeWriterMain(w: ptr WinPipeWriter) {.thread.} =
     withLock w.lock:
@@ -409,27 +425,26 @@ when defined(windows):
         w.head = (w.head + 1) mod WinStdoutWindow
         dec w.count
         w.writing = true
-      var broke = false
+      var wr = Result[void, uint32].ok()
       if chunk.len > 0:
-        let wr = winWriteAllHandle(w.h, addr chunk[0], chunk.len)
+        wr = winWriteAllHandle(w.h, addr chunk[0], chunk.len)
         wipe(chunk)
-        if wr.isErr and
-            (wr.error == WIN_ERROR_BROKEN_PIPE or wr.error == WIN_ERROR_NO_DATA):
-          broke = true
-      var notifyClosed = false
-      var notifyAck = false
+      var closed, ack = false
       withLock w.lock:
         w.writing = false
-        if broke and not w.broken:
+        if w.closing:
+          discard # a write `stopPipeWriter` cancelled, too
+        elif wr.isErr and not w.broken:
           w.broken = true
-          notifyClosed = true
-        elif not w.closing and not w.broken:
-          notifyAck = true
-        signal(w.doneCond)
-      if notifyClosed:
-        discard winSendTagged(w.fd, WinTagOutClosed, nil, 0, 1_000)
-      elif notifyAck:
-        discard winSendTagged(w.fd, WinTagOutAck, nil, 0, 1_000)
+          w.failed = not readerClosed(wr.error)
+          closed = true
+        elif not w.broken:
+          ack = true
+      if closed:
+        discard w[].tell(WinTagOutClosed)
+      elif ack:
+        discard w[].tell(WinTagOutAck)
+      discard winSetEvent(w.idleEv)
     withLock w.lock:
       for i in 0 ..< WinStdoutWindow:
         wipe(w.slots[i])
@@ -445,37 +460,61 @@ when defined(windows):
     ## pipe so a stalled stdout never deadlocks stderr/done delivery), serves
     ## `@FILE` pulls (wiping every buffer immediately), handles Ctrl+C cancel
     ## (`SD_SEND`), and returns `done.exit`.
+    ##
+    ## A chunk is acknowledged once it is written, and lcn_call answers `done`
+    ## only after the last acknowledgement (`present.settle`), as on POSIX, where
+    ## it writes to the pipe itself: nothing is lost, whatever the exit code and
+    ## however slow the reader. A write that fails for another reason than a
+    ## reader that closed is exit 2, as there (`outputStop`, `seIo`).
     var cancelled = false
     var outClosed = false
+    var outFailed = false
     var until = MonoTime()
     let usePipeWriter = winIsPipeHandle(l.stdoutHandle)
     var pw: WinPipeWriter
     var pwThread: Thread[ptr WinPipeWriter]
     var pwStarted = false
+    pw.fd = fd
+    initLock(pw.sendLock)
+    defer:
+      deinitLock(pw.sendLock)
     if usePipeWriter:
+      pw.idleEv = winCreateEvent()
+      if pw.idleEv == 0:
+        return err(failure(ExitUnreachable, "CreateEvent failed"))
       initLock(pw.lock)
       initCond(pw.cond)
-      initCond(pw.doneCond)
-      pw.fd = fd
       pw.h = l.stdoutHandle
       try:
         createThread(pwThread, winPipeWriterMain, addr pw)
         pwStarted = true
       except ResourceExhaustedError:
-        deinitCond(pw.doneCond)
         deinitCond(pw.cond)
         deinitLock(pw.lock)
-    proc stopPipeWriter(flushClean: bool) =
+        discard winCloseHandle(pw.idleEv)
+    proc drainPipeWriter(ms: int): bool =
+      ## What is queued written, for at most `ms`; false when the user interrupts.
+      if not pwStarted:
+        return true
+      let until = getMonoTime() + initDuration(milliseconds = ms)
+      while true:
+        var idle = false
+        withLock pw.lock:
+          idle = pw.broken or (pw.count == 0 and not pw.writing)
+        if idle:
+          return true
+        let wait = int(inMilliseconds(until - getMonoTime()))
+        if wait <= 0:
+          return true
+        if l.cancelEv == 0:
+          discard winWaitHandle(pw.idleEv, wait)
+        elif winWaitTwoHandles(l.cancelEv, pw.idleEv, wait) == 0:
+          return false
+
+    proc stopPipeWriter() =
+      ## What is still queued is wiped, and a write in progress is cancelled.
       if not pwStarted:
         return
-      if flushClean:
-        let flushEnd = getMonoTime() + initDuration(milliseconds = 5_000)
-        withLock pw.lock:
-          while (pw.count > 0 or pw.writing) and not pw.broken and
-              getMonoTime() < flushEnd:
-            pw.lock.release()
-            sleep(5)
-            pw.lock.acquire()
       withLock pw.lock:
         pw.closing = true
         for i in 0 ..< WinStdoutWindow:
@@ -489,13 +528,13 @@ when defined(windows):
           sleep(5)
           pw.lock.acquire()
       joinThread(pwThread)
-      deinitCond(pw.doneCond)
       deinitCond(pw.cond)
       deinitLock(pw.lock)
+      discard winCloseHandle(pw.idleEv)
       pwStarted = false
 
     defer:
-      stopPipeWriter(false)
+      stopPipeWriter()
     while true:
       let watch = not cancelled and l.cancelEv != 0
       var timeout = -1
@@ -554,23 +593,23 @@ when defined(windows):
                   queued = true
                   signal(pw.cond)
               if not queued:
-                discard winSendTagged(fd, WinTagOutClosed, nil, 0, 1_000)
+                discard pw.tell(WinTagOutClosed)
             else:
               if not outClosed and l.stdoutHandle != 0 and
                   l.stdoutHandle != INVALID_HANDLE_VALUE:
                 let wr = winWriteAllHandle(l.stdoutHandle, addr buf[0], buf.len)
-                if wr.isErr and
-                    (wr.error == WIN_ERROR_BROKEN_PIPE or wr.error == WIN_ERROR_NO_DATA):
+                if wr.isErr:
                   outClosed = true
-                  discard winSendTagged(fd, WinTagOutClosed, nil, 0, 1_000)
+                  outFailed = not readerClosed(wr.error)
+                  discard pw.tell(WinTagOutClosed)
                 else:
-                  discard winSendTagged(fd, WinTagOutAck, nil, 0, 1_000)
+                  discard pw.tell(WinTagOutAck)
               else:
-                discard winSendTagged(fd, WinTagOutAck, nil, 0, 1_000)
+                discard pw.tell(WinTagOutAck)
           elif l.stderrHandle != 0 and l.stderrHandle != INVALID_HANDLE_VALUE:
             discard winWriteAllHandle(l.stderrHandle, addr buf[0], buf.len)
         elif tag == WinTagStdout:
-          discard winSendTagged(fd, WinTagOutAck, nil, 0, 1_000)
+          discard pw.tell(WinTagOutAck)
       of WinTagReply:
         if n > uint32(MaxReplyBytes):
           return err(failure(ExitUnreachable, "oversized reply from lcn_call"))
@@ -596,7 +635,15 @@ when defined(windows):
         case r.outcome.kind
         of LcnCliOutcomeKind.lcn_Cli_done:
           let exitCode = int(r.outcome.arm_lcn_Cli_done.exit)
-          stopPipeWriter(flushClean = (exitCode == ExitOk))
+          # Only output lcn_call gave up on can still be queued (above).
+          if exitCode != ExitInterrupted and not cancelled and
+              not drainPipeWriter(DrainMs):
+            return ok(ExitInterrupted)
+          if pwStarted:
+            withLock pw.lock:
+              outFailed = pw.failed
+          if outFailed and exitCode == ExitOk:
+            return ok(ExitUnreachable)
           return ok(exitCode)
         else:
           return err(failure(ExitUnreachable, "the outcome is unknown: a second reply"))
@@ -616,7 +663,7 @@ when defined(windows):
         )
         if idx < 0 or idx >= l.fileHandles.len:
           let msg = "no such descriptor"
-          discard winSendTagged(fd, WinTagFileErr, unsafeAddr msg[0], msg.len, 10_000)
+          discard pw.tell(WinTagFileErr, unsafeAddr msg[0], msg.len)
           continue
         let h = l.fileHandles[idx]
         var chunk: array[WinFrameChunk, byte]
@@ -631,7 +678,7 @@ when defined(windows):
           )
           if got.isErr:
             let msg = "read error " & $got.error
-            discard winSendTagged(fd, WinTagFileErr, unsafeAddr msg[0], msg.len, 10_000)
+            discard pw.tell(WinTagFileErr, unsafeAddr msg[0], msg.len)
             sendErr = true
             break
           let cnt = got.get
@@ -643,14 +690,14 @@ when defined(windows):
             break
           if cnt == 0:
             break
-          let sr = winSendTagged(fd, WinTagFileChunk, addr chunk[0], cnt, 30_000)
+          let sent = pw.tell(WinTagFileChunk, addr chunk[0], cnt)
           secureZero(addr chunk[0], cnt)
-          if sr.isErr:
+          if not sent:
             sendErr = true
             break
           total += cnt
         if not sendErr:
-          discard winSendTagged(fd, WinTagFileEnd, nil, 0, 10_000)
+          discard pw.tell(WinTagFileEnd)
       else:
         return err(failure(ExitUnreachable, "unexpected frame tag from lcn_call"))
 

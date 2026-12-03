@@ -16,8 +16,10 @@
 ##    then a rate limit of its own, 100 a second with bursts of 200 [IMPL]);
 ## 4. keeps its own count of signatures and refusals in
 ##    `<session>/remote/keyholder.count`, carried over from its earlier runs,
-##    written every 60 s while it changes and at its exit [IMPL]. logosd neither
-##    writes nor reads it; `logosctl remote credential show` prints it.
+##    written every 60 s while it changes and at its exit [IMPL]. On Windows the
+##    Job Object ends it at once with a logosd that is killed or crashes, and what
+##    it counted since the last write is lost. logosd neither writes nor reads the
+##    file; `logosctl remote credential show` prints it.
 ##
 ## What the mode gives, and what it does not: docs/REMOTE.md. Any other message
 ## on fd 3, or one that does not decode, ends the holder (exit 1).
@@ -26,8 +28,8 @@
 ## `LCN_TEST_HOLDER_LIMIT_FROZEN=1` in its environment, the holder's limit reads
 ## one time, its start's, for every answer, so a burst over the limit is exact
 ## however slowly the build serves it [IMPL]. logosd starts the holder with an
-## empty environment (`remoteside.spawnKeyHolder`), so only a test that is the
-## holder's parent can select it.
+## empty environment (`remoteside.spawnKeyHolder`; on Windows `SystemRoot` and an
+## empty `PATH`), so only a test that is the holder's parent can select it.
 
 {.push raises: [].}
 
@@ -44,6 +46,7 @@ when defined(posix):
 elif defined(windows):
   import std/winlean
   import logos_core/transport/io/sock except OsError
+  from logos_core/transport/io/winhandoff import disableBackupPrivileges
   import ./winutil
 
 testHooksMarker("keyholder")
@@ -153,6 +156,8 @@ proc runKeyHolder*() {.noreturn.} =
       ended("no channel on fd 3", 2)
     discard fcntl(chanFd, F_SETFD, FD_CLOEXEC)
   elif defined(windows):
+    disableBackupPrivileges().isOkOr: # [G332] as logosd and a Module Host do
+      ended(error)
     let carrierOpt = uintArg(args, CarrierFlag)
     if carrierOpt.isNone:
       ended("no --carrier=<fd> argument", 2)

@@ -3,6 +3,13 @@
 ## it exits 2.
 
 import logos_core/coredumps
+
+when defined(windows) and defined(gcc):
+  # libgcc inside the program, which then loads Windows' own libraries only: a
+  # `libgcc_s_seh-1.dll` would be looked up through the `PATH` logosd does not
+  # give it (`remoteside.spawnKeyHolder`).
+  {.passl: "-static-libgcc".}
+
 import ./logos_daemon/keyholder
 
 guardCoreDumps("logos_keyholder") # [G795] before the key; it has no switch

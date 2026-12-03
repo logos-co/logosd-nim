@@ -33,13 +33,27 @@ CONFORMANCE and `conformance/`.
 - **Windows, outside that claim.** A session on Windows makes no complete-system claim: the owner's answer of
   2026-12-02 is "not yet", and a claim for Windows is a later decision of its own (DECISIONS G768). logosd
   runs on the builds DECISIONS G333 qualifies (M12), each named by its OS build and its `afunix.sys` build
-  and by the probe facts committed for it: 26200 with 26100, 26100 with 26100, and 20348 with 20348. On any
-  other Windows build, Windows 10 included, the local transport is refused (T l.1152). On the qualified
+  and by the probe facts committed for it: Windows 11 25H2 (26200 with 26100), Windows Server 2025 (26100
+  with 26100) and Windows Server 2022 (20348 with 20348). On any other Windows build, Windows 10 and the
+  other Windows 11 releases included, the local transport is refused (T l.1152) and logosd does not start. On the qualified
   builds, hosted modules (`logos-module-host.exe`), the hosted CLI module (`lcn_call.dll`), the hosted
   Package Manager (`logos_package_manager.dll`), remote processes (`logos_remote.exe`), and the key holder
   (`logos_keyholder.exe`) run under the same OS user with kill-on-close Job Objects, protected self-only
   DACLs on session files and AF_UNIX sockets, SID-based peer authentication, and framed `cli.v1` I/O over
-  `lcn_call.sock` (wiping marked payload buffers immediately on both ends).
+  `lcn_call.sock` (wiping marked payload buffers immediately on both ends). What these builds rest on: this
+  repository's suites, debug orc builds, run by CI on Windows Server 2025 and by hand on Windows 11 25H2. On
+  Windows Server 2022 only core's probe of the local transport has run, so there it is the same code and the
+  probe's facts.
+- **Where programs and sessions may be on Windows.** The programs and libraries a configuration names
+  (`logos-module-host.exe`, `logos_remote.exe`, each `artifact`) and the `logosd.exe` beside
+  `logosctl.exe` are refused when anyone but the owner, SYSTEM, Administrators or TrustedInstaller may
+  write them. So is a session with a directory above its control or CLI socket that others may delete,
+  change the access list of or, for the socket's own directory, write to: logosd does not start there,
+  and logosctl does not speak to a socket there. The user's profile and `C:\Program Files` pass. A second
+  drive usually does not: its root gives Authenticated Users or Users *modify*, and every file made below
+  inherits it. Put the files on such a drive in a directory of their own, and take the inherited entries
+  away once, before anything is in it:
+  `icacls D:\logos /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" SYSTEM:(OI)(CI)F`.
 - **The item table** has one row per §5.4 item, split where one part is supported and another is not.
   *Verdict* says what this deployment does: `Supported` (it makes the choice and implements it), `None`
   (it has no subject for the item), `Not supported` (it offers nothing, and an operation that needs it
@@ -193,10 +207,10 @@ Items 1, 5b, 5c, 10b, 12b and 16a.
   `nix` is not, and a request that selects it is answered `unsupported-source` (PKG-0190). No
   provenance profile is selected (below).
 - **The target platform** (PM l.950; DECISIONS G453, G73). The Package Manager installs for the host it
-  runs on, since the Loader that uses the artifacts runs there too. The values: `os` `linux` or
-  `darwin`, `architecture` `x86_64` or `aarch64`, `abi` `gnu` or `musl` on Linux (as the build) and
-  none on Darwin. The values the profile defines are those and `windows`, `android`, `ios`, `mingw`
-  and `msvc`. The rules: each field a variant names matches a defined value byte for byte, a value with
+  runs on, since the Loader that uses the artifacts runs there too. The values: `os` `linux`,
+  `darwin` or `windows`, `architecture` `x86_64` or `aarch64` (`x86_64` only on Windows), `abi` `gnu` or
+  `musl` on Linux (as the build), none on Darwin and `mingw` on Windows. The values the profile defines
+  are those and `android`, `ios` and `msvc`. The rules: each field a variant names matches a defined value byte for byte, a value with
   no defined rule never matches, a field it leaves out constrains nothing, and the first compatible
   variant in declared order is selected; with none, `incompatible-platform`.
 - **The installation root** (PM l.924-934; DECISIONS G444). Step 5-5-2 builds it and step 5-5-4's

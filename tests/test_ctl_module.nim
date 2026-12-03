@@ -435,14 +435,14 @@ when defined(posix) or defined(windows):
         defer:
           closeFd(fd)
         check closedByPeer(fd)
-        let expectUid =
+        let who =
           when defined(windows):
-            1'u32
+            "user S-1-5-21-0-0-0-9999"
           else:
-            effectiveUid() + 1
+            "uid " & $(effectiveUid() + 1)
         check waitUntil(
           proc(): bool =
-            "refused a connection from uid " & $expectUid & " pid 4242" in logText()
+            "refused a connection from " & who & " pid 4242" in logText()
         )
         setCredOfForTests(nil)
         let other = connectCtl(

@@ -869,24 +869,13 @@ when defined(posix) or defined(windows):
         p.base,
         "sub-b",
       )
-      let trigDeadline = getMonoTime() + initDuration(milliseconds = 12_000 * Slow)
-      var trigCode = -1
-      var trigRaw = ""
-      var subExit = -1
       sleep(800 * Slow)
-      while getMonoTime() < trigDeadline:
-        let (tc, _, tr) = ctlJson(
-          p.sA, p.base, "call", "meter_module", "read", "channel=24", "--node", "b"
-        )
-        trigCode = tc
-        trigRaw = tr
-        subExit = waitExit(subChild, 1_000 * Slow)
-        if subExit >= 0:
-          break
+      let (trigCode, _, trigRaw) = ctlJson(
+        p.sA, p.base, "call", "meter_module", "read", "channel=24", "--node", "b"
+      )
       checkpoint trigRaw
       check trigCode == 0
-      if subExit < 0:
-        subExit = waitExit(subChild, 15_000 * Slow)
+      let subExit = waitExit(subChild, 15_000 * Slow)
       let subOut = readFile(subChild.outPath)
       checkpoint "sub out: " & subOut & "\nsub err: " & readFile(subChild.errPath)
       check subExit == 0

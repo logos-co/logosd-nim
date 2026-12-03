@@ -691,7 +691,7 @@ proc admit(s: ptr Server, fd: cint) =
       if peer.isErr:
         "a connection whose credentials are unreadable (" & peer.error & ")"
       else:
-        "a connection from uid " & $peer.get.uid & " pid " &
+        "a connection from " & peer.get.userText & " pid " &
           pidText(peer.get.pid.get(-1))
     discard fdClose(fd)
     s.logRefusal("refused " & who)

@@ -10,7 +10,7 @@
 {.push raises: [], gcsafe.}
 
 when defined(windows):
-  import std/[os, strutils, winlean]
+  import std/[monotimes, os, strutils, times, winlean]
   import results
   import logos_core/transport/io/sock except OsError
 
@@ -39,8 +39,12 @@ when defined(windows):
     WIN_CTRL_C_EVENT* = 0'u32
     WIN_CTRL_BREAK_EVENT* = 1'u32
     WIN_CTRL_CLOSE_EVENT* = 2'u32
-    WIN_DETACHED_PROCESS* = 0x0000_0008'u32
+    WIN_CTRL_LOGOFF_EVENT* = 5'u32
+    WIN_CTRL_SHUTDOWN_EVENT* = 6'u32
     WIN_CREATE_NEW_PROCESS_GROUP* = 0x0000_0200'u32
+    WIN_CREATE_NO_WINDOW* = 0x0800_0000'u32 ## a console of its own, with no window
+    WIN_FD_READ = 0x01'i32
+    WIN_FD_WRITE = 0x02'i32
     WIN_FD_ACCEPT* = 0x08'i32
     WIN_FD_CLOSE* = 0x20'i32
 
@@ -82,7 +86,13 @@ when defined(windows):
     WIN_DACL_SECURITY_INFORMATION = 0x0000_0004'u32
     WIN_ACL_SIZE_INFORMATION = 2'i32
     WIN_ACCESS_ALLOWED_ACE_TYPE = 0'u8
-    WIN_TOKEN_OWNER = 4'i32
+    WIN_ACCESS_DENIED_ACE_TYPE = 1'u8
+    TrustedOwners = [
+      "S-1-5-18", # SYSTEM
+      "S-1-5-32-544", # BUILTIN\Administrators
+      "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+        # NT SERVICE\TrustedInstaller
+    ]
 
   proc cGetNamedSecurityInfoW(
     pObjectName: WideCString,
@@ -141,6 +151,18 @@ when defined(windows):
   proc cConvertSidToStringSidA(
     sid: pointer, strSid: ptr cstring
   ): WINBOOL {.stdcall, dynlib: "advapi32", importc: "ConvertSidToStringSidA".}
+
+  proc cSddlToDescriptorA(
+    sddl: cstring, revision: DWORD, sd: ptr pointer, size: ptr DWORD
+  ): WINBOOL {.
+    stdcall,
+    dynlib: "advapi32",
+    importc: "ConvertStringSecurityDescriptorToSecurityDescriptorA"
+  .}
+
+  proc cGetFinalPathNameByHandleW(
+    h: Handle, buf: ptr Utf16Char, n: DWORD, flags: DWORD
+  ): DWORD {.stdcall, dynlib: "kernel32", importc: "GetFinalPathNameByHandleW".}
 
   proc cLocalFree(
     hMem: pointer
@@ -235,6 +257,14 @@ when defined(windows):
       return false
     code == WIN_STILL_ACTIVE
 
+  proc winOpenToWait*(pid: int): uint =
+    ## A handle that is set once process `pid` ended, whoever gets its pid then;
+    ## 0 when it cannot be opened, as when it has ended.
+    let h = openProcess(SYNCHRONIZE, 0, DWORD(pid))
+    if h == INVALID_HANDLE_VALUE:
+      return 0
+    uint(h)
+
   proc winSelfSid*(): Result[string, string] =
     var buf: array[256, char]
     let r = winSelfSidRaw(addr buf[0], cint(buf.len))
@@ -290,6 +320,14 @@ when defined(windows):
     if w == WIN_WAIT_OBJECT_0 + 1'u32:
       return 1
     -1
+
+  proc winCreateManualEvent*(): uint =
+    ## An event that stays set, for every waiter: `winCreateEvent`'s wakes one. 0: none.
+    uint(createEvent(nil, 1, 0, nil))
+
+  proc winIsSet*(ev: uint): bool =
+    ## Whether a manual-reset event is set; false for no event.
+    ev != 0 and winWaitHandle(ev, 0) == WIN_WAIT_OBJECT_0
 
   proc winEntryExists*(path: string): bool =
     if path.len == 0:
@@ -355,6 +393,29 @@ when defined(windows):
       copyMem(addr s[0], addr buf[0], n)
     ok(s)
 
+  proc winResolvedPath*(path: string): Result[string, string] =
+    ## `winFinalPath` through a link at the last component too, as `realpath`.
+    let h = createFileW(
+      newWideCString(path),
+      0,
+      FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE,
+      nil,
+      OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS,
+      0,
+    )
+    if h == INVALID_HANDLE_VALUE:
+      return err(path & ": Windows error " & $getLastError())
+    defer:
+      discard closeHandle(h)
+    var buf: array[4096, Utf16Char]
+    let n = cGetFinalPathNameByHandleW(h, addr buf[0], DWORD(buf.len), 0)
+    if n <= 0 or n >= buf.len:
+      return err(path & ": Windows error " & $getLastError())
+    var s = $cast[WideCString](addr buf[0])
+    s.removePrefix("\\\\?\\")
+    ok(s)
+
   proc winProtectPath*(path: string, isDir = false): Result[void, string] =
     ## Sets a protected self-only DACL on `path` (`sock.winProtectPath`).
     var errBuf: array[256, char]
@@ -410,33 +471,16 @@ when defined(windows):
           sawSelf = true
         else:
           return false
+      elif hdr.aceType != WIN_ACCESS_DENIED_ACE_TYPE:
+        return false # a conditional or object entry may grant someone else
     sawSelf
 
-  proc winSelfDefaultOwnerSid(): Result[string, string] =
-    ## Queries `TokenOwner` of the current process: equals `TokenUser` for
-    ## standard tokens, or `BUILTIN\Administrators` for elevated tokens (which
-    ## Windows assigns as owner of files created by `CreateFileW`).
-    var hTok: Handle = 0
-    if cOpenProcessToken(getCurrentProcess(), DWORD(WIN_TOKEN_QUERY), addr hTok) == 0:
-      return err("OpenProcessToken failed")
-    defer:
-      discard closeHandle(hTok)
-    var needed: DWORD = 0
-    discard cGetTokenInformation(hTok, WIN_TOKEN_OWNER, nil, 0, addr needed)
-    if needed == 0 or needed > 65_536:
-      return err("GetTokenInformation(TokenOwner) failed")
-    var buf = newSeq[byte](int(needed))
-    if cGetTokenInformation(hTok, WIN_TOKEN_OWNER, addr buf[0], needed, addr needed) == 0:
-      return err("GetTokenInformation(TokenOwner) failed")
-    let pSid = cast[ptr pointer](addr buf[0])[]
-    var sidStr: cstring = nil
-    if cConvertSidToStringSidA(pSid, addr sidStr) == 0 or sidStr == nil:
-      return err("ConvertSidToStringSidA failed")
-    result = ok($sidStr)
-    discard cLocalFree(cast[pointer](sidStr))
-
-  proc winOwnerIsCurrentDefault(path: string): bool =
-    let defOwner = winSelfDefaultOwnerSid().valueOr:
+  proc winOwnerTrusted*(path: string): bool =
+    ## [IMPL; as core's G742] Whether `path` is owned by this user or by SYSTEM,
+    ## Administrators or TrustedInstaller, which have every right anyway: an
+    ## elevated process' files belong to Administrators. Any other owner may
+    ## change the DACL at any time.
+    let selfSid = winSelfSid().valueOr:
       return false
     var pOwner: pointer = nil
     var pSd: pointer = nil
@@ -459,14 +503,14 @@ when defined(windows):
     var sidStr: cstring = nil
     if cConvertSidToStringSidA(pOwner, addr sidStr) == 0 or sidStr == nil:
       return false
-    let s = $sidStr
+    let owner = $sidStr
     discard cLocalFree(cast[pointer](sidStr))
-    s == defOwner
+    owner == selfSid or owner in TrustedOwners
 
   proc winCheckSelfOnlyFile*(path: string): Result[bool, string] =
-    ## Verifies `path` is a regular non-reparse file owned by the current user
-    ## (or the current token's default owner on elevated admin tokens) with a
-    ## self-only DACL (never following links). `ok(false)` when absent.
+    ## Verifies `path` is a regular non-reparse file that nobody else owns
+    ## (`winOwnerTrusted`), with a self-only DACL (never following links).
+    ## `ok(false)` when absent.
     var info: WinFileInfo
     let r = winFileInfo(cstring(path), addr info)
     if r < 0:
@@ -475,7 +519,7 @@ when defined(windows):
       return err(path & " cannot be read: " & errText(r))
     if info.is_reparse != 0 or info.is_dir != 0:
       return err(path & " is not a regular file")
-    if info.is_owner_self == 0 and not winOwnerIsCurrentDefault(path):
+    if not winOwnerTrusted(path):
       return err(path & " is owned by another user")
     if info.dacl_protected_self_only == 0:
       if not winDaclSelfOnly(path):
@@ -599,16 +643,29 @@ when defined(windows):
       return err("Windows error " & $e)
     ok(int(got))
 
-  proc winOpenExclWrite*(path: string, inherit = false): Result[Handle, string] =
+  proc winOpenExclWrite*(
+      path: string, inherit = false, shareDelete = false
+  ): Result[Handle, string] =
+    ## A new file of this user's only, from its creation (`winProtectPath`'s
+    ## DACL). `shareDelete`: it can be renamed while open.
+    let sddl = "D:P(A;;FA;;;" & ?winSelfSid() & ")"
+    var sd: pointer = nil
+    if cSddlToDescriptorA(cstring(sddl), 1, addr sd, nil) == 0:
+      return err("cannot make " & path & ": Windows error " & $getLastError())
+    defer:
+      discard cLocalFree(sd)
     var sa = SECURITY_ATTRIBUTES(
       nLength: int32(sizeof(SECURITY_ATTRIBUTES)),
-      lpSecurityDescriptor: nil,
+      lpSecurityDescriptor: sd,
       bInheritHandle: if inherit: 1 else: 0,
     )
     let h = createFileW(
       newWideCString(path),
       GENERIC_WRITE,
-      FILE_SHARE_READ,
+      if shareDelete:
+        FILE_SHARE_READ or FILE_SHARE_DELETE
+      else:
+        FILE_SHARE_READ,
       addr sa,
       CREATE_NEW,
       FILE_ATTRIBUTE_NORMAL,
@@ -688,12 +745,19 @@ when defined(windows):
       return err(e)
     ok(int(got))
 
+  const ConsoleCancelMs = 1_000
+    ## [IMPL] How long a console read that gave nothing waits for Ctrl+C's
+    ## handler, which comes after the read (0.4 to 0.6 ms on winvm.lan). An end
+    ## typed with Ctrl+Z takes this much longer.
+
   proc winReadCancelable*(
       h: Handle, p: pointer, n: int, cancelEv: uint
   ): Result[int, uint32] =
     ## Reads up to `n` bytes from `h`. If `cancelEv != 0` and `h` is a pipe,
     ## polls with `PeekNamedPipe` so `cancelEv` interrupts a blocked pipe read
-    ## (returning `ok(-1)` when cancelled).
+    ## (returning `ok(-1)` when cancelled). Ctrl+C ends a console's `ReadFile`
+    ## with success, no bytes and no last error, as Ctrl+Z does: only `cancelEv`,
+    ## set by the handler a moment later, tells them apart.
     if n <= 0:
       return ok(0)
     if cancelEv != 0:
@@ -711,7 +775,13 @@ when defined(windows):
           return winReadRaw(h, p, min(n, int(avail)))
         if winWaitHandle(cancelEv, 10) == WIN_WAIT_OBJECT_0:
           return ok(-1)
-    winReadRaw(h, p, n)
+    let got = winReadRaw(h, p, n)
+    if cancelEv != 0 and got.isOk and got.get == 0:
+      var mode: DWORD = 0
+      if getConsoleMode(h, addr mode) != 0 and
+          winWaitHandle(cancelEv, ConsoleCancelMs) == WIN_WAIT_OBJECT_0:
+        return ok(-1)
+    got
 
   proc winWriteAllHandle*(h: Handle, p: pointer, n: int): Result[void, uint32] =
     var off = 0
@@ -724,10 +794,50 @@ when defined(windows):
     ok()
 
   proc winWaitSocket*(
-      fd: cint, writeMode: bool, timeoutMs: int, wakeEv: uint = 0
+      fd: cint, writeMode: bool, timeoutMs: int, wakeEv: uint = 0, stopEv: uint = 0
   ): Result[(bool, bool), string] =
     ## Polls one AF_UNIX socket (plus optional `wakeEv`) using `winPollSockets`.
-    ## Returns `(socketReady, wakeSignaled)`.
+    ## Returns `(socketReady, wakeSignaled)`. `stopEv`, a manual-reset event, ends
+    ## the wait too and is in neither: the caller asks it (`winIsSet`).
+    if stopEv != 0:
+      let (ready, woken) = ?winWaitSocket(fd, writeMode, 0, wakeEv)
+      if ready or woken or timeoutMs == 0 or winIsSet(stopEv):
+        return ok((ready, woken))
+      if fd < 0 or wakeEv == 0:
+        # `winPollSockets` waits for one event beside the socket.
+        if fd < 0 and wakeEv != 0:
+          return ok((false, winWaitTwoHandles(wakeEv, stopEv, timeoutMs) == 0))
+        let (r, _) = ?winWaitSocket(fd, writeMode, timeoutMs, stopEv)
+        return ok((r, false))
+      let ev = winCreateEvent()
+      if ev == 0:
+        return err("CreateEvent failed")
+      defer:
+        discard winCloseHandle(ev)
+      let mask = (if writeMode: WIN_FD_WRITE else: WIN_FD_READ) or WIN_FD_CLOSE
+      let es = winEventSelect(fd, ev, mask) # what is ready already sets `ev` too
+      if es < 0:
+        return err("WSAEventSelect: " & errText(es))
+      var hs: WOHandleArray
+      hs[0] = Handle(wakeEv)
+      hs[1] = Handle(ev)
+      hs[2] = Handle(stopEv)
+      let w = uint32(
+        waitForMultipleObjects(
+          3,
+          addr hs,
+          0,
+          if timeoutMs < 0:
+            DWORD(-1'i32)
+          else:
+            DWORD(timeoutMs),
+        )
+      )
+      discard winEventSelect(fd, 0'u, 0'i32)
+      if w > WIN_WAIT_OBJECT_0 + 2'u32 and w != WIN_WAIT_TIMEOUT:
+        return err("WaitForMultipleObjects failed")
+      let (now, _) = ?winWaitSocket(fd, writeMode, 0)
+      return ok((now, w == WIN_WAIT_OBJECT_0))
     var sockArr: array[1, cint] = [fd]
     var readyOut: array[1, uint8] = [0'u8]
     var wakeOut: cint = 0
@@ -763,8 +873,11 @@ when defined(windows):
       return
     discard shutdownWrite(fd)
     var buf: array[512, byte]
-    var waited = 0
-    while waited < waitMs:
+    let until = getMonoTime() + initDuration(milliseconds = waitMs)
+    while true:
+      let left = int(inMilliseconds(until - getMonoTime()))
+      if left <= 0:
+        break
       let r = sockRecv(fd, addr buf[0], csize_t(buf.len))
       if r == 0:
         break
@@ -772,11 +885,8 @@ when defined(windows):
         continue
       if not wouldBlock(r):
         break
-      let slice = min(10, waitMs - waited)
-      let p = winWaitSocket(fd, false, slice)
-      if p.isErr:
+      if winWaitSocket(fd, false, left).isErr:
         break
-      waited += slice
     discard fdClose(fd)
 
   proc winQuoteArg*(arg: string): string =

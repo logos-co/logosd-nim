@@ -13,8 +13,7 @@ when defined(posix):
 elif defined(windows):
   import std/[envvars, winlean]
   import logos_core/transport/io/[sock, winhandoff]
-  import logos_sdk_common/contracts/rc_types
-  import ../../logos_daemon/[ctl_types, ctlwire, session, winutil]
+  import ../../logos_daemon/winutil
 
 type
   Child* = object
@@ -24,7 +23,7 @@ type
       pid*: int
       procHandle*: uint64
       threadHandle*: uint64
-      sessionDir*: string
+      logosd: bool ## `stopChild` signals it by its test build's event
     outPath*, errPath*: string
 
   Ran* = object ## A finished one-shot run.
@@ -73,6 +72,15 @@ elif defined(windows):
     runningLen = 0
 
 addExitProc(killAll)
+
+when defined(windows):
+  proc protectedSelfOnly*(path: string): bool =
+    ## The counterpart of mode 0600 or 0700: no other user owns `path`
+    ## (`winOwnerTrusted`), its DACL is its own (protected, so none of the parent's
+    ## entries) and names nobody else, and it is no link.
+    var info: WinFileInfo
+    winFileInfo(cstring(path), addr info) == 0 and winOwnerTrusted(path) and
+      info.dacl_protected_self_only != 0 and info.is_reparse == 0
 
 proc envWith(overrides: openArray[(string, string)]): seq[string] =
   when defined(posix):
@@ -188,11 +196,7 @@ proc spawnChild*(
     while i < args.len:
       let a = args[i]
       all.add(a)
-      if a.startsWith("--session-dir="):
-        result.sessionDir = a["--session-dir=".len .. ^1]
-      elif a == "--session-dir" and i + 1 < args.len:
-        result.sessionDir = args[i + 1]
-      elif a.startsWith("--parent="):
+      if a.startsWith("--parent="):
         hasParent = true
       elif a.startsWith("--parent-handle="):
         hasParentHandle = true
@@ -228,6 +232,7 @@ proc spawnChild*(
     result.pid = int(sp.pid)
     result.procHandle = sp.procHandle
     result.threadHandle = sp.threadHandle
+    result.logosd = exe.extractFilename.startsWith("logosd")
     doAssert runningLen < MaxTrackedPids, "too many tracked child processes"
     running[runningLen] = TrackedWin(
       pid: result.pid, procHandle: sp.procHandle, threadHandle: sp.threadHandle
@@ -261,6 +266,14 @@ elif defined(windows):
         running[runningLen] = TrackedWin()
         return
 
+  proc reaped(c: Child): bool =
+    ## `c` has been waited for, so its handle is closed and its number may be
+    ## another's by now: the counterpart of `waitpid`'s ECHILD.
+    for i in 0 ..< runningLen:
+      if running[i].pid == c.pid and running[i].procHandle == c.procHandle:
+        return false
+    true
+
 proc waitExit*(c: Child, timeoutMs: int): int =
   ## The exit code, or -1 if the child still runs at the deadline.
   when defined(posix):
@@ -278,7 +291,7 @@ proc waitExit*(c: Child, timeoutMs: int): int =
         return -1
       sleep(10)
   elif defined(windows):
-    if c.procHandle == 0'u64:
+    if c.reaped:
       return -1
     var code: uint32 = 0
     if winWaitProcess(uint(c.procHandle), uint32(max(0, timeoutMs)), addr code) == 0:
@@ -291,14 +304,16 @@ proc alive*(c: Child): bool =
     var status: cint
     waitpid(c.pid, status, WNOHANG) == 0
   elif defined(windows):
-    if c.procHandle == 0'u64:
+    if c.reaped:
       return false
     var code: uint32 = 0
     winWaitProcess(uint(c.procHandle), 0'u32, addr code) != 0
 
 proc stopChild*(c: Child, timeoutMs: int): int =
-  ## SIGTERM (or CTRL_BREAK_EVENT / Shutdown_runtime fallback on Windows), then
-  ## SIGKILL / TerminateProcess after `timeoutMs`: the exit code.
+  ## SIGTERM, then SIGKILL after `timeoutMs`: the exit code. On Windows the one
+  ## signal is logosd's test event (`winSignalDaemon`; Ctrl+Break would reach its
+  ## Module Hosts too) and Ctrl+Break for any other program. One that cannot be
+  ## sent fails the case: no second way hides it.
   when defined(posix):
     discard signalPid(c.pid, SIGTERM)
     result = waitExit(c, timeoutMs)
@@ -306,21 +321,19 @@ proc stopChild*(c: Child, timeoutMs: int): int =
       discard signalPid(c.pid, SIGKILL)
       result = waitExit(c, timeoutMs)
   elif defined(windows):
-    var sent = winSignalDaemon(c.pid)
-    if not sent:
-      sent = winGenerateCtrlBreak(c.pid)
-    if not sent and c.sessionDir.len > 0:
-      let s = Session(dir: c.sessionDir)
-      let fd = connectCtl(s.socketPath(), 2_000)
-      if fd.isOk:
-        let params = LogosNSRuntimeControlShutdownRuntimeRequest().encode
-        if params.isOk:
-          discard roundTrip(
-            fd.get, rcMessage(LcnCtlMethodKind.Shutdown_runtime, params.get), 5_000
-          )
-        closeFd(fd.get)
+    let until = getMonoTime() + initDuration(milliseconds = timeoutMs)
+    var sent = false
+    while not sent and c.alive and getMonoTime() < until:
+      sent =
+        if c.logosd:
+          winSignalDaemon(c.pid)
+        else:
+          winGenerateCtrlBreak(c.pid)
+      if not sent:
+        sleep(10) # a logosd that has just started has no event yet
+    doAssert sent or not c.alive, "the stop signal to " & $c.pid & " cannot be sent"
     result = waitExit(c, timeoutMs)
-    if result < 0 and c.procHandle != 0'u64:
+    if result < 0 and not c.reaped:
       discard terminateProcess(Handle(c.procHandle), 1)
       result = waitExit(c, timeoutMs)
 
@@ -329,7 +342,7 @@ proc killChild*(c: Child) =
     discard signalPid(c.pid, SIGKILL)
     discard waitExit(c, 10_000)
   elif defined(windows):
-    if c.procHandle != 0'u64:
+    if not c.reaped:
       discard terminateProcess(Handle(c.procHandle), 1)
     discard waitExit(c, 10_000)
 

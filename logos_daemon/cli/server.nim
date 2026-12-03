@@ -39,7 +39,7 @@ from logos_sdk/kit/rcclient import checkBinding, `$`
 import logos_core/runtime/bell
 import logos_core/transport/io/[peercred, sock]
 import ../logging
-from ../ctlwire import isSameOwner
+from ../ctlwire import isSameOwner, userText
 import
   ./[
     cli_types, commands, lcn_call_configuration_types, lcn_call_kit, nodes, routes,
@@ -113,7 +113,9 @@ type
     env: Env
     listenFd, wakeR, wakeW: cint
     when defined(windows):
-      wakeEv: uint
+      stopEv: uint
+        ## manual-reset: set by `stop`, for the accept thread and for every wait for
+        ## a launcher
       volSerial: uint64
       fileId: array[16, byte]
     else:
@@ -124,7 +126,6 @@ type
     qHead, qLen, inService: int
     oneShots, streaming: int ## commands in service, by kind
     active: ptr UncheckedArray[cint] ## per thread: its connection, or -1
-    activeStream: ptr UncheckedArray[bool] ## per thread: currently serving a stream
     serving, closing: bool
     stopping: Atomic[bool] ## set before the cancel `stop` gives every command
     acceptThread: Thread[ptr Server]
@@ -203,7 +204,18 @@ proc give(s: ptr Server, stream: bool) =
 
 proc serve(s: ptr Server, worker: int, c: Conn) =
   ## [G344] One command on one connection.
-  var req = readRequest(c.fd, s.idleTimeoutMs, MaxRequestBytes)
+  when defined(windows):
+    var winConn: WinCliConn
+    initWinCliConn(winConn, c.fd, s.stopEv)
+    defer:
+      deinitWinCliConn(winConn)
+    var req = readRequest(c.fd, s.idleTimeoutMs, MaxRequestBytes, s.stopEv)
+    if req.isErr and s.isClosing:
+      # The launcher, which was still sending, starts lcn_call again.
+      s.reply(c.fd, refusedReply(LcnCliRefusedReasonChoiceKind.Closing))
+      return
+  else:
+    var req = readRequest(c.fd, s.idleTimeoutMs, MaxRequestBytes)
   if req.isErr:
     if req.error.kind == feTooLarge:
       s.logRefusal("refused a request from uid " & $c.uid & ": " & req.error.message)
@@ -264,17 +276,12 @@ proc serve(s: ptr Server, worker: int, c: Conn) =
     closeAll(fds)
     s.give(stream)
     return
-  withLock s.lock:
-    s.activeStream[worker] = stream
   when defined(windows):
-    var winConn: WinCliConn
-    initWinCliConn(winConn, c.fd)
-    defer:
-      deinitWinCliConn(winConn)
     job.winConn = addr winConn
+    serveConn(addr winConn)
   let d = commands.run(s.env, job)
-  withLock s.lock:
-    s.activeStream[worker] = false
+  when defined(windows):
+    serveConn(nil)
   closeAll(fds) # [G344] before `done`: a reader of a pipe sees its end
   s.give(stream)
   logInfo(
@@ -325,7 +332,7 @@ proc admit(s: ptr Server, fd: cint) =
       if peer.isErr:
         "a connection whose credentials are unreadable (" & peer.error & ")"
       else:
-        "a connection from uid " & $peer.get.uid & " pid " &
+        "a connection from " & peer.get.userText & " pid " &
           pidText(peer.get.pid.get(-1))
     discard fdClose(fd)
     s.logRefusal("refused " & who)
@@ -394,7 +401,7 @@ proc acceptMain(s: ptr Server) {.thread.} =
             admit(s, fd)
           if s.isClosing:
             break
-          let idx = winWaitTwoHandles(s.wakeEv, acceptEv, WIN_INFINITE)
+          let idx = winWaitTwoHandles(s.stopEv, acceptEv, WIN_INFINITE)
           if idx == 0 or idx < 0:
             break
           discard winEnumEvents(s.listenFd, acceptEv, nil, nil, nil, nil, nil)
@@ -519,8 +526,6 @@ proc freeServer(s: ptr Server) =
     deallocShared(s.queue)
   if s.active != nil:
     deallocShared(s.active)
-  if s.activeStream != nil:
-    deallocShared(s.activeStream)
   if s.workerThreads != nil:
     deallocShared(s.workerThreads)
   if s.reaperBell != nil:
@@ -538,19 +543,15 @@ proc stop(s: ptr Server) =
       if s.active[i] >= 0:
         when defined(posix):
           discard shutdown(SocketHandle(s.active[i]), SHUT_RD)
-        elif defined(windows):
-          if not s.activeStream[i]:
-            discard shutdownBoth(s.active[i])
     broadcast(s.cond)
-  when defined(windows):
-    s.env.hub.wakeAll()
   unlinkOwn(s)
   when defined(posix):
     var one = [byte(1)]
     discard write(s.wakeW, addr one[0], 1)
   elif defined(windows):
-    if s.wakeEv != 0:
-      discard winSetEvent(s.wakeEv)
+    # No `SHUT_RD` here: `SD_RECEIVE` wakes no wait, and drops what the launcher
+    # sent already. The event ends every wait for a launcher.
+    discard winSetEvent(s.stopEv)
   s.reaperBell.ring()
   if s.acceptStarted:
     joinThread(s.acceptThread)
@@ -562,7 +563,10 @@ proc stop(s: ptr Server) =
     while s.qLen > 0:
       let fd = s.queue[s.qHead].fd
       s.reply(fd, refusedReply(LcnCliRefusedReasonChoiceKind.Closing))
-      discard fdClose(fd)
+      when defined(windows):
+        winGracefulClose(fd)
+      else:
+        discard fdClose(fd)
       s.qHead = (s.qHead + 1) mod s.threads
       dec s.qLen
   discard fdClose(s.listenFd)
@@ -570,9 +574,8 @@ proc stop(s: ptr Server) =
     discard fdClose(s.wakeR)
     discard fdClose(s.wakeW)
   elif defined(windows):
-    if s.wakeEv != 0:
-      discard winCloseHandle(s.wakeEv)
-      s.wakeEv = 0
+    discard winCloseHandle(s.stopEv)
+    s.stopEv = 0
 
 proc initModule(
     _: type CallServer, init: ModuleInit, config: LcnCallSettings
@@ -609,8 +612,8 @@ proc initModule(
     for f in pipeFds:
       discard fcntl(f, F_SETFD, FD_CLOEXEC)
   elif defined(windows):
-    let wakeEv = winCreateEvent()
-    if wakeEv == 0:
+    let stopEv = winCreateManualEvent()
+    if stopEv == 0:
       discard winDeleteFile(cstring(config.socket))
       discard fdClose(fd)
       return fail("CreateEvent failed")
@@ -633,7 +636,7 @@ proc initModule(
   when defined(windows):
     s.volSerial = bound.volSerial
     s.fileId = bound.fileId
-    s.wakeEv = wakeEv
+    s.stopEv = stopEv
     s.wakeR = -1
     s.wakeW = -1
   else:
@@ -648,7 +651,6 @@ proc initModule(
   s.threads = threads
   s.queue = cast[ptr UncheckedArray[Conn]](allocShared0(sizeof(Conn) * threads))
   s.active = cast[ptr UncheckedArray[cint]](allocShared0(sizeof(cint) * threads))
-  s.activeStream = cast[ptr UncheckedArray[bool]](allocShared0(sizeof(bool) * threads))
   for i in 0 ..< threads:
     s.active[i] = -1
   s.workerThreads = cast[ptr UncheckedArray[Thread[(ptr Server, int)]]](allocShared0(

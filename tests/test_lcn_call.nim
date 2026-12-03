@@ -29,6 +29,8 @@ when defined(posix) or defined(windows):
   const LivePrefix = "lcc" ## the short directories' prefix
   include ./support/lcncall_live
   import logos_core/testing/signals
+  when defined(windows):
+    from logos_core/transport/io/sock import sockSend
 
   # How long this host takes for the stack [IMPL] ------------------------------------------
 
@@ -192,6 +194,50 @@ when defined(posix) or defined(windows):
       let peText = l.run(meterRead(13), text = true)
       check peText.exit == 5
       check "(declared)" in peText.errors
+
+    test "L-3: output to a pipe whose reader is slow arrives whole, with the command's exit code, for a failure as for a result; the reader's close is 0, the interrupt 130":
+      # A pipe no reader drains, full before the command starts: whoever writes
+      # (lcn_call on POSIX, the launcher on Windows) waits, for as long as it
+      # takes, and the exit code comes after the last byte.
+      l = share()
+      check l.run(meterRead(7)).exit == 0 # lcn_call is up
+      let plain = l.run(describeOf("meter_module"))
+      check plain.exit == 0
+      for (cmd, pauseMs, want) in [
+        (meterRead(13), 1_500, 5), # the provider's error channel, JSON on stdout
+        (callOf("meter_module", "nosuch"), 300, 1),
+        (describeOf("meter_module"), 6_000, 0),
+      ]:
+        checkpoint "exit " & $want
+        let filler = l.stream(cmd, stalled = true, filled = true)
+        sleep(pauseMs)
+        check not streamEnded() # its output is still to be written
+        var got = ""
+        check within(streamEnded(), got.add(readStalled()))
+        got.add(readStalled())
+        check endStream() == want
+        check got.len > filler
+        try:
+          let e = parseJson(got[min(filler, got.len) .. ^1].strip)
+          check e{"status"}.getStr == (if want == 0: "ok" else: "error")
+          if want == 0:
+            check e == plain.env
+        except CatchableError as e:
+          checkpoint("not one envelope: " & e.msg)
+          fail()
+      # A reader that goes away is the end it asked for (`| head`).
+      discard l.stream(describeOf("meter_module"), stalled = true, filled = true)
+      sleep(300)
+      check not streamEnded()
+      closeStalled()
+      check endStream() == 0
+      # The user's interrupt ends the wait; what is not written is dropped.
+      discard l.stream(describeOf("meter_module"), stalled = true, filled = true)
+      sleep(300)
+      check not streamEnded()
+      interrupt()
+      check endStream() == 130
+      check l.run(meterRead(7)).exit == 0 # its worker serves the next command
 
     test "[IFC-0942] L-4: describe prints the provider's contracts, roots and methods":
       l = share()
@@ -659,6 +705,41 @@ when defined(posix) or defined(windows):
       checkpoint saidStream()
       check "lcn_call is stopping; the stream ended" in streamErrors()
       check l.reaches(CliInstance, LogosNSRuntimeControlStateKind.Unloaded)
+
+    test "L-11: lcn_call stopping ends what waits for a launcher: a command whose reader is stalled (130), a stalled stream (6), and on Windows a request still being sent is refused closing":
+      l = boot(newSession(Shape(providers: @[MeterInstance, ShapesInstance])))
+      check l.run(meterRead(7)).exit == 0
+      discard l.stream(describeOf("meter_module"), stalled = true, filled = true)
+      sleep(500)
+      check not streamEnded()
+      l.stop("lcn_call", CliInstance)
+      check endStream() == 130
+      check l.reaches(CliInstance, LogosNSRuntimeControlStateKind.Unloaded)
+      # Several events, so the stream's writes wait and not only its queue.
+      discard l.stream(eventsOf(), text = true, stalled = true, filled = true)
+      for _ in 0 ..< 3:
+        l.restart("shapes_module", ShapesInstance)
+      check not streamEnded()
+      l.stop("lcn_call", CliInstance)
+      check endStream() == 6
+      checkpoint saidStream()
+      check "lcn_call is stopping; the stream ended" in streamErrors()
+      check l.reaches(CliInstance, LogosNSRuntimeControlStateKind.Unloaded)
+      when defined(windows):
+        # On POSIX `SHUT_RD` cuts such a frame, which is a protocol refusal.
+        check l.run(meterRead(7)).exit == 0
+        let fd = connectCtl(l.s.cliSocketPath(""), Timeout).expect("lcn_call's socket")
+        var begun = [0'u8, 0, 16, 0] # a frame of 4096 bytes, none of them sent
+        check sockSend(fd, addr begun[0], csize_t(begun.len)) == clong(begun.len)
+        sleep(500)
+        l.stop("lcn_call", CliInstance)
+        let reply = readReply(fd, Timeout)
+        closeFd(fd)
+        check reply.isOk
+        if reply.isOk:
+          check reply.get.outcome.kind == LcnCliOutcomeKind.lcn_Cli_refused
+          check reply.get.outcome.arm_lcn_Cli_refused.reason.kind ==
+            LcnCliRefusedReasonChoiceKind.Closing
 
     test "[TRN-0392] [RUN-1095] L-11: a revoked grant ends a stream through the subscription-end observer (6) [IMPL-DECISION G349]":
       l = boot(newSession(Shape(meterGrant: true, providers: @[MeterInstance])))

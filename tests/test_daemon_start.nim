@@ -25,6 +25,11 @@ when defined(posix) or defined(windows):
   elif defined(windows):
     import logos_core/durable
     import ../logos_daemon/winutil
+    from std/osproc import execCmdEx
+    from std/winlean import
+      Handle, closeHandle, createFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
+      FILE_SHARE_READ, FILE_SHARE_WRITE, GENERIC_READ, INVALID_HANDLE_VALUE,
+      OPEN_EXISTING
   import unittest2
   import logos_sdk_common/crypto/blake3
   import logos_sdk_common/testing/testdirs, logos_sdk/testing/kitbuild
@@ -259,9 +264,19 @@ when defined(posix) or defined(windows):
 
   elif defined(windows):
     proc inodeOf(path: string): (uint64, int64) =
-      if not fileExists(path):
-        return (0'u64, -1'i64)
-      (1'u64, getFileSize(path))
+      ## The file's index on its volume, and its size.
+      try:
+        let info = getFileInfo(path)
+        (cast[uint64](info.id.file), int64(info.size))
+      except OSError:
+        (0'u64, -1'i64)
+
+    proc askToStop(pid: int) =
+      ## SIGTERM's counterpart, the test build's named event (DAEMON.md §13): a
+      ## logosd still starting may not have it yet.
+      let until = getMonoTime() + initDuration(seconds = 10)
+      while not winSignalDaemon(pid) and processLives(pid) and getMonoTime() < until:
+        sleep(50)
 
   proc stateIn(j: JsonNode, instance: string): string =
     for m in j{"result", "instances"}.getElems:
@@ -285,8 +300,10 @@ when defined(posix) or defined(windows):
               discard signalPid(Pid(pid), SIGKILL)
               discard gone(pid, 10_000)
           elif defined(windows):
-            discard signalPid(pid, SIGKILL)
-            discard gone(pid, 10_000)
+            askToStop(pid)
+            if not gone(pid):
+              discard signalPid(pid, SIGKILL)
+              discard gone(pid, 10_000)
       adopted = @[]
       killAll()
       if not hostsGone():
@@ -319,6 +336,7 @@ when defined(posix) or defined(windows):
         "-5 logosd",
         "99999999999 logosd",
         "123 logosd\n\n",
+        "123 logosd\r\n",
         "123 " & Escape,
       ]:
         checkpoint(bad.escape)
@@ -370,8 +388,8 @@ when defined(posix) or defined(windows):
         check modeOf(c.s.logsDir) == 0o700
         check modeOf(c.s.logPath) == 0o600
       elif defined(windows):
-        check dirExists(c.s.logsDir)
-        check winCheckSelfOnlyFile(c.s.logPath).isOk
+        check protectedSelfOnly(c.s.logsDir)
+        check protectedSelfOnly(c.s.logPath)
       check "ready: runtime " & dc.runtime.runtime_instance_id in c.logOf
       check c.ctl("status").code == 0
       check c.stoppedClean(pid)
@@ -387,7 +405,7 @@ when defined(posix) or defined(windows):
       when defined(posix):
         check modeOf(c.s.oldLogPath(1)) == 0o600
       elif defined(windows):
-        check winCheckSelfOnlyFile(c.s.oldLogPath(1)).isOk
+        check protectedSelfOnly(c.s.oldLogPath(1))
       check ("logosd[" & $pid & "]: info: stopped") in c.logOf(c.s.oldLogPath(1))
       check ("logosd[" & $pid & "]") notin c.logOf
       check ("logosd[" & $again & "]: info: ready") in c.logOf
@@ -452,6 +470,55 @@ when defined(posix) or defined(windows):
       held.release()
       check not fileExists(c.s.oldLogPath(1))
 
+    when defined(windows):
+      test "[IMPL-DECISION G560] a program that reads the log: one without delete sharing delays a start, which waits for it and then refuses (1); one with it does not":
+        proc reader(path: string, share: int32): Handle =
+          result = createFileW(
+            newWideCString(path),
+            GENERIC_READ,
+            share or FILE_SHARE_READ or FILE_SHARE_WRITE,
+            nil,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            0,
+          )
+          doAssert result != INVALID_HANDLE_VALUE
+
+        let c = newCase()
+        check c.initWith(baseConfig()).code == 0
+        # [G192] Each start ends at once: its Runtime store is gone.
+        removeFile(c.s.storeDir / "runtime-state.cbor")
+        check c.ctl("daemon", "start", "--timeout", StartWait).code == 1
+        check fileExists(c.s.logPath)
+        # Held throughout.
+        var h = reader(c.s.logPath, 0)
+        let (hc, hj) = c.ctlJson("daemon", "start", "--timeout", StartWait)
+        check hc == 1
+        check "another program may have it open" in hj{"message"}.getStr
+        check not fileExists(c.s.oldLogPath(1))
+        # Held for a moment, as an indexer does.
+        let ch = spawnChild(
+          ctlExe,
+          [
+            "--session-dir", c.s.dir, "--json", "daemon", "start", "--timeout",
+            StartWait,
+          ],
+          c.dir,
+          "held",
+        )
+        sleep(500)
+        discard closeHandle(h)
+        check waitExit(ch, 2 * ReadyMs) == 1
+        check "logosd-ended" in ch.outText
+        check fileExists(c.s.oldLogPath(1))
+        # Open with delete sharing: renamed under the reader.
+        h = reader(c.s.logPath, FILE_SHARE_DELETE)
+        let (sc, sj) = c.ctlJson("daemon", "start", "--timeout", StartWait)
+        discard closeHandle(h)
+        check sc == 1
+        check sj{"code"}.getStr == "logosd-ended"
+        check fileExists(c.s.oldLogPath(2))
+
     test "[IMPL-DECISION G560] logosd that ends during its start with 1: exit 1 (logosd-ended) with its exit code and the log's last lines, text and JSON; the session lock free":
       let c = newCase()
       check c.initWith(baseConfig()).code == 0
@@ -480,9 +547,10 @@ when defined(posix) or defined(windows):
       check c.ctl("trust", "development", "on").code == 0
       # [G300] Each socket command waits ten times the timeout first.
       # Under ASan/MSan on a busy CI runner, logosd's own start-up can take more
-      # than 9 s before its first log line reaches logosd.log.
+      # than 9 s before its first log line reaches logosd.log. On Windows a debug
+      # build's load takes 2.2 s (winvm.lan, 2 cores), a release build's 0.2 s.
       let timeoutMs =
-        when defined(asan) or defined(msan):
+        when defined(asan) or defined(msan) or defined(windows):
           10_000 * Slow
         else:
           3_000 * Slow
@@ -506,7 +574,10 @@ when defined(posix) or defined(windows):
         "logosd (pid " & $pid & ") did not answer status within " & msText(timeoutMs)
       ) in message
       check "it still runs" in message
-      check ("kill " & $pid) in message
+      when defined(windows):
+        check ("taskkill /F /PID " & $pid) in message
+      else:
+        check ("kill " & $pid) in message
       check took < 10 * timeoutMs
       check j{"result", "log"}.getStr == c.s.logPath
       check processLives(pid)
@@ -514,7 +585,7 @@ when defined(posix) or defined(windows):
       when defined(posix):
         discard signalPid(Pid(pid), SIGTERM)
       elif defined(windows):
-        discard signalPid(pid, SIGKILL)
+        askToStop(pid)
       check gone(pid, 10 * timeoutMs + StopMs)
 
     test "[IMPL-DECISION G560] --wait-ready: a hosted instance ready, one whose library fails its digest failed (4, instance-failed), logosd still running, text and JSON":
@@ -712,11 +783,16 @@ when defined(posix) or defined(windows):
           timeoutMs = 2 * ReadyMs,
         )
       elif defined(windows):
+        # PowerShell's reads a pipe to its end.
         let r = runOnce(
-          ctlExe,
+          getEnv("SystemRoot", "C:\\Windows") /
+            "System32\\WindowsPowerShell\\v1.0\\powershell.exe",
           [
-            "--session-dir", c.s.dir, "--text", "daemon", "start", "--log-level",
-            "warn", "--timeout", StartWait,
+            "-NoProfile",
+            "-Command",
+            "$o = & '" & ctlExe & "' --session-dir '" & c.s.dir &
+              "' --text daemon start --log-level warn --timeout " & StartWait &
+              "; $s = $LASTEXITCODE; $o; exit $s",
           ],
           c.dir,
           timeoutMs = 2 * ReadyMs,
@@ -820,6 +896,39 @@ when defined(posix) or defined(windows):
         check nc == 1
         check nj{"code"}.getStr == "logosd-unusable"
         check "no logosd beside logosctl" in nj{"message"}.getStr
+    elif defined(windows):
+      test "[IMPL-DECISION G560] the logosd beside logosctl: none there, or one others may write, is refused (1, logosd-unusable); a link to logosctl resolves to its directory":
+        let c = newCase()
+        check c.initWith(baseConfig()).code == 0
+        # [G192] The logosd that is used ends at once: its Runtime store is gone.
+        removeFile(c.s.storeDir / "runtime-state.cbor")
+        let bin = c.dir / "bin"
+        doAssert ensurePrivateDir(bin).isOk
+        let ctlCopy = bin / extractFilename(ctlExe)
+        copyFile(ctlExe, ctlCopy)
+        let (nc, nj) = ctlJsonAs(ctlCopy, c, "daemon", "start", "--timeout", StartWait)
+        check nc == 1
+        check nj{"code"}.getStr == "logosd-unusable"
+        check "no logosd beside logosctl" in nj{"message"}.getStr
+        let beside = bin / "logosd.exe"
+        copyFile(dExe, beside)
+        let elsewhere = c.dir / "else"
+        createDir(elsewhere)
+        createSymlink(ctlCopy, elsewhere / "logosctl.exe")
+        for exe in [ctlCopy, elsewhere / "logosctl.exe"]:
+          checkpoint(exe)
+          let (code, j) = ctlJsonAs(exe, c, "daemon", "start", "--timeout", StartWait)
+          checkpoint($j)
+          check code == 1
+          # The only logosd.exe is the one in `bin`.
+          check j{"code"}.getStr == "logosd-ended"
+        let (output, rc) =
+          execCmdEx("icacls " & quoteShell(beside) & " /grant *S-1-5-11:M")
+        doAssert rc == 0, output
+        let (wc, wj) = ctlJsonAs(ctlCopy, c, "daemon", "start", "--timeout", StartWait)
+        check wc == 1
+        check wj{"code"}.getStr == "logosd-unusable"
+        check "writable by" in wj{"message"}.getStr
 
     test "[IMPL-DECISION G560] usage: an argument, a bad --log-level or --timeout (1); a directory that is no session (1, not-a-session) left as it was, and init works there after; --timeout takes a duration everywhere":
       let c = newCase()

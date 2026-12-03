@@ -149,11 +149,23 @@ when defined(posix):
         return err(requestError(fePartial, "a partial frame at the timeout"))
     ok()
 
+when defined(windows):
+  proc winReadExactRaw*(
+    fd: cint,
+    dst: pointer,
+    n: int,
+    timeoutMs: int,
+    wakeEv: uint = 0,
+    stopEv: uint = 0,
+    started = false,
+  ): Result[int, FrameError]
+
 proc readRequest*(
-    fd: cint, timeoutMs: int, maxBytes = MaxRequestBytes
+    fd: cint, timeoutMs: int, maxBytes = MaxRequestBytes, stopEv: uint = 0
 ): Result[Request, RequestError] =
   ## [G344] The request frame and its descriptors, within `timeoutMs`. On any
-  ## error every descriptor that arrived is already closed.
+  ## error every descriptor that arrived is already closed. `stopEv`: the
+  ## server's stop on Windows, where no `SHUT_RD` ends the read.
   when defined(posix):
     let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
     var fds: seq[cint] = @[]
@@ -183,9 +195,27 @@ proc readRequest*(
         return err(b.error)
     ok(Request(bytes: move body, fds: fds))
   elif defined(windows):
-    let bytes = readFrame(fd, timeoutMs, maxBytes).valueOr:
+    let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
+    var header: array[HeaderBytes, byte]
+    discard winReadExactRaw(fd, addr header[0], HeaderBytes, timeoutMs, stopEv = stopEv).valueOr:
       return err(requestError(error.kind, error.message))
-    ok(Request(bytes: bytes, fds: @[]))
+    let len =
+      (int(header[0]) shl 24) or (int(header[1]) shl 16) or (int(header[2]) shl 8) or
+      int(header[3])
+    if len > maxBytes:
+      return err(
+        requestError(
+          feTooLarge, "a frame of " & $len & " bytes exceeds " & $maxBytes & " bytes"
+        )
+      )
+    var body = newSeq[byte](len)
+    if len > 0:
+      discard winReadExactRaw(
+        fd, addr body[0], len, remaining(deadline), stopEv = stopEv, started = true
+      ).valueOr:
+        wipe(body) # [N-2d] a partial frame may hold an argument's value
+        return err(requestError(error.kind, error.message))
+    ok(Request(bytes: move body, fds: @[]))
   else:
     err(requestError(feIo, "unix-stream sockets are not supported on this platform"))
 
@@ -247,16 +277,29 @@ proc writeRequest*(
     err("unix-stream sockets are not supported on this platform")
 
 when defined(windows):
+  const StopGraceMs* = 1_000
+    ## [IMPL] What lcn_call's stop leaves a launcher to take a frame that is
+    ## being sent, or to acknowledge output it already has.
+
   type WinCliConn* = object
     ## Windows post-`accepted` framed connection state on `lcn_call`.
     fd*: cint
+    stopEv*: uint
+      ## the server's stop, a manual-reset event (0: none): every wait for this
+      ## launcher ends at it, as `SHUT_RD` ends them on POSIX. The socket stays
+      ## whole, so the answer is still sent.
     writeLock*: Lock
     cancelled*: bool
     outClosed*: bool
+    abandoned*: bool ## stdout given up on: what is in flight is not waited for
+    cut: bool ## a frame was sent in part: nothing more can be
     inflightStdout*: int
 
-  proc initWinCliConn*(c: var WinCliConn, fd: cint) =
+  var served {.threadvar.}: ptr WinCliConn
+
+  proc initWinCliConn*(c: var WinCliConn, fd: cint, stopEv: uint = 0) =
     c.fd = fd
+    c.stopEv = stopEv
     initLock(c.writeLock)
     c.cancelled = false
     c.outClosed = false
@@ -265,12 +308,34 @@ when defined(windows):
   proc deinitWinCliConn*(c: var WinCliConn) =
     deinitLock(c.writeLock)
 
+  proc serveConn*(c: ptr WinCliConn) =
+    ## The connection this thread's command answers, until nil.
+    served = c
+
+  proc connOf*(fd: cint): ptr WinCliConn =
+    ## The served connection whose socket `fd` is, or nil. A readable socket is
+    ## no cancel by itself here, as it is on POSIX: the launcher's OutAck and
+    ## OutClosed come on it too, so whoever watches a `cancelFd` asks
+    ## `winCheckPeerSignal` what came.
+    if served != nil and fd >= 0 and served.fd == fd: served else: nil
+
+  proc stopEvOf*(c: ptr WinCliConn): uint =
+    if c == nil: 0'u else: c.stopEv
+
   proc winSendAllRaw*(
-      fd: cint, data: pointer, n: int, timeoutMs: int, abortEv: uint = 0
+      fd: cint,
+      data: pointer,
+      n: int,
+      timeoutMs: int,
+      abortEv: uint = 0,
+      stopEv: uint = 0,
+      begun: ptr bool = nil,
   ): Result[void, int] =
     ## Sends `n` bytes on `fd`. Errors: 1=cancelled/closed, 2=aborted, 3=stalled, 4=io.
-    let hasDeadline = timeoutMs >= 0
-    let deadline =
+    ## `begun` is set once a byte is sent; `stopEv` leaves `StopGraceMs`.
+    var hasDeadline = timeoutMs >= 0
+    var stopping = false
+    var deadline =
       if hasDeadline:
         getMonoTime() + initDuration(milliseconds = timeoutMs)
       else:
@@ -283,37 +348,54 @@ when defined(windows):
       let r = sockSend(fd, p, csize_t(n - sent))
       if r > 0:
         sent += int(r)
+        if begun != nil:
+          begun[] = true
         continue
       if not wouldBlock(r):
         if r == 0 or cint(-r) == sock.ECONNRESET:
           return err(1)
         return err(4)
+      if not stopping and winIsSet(stopEv):
+        stopping = true
+        let grace = getMonoTime() + initDuration(milliseconds = StopGraceMs)
+        deadline =
+          if hasDeadline:
+            min(deadline, grace)
+          else:
+            grace
+        hasDeadline = true
       let waitMs =
         if hasDeadline:
           let left = int(inMilliseconds(deadline - getMonoTime()))
           if left <= 0:
-            return err(3)
+            return err(if stopping: 1 else: 3)
           left
         else:
           -1
-      let polled = winWaitSocket(fd, true, waitMs, abortEv)
+      let polled =
+        winWaitSocket(fd, true, waitMs, abortEv, if stopping: 0'u else: stopEv)
       if polled.isErr:
         return err(4)
-      let (ready, aborted) = polled.get
+      let (_, aborted) = polled.get
       if aborted:
         return err(2)
-      if not ready:
-        return err(3)
     ok()
 
   proc winSendTagged*(
-      fd: cint, tag: uint8, data: pointer, n: int, timeoutMs: int, abortEv: uint = 0
+      fd: cint,
+      tag: uint8,
+      data: pointer,
+      n: int,
+      timeoutMs: int,
+      abortEv: uint = 0,
+      stopEv: uint = 0,
+      begun: ptr bool = nil,
   ): Result[void, int] =
     let u = uint32(n)
     var hdr = [tag, byte(u shr 24), byte(u shr 16), byte(u shr 8), byte(u)]
-    ?winSendAllRaw(fd, addr hdr[0], 5, timeoutMs, abortEv)
+    ?winSendAllRaw(fd, addr hdr[0], 5, timeoutMs, abortEv, stopEv, begun)
     if n > 0:
-      ?winSendAllRaw(fd, data, n, timeoutMs, abortEv)
+      ?winSendAllRaw(fd, data, n, timeoutMs, abortEv, stopEv, begun)
     ok()
 
   proc winCheckPeerSignal*(c: ptr WinCliConn)
@@ -339,6 +421,8 @@ when defined(windows):
         break
       if abortEv != 0 and winWaitHandle(abortEv, 0) == WIN_WAIT_OBJECT_0:
         return err(2)
+      if winIsSet(c.stopEv):
+        return err(1)
       let waitMs =
         if hasDeadline:
           let left = int(inMilliseconds(deadline - getMonoTime()))
@@ -347,14 +431,39 @@ when defined(windows):
           left
         else:
           -1
-      let polled = winWaitSocket(c.fd, false, waitMs, abortEv)
+      let polled = winWaitSocket(c.fd, false, waitMs, abortEv, c.stopEv)
       if polled.isErr:
         return err(4)
-      let (ready, aborted) = polled.get
+      let (_, aborted) = polled.get
       if aborted:
         return err(2)
-      if not ready:
-        return err(3)
+    ok()
+
+  proc winFlushStdout*(c: ptr WinCliConn): Result[void, int] =
+    ## Until the launcher acknowledged every stdout chunk: each is then written
+    ## to its stdout, as on POSIX once `put` returns. No limit, as there: it ends
+    ## early when the launcher cancels (1) or its reader closed (5), and within
+    ## `StopGraceMs` of lcn_call's stop (1).
+    var until = Opt.none(MonoTime)
+    while c.inflightStdout > 0 and not c.abandoned and not c.cut:
+      winCheckPeerSignal(c)
+      if c.cancelled:
+        return err(1)
+      if c.outClosed:
+        return err(5)
+      if c.inflightStdout == 0:
+        break
+      if until.isNone and winIsSet(c.stopEv):
+        until = Opt.some(getMonoTime() + initDuration(milliseconds = StopGraceMs))
+      if until.isSome and remaining(until.get) == 0:
+        return err(1)
+      let polled =
+        if until.isSome:
+          winWaitSocket(c.fd, false, remaining(until.get))
+        else:
+          winWaitSocket(c.fd, false, -1, 0'u, c.stopEv)
+      if polled.isErr:
+        return err(4)
     ok()
 
   proc winSendConnTagged*(
@@ -366,21 +475,35 @@ when defined(windows):
       abortEv: uint = 0,
   ): Result[void, int] =
     withLock c.writeLock:
+      if c.cut:
+        return err(1)
+      var begun = false
       if tag == WinTagStdout:
         let cr = winWaitStdoutCredit(c, timeoutMs, abortEv)
         if cr.isErr:
           return cr
-        result = winSendTagged(c.fd, tag, data, n, timeoutMs, 0'u)
+        result = winSendTagged(c.fd, tag, data, n, timeoutMs, 0'u, c.stopEv, addr begun)
         if result.isOk:
           inc c.inflightStdout
       else:
-        result = winSendTagged(c.fd, tag, data, n, timeoutMs, abortEv)
+        result =
+          winSendTagged(c.fd, tag, data, n, timeoutMs, abortEv, c.stopEv, addr begun)
+      if result.isErr and begun:
+        c.cut = true
 
   proc winReadExactRaw*(
-      fd: cint, dst: pointer, n: int, timeoutMs: int, wakeEv: uint = 0
+      fd: cint,
+      dst: pointer,
+      n: int,
+      timeoutMs: int,
+      wakeEv: uint = 0,
+      stopEv: uint = 0,
+      started = false,
   ): Result[int, FrameError] =
     ## Reads `n` bytes from `fd`. Returns `ok(1)` when filled, `ok(2)` if `wakeEv`
-    ## fired before any byte was read.
+    ## fired before any byte was read. `started` says a frame already began, so a
+    ## close or a timeout is partial. `stopEv` ends the wait for more of them, as
+    ## `SHUT_RD` does: what came before it is still read.
     let hasDeadline = timeoutMs >= 0
     let deadline =
       if hasDeadline:
@@ -388,6 +511,11 @@ when defined(windows):
       else:
         MonoTime()
     var got = 0
+    template ended(k: FrameErrorKind, whole, partial: string) =
+      if got == 0 and not started:
+        return err(FrameError(kind: k, message: whole))
+      return err(FrameError(kind: fePartial, message: partial))
+
     while got < n:
       let p = cast[pointer](cast[uint](dst) + uint(got))
       let r = sockRecv(fd, p, csize_t(n - got))
@@ -395,35 +523,30 @@ when defined(windows):
         got += int(r)
         continue
       if r == 0 or (r < 0 and cint(-r) == sock.ECONNRESET):
-        if got == 0:
-          return err(FrameError(kind: feEof, message: "the peer closed the connection"))
-        return err(
-          FrameError(
-            kind: fePartial, message: "the peer closed the connection mid-frame"
-          )
+        ended(
+          feEof, "the peer closed the connection",
+          "the peer closed the connection mid-frame",
         )
       if not wouldBlock(r):
         return err(FrameError(kind: feIo, message: "recv: " & errText(cint(-r))))
+      if winIsSet(stopEv):
+        ended(feEof, "lcn_call is stopping", "lcn_call is stopping")
       let waitMs =
         if hasDeadline:
           let left = int(inMilliseconds(deadline - getMonoTime()))
           if left <= 0:
-            if got == 0:
-              return err(FrameError(kind: feTimeout, message: "timed out"))
-            return err(FrameError(kind: fePartial, message: "partial frame at timeout"))
+            ended(
+              feTimeout, "no request before the idle timeout",
+              "a partial frame at the timeout",
+            )
           left
         else:
           -1
-      let polled = winWaitSocket(fd, false, waitMs, if got == 0: wakeEv else: 0)
+      let polled = winWaitSocket(fd, false, waitMs, if got == 0: wakeEv else: 0, stopEv)
       if polled.isErr:
         return err(FrameError(kind: feIo, message: polled.error))
-      let (ready, woken) = polled.get
-      if woken and got == 0:
+      if polled.get[1] and got == 0:
         return ok(2)
-      if not ready:
-        if got == 0:
-          return err(FrameError(kind: feTimeout, message: "timed out"))
-        return err(FrameError(kind: fePartial, message: "partial frame at timeout"))
     ok(1)
 
   proc winCheckPeerSignal*(c: ptr WinCliConn) =
