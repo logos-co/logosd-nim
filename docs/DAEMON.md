@@ -2241,8 +2241,8 @@ This is the logging integration BCP l.557-559 describes, and it states what that
 - **A module that does not start.** `runtime: the initialization of <instance> failed: <code>: "<message>"
   (text from <instance>)` has what the module's `_MODULE_init` returned, such as the configuration field it
   refused (core G796). It is only here: `logosctl` shows the instance as `initialization-failed`, and module
-  records carry no message. The text is the module's, so a module that quotes a secret there has put it in
-  this log.
+  records have the Runtime's sentence with the code, never the module's message. The text is the module's, so
+  a module that quotes a secret there has put it in this log.
 - **Who can read it.** The log is logosd's stderr, which only the service manager receives: the owner's
   user journal under systemd (`journalctl --user -u logosd`), `~/Library/Logs/logosd.log` under launchd
   (§13), or `<session>/logs/logosd.log` (0600 in a 0700 directory) when `logosctl daemon start` started
