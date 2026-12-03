@@ -1617,6 +1617,20 @@ suite "dc.package_manager: the Package Manager's section, its input and S9 to S1
       checkpoint want
       check refusal(text) == want
 
+  test "[PKG-0460] the section is closed: a limit it has no field for fails check 1, in the section and in its limits":
+    # The member's name is this test's own.
+    for extra in [
+      "\"max_envelope_bytes\": 1", "\"limits\": {\"max_envelope_bytes\": 1}"
+    ]:
+      checkpoint extra
+      let r = decodeDaemonConfig(dcBytes(pmText(pmSection(extra = extra))))
+      check r.isErr
+      if r.isErr:
+        check "does not match lcn.daemon_config" in r.error
+    # The same text decodes with a limit the section has.
+    let known = "\"limits\": {\"catalog_entries\": 1}"
+    check decodeDaemonConfig(dcBytes(pmText(pmSection(extra = known)))).isOk
+
   test "[ruling C1] resolver_limits holds all four limits or is absent: a partial one fails check 1":
     let text = pmText(
       pmSection(
@@ -2222,6 +2236,22 @@ suite "dc.trust: the trust file's continuity [IMPL-DECISION G137] [IMPL-DECISION
       decide(stateOf(other), markOf(r2)).error
     check "other contents than the revision recorded" in
       decide(r2, markOf(stateOf(other))).error
+
+  test "[PKG-0466] [PKG-0467] [PKG-0420] the provenance selection, and its absence, are under the revision: a selection made or withdrawn at one revision is refused, and only a later one is considered":
+    # The table alone: a start refuses a file that selects (checkTrust) before it decides (G398).
+    proc selecting(revision: uint64): TrustFileState =
+      var f = anchored(revision)
+      f.provenance.selected = Opt.some("logos.package-provenance.slsa-v1.2")
+      stateOf(f)
+
+    let none2 = stateOf(anchored(2))
+    check "other contents than the revision recorded" in
+      decide(selecting(2), markOf(none2)).error
+    check "other contents than the revision recorded" in
+      decide(none2, markOf(selecting(2))).error # a weakened requirement (PM l.737)
+    check decide(selecting(3), markOf(none2)).get == cAdvance
+    check "rollback is refused" in decide(none2, markOf(selecting(3))).error
+    check decide(stateOf(anchored(4)), markOf(selecting(3))).get == cAdvance
 
   test "without a file the compiled-in floor applies; a file below it is refused":
     let s = freshSession()

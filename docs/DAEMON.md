@@ -4,7 +4,7 @@
 This page is the daemon's chapter of the deployment documentation (BOOTSTRAP-COMPOSITION-PROFILES,
 BCP), and the documentation BCP l.364 asks for of `logos-core-nim.daemon-config.v1`, logosd's
 deployment input. The host configuration logosd derives from it is documented in
-[HOST-CONFIG.md](../../docs/HOST-CONFIG.md); the authority policy in [AUTHORITY-POLICY.md](../../docs/AUTHORITY-POLICY.md).
+[HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md); the authority policy in [AUTHORITY-POLICY.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/AUTHORITY-POLICY.md).
 Decisions: DECISIONS I95, G293–G304; the CLI module `lcn_call`, I102 and G343–G350.
 
 | | |
@@ -39,7 +39,7 @@ host). It is not a participant: it has no module identity of its own and makes n
 - every operator module the configuration realizes as `direct_dynamic`.
 
 A `hosted_dynamic` module (placement `process`) runs in its own `logos-module-host` process, which logosd
-starts through the Runtime, under logosd's user ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "Module Hosts"). So does
+starts through the Runtime, under logosd's user ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "Module Hosts"). So does
 the CLI module `lcn_call` once a CLI command has started it (§7a).
 
 **`direct_dynamic` means this module's payloads are in the daemon's process** (R l.1525-1527): its
@@ -383,7 +383,7 @@ lcn.dc_remote_signing = "logosd" / "key-holder" / "process-copy"
 
 The rules named `lcn.app_*` and `lcn.ap_*` are the host configuration's and the authority policy's, and
 those named `lcn.pm_*` the Package Manager's input's (`pm/input.cddl`), with the meaning those pages give
-them ([PACKAGE-MANAGER.md](../../docs/PACKAGE-MANAGER.md) for the last).
+them ([PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md) for the last).
 
 ### Fields
 
@@ -397,16 +397,16 @@ them ([PACKAGE-MANAGER.md](../../docs/PACKAGE-MANAGER.md) for the last).
 | `modules` | Operator instances: `lcn.app_module` with `direct_dynamic` or `hosted_dynamic`. logosd registers no operator binding, so `direct_static` is refused. |
 | `declarations` | Modules `module create` may instantiate (RUNTIME l.3481-3490), with the same strategies. |
 | `ordering` | Start-order pairs between operator instances, and with a `package_manager` section the instance `package_manager` (DECISIONS G491). |
-| `stop_deadlines` | Per-module and per-instance stop deadlines, the host rule as it is ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md), `stop_deadlines`; DECISIONS G561): an operator instance's explicit and enforcement stops take the entry naming it, else its module's, else `runtime.stop_deadline_ms`, and none applies inside a Runtime shutdown, which `shutdown_grace_ms` alone bounds. An entry naming a system instance or module is refused (G568). |
-| `orchestration` | `start`: the operator instances the orchestrator starts, in order; `restart`, `overrides`, `resync_ms`: its restart policy ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "The reference orchestration module"). An override may name `logosctl` or `authority`, and with a `package_manager` section `package_manager`. `start` may not name `package_manager`: logosd starts it itself, after the operator's list (G491). `preparations` and `prepare_grace_ms` are not part of the orchestrator's value: logosd passes them with each preparation request it makes (§7, §13; DECISIONS G562, G568). `preparations`: the calls the orchestrator makes before an operator instance is stopped or the Runtime shut down, each `lcn.dc_preparation`, checked by core's `validatePreparations` and logosd's rules: operator modules only, an `instance` in `modules`, and under `capability-authority` a contract, the entry's own or its module's `primary_contract`, for the grant logosd writes (S2). `prepare_grace_ms`: the bound of a shutdown's preparation phase, 1 to 600000, default 30000, before and outside `shutdown_grace_ms` (G563). |
+| `stop_deadlines` | Per-module and per-instance stop deadlines, the host rule as it is ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), `stop_deadlines`; DECISIONS G561): an operator instance's explicit and enforcement stops take the entry naming it, else its module's, else `runtime.stop_deadline_ms`, and none applies inside a Runtime shutdown, which `shutdown_grace_ms` alone bounds. An entry naming a system instance or module is refused (G568). |
+| `orchestration` | `start`: the operator instances the orchestrator starts, in order; `restart`, `overrides`, `resync_ms`: its restart policy ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "The reference orchestration module"). An override may name `logosctl` or `authority`, and with a `package_manager` section `package_manager`. `start` may not name `package_manager`: logosd starts it itself, after the operator's list (G491). `preparations` and `prepare_grace_ms` are not part of the orchestrator's value: logosd passes them with each preparation request it makes (§7, §13; DECISIONS G562, G568). `preparations`: the calls the orchestrator makes before an operator instance is stopped or the Runtime shut down, each `lcn.dc_preparation`, checked by core's `validatePreparations` and logosd's rules: operator modules only, an `instance` in `modules`, and under `capability-authority` a contract, the entry's own or its module's `primary_contract`, for the grant logosd writes (S2). `prepare_grace_ms`: the bound of a shutdown's preparation phase, 1 to 600000, default 30000, before and outside `shutdown_grace_ms` (G563). |
 | `call_audit` | `call_records` and `evidence` as in the host configuration; `store` (§9) needs `evidence`. |
 | `routing`, `transport` | As in the host configuration. |
-| `remote` | The remote profile `logos.remote.tls-tcp` ([REMOTE.md](../../docs/REMOTE.md); DECISIONS G355, G356, G407-G410, G412, G416, G418). `enabled`: logosd starts its remote side, which reads the remote trust input (§6a) and needs `runtime.runtime_instance_id` to be a lowercase UUID version 4 (RUNTIME l.2592-2593). `signing`: what signs the TLS handshakes with the Runtime's key, `logosd` (the default) or `key-holder`, the `logos_keyholder` program at `key_holder` (an absolute path, checked as `runtime.module_host` is); `process-copy` is refused except by a logosd built for tests. `listeners` and `exports`: this Runtime's served listeners and provider exports. `nodes`: `lcn_call`'s configured remote nodes (`[a-z][a-z0-9-]*`, never `"local"`, unique names, lowercase UUIDv4 `runtime_instance_id` other than this Runtime's, `tls-tcp` address); provisioned into `lcn_call.settings` at start (G418). A node naming an unenrolled Runtime loads with a start warning and fails `NOT_AUTHORISED` at use. `facades` (`[* lcn.app_remote_facade]`): remote-module facade provider records (`provider`, `module`, `primary_contract`, optional `implements`/`extends`, `target`, optional `started`; no local realization fields, `RUN-0286`). Provider ids must be unique, not reserved, not `logos_*`, and not collide with any operator instance; module names must not be reserved or `logos_*`, and are included in `configuredModuleNames` so runtime package pins cannot hijack them; `target.runtime_instance_id` must be a lowercase UUIDv4 distinct from this Runtime's. `facade_freshness_ms`: TTL for reflected facade state, `100`–`3600000` ms (default `30000`). `max_continuation_hops`: transparent continuation hop bound for local consumers, `1`–`16` (default `4`). `listeners`, `exports`, `nodes`, `facades`, `facade_freshness_ms` and `max_continuation_hops` are all refused when `remote.enabled` is false. |
+| `remote` | The remote profile `logos.remote.tls-tcp` ([REMOTE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/REMOTE.md); DECISIONS G355, G356, G407-G410, G412, G416, G418). `enabled`: logosd starts its remote side, which reads the remote trust input (§6a) and needs `runtime.runtime_instance_id` to be a lowercase UUID version 4 (RUNTIME l.2592-2593). `signing`: what signs the TLS handshakes with the Runtime's key, `logosd` (the default) or `key-holder`, the `logos_keyholder` program at `key_holder` (an absolute path, checked as `runtime.module_host` is); `process-copy` is refused except by a logosd built for tests. `listeners` and `exports`: this Runtime's served listeners and provider exports. `nodes`: `lcn_call`'s configured remote nodes (`[a-z][a-z0-9-]*`, never `"local"`, unique names, lowercase UUIDv4 `runtime_instance_id` other than this Runtime's, `tls-tcp` address); provisioned into `lcn_call.settings` at start (G418). A node naming an unenrolled Runtime loads with a start warning and fails `NOT_AUTHORISED` at use. `facades` (`[* lcn.app_remote_facade]`): remote-module facade provider records (`provider`, `module`, `primary_contract`, optional `implements`/`extends`, `target`, optional `started`; no local realization fields, `RUN-0286`). Provider ids must be unique, not reserved, not `logos_*`, and not collide with any operator instance; module names must not be reserved or `logos_*`, and are included in `configuredModuleNames` so runtime package pins cannot hijack them; `target.runtime_instance_id` must be a lowercase UUIDv4 distinct from this Runtime's. `facade_freshness_ms`: TTL for reflected facade state, `100`–`3600000` ms (default `30000`). `max_continuation_hops`: transparent continuation hop bound for local consumers, `1`–`16` (default `4`). `listeners`, `exports`, `nodes`, `facades`, `facade_freshness_ms` and `max_continuation_hops` are all refused when `remote.enabled` is false. |
 | `permissions` | `profile`: absent selects the reference profile `logos-core-nim.permission-profile.v1`, since logosd always selects one; `initial`: the operator instances' settings. An entry naming a system instance or module is refused: logosd provisions those itself (§5). |
 | `state_transfers` | As in the host configuration: an operator instance's replacement continues from its state, applied once at the next start (§11, "Replacing an instance"). Neither side may be a system instance. |
 | `ctl` | The socket (§7): `socket_dir` (absolute; default `<session>/run`), `workers` (1–32, default 4), `idle_timeout_ms` (100–600000, default 30000). |
 | `cli` | The CLI module (§7a): `artifact` (`lcn.app_artifact`, an absolute path; default the library installed with logosd, with the hash compiled into logosd), `socket_dir` (absolute, owner-only; default `<session>/run`), `workers` (1–32, default 8), `streams` (1–64, default 8), `idle_timeout_ms` (100–600000, default 30000), `route_idle_ms` (1000–86400000, default 600000). |
-| `package_manager` | The Package Manager (DECISIONS G399, G491; [PACKAGE-MANAGER.md](../../docs/PACKAGE-MANAGER.md)). logosd composes it itself, as the reserved instance `package_manager` of the module `logos_package_manager`, `hosted_dynamic` with placement `process`, host-ambient, with PM App A as its `primary_contract` (from the pinned documents; with it the Runtime gives the instance a provider record, which callers find), and starts it after the operator's `orchestration.start` list. `state`: its state assignment. `artifact` (`lcn.app_artifact`, an absolute path, with the id `logos_package_manager`): a development or test override of its library; default the library installed with logosd at `<d>/../lib/logos-core/`, with the hash compiled into logosd. Each start logs which: `package_manager: the Package Manager library is <path> (package_manager.artifact)` or `(installed with logosd)`. A library with another hash under that id is adopted at the next start, keeping the instance's state and grants (DECISIONS G505; [DEPLOYMENT.md](DEPLOYMENT.md) §1). A logosd with neither refuses the section at start: "package_manager: this logosd has no Package Manager library; give package_manager.artifact" (`logosctl`'s checks cannot know which logosd starts, and leave that to the start). `storage`, its bindings, each a name and the operator instance that provides `lcn.storage_fetch` under it; `catalog`, the binding, object locator and BLAKE3-256 digest of the catalog it acquires; `resolver_limits`, all four limits or none; `limits`, its bounds; `readers` (DECISIONS G498; C4), the instances whose ordinary calls observe the installed set and the catalog: absent, `lcn_call` when logosd composes it and none otherwise, and an empty list is none. Each reader is an instance this start runs, named once, never `package_manager` itself; otherwise the start is refused before anything runs: "package_manager.readers names X twice", "package_manager.readers names the Package Manager's own instance", "package_manager.readers names X, which is not an instance this start runs". The list says what the Package Manager answers, not who may call it: a reader other than `lcn_call` needs the operator's grants ([PACKAGE-MANAGER.md](../../docs/PACKAGE-MANAGER.md) §15). The former `instance` field is refused, naming `state` and `artifact`; an operator's old Package Manager entry and its installed state are not carried over ([DEPLOYMENT.md](DEPLOYMENT.md) §1). Absent `resolver_limits` is logosd's preset (DECISIONS G443): `partial_closure_names` 256, `dependency_depth` 32, `candidates_per_name` 256 and `assignment_attempts` 1024, the same on every platform and build and never computed from the machine (PM l.1279-1280). An operator may write up to the maxima ([CONFORMANCE.md](../../docs/CONFORMANCE.md), "Resolver limits"), at the cost [DEPLOYMENT.md](DEPLOYMENT.md) §12 states. A changed preset changes the results of an unchanged configuration (PM l.1314-1315), so it comes with a recorded decision and a release note. Each start logs the limits it composed and their origin, as `package_manager: <instance> gets resolver limits partial_closure_names N, dependency_depth N, candidates_per_name N, assignment_attempts N (logosd's preset)`, or `(package_manager.resolver_limits)` when the section names them; `<instance>` is `package_manager`. |
+| `package_manager` | The Package Manager (DECISIONS G399, G491; [PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md)). logosd composes it itself, as the reserved instance `package_manager` of the module `logos_package_manager`, `hosted_dynamic` with placement `process`, host-ambient, with PM App A as its `primary_contract` (from the pinned documents; with it the Runtime gives the instance a provider record, which callers find), and starts it after the operator's `orchestration.start` list. `state`: its state assignment. `artifact` (`lcn.app_artifact`, an absolute path, with the id `logos_package_manager`): a development or test override of its library; default the library installed with logosd at `<d>/../lib/logos-core/`, with the hash compiled into logosd. Each start logs which: `package_manager: the Package Manager library is <path> (package_manager.artifact)` or `(installed with logosd)`. A library with another hash under that id is adopted at the next start, keeping the instance's state and grants (DECISIONS G505; [DEPLOYMENT.md](DEPLOYMENT.md) §1). A logosd with neither refuses the section at start: "package_manager: this logosd has no Package Manager library; give package_manager.artifact" (`logosctl`'s checks cannot know which logosd starts, and leave that to the start). `storage`, its bindings, each a name and the operator instance that provides `lcn.storage_fetch` under it; `catalog`, the binding, object locator and BLAKE3-256 digest of the catalog it acquires; `resolver_limits`, all four limits or none; `limits`, its bounds; `readers` (DECISIONS G498; C4), the instances whose ordinary calls observe the installed set and the catalog: absent, `lcn_call` when logosd composes it and none otherwise, and an empty list is none. Each reader is an instance this start runs, named once, never `package_manager` itself; otherwise the start is refused before anything runs: "package_manager.readers names X twice", "package_manager.readers names the Package Manager's own instance", "package_manager.readers names X, which is not an instance this start runs". The list says what the Package Manager answers, not who may call it: a reader other than `lcn_call` needs the operator's grants ([PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md) §15). The former `instance` field is refused, naming `state` and `artifact`; an operator's old Package Manager entry and its installed state are not carried over ([DEPLOYMENT.md](DEPLOYMENT.md) §1). Absent `resolver_limits` is logosd's preset (DECISIONS G443): `partial_closure_names` 256, `dependency_depth` 32, `candidates_per_name` 256 and `assignment_attempts` 1024, the same on every platform and build and never computed from the machine (PM l.1279-1280). An operator may write up to the maxima ([CONFORMANCE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/CONFORMANCE.md), "Resolver limits"), at the cost [DEPLOYMENT.md](DEPLOYMENT.md) §12 states. A changed preset changes the results of an unchanged configuration (PM l.1314-1315), so it comes with a recorded decision and a release note. Each start logs the limits it composed and their origin, as `package_manager: <instance> gets resolver limits partial_closure_names N, dependency_depth N, candidates_per_name N, assignment_attempts N (logosd's preset)`, or `(package_manager.resolver_limits)` when the section names them; `<instance>` is `package_manager`. |
 | `test_hooks` | Refused by a packaged logosd (§6). `ctl_command_delay_ms` holds each socket command; `loader_failure_after_ms` has the Module Loader report its failure that long after the start, and `loader_failure_on_file` once the file it names exists, whichever comes first; `diagnostics` has the Runtime record `count` diagnostics holding `text`, as text it did not write, after the start's own are logged (§12); `prepare_unavailable` has logosd's preparation requests name a Runtime no orchestrator registered, so each is answered unavailable at once (§13, RUN-1079). |
 
 ### The checks
@@ -440,7 +440,7 @@ reported with the field it concerns, and logosd exits 1.
 ### The derived host configuration
 
 With `package_manager`, the value also carries the Package Manager's entry (G491), the top-level
-`package_manager` mark naming it (G490; [HOST-CONFIG.md](../../docs/HOST-CONFIG.md)), and one `protected_inputs` entry:
+`package_manager` mark naming it (G490; [HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md)), and one `protected_inputs` entry:
 the instance and its `lcn.pm_input`, its protected realization input (G400), with the readers and this Runtime's
 id added (G498). No other instance gets one.
 
@@ -593,7 +593,7 @@ G491, G503):
   (`stat_object`, `read_object`, `fetch_readiness`; their roots, in byte order).
 - **What S9 does not narrow** (DECISIONS G402). Its Runtime Control rule names no `targets`:
   `establish_route` and a list are decided with no target, `renew_route` and `close_route` name a
-  route, and the Capability Authority never narrows an allow ([AUTHORITY-POLICY.md](../../docs/AUTHORITY-POLICY.md);
+  route, and the Capability Authority never narrows an allow ([AUTHORITY-POLICY.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/AUTHORITY-POLICY.md);
   CA l.124 permits narrowing and does not require it), so a rule with `targets` would allow none of
   them. So the Package Manager can read every module record of the Runtime: module names, instances,
   provider addresses, states, contracts, and failure classes with their reasons. Listing a provider
@@ -621,7 +621,7 @@ G491, G503):
 
 The operator's rules follow, sorted and deduplicated with the system ones. An operator rule may grant
 more to operator instances, and may grant the `logosctl` instance access to operator providers; it
-cannot undo a system deny, since a deny wins ([AUTHORITY-POLICY.md](../../docs/AUTHORITY-POLICY.md)).
+cannot undo a system deny, since a deny wins ([AUTHORITY-POLICY.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/AUTHORITY-POLICY.md)).
 
 **Permission settings.** The reference profile is always selected. logosd writes `host-ambient` (empty
 constraints) for `orchestrator`, `logosctl`, `authority` and, when composed, `lcn_call` and
@@ -1214,7 +1214,7 @@ lcn.package_pin_peer = {
 ### Preparations before a stop or a shutdown (W3-S.3)
 
 With `orchestration.preparations` (§3), two commands ask the reference orchestrator to prepare first,
-through core's preparation service (P7; [HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "The reference
+through core's preparation service (P7; [HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "The reference
 orchestration module"; DECISIONS G562-G565, G568). The instance still sends the stop or the shutdown
 itself, so the request's origin stays its own (R l.3708):
 
@@ -1798,7 +1798,7 @@ allows the `blockchain_module` instance its own `publish-event` on v2's root; wi
 settings must hold the profile's minimum, `logos-core-nim.host-ambient` with the empty constraints. With
 no `permissions.initial` entry for the module, logosd writes that entry itself ("Permission settings"
 above; G294), so the entry is optional. An entry that is present but lacks host-ambient refuses the start
-`NOT_AUTHORISED` (`authority-denied`; DECISIONS G110; [PERMISSIONS.md](../../docs/PERMISSIONS.md), "Admission and
+`NOT_AUTHORISED` (`authority-denied`; DECISIONS G110; [PERMISSIONS.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PERMISSIONS.md), "Admission and
 the snapshot").
 
 ### Streams (G349)
@@ -1833,7 +1833,7 @@ the snapshot").
   - "lcn_call is stopping; the stream ended": `module stop lcn_call`, or logosd's stop, for an `events`
     stream, or a `subscribe` stream whose route had not ended yet.
 - **One route session.** A subscription stays on the route it was made on and ends with that route's
-  session: the decision's validity, one hour by default ([AUTHORITY-POLICY.md](../../docs/AUTHORITY-POLICY.md)). A
+  session: the decision's validity, one hour by default ([AUTHORITY-POLICY.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/AUTHORITY-POLICY.md)). A
   renewal does not extend a session (R l.3337-3338).
 - **A terminal that does not keep up.** `lcn_call` copies each event into a queue of 1024 events or 16
   MiB; when it is full, the stream ends (6) rather than lose events silently. The message goes to stderr
@@ -2096,7 +2096,7 @@ These are what the store does and does not protect (CA l.1364; CAP-0415):
 
 Without `remote.enabled` nothing is reachable from another host (SEC l.525; R l.2769). With it, each
 enabled listener record (`remote.listeners`, or one Runtime Control enabled) is one `logos_remote`
-process (DECISIONS G411; [REMOTE.md](../../docs/REMOTE.md)): logosd binds the address, takes the restart lock
+process (DECISIONS G411; [REMOTE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/REMOTE.md)): logosd binds the address, takes the restart lock
 `work/remote/listener-<hash>.lock` and spawns the program (`runtime.remote_program`) with the socket;
 the record is enabled once the process listens. The process authenticates each peer against this
 start's trust snapshot, with logosd's certificate and signer (§6b), and relays what Runtime Control
@@ -2108,7 +2108,7 @@ included), and a lock another process holds refuses the start, naming the pid wr
   subscriptions (`subscribe`/`unsubscribe`, e.g. `logosctl events module_state_changed --node NAME`;
   G413 interim lifted, delivering events for exported providers only and hiding unexported ones,
   `RUN-0676`/`RUN-0677`). Each call and subscription is judged by the capability-authority policy for that
-  forwarded consumer, which only a subject naming its Runtime matches ([AUTHORITY-POLICY.md](../../docs/AUTHORITY-POLICY.md),
+  forwarded consumer, which only a subject naming its Runtime matches ([AUTHORITY-POLICY.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/AUTHORITY-POLICY.md),
   subjects; G415); `policy: allow-all` with `remote.enabled` refuses the start.
 - **Records:** the four methods hold real records (G412): a disabled record for any valid address,
   enabling a `quic` one or any one without `runtime.remote_program` MODULE_ERROR, a bind failure
@@ -2117,9 +2117,9 @@ included), and a lock another process holds refuses the start, naming the pid wr
   listener lets a forwarded consumer's `establish_route` or `renew_route` make a `remote-transport`
   route, with a one-time ticket bound to the listener and the consumer's Runtime; the session comes in
   on the same listener and reaches the provider through the listener process's local leg, never
-  through logosd ([REMOTE.md](../../docs/REMOTE.md), "Remote routes to this Runtime's providers"). A
+  through logosd ([REMOTE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/REMOTE.md), "Remote routes to this Runtime's providers"). A
   listener or export disable revokes the routes it carried.
-- **What logosd records** (G417, G570, G571; [REMOTE.md](../../docs/REMOTE.md), "What the Runtime
+- **What logosd records** (G417, G570, G571; [REMOTE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/REMOTE.md), "What the Runtime
   records"): each remote session's admission, each refused Hello with its cause and the authenticated
   source Runtime, and each end with its cause; a forwarded `establish_route` that found only
   unexported providers (`no remote route for <consumer>: <n> provider(s) of the contract have no
@@ -2164,7 +2164,7 @@ included), and a lock another process holds refuses the start, naming the pid wr
   starts empty. To carry `a`'s state over to a new instance `b`:
   1. While logosd runs, read `a`'s configuration (`logosctl config get a`) if `b` should keep it, and
      turn it into `b`'s `provisioned_configuration` outside Core: the transfer discards `a`'s
-     ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "Keeping a configuration across an upgrade"). Then stop
+     ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "Keeping a configuration across an upgrade"). Then stop
      logosd, and back up `state/` (`state/store` and `state/modules` together). `move` takes no
      snapshot: the backup is the rollback.
   2. With `daemon config get`, edit the configuration: add `b` to `modules` with its own
@@ -2182,11 +2182,11 @@ included), and a lock another process holds refuses the start, naming the pid wr
   rollback, and a later `{from: "a", to: "c", mode: "copy"}` gives a new `c` `a`'s state again.
   **A `copy` reads `a`'s state in logosd's process**: the Runtime thread reads and writes every
   byte through one 64 KiB buffer, zeroed before it is freed, and keeps, logs and records nothing
-  of it ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md), "State transfer to a replacement instance"). It is
+  of it ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "State transfer to a replacement instance"). It is
   the one place module state passes through logosd.
 
   An applied entry changes nothing at later starts; remove it when convenient. A refused transfer
-  fails the start with nothing changed, and the log names the reason ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md),
+  fails the start with nothing changed, and the log names the reason ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md),
   "State transfer to a replacement instance"). `a` must have stopped cleanly or the daemon's last run
   must have ended: a hosted `a` whose Module Host of an earlier run still holds its restart lock is
   refused until that process is gone; find it with `lsof <file>` or `fuser <file>` on the file the
@@ -2345,7 +2345,7 @@ logosd directly.
   belongs under a unit, whose manager keeps its log.
 - **The environment.** What logosd takes from its environment: `HOME` and `LOGOSCTL_SESSION_DIR` (the
   session, the table above); the names `runtime.module_host_env` lists, which it copies to its Module
-  Hosts ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md)); and the sanitizer settings (`ASAN_OPTIONS`, `LSAN_OPTIONS`,
+  Hosts ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md)); and the sanitizer settings (`ASAN_OPTIONS`, `LSAN_OPTIONS`,
   `MSAN_OPTIONS`, `TSAN_OPTIONS`, `UBSAN_OPTIONS`), which it passes to its remote program (§10).
   `daemon start` gives it `HOME`, those names (read under the lock) and those settings, each when set;
   not `LOGOSCTL_SESSION_DIR`, since `--session-dir=` names the session; nothing else, `PATH` included. A
@@ -2395,7 +2395,7 @@ back.
 | Wait | Value |
 |---|---|
 | The Module Loader's startup | 120 s, fixed |
-| An instance's start, stop, the shutdown grace, a configuration apply | `runtime.startup_deadline_ms`, `stop_deadline_ms`, `shutdown_grace_ms`, `apply_deadline_ms` ([HOST-CONFIG.md](../../docs/HOST-CONFIG.md)) |
+| An instance's start, stop, the shutdown grace, a configuration apply | `runtime.startup_deadline_ms`, `stop_deadline_ms`, `shutdown_grace_ms`, `apply_deadline_ms` ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md)) |
 | Destroy retries | `shutdown_grace_ms` plus 5 s |
 | A shutdown's preparation phase, before the shutdown is requested | `orchestration.prepare_grace_ms` (30 s by default) plus 1 s (§13) |
 | A stop's preparation, before the stop is sent; its undo after a refusal | the entry's `deadline_ms` plus 1 s; the undo's `deadline_ms` plus 1 s (§7) |
