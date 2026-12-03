@@ -237,7 +237,7 @@ EOF
 
 **Testnet v0.4 Kernel-Only Relay Mode (infrastructure / headless relay):**
 
-When operating a dedicated Testnet v0.4 Delivery relay node without the higher-level messaging/channels client stack, set `"entry_layer": "kernel"` and `"relay": true`, pin the public discv5/libp2p ports (`9000/udp`, `30303/tcp+udp`), and advertise your public IP via `nat`:
+When operating a dedicated Testnet v0.4 Delivery relay node without the higher-level messaging/channels client stack, set `"entry_layer": "kernel"` and `"relay": true`, pin the public discv5/libp2p ports (`9000/udp`, `30303/tcp+udp`), and advertise your public IP via `nat`. With the kernel entry layer, the delivery module refuses `mode`, `reliability` and `rate_limit` at its start, since they configure the messaging layer: leave them out.
 
 ```sh
 cat > cfg/delivery-relay.diag <<EOF
