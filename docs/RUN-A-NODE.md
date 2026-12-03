@@ -16,13 +16,13 @@ Every node module runs in its own isolated `logos-module-host` process (`placeme
 
 | Instance | Module | Package Name | Deployment | Contract / Interfaces | Persistent State (`<session>/state/modules/...`) |
 |---|---|---|---|---|---|
-| `storage` | `storage_module` | *(static bootstrap)* | `hosted_dynamic` | `storage_module.cddl` + implements `lcn.storage_fetch` & `lcn.metrics_source` | `storage/` (`key`, `mix-identity`, block store) |
+| `storage` | `storage_module` | *(static bootstrap)* | `hosted_dynamic` | `storage_module.cddl` (v2) + implements `lcn.storage_fetch` & `lcn.metrics_source` | `storage/` (`key`, `mix-identity`, block store) |
 | `package_manager` | `logos_package_manager` | *(bundled with `logosd`)* | composed by `logosd` | Package Manager contract; fetches `.lgx` & catalog from `storage` | `pm-state/` (verified package store & catalog) |
 | `lez_rln` | `lez_rln_module` | `logos.lez_rln` | signed `.lgx` | `lez_rln_module.cddl` (LEZ RLN registry & payer wallet) | `lez_rln/` (`wallet-home/`) |
 | `rln` | `rln_module` | `logos.rln` | signed `.lgx` | `rln_module.cddl` (RLN keystore, memberships, proofs) | `rln/` (sealed keystore, `rln_autounlock.secret`, nullifier log) |
 | `membership_alloc` | `membership_allocation_client_module` | `logos.membership_alloc` | signed `.lgx` | `membership_allocation_client_module.cddl` (sponsored RLN allocation client) | `membership_alloc/` (`allocation_node.key`, mode `0600`) |
-| `delivery` | `delivery_module` | `logos.delivery` | signed `.lgx` | `delivery_module.cddl` (Messaging / Waku + Mix) + implements `lcn.metrics_source` | `delivery/` (`node.key`, `data/`) |
-| `blockchain` | `blockchain_module` | `logos.blockchain` | signed `.lgx` | `blockchain_module.cddl` (v2) + extends `v1.cddl` + implements `lcn.metrics_source` | `blockchain/` (`keystore.yaml`, `node/`, `prover/`, `run/`, `spends.cbor`) |
+| `delivery` | `delivery_module` | `logos.delivery` | signed `.lgx` | `delivery_module.cddl` (v1: Messaging / Waku + Mix) + implements `lcn.metrics_source` | `delivery/` (`node.key`, `data/`) |
+| `blockchain` | `blockchain_module` | `logos.blockchain` | signed `.lgx` | `blockchain_module.cddl` (v3) + extends `v2.cddl` & `v1.cddl` + implements `lcn.metrics_source` | `blockchain/` (`keystore.yaml`, `node/`, `prover/`, `run/`, `spends.cbor`) |
 | `openmetrics` | `openmetrics_module` | `logos.openmetrics` | signed `.lgx` | `openmetrics_module.cddl` (consumes `lcn.metrics_source`, serves `/metrics` & `/health`) | `openmetrics/` |
 
 ### 1.1 Inter-Module Route Topology
@@ -55,6 +55,8 @@ When running on **Testnet v0.4**, allow inbound P2P traffic only on the public p
 | `9000` | UDP | `delivery_module` (`discv5_udp_port`) | Public | Delivery Node Discovery v5 (`discv5: true`) |
 | `30303` | TCP + UDP | `delivery_module` (`tcp_port` + QUIC) | Public | Delivery libp2p relay / messaging transport |
 | `9464` | TCP | `openmetrics_module` (`port`) | **Private (`127.0.0.1` only)** | OpenMetrics `/metrics` & `/health`; never expose publicly without firewall / VPN / auth proxy |
+
+`blockchain_module` opens no TCP port: the library's HTTP API is never started, and no configuration member, environment variable or call starts it ([DEPLOYMENT.md §26](DEPLOYMENT.md#26-payload-modules)).
 
 > **Storage P2P port:** If joining a live Storage network, also open the fixed TCP/UDP `network.listen_port` you configure in `cfg/storage.diag` (for example, `8070`).
 
@@ -110,6 +112,11 @@ nix build 'github:logos-co/logos-core-nim#lcn-pkg' -o out/lcn-pkg
 nix build 'github:dlipicar/logos-storage-nim/logos-core-module?dir=logos_module' -o out/storage
 
 export PATH="$PWD/out/logosctl/bin:$PWD/out/lcn-common/bin:$PWD/out/lcn-pkg/bin:$PATH"
+
+# Python with cbor2, which §4 and Appendix A read descriptors with:
+lcn_python() {
+  nix shell --impure --expr 'with builtins.getFlake "nixpkgs"; legacyPackages.${builtins.currentSystem}.python3.withPackages (p: [ p.cbor2 ])' -c python3 "$@"
+}
 ```
 
 > **macOS note:** Keep the `out/storage` symlink (or a Nix profile) while the session exists. Rebuilding `storage_module` on macOS produces different bytes and therefore a different BLAKE3-256 hash than the one pinned for the static `storage` bootstrap entry ([DEPLOYMENT.md §22](DEPLOYMENT.md#22-builds)). All six `.lgx`-packaged modules are verified and stored inside `package_manager`'s own store and are unaffected by Nix garbage collection.
@@ -140,7 +147,6 @@ cat > cfg/storage.diag <<'EOF'
 {
   "network": {
     "listen_ip": "127.0.0.1",
-    "listen_port": 0,
     "nat": {"extip": "127.0.0.1"}
   },
   "log": {"level": "info"}
@@ -150,7 +156,7 @@ EOF
 
 > **Joining a live Storage network (or connecting to a package seeder):** Replace `listen_ip` with `"0.0.0.0"`, set a fixed `listen_port` (e.g., `8070`), set `"nat": "auto"` (or your public `extip`), and add `"bootstrap": ["spr:..."]`. To enable path-based `upload_file` / `download_to_file` (required when seeding your own `.lgx` packages in [§5.3](#53-uploading-lgx-packages--catalog-to-storage_module)), add `"files": {"import_roots": ["/abs/dir"], "export_roots": ["/abs/dir"]}`.
 
-> **Storage v0.6.0 Mix Private Downloads:** To enable anonymous Mix downloads (`private: true` on `download_init`, `download_to_file`, `fetch`, or `manifest`), add a `"mix"` section configuring `"enabled": true`, `"pool": [...]` (mix relay descriptors), and `"dht_proxies": ["spr:..."]` (without `mix.enabled` and `mix.dht_proxies`, `private: true` returns `mix-not-configured`).
+> **Storage v0.6.0 Mix Private Downloads:** To enable anonymous Mix downloads (`private: true` on `download_init`, `download_to_file`, `fetch`, or `manifest`), add a `"mix"` section configuring `"enabled": true`, `"pool": [...]` (mix relay descriptors), and `"dht_proxies": ["spr:..."]` (without `mix.enabled` and `mix.dht_proxies`, `private: true` returns `mix-not-configured`). A `dht_proxies` record is used only when it carries a `/mix` address of its own peer, and only a storage node run with `--dht-proxy-server` answers as a proxy: `storage_module` never sets that, so another `storage_module` is no proxy. Relays and proxies found by service discovery are used as well. With `"nat": {"extip": ...}`, `mix.enabled` also advertises the node as a Mix relay.
 
 ### 3.2 LEZ RLN (`cfg/lez-rln.diag`)
 
@@ -267,7 +273,7 @@ EOF
 
 ### 3.6 Blockchain (`cfg/blockchain.diag`)
 
-`blockchain_module` requires `deployment`, `network` (`listen_host`, non-zero `port`, `nat`), `blend` (distinct non-zero `port`), and `time.ntp_server`. Setting `"metrics": {"open_metrics": true}` enables its `lcn.metrics_source` text exporter so `openmetrics_module` can scrape it.
+`blockchain_module` requires `deployment`, `network` (`listen_host`, non-zero `port`, `nat`), `blend` (distinct non-zero `port`), and `time.ntp_server`. The optional `metrics` is what configuration schema v3 adds to v2: with `open_metrics` absent or true the node collects its OpenMetrics text, which `openmetrics_module` reads through `lcn.metrics_source`; with false the collection is off, `open_metrics` answers `metrics-off`, and `openmetrics` has nothing of `blockchain` to serve.
 
 **Local / offline loopback config:**
 
@@ -285,7 +291,8 @@ cat > cfg/blockchain.diag <<'EOF'
     "port": 3400
   },
   "time": {
-    "ntp_server": "127.0.0.1:9"
+    "ntp_server": "127.0.0.1:9",
+    "update_interval": 3600
   },
   "cryptarchia": {
     "prolonged_bootstrap_period": 5
@@ -316,7 +323,7 @@ EOF
 >   },
 >   "blend": { "port": 3400 }
 >   ```
-> - Point `"time": {"ntp_server": "pool.ntp.org:123"}` at a real NTP server (`127.0.0.1:9` disables outbound NTP for offline testing).
+> - Point `"time": {"ntp_server": "pool.ntp.org:123"}` at a real NTP server and leave `update_interval` out (`127.0.0.1:9` is the offline value: nothing answers there, and the node logs one warning each `update_interval`).
 > - Omit `prolonged_bootstrap_period` to use the network default (1 hour).
 
 ### 3.7 OpenMetrics (`cfg/openmetrics.diag`)
@@ -331,13 +338,15 @@ cat > cfg/openmetrics.diag <<'EOF'
   "auto_start": true,
   "scrape_timeout_ms": 5000,
   "targets": [
-    {"name": "blockchain_module", "provider": "blockchain", "label": "blockchain", "format": "text"},
-    {"name": "storage_module",    "provider": "storage",    "label": "storage",    "format": "data"},
-    {"name": "delivery_module",   "provider": "delivery",   "label": "delivery",   "format": "text"}
+    {"name": "blockchain_module", "label": "blockchain", "format": "text"},
+    {"name": "storage_module",    "label": "storage",    "format": "data"},
+    {"name": "delivery_module",   "label": "delivery",   "format": "text"}
   ]
 }
 EOF
 ```
+
+The targets name modules, not instances: `openmetrics_module` finds each provider by its module name, among those the policy lets it discover (§4.2). `provider` is for several instances of one module and takes the provider id the Runtime assigned, not the instance id.
 
 > **Firewall warning:** Keep `"listen_host": "127.0.0.1"`. Port `9464/tcp` serves unauthenticated HTTP telemetry (`/metrics` and `/health`) and must **never** be exposed directly to the public internet; scrape from a local Prometheus agent, over an SSH tunnel / WireGuard VPN, or behind an authenticated TLS reverse proxy.
 
@@ -372,7 +381,7 @@ lcn-common describe --out:cfg/desc \
   --interface:"$CONTRACTS/lcn_storage_fetch.cddl" \
   --interface:"$CONTRACTS/lcn_metrics_source.cddl" \
   out/storage/storage_module.cddl
-STORAGE_ROOT=$(nix run 'nixpkgs#python3.withPackages(p: [p.cbor2])' -- -c \
+STORAGE_ROOT=$(lcn_python -c \
   'import cbor2; print(cbor2.load(open("cfg/desc/storage_module.lcnbd","rb"))["documents"][0]["root"].hex())')
 STORAGE_CFG_DECL=$(nix run 'nixpkgs#python3' -- -c \
   'import pathlib; print(pathlib.Path("out/storage/configuration-declaration.cbor").read_bytes().hex())')
@@ -385,11 +394,17 @@ export CATALOG_DIGEST="<64-hex-blake3-catalog-digest>"
 export LEZ_RLN_ROOT="<64-hex-lez-rln-root>"
 export RLN_ROOT="<64-hex-rln-root>"
 export MAC_ROOT="95464326411d263c541e65650bd467ce03195e9adf475302f2fc73db0ceadc1f"
-export DELIVERY_ROOT="<64-hex-delivery-root>"
-export BC_V2_ROOT="<64-hex-blockchain-v2-root>"
-export BC_V1_ROOT="<64-hex-blockchain-v1-root>"
+export DELIVERY_ROOT="6d61598a06751a798889b886a81f63381720e5ee57a2b9a9a997212e3b49b89e"
 export OPENMETRICS_ROOT="9d2a8b2ad033753d5072a44dcd63e9e3fb72bf27910e595bf5e2f7ade0df4539"
+
+# blockchain_module's contract roots, descriptor and policy classes, from its source (nothing is built):
+BC_SHARE=$(nix flake metadata --json github:dlipicar/logos-blockchain/lcn/blockchain-module | jq -r .path)/logos_module
+BC_DESC=$BC_SHARE/rust/src/generated/blockchain_module.lcnbd
+bc_root() { awk -v v="$1" '$1 == v {print $2}' "$BC_SHARE/contracts/roots"; }
+BC_V3_ROOT=$(bc_root v3) BC_V2_ROOT=$(bc_root v2) BC_V1_ROOT=$(bc_root v1)
 ```
+
+> **Not at that ref yet:** `contracts/roots` and the v3 classes reach `lcn/blockchain-module` with the push of contract v3; until then the lines above, and the `blockchain` scopes of §4.2, stop at a missing file.
 
 Write `cfg/daemon-config.diag`:
 
@@ -397,6 +412,7 @@ Write `cfg/daemon-config.diag`:
 - `package_manager` binds `"main"` to the bootstrap `"storage"` instance and sets `"allow_runtime_pins": true` so optional modules can also be instantiated live via `logosctl module create --package`.
 - `logosd` automatically enforces **PM-first ordering** (starting `package_manager` before any `strategy: "package"` instance) and automatically installs system rules **S9–S14** for `package_manager` <-> `storage` and `lcn_call` <-> `package_manager`.
 - W3-S `orchestration.preparations` cleanly call `stop` (with `undo: start`) on `storage`, `delivery`, and `openmetrics` before shutdown (`delivery` and `openmetrics` carry explicit `"contract"` roots because package-backed module entries omit `primary_contract`).
+- `ordering` holds the true startup prerequisites only. `openmetrics` scrapes on demand, so it needs none of its three targets to be up and is listed last in `orchestration.start`; with an `ordering` entry, one stopped for maintenance would hold it back.
 - Leave `runtime.module_host_env` unset so neither `blockchain_module`'s 24 forbidden config env vars nor `rln_module`'s `LOGOS_RLN_DISABLE_AUTO_UNLOCK` leak into Module Hosts.
 
 ```sh
@@ -529,10 +545,7 @@ cat > cfg/daemon-config.diag <<EOF
   },
   "ordering": [
     {"prerequisite": "lez_rln", "dependent": "rln"},
-    {"prerequisite": "rln", "dependent": "delivery"},
-    {"prerequisite": "storage", "dependent": "openmetrics"},
-    {"prerequisite": "delivery", "dependent": "openmetrics"},
-    {"prerequisite": "blockchain", "dependent": "openmetrics"}
+    {"prerequisite": "rln", "dependent": "delivery"}
   ],
   "orchestration": {
     "start": ["storage", "lez_rln", "rln", "membership_alloc", "delivery", "blockchain", "openmetrics"],
@@ -587,8 +600,60 @@ EOF
 1. **`rln` -> `lez_rln`**: `discover` + `call`, `renew-route`, `establish-route` (and Runtime Control route management methods for `rln`, `delivery`, and `openmetrics`).
 2. **`delivery` -> `rln`**: `discover` + `call`, `renew-route`, `establish-route`, `subscribe-event` (bound specifically to instance `"rln"`; `subscribe-event` is required because `rln_module.cddl` declares `membership_state_changed_event` and `delivery` requests unconstrained route access).
 3. **`openmetrics` -> `blockchain`, `storage`, `delivery` (least-privilege)**: **ONLY** `lcn.metrics_source` (`METRICS_SOURCE_ROOT`) `discover` and `call`/`establish-route`/`renew-route` on those three instances. `openmetrics` receives zero authority over primary contracts (no blockchain wallet/spend methods, no storage upload/delete, no delivery send, no RLN secrets).
-4. **`lcn_call` -> all 7 configured modules**: `discover`, `call`, `renew-route`, `establish-route`, and `subscribe-event` where applicable (including `discover` on `lcn.storage_fetch`, `lcn.metrics_source`, and `blockchain_module`'s extended `v1` contract—required for `describe_provider` to succeed).
+4. **`lcn_call` -> all 7 configured modules**: `discover`, `call`, `renew-route`, `establish-route`, and `subscribe-event` where applicable, with `discover` on `lcn.storage_fetch` and `lcn.metrics_source` too. The Runtime describes a provider only if each of its contracts may be discovered. For `blockchain` these are four roots, v3's, v2's, v1's and `lcn.metrics_source`'s: with one missing every call is `NOT_AUTHORISED`.
 5. **`publish-event`**: for `storage`, `rln` (`membership_state_changed_event`), `delivery`, and `blockchain` on their own primary contracts.
+
+On `blockchain`, `lcn_call` gets the module's policy classes (`policy-classes.json`) under contracts v3, v2 and v1: `chain-read`, `node-status`, `wallet-read`, `spend`, `keys` and `pow-mining` (`pow_start_mining` and `pow_stop_mining`, v3 only). Leave out the classes the session's user may not call. `spend`, `keys` and `pow-mining` are for local subjects only (`"remote": "never"`): never grant them to a subject that names a Runtime. The methods of `lcn.metrics_source` are in no class: `openmetrics` has them on that interface's own root.
+
+Write the `blockchain` scopes from the classes: per contract one `discover` scope, one call scope with the methods, and one subscription scope with the events. They are two scopes because a route that leaves an access list out asks for all of it, which a scope limiting that list does not cover.
+
+```sh
+lcn_python - "$BC_SHARE" "$BC_DESC" blockchain \
+  chain-read node-status wallet-read spend keys pow-mining <<'PY' > cfg/blockchain-scopes.diag
+import cbor2, json, pathlib, sys
+
+share, desc, instance, classes = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4:]
+doc = json.loads((share / "policy-classes.json").read_text())
+roots = dict(line.split() for line in (share / "contracts/roots").read_text().splitlines())
+documents = cbor2.loads(pathlib.Path(desc).read_bytes())["documents"]
+unknown = set(classes) - {e["class"] for e in doc["classes"]}
+if unknown:
+    sys.exit(f"policy-classes.json has no class {sorted(unknown)}")
+
+def scope(root, actions, **access):
+    text = (
+        '{"kind": "provider-access", "contract": {'
+        '"commitment_model": "logos.commitment-model.2026-10", '
+        '"hash_profile": "logos.hash-profile.2026-08.choice-index", '
+        '"hash_suite": "logos.hash-suite.blake3-256", '
+        f'"schema_root": h\'{root}\'}}, "actions": {json.dumps(actions)}'
+    )
+    for kind, found in access.items():
+        items = ", ".join(f"h'{x}'" for x in sorted(found))
+        text += f', "providers": {{"instances": ["{instance}"]}}, "access": {{"{kind}": [{items}]}}'
+    return text + "}"
+
+scopes = []
+for version in doc["contracts"]:
+    root = roots[version]
+    # The descriptor is the binding the Runtime accepts: a root it does not have stops here.
+    declared = next(d for d in documents if d["root"].hex() == root)["declarations"]
+    subtree = {d["name"]: d["subtree"].hex() for d in declared}
+    held = [e for e in doc["classes"] if e["contract"] == version and e["class"] in classes]
+    methods = {subtree[m] for e in held for m in e["methods"]}
+    events = {subtree[m] for e in held for m in e["events"]}
+    scopes.append(scope(root, ["discover"]))
+    if methods:
+        scopes.append(scope(root, ["call", "establish-route", "renew-route"], methods=methods))
+    if events:
+        scopes.append(
+            scope(root, ["establish-route", "renew-route", "subscribe-event"], subscribe_events=events)
+        )
+print(",\n".join(scopes))
+PY
+```
+
+Then the policy, which takes them in at `lcn_call`'s rule:
 
 ```sh
 cat > cfg/policy.diag <<EOF
@@ -815,37 +880,7 @@ cat > cfg/policy.diag <<EOF
         "actions": ["call", "renew-route", "establish-route", "subscribe-event"],
         "providers": {"instances": ["delivery"]}
       },
-      {
-        "kind": "provider-access",
-        "contract": {
-          "commitment_model": "logos.commitment-model.2026-10",
-          "hash_profile": "logos.hash-profile.2026-08.choice-index",
-          "hash_suite": "logos.hash-suite.blake3-256",
-          "schema_root": h'$BC_V2_ROOT'
-        },
-        "actions": ["discover"]
-      },
-      {
-        "kind": "provider-access",
-        "contract": {
-          "commitment_model": "logos.commitment-model.2026-10",
-          "hash_profile": "logos.hash-profile.2026-08.choice-index",
-          "hash_suite": "logos.hash-suite.blake3-256",
-          "schema_root": h'$BC_V2_ROOT'
-        },
-        "actions": ["call", "renew-route", "establish-route", "subscribe-event"],
-        "providers": {"instances": ["blockchain"]}
-      },
-      {
-        "kind": "provider-access",
-        "contract": {
-          "commitment_model": "logos.commitment-model.2026-10",
-          "hash_profile": "logos.hash-profile.2026-08.choice-index",
-          "hash_suite": "logos.hash-suite.blake3-256",
-          "schema_root": h'$BC_V1_ROOT'
-        },
-        "actions": ["discover"]
-      },
+$(cat cfg/blockchain-scopes.diag),
       {
         "kind": "provider-access",
         "contract": {
@@ -927,7 +962,7 @@ cat > cfg/policy.diag <<EOF
           "commitment_model": "logos.commitment-model.2026-10",
           "hash_profile": "logos.hash-profile.2026-08.choice-index",
           "hash_suite": "logos.hash-suite.blake3-256",
-          "schema_root": h'$BC_V2_ROOT'
+          "schema_root": h'$BC_V3_ROOT'
         },
         "actions": ["publish-event"]
       }
@@ -937,7 +972,7 @@ cat > cfg/policy.diag <<EOF
 EOF
 ```
 
-> **Hardening `blockchain_module`:** To restrict `lcn_call` to read-only chain queries rather than wallet/key operations, add an `"access": {"methods": [...]}` list to the `blockchain` scope using the method subtree roots from `logos-blockchain/logos_module/policy-classes.json` (never grant `spend` or `keys` classes to remote subjects).
+> **A read-only `lcn_call`:** Leave `spend`, `keys` and `pow-mining` out of the classes above and write `cfg/policy.diag` again before `logosctl init`.
 
 ### 4.3 Initialize, Authorize Trust, Start `logosd`, and Install Signed `.lgx` Packages
 
@@ -985,7 +1020,7 @@ for pkg in logos.lez_rln logos.rln logos.membership_alloc logos.delivery logos.b
 done
 ```
 
-As each package finishes verifying (SLH-DSA signature, manifest commitment, and BLAKE3 artifact hashes), the orchestrator **automatically recovers (`D7`)** each configured package-backed instance in dependency order (`lez_rln` -> `rln` -> `delivery`; `storage`/`delivery`/`blockchain` -> `openmetrics`) without restarting `logosd`!
+As each package finishes verifying (SLH-DSA signature, manifest commitment, and BLAKE3 artifact hashes), the orchestrator **automatically recovers (`D7`)** each configured package-backed instance in dependency order (`lez_rln` -> `rln` -> `delivery`) without restarting `logosd`!
 
 Verify overall node health and verified package provenance:
 
@@ -1069,7 +1104,7 @@ lcn-pkg pack \
   --key:./dev.key \
   --out:pkgs/logos.delivery-0.4.0.lgx
 
-# Example 2: blockchain_module (v2 primary + extends v1 + implements lcn.metrics_source)
+# Example 2: blockchain_module (v3 primary + extends v2 and v1 + implements lcn.metrics_source)
 lcn-pkg pack \
   --package:logos.blockchain \
   --version:0.4.0 \
@@ -1083,7 +1118,7 @@ lcn-pkg pack \
   --out:pkgs/logos.blockchain-0.4.0.lgx
 ```
 
-*(Because `blockchain_module.lcnbd` already carries its primary v2 contract, extended v1 contract, and `lcn.metrics_source` interface, `lcn-pkg pack --contract:...lcnbd` extracts all three automatically!)*
+*(Because `blockchain_module.lcnbd` already carries its primary v3 contract, the extended v2 and v1 contracts, and the `lcn.metrics_source` interface, `lcn-pkg pack --contract:...lcnbd` extracts all four automatically!)*
 
 Or stage reproducibly via the Nix LGX bundler and sign outside `/nix/store`:
 
@@ -1144,7 +1179,16 @@ Plug `CATALOG_OBJECT`, `CATALOG_DIGEST`, and `@dev.pub.txt` (with `--development
 
 To upgrade a packaged node module (for example, `logos.delivery` from `0.4.0` to `0.4.1`) without losing persistent node keys, block stores, or RLN keystores:
 
-1. **Point `package_manager.catalog` at the new catalog sequence (`N+1`)** (offline: update `object` and `digest` in `cfg/daemon-config.diag`, run `logosctl daemon config set @cfg/daemon-config.diag`, and start `logosd`).
+Edit the session's configuration, not the `cfg/daemon-config.diag` you gave `logosctl init`: `init` assigned the Runtime's id and added the policy's rules and the module configurations to it, and `daemon config set` refuses a changed id. With `logosd` stopped:
+
+```sh
+logosctl daemon config get --format diag --out cfg/session.diag
+# edit cfg/session.diag, then:
+logosctl daemon config check @cfg/session.diag
+logosctl daemon config set   @cfg/session.diag
+```
+
+1. **Point `package_manager.catalog` at the new catalog sequence (`N+1`)** (offline, as above: `object` and `digest`), and start `logosd`.
 2. **Download and verify the new package version live:**
 
    ```sh
@@ -1158,8 +1202,11 @@ To upgrade a packaged node module (for example, `logos.delivery` from `0.4.0` to
    logosctl daemon stop --wait
    ```
 
-4. **Replace the instance in `cfg/daemon-config.diag` with a `state_transfers` move** ([DAEMON.md §11](DAEMON.md#11-state-protection)):
-   - Replace `"instance": "delivery"` (`version: "0.4.0"`) with `"instance": "delivery_041"` (`version: "0.4.1"`, `"state_assignment": "delivery_041"`), updating `ordering`, `orchestration.start`, `orchestration.preparations`, and `policy.diag` references accordingly.
+   Back up `state/` (`state/store` and `state/modules` together): a `move` takes no snapshot, so the backup is the rollback.
+4. **Replace the instance in `cfg/session.diag` with a `state_transfers` move** ([DAEMON.md §11](DAEMON.md#11-state-protection), "Replacing an instance"):
+   - Replace `"instance": "delivery"` (`version: "0.4.0"`) with `"instance": "delivery_041"` (`version: "0.4.1"`, `"state_assignment": "delivery_041"`), and name the new instance wherever the old one was: `ordering`, `orchestration.start`, `orchestration.preparations`, and the subjects and `providers` of the policy's rules. A rule or grant that names the old instance does not cover the new one.
+   - A static entry is replaced the same way when its library, contract roots or configuration declaration changed. That is the bootstrap `storage` above all (its contract v2 does not extend v1): name its new instance in `package_manager.storage` too.
+   - Keep a complete `provisioned_configuration` in the new entry: the transfer discards the old instance's value. If the value was staged with `logosctl config stage` since `init`, read it before the stop (`logosctl config get delivery`) and write that one.
    - Add a `state_transfers` entry moving persistent state atomically from the retired instance to the replacement:
 
      ```json
@@ -1172,13 +1219,30 @@ To upgrade a packaged node module (for example, `logos.delivery` from `0.4.0` to
 5. **Apply offline, start, verify, and clean up:**
 
    ```sh
-   logosctl daemon config set @cfg/daemon-config.diag
+   logosctl daemon config set @cfg/session.diag
    logosctl daemon start --wait-ready
    logosctl module summary delivery_041
 
    # Once verified, remove the superseded package version:
    logosctl package remove logos.delivery 0.4.0
    ```
+
+### 6.1 Moving a `blockchain` Instance of an Earlier Contract to v3
+
+A consumer of contract v1 or v2 keeps working: the module still offers both as exact contract views, and `logosctl call blockchain_module METHOD --contract ROOT` reaches them. The instance does not move in place, though. Its record changes (v3's root as `primary_contract`, v1's and v2's under `extends`), and so does its configuration schema (v3, which adds the optional `metrics`): a value retained under another schema commitment is not eligible for startup, and a changed schema binding or record makes a new instance ([DEPLOYMENT.md §26](DEPLOYMENT.md#26-payload-modules)). So replace it, as above:
+
+1. While `logosd` runs, read its value: `logosctl config get blockchain`. Write it, complete, to `cfg/blockchain.diag`. Every v2 value is a v3 value.
+2. Stop `logosd` and back up `state/`.
+3. In `cfg/session.diag`, replace `blockchain` with `blockchain_v3` (its own `state_assignment`, and the v3 package or, in Appendix A, the v3 record and configuration declaration), name it wherever `blockchain` was, and add `{"from": "blockchain", "to": "blockchain_v3", "mode": "move"}` to `state_transfers`. In `lcn_call`'s rule, put the scopes §4.2 writes for `blockchain_v3` (the instance is the script's third argument) in place of the old contract's. `publish-event` is on v3's root.
+4. Set the configuration and its value, and start:
+
+   ```sh
+   logosctl daemon config set @cfg/session.diag
+   logosctl daemon config module-config blockchain_v3 @cfg/blockchain.diag
+   logosctl daemon start --wait-ready
+   ```
+
+The keys, the chain state and the spend records go with the state directory, so `spend_status` still answers for a request made before the move.
 
 ---
 
@@ -1211,7 +1275,7 @@ logosctl call storage_module download_chunk session="$DL"
 
 #### Mix Private Downloads (v0.6.0)
 
-When `mix.enabled: true` and `mix.dht_proxies` are configured in `cfg/storage.diag`, pass `private=true` to route both the DHT manifest lookup and every block fetch over the Mix network:
+When `mix.enabled: true` and `mix.dht_proxies` are configured in `cfg/storage.diag` (§3.1 says which proxies answer), pass `private=true` to route both the DHT manifest lookup and every block fetch over the Mix network:
 
 ```sh
 # Private chunked download over Mix:
@@ -1224,7 +1288,7 @@ logosctl call storage_module download_to_file cid="$CID" path=/abs/export/hello.
 
 #### Storage Name Service — SNS (v0.6.0)
 
-Publish mutable human-readable labels to the Storage DHT, resolve them by name key or `(peer_id, label)`, refresh records, and stop publishing:
+Publish mutable human-readable labels to the Storage DHT, resolve them by name key or `(peer_id, label)`, refresh records, and stop publishing. `name_publish` and `name_stop_publishing` are administrative: a rule that gives another module storage's data methods names them in `access.methods` and leaves these two out.
 
 ```sh
 # Publish a label pointing to $CID and capture its SNS name key:
@@ -1367,6 +1431,10 @@ logosctl call blockchain_module spend_status request_id="$CLAIM_ID"
 logosctl call blockchain_module pow_stop_mining
 ```
 
+`pow_start_mining` and `pow_stop_mining` toggle the running node only: a toggle lasts until the next start, a restart policy's included, and changes no configuration. `pow_status` reports the running state. For a lasting change, set `"pow": {"mining": true}` in the module's configuration.
+
+A spend that reads `interrupted` in `spend_status` has an unknown outcome: the process ended, the call panicked, or its answer was lost. Read the chain before sending it again.
+
 #### Leader Rewards (Block Production Vouchers)
 
 ```sh
@@ -1378,7 +1446,7 @@ logosctl call blockchain_module leader_claim request_id="$LEADER_ID"
 
 #### Optional: Blend Core Node Participation
 
-> **Warning: joining locks the stake, and nothing can withdraw it with the library this module runs.** `blend_withdraw` fails (it answers `library-error`), and the module does not start the library's HTTP API, whose `POST /sdp/withdrawal` was the other way out (the module's README, "The library's limits at 0.4.0"; `ISSUES.md` 217). Do not join unless the stake may stay locked until the module moves to a library version that fixes this.
+> **Warning: joining locks the stake, and nothing can withdraw it with the library this module runs.** `blend_withdraw` fails (it answers `library-error`), and the library's HTTP API, whose `POST /sdp/withdrawal` was the other way out, is never started (the module's README, "The library's limits at 0.4.0"; `ISSUES.md` 217). Do not join unless the stake may stay locked until the module moves to a library version that fixes this.
 
 Ensure UDP port `3400` (`blend.port`) is reachable from the internet and your Blend ZK key holds a note meeting `blend_requirements`:
 
@@ -1468,7 +1536,7 @@ Both units use a 90 s stop timeout, which comfortably exceeds the node's `shutdo
 
 - **Single instance per process:** `lez_rln_module`, `rln_module`, `membership_allocation_client_module`, `delivery_module`, `blockchain_module`, and `openmetrics_module` must always run with `placement: "process"` (`strategy: "package"` or `hosted_dynamic`), never `direct_dynamic`.
 - **RLN keystore custody:** By default `rln_module` auto-unlocks its keystore using `rln_autounlock.secret` (mode `0600`) inside its state directory. To use an operator-supplied password instead, provision the keystore with a custom password and unlock it after each restart via `logosctl call rln_module unlock_keystore password=@pw.txt` (marked field — must be passed via `@FILE` or `@-`).
-- **Blockchain local HTTP API:** `blockchain_module` does not start the library's HTTP API, which has no authentication, so the node opens no TCP port for it. What only that API offered, such as the Blend withdrawal (§7.4), is not available (see [DEPLOYMENT.md §26](DEPLOYMENT.md#26-payload-modules)).
+- **No blockchain HTTP API:** `blockchain_module` never starts the library's HTTP API, which has no authentication, and there is no switch: no configuration member, environment variable or call starts it. The node has no TCP listener. What only that API offered, such as the Blend withdrawal (§7.4), is not available (see [DEPLOYMENT.md §26](DEPLOYMENT.md#26-payload-modules)).
 - **Blockchain Tokio threads:** By default `blockchain_module` starts one Tokio worker per CPU core. To cap workers, pass `"module_host_env": ["TOKIO_WORKER_THREADS"]` in `daemon-config.diag`'s `runtime` section and set `TOKIO_WORKER_THREADS` in `logosd`'s environment. Never pass any of the 24 blockchain config env vars or `LOGOS_RLN_DISABLE_AUTO_UNLOCK` in `module_host_env`.
 - **OpenMetrics port exposure:** Never expose `openmetrics_module`'s port (`9464/tcp`) publicly without firewall/VPN/auth controls; keep `listen_host: "127.0.0.1"`.
 
@@ -1484,6 +1552,7 @@ Operators who manage every module revision strictly via Nix flakes (without `log
 # 1. Daemon, CLI shell, Module Host, and SDK tools
 nix build 'github:logos-co/logosd-nim#logosctl' -o out/logosctl
 nix build 'github:logos-co/logos-sdk-common#lcn-common' -o out/lcn-common
+export PATH="$PWD/out/logosctl/bin:$PWD/out/lcn-common/bin:$PATH"
 
 # 2. All 7 Testnet v0.4 node modules
 nix build 'github:dlipicar/logos-storage-nim/logos-core-module?dir=logos_module' -o out/storage
@@ -1612,7 +1681,7 @@ To pin all seven components in one `flake.nix` and build them with a single `nix
 
 ### A.2 Extracting Hashes, Contract Roots, and Configuration Declarations
 
-Note that `blockchain_module` declares `primary_contract` (v2), **`extends` (v1)**, and `implements` (`lcn.metrics_source`)—omitting `extends` fails start with `initialization-failed`:
+Note that `blockchain_module` declares `primary_contract` (v3), **`extends` (v1 and v2)**, and `implements` (`lcn.metrics_source`). The Runtime compares the sets exactly, so with one missing the start ends `initialization-failed`. `lcn_python` is the function of [§2.2](#22-building-the-bootstrap-binaries-with-nix):
 
 ```sh
 EXT=$( [ "$(uname -s)" = "Darwin" ] && echo dylib || echo so )
@@ -1644,7 +1713,11 @@ CONTRACTS=$(nix flake metadata --json github:logos-co/logos-sdk-common | jq -r .
   --interface:"$CONTRACTS/lcn_metrics_source.cddl" \
   out/delivery/delivery_module.cddl
 
-nix run 'nixpkgs#python3.withPackages(p: [p.cbor2])' -- - <<'PY' > cfg/roots.env
+# The package holds the contract roots, the policy classes and the descriptor (from contract v3 on; §4.1's note):
+BC_SHARE=out/blockchain/share/logos-blockchain-module
+BC_DESC=$BC_SHARE/blockchain_module.lcnbd
+
+lcn_python - <<'PY' > cfg/roots.env
 import cbor2, pathlib
 
 def load(p):
@@ -1665,8 +1738,10 @@ lez_rln_root        = lez_rln_desc["documents"][0]["root"].hex()
 rln_root            = rln_desc["documents"][0]["root"].hex()
 mac_root            = mac_desc["documents"][0]["root"].hex()
 delivery_root       = delivery_desc["documents"][0]["root"].hex()
-bc_v2_root          = bc_desc["documents"][0]["root"].hex()
-bc_v1_root          = bc_desc["extends"][0].hex() if "extends" in bc_desc else bc_desc["documents"][1]["root"].hex()
+bc_roots            = dict(l.split() for l in open("out/blockchain/share/logos-blockchain-module/contracts/roots"))
+bc_v3_root, bc_v2_root, bc_v1_root = (bc_roots[v] for v in ("v3", "v2", "v1"))
+assert bc_v3_root == bc_desc["documents"][0]["root"].hex()
+assert {bc_v2_root, bc_v1_root} == {d["root"].hex() for d in bc_desc["documents"] if d["place"] == "extends"}
 openmetrics_root    = openmetrics_desc["documents"][0]["root"].hex()
 
 storage_cfg_decl     = pathlib.Path("out/storage/configuration-declaration.cbor").read_bytes().hex()
@@ -1708,6 +1783,7 @@ for k, v in [
     ("RLN_ROOT", rln_root),
     ("MAC_ROOT", mac_root),
     ("DELIVERY_ROOT", delivery_root),
+    ("BC_V3_ROOT", bc_v3_root),
     ("BC_V2_ROOT", bc_v2_root),
     ("BC_V1_ROOT", bc_v1_root),
     ("OPENMETRICS_ROOT", openmetrics_root),
@@ -1727,7 +1803,7 @@ PY
 
 ### A.3 Static `cfg/daemon-config-static.diag`
 
-Replace the `package_manager` and `"strategy": "package"` entries from [§4.1](#41-bootstrap-storage-metadata--cfgdaemon-configdiag) with explicit `"strategy": "hosted_dynamic"` entries (keeping the same `cfg/policy.diag` from [§4.2](#42-capability-authority-policy-cfgpolicydiag) and the same `cfg/*.diag` module configs from [§3](#3-writing-the-module-configuration-files)):
+Replace the `package_manager` and `"strategy": "package"` entries from [§4.1](#41-bootstrap-storage-metadata--cfgdaemon-configdiag) with explicit `"strategy": "hosted_dynamic"` entries (keeping the same `cfg/blockchain-scopes.diag` and `cfg/policy.diag` from [§4.2](#42-capability-authority-policy-cfgpolicydiag), written with the variables above, and the same `cfg/*.diag` module configs from [§3](#3-writing-the-module-configuration-files)):
 
 ```sh
 cat > cfg/daemon-config-static.diag <<EOF
@@ -1897,7 +1973,7 @@ cat > cfg/daemon-config-static.diag <<EOF
         "commitment_model": "logos.commitment-model.2026-10",
         "hash_profile": "logos.hash-profile.2026-08.choice-index",
         "hash_suite": "logos.hash-suite.blake3-256",
-        "schema_root": h'$BC_V2_ROOT'
+        "schema_root": h'$BC_V3_ROOT'
       },
       "extends": [
         {
@@ -1905,6 +1981,12 @@ cat > cfg/daemon-config-static.diag <<EOF
           "hash_profile": "logos.hash-profile.2026-08.choice-index",
           "hash_suite": "logos.hash-suite.blake3-256",
           "schema_root": h'$BC_V1_ROOT'
+        },
+        {
+          "commitment_model": "logos.commitment-model.2026-10",
+          "hash_profile": "logos.hash-profile.2026-08.choice-index",
+          "hash_suite": "logos.hash-suite.blake3-256",
+          "schema_root": h'$BC_V2_ROOT'
         }
       ],
       "implements": [
@@ -1943,10 +2025,7 @@ cat > cfg/daemon-config-static.diag <<EOF
   ],
   "ordering": [
     {"prerequisite": "lez_rln", "dependent": "rln"},
-    {"prerequisite": "rln", "dependent": "delivery"},
-    {"prerequisite": "storage", "dependent": "openmetrics"},
-    {"prerequisite": "delivery", "dependent": "openmetrics"},
-    {"prerequisite": "blockchain", "dependent": "openmetrics"}
+    {"prerequisite": "rln", "dependent": "delivery"}
   ],
   "orchestration": {
     "start": ["storage", "lez_rln", "rln", "membership_alloc", "delivery", "blockchain", "openmetrics"],
