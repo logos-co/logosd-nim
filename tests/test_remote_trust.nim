@@ -326,10 +326,13 @@ when defined(posix) or defined(windows):
         check checkedRemoteTrust(s).isOk
         # A conditional entry may let others in as well, whatever its condition.
         let self = winSelfSid().expect("this user's SID")
+        # [IMPL] Windows PowerShell 5.1 on its own modules only: under pwsh (CI's
+        # shell) it inherits PowerShell 7's PSModulePath, whose
+        # Microsoft.PowerShell.Security it cannot load (Get-Acl, Set-Acl).
         let (aclOut, aclRc) = execCmdEx(
-          "powershell -NoProfile -Command \"$a = Get-Acl -LiteralPath '" &
-            s.remoteTrustPath & "'; $a.SetSecurityDescriptorSddlForm('D:P(A;;FA;;;" &
-            self &
+          "powershell -NoProfile -Command \"$env:PSModulePath = $PSHOME + '\\Modules'; " &
+            "$a = Get-Acl -LiteralPath '" & s.remoteTrustPath &
+            "'; $a.SetSecurityDescriptorSddlForm('D:P(A;;FA;;;" & self &
             ")(XA;;FR;;;BU;(Member_of {SID(BU)}))', 'Access'); Set-Acl -LiteralPath '" &
             s.remoteTrustPath & "' $a\""
         )
