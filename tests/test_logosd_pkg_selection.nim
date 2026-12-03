@@ -609,13 +609,17 @@ when defined(posix) or defined(windows):
         c.dir,
         "sub-meter",
       )
-      # Wait until the subscribe stream has established its subscription, then publish!
-      sleep(500 * Slow)
-      let (pubRc, pubJ, pubRaw) =
-        c.callJson("meter_module", "read", "channel=15", "--instance", instId)
-      checkpoint pubRaw
-      check pubRc == 0
-      check pubJ{"result"}{"label"}.getStr == "published"
+      # A publication before the subscription is active reaches no one, so one
+      # follows another until the subscriber has its event.
+      let subUntil = getMonoTime() + initDuration(milliseconds = ReadyMs)
+      while true:
+        let (pubRc, pubJ, pubRaw) =
+          c.callJson("meter_module", "read", "channel=15", "--instance", instId)
+        checkpoint pubRaw
+        check pubRc == 0
+        check pubJ{"result"}{"label"}.getStr == "published"
+        if pubRc != 0 or "150" in subProc.outText or getMonoTime() >= subUntil:
+          break
       let subExit = waitExit(subProc, 20_000 * Slow)
       checkpoint "sub stdout:\n" & subProc.outText & "\nsub stderr:\n" & subProc.errText
       check subExit == 0
