@@ -472,6 +472,24 @@ when defined(posix) or defined(windows):
     checkpoint raw
     check code == 0 and j{"status"}.getStr == "ok"
 
+  proc autoGrantsOf(d: Child, instance: string): seq[string] =
+    ## The ids of the automatic grants `d` logged for `instance`, in order.
+    for line in d.errText.splitLines:
+      if "package auto-grant: issued " in line and
+          (" to " & instance in line or " for " & instance & " " in line):
+        result.add(line.split(" grant ")[^1].split(' ')[0])
+
+  proc revokeRule(target: LcnApSubject): LcnApRule =
+    ## An operator rule: lcn_call may revoke the grants whose target is `target`.
+    LcnApRule(
+      kind: LcnApRuleKind.lcn_Ap_revoke,
+      arm_lcn_Ap_revoke: LcnApRevoke(
+        subject: LcnApSubject(instances: Opt.some(@[CliInstance])),
+        targets:
+          LcnApTarget(kind: LcnApTargetKind.lcn_Ap_subject, arm_lcn_Ap_subject: target),
+      ),
+    )
+
   proc hostsGone(): bool =
     let until = getMonoTime() + initDuration(milliseconds = HostsGoneMs)
     while hostPids().len > 0:
@@ -549,7 +567,7 @@ when defined(posix) or defined(windows):
       check j2{"result"}{"reading"}{"value"}.getInt == 40
       check stopDaemonProc(d) == 0
 
-    test "logosctl module create --package end-to-end: Option 2 auto-grants, events, restart, and retire revocation":
+    test "[IMPL-DECISION G728] logosctl module create --package end-to-end: Option 2 auto-grants, events, restart; retirement keeps them, and `grant revoke` ends them under an operator rule":
       let c = newCase()
       # NOTE: NO operator rule grants lcn_call meterRoot, and NO operator rule grants
       # meter_module publish-event! Everything works via Option 2 protected auto-grants!
@@ -584,6 +602,10 @@ when defined(posix) or defined(windows):
       check "verified package: logos.meter@1.0.0" in retryText.stdout
       check "verified signer: " in retryText.stdout
       check hexOf(blake3(orgPub1)) in retryText.stdout
+      # One grant to the instance and one to lcn_call; the repeat issued none.
+      let grants = d.autoGrantsOf(instId)
+      checkpoint $grants
+      check grants.len == 2
 
       # Start instance and call via Option 2 auto-grant!
       let st = c.ctl("module", "start", "meter_module", "--instance", instId)
@@ -634,25 +656,95 @@ when defined(posix) or defined(windows):
       check rc2 == 0 and j2{"result"}{"reading"}{"value"}.getInt == 80
 
       # Startup replay of state/package-pins.cbor lets create_module work WITHOUT --package!
-      let (cc2, cj2, craw2) = c.ctlJson("module", "create", "meter_module")
+      let (cc2, cj2, craw2) =
+        c.ctlJson("module", "create", "meter_module", "--request-key", "pkg-e2e-k2")
       checkpoint craw2
       check cc2 == 0
-      check cj2{"result"}{"instance"}.getStr.len > 0
-      check cj2{"result"}{"instance"}.getStr != instId
+      let inst2 = cj2{"result"}{"instance"}.getStr
+      check inst2.len > 0
+      check inst2 != instId
+      let grants2 = d.autoGrantsOf(inst2)
+      check grants2.len == 2
 
-      # Stop & retire instId: async background worker revokes both auto-grants!
+      # [RUNTIME l.3453] Retirement revokes nothing.
       check c.ctl("module", "stop", "meter_module", "--instance", instId).code == 0
       check c.reaches(d, instId, "unloaded")
       let ret = c.ctl("module", "retire", instId)
       checkpoint ret.stdout & "\n" & ret.stderr
       check ret.code == 0
-      check eventually(
-        "auto-grants revoked on retire",
-        d,
-        proc(): bool =
-          ("package auto-grant: revoked grant" in d.errText) and
-            ("on retire of " & instId in d.errText),
+      check c.moduleOf(instId).isNil
+      # Without an operator rule `grant revoke` reaches no grant (CA l.1435).
+      for g in grants:
+        let (nc, nj, nraw) = c.ctlJson("grant", "revoke", g)
+        checkpoint nraw
+        check nc == 5 and nj{"code"}.getStr == "grant-not-found"
+      check stopDaemonProc(d) == 0
+
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          var rules = dc.policy.arm_Capability_authority.rules
+          rules.add revokeRule(LcnApSubject(packages: Opt.some(@["logos.meter"])))
+          sortSet(rules)
+          dc.policy.arm_Capability_authority.rules = rules
       )
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      check c.reaches(d, PmInstance, "ready")
+      proc nowMs(): int64 =
+        int64(epochTime() * 1000)
+
+      # The retired instance's own grant was active until now; a second revocation
+      # answers the same record.
+      let before = nowMs()
+      let (vc, vj, vraw) = c.ctlJson("grant", "revoke", grants[0])
+      checkpoint vraw
+      check vc == 0
+      check vj{"result", "grant", "grant_id"}.getStr == grants[0]
+      check vj{"result", "grant", "status"}.getStr == "revoked"
+      let revokedAt = vj{"result", "grant", "revoked_at"}.getBiggestInt
+      check revokedAt >= before and revokedAt <= nowMs()
+      let (vc2, vj2, _) = c.ctlJson("grant", "revoke", grants[0])
+      check vc2 == 0
+      check vj2{"result", "grant", "revoked_at"}.getBiggestInt == revokedAt
+      # lcn_call's grant is not one of the package's.
+      let (oc, oj, oraw) = c.ctlJson("grant", "revoke", grants[1])
+      checkpoint oraw
+      check oc == 5 and oj{"code"}.getStr == "grant-not-found"
+
+      # A repeated create brings no revoked grant back.
+      check c.ctl("grant", "revoke", grants2[0]).code == 0
+      let again =
+        c.ctl("module", "create", "meter_module", "--request-key", "pkg-e2e-k2")
+      checkpoint again.stdout & "\n" & again.stderr
+      check again.code == 0 and inst2 in again.stdout
+      check d.autoGrantsOf(inst2).len == 0
+
+      # With an index logosd cannot read, a create and a repeat issue nothing and
+      # leave the file alone; with the file back, the repeat issues what is missing.
+      let index = c.s.packageAutoGrantsPath
+      let whole = readFile(index)
+      writeFile(index, whole[0 .. ^2])
+      for key in ["pkg-e2e-k3", "pkg-e2e-k3", "pkg-e2e-k2"]:
+        let (code, j, raw) =
+          c.ctlJson("module", "create", "meter_module", "--request-key", key)
+        checkpoint raw
+        check code == 0
+        let inst = j{"result"}{"instance"}.getStr
+        check inst.len > 0
+        check d.autoGrantsOf(inst).len == 0
+        check "issued nothing for " & inst & ", the index cannot be read" in d.errText
+        check readFile(index) == whole[0 .. ^2]
+      writeFile(index, whole)
+      let (c3, j3, raw3) =
+        c.ctlJson("module", "create", "meter_module", "--request-key", "pkg-e2e-k3")
+      checkpoint raw3
+      check c3 == 0
+      check d.autoGrantsOf(j3{"result"}{"instance"}.getStr).len == 2
+      check c.ctl("module", "create", "meter_module", "--request-key", "pkg-e2e-k2").code ==
+        0
+      check d.autoGrantsOf(inst2).len == 0
+      check c.ctl("grant", "revoke").code == 1
+      check c.ctl("grant", "revoke", "a", "b").code == 1
       check stopDaemonProc(d) == 0
 
     test "all runtime pin safety refusals and offline logosctl pin list/remove":

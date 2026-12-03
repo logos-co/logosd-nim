@@ -520,9 +520,12 @@ Item 11 (CA l.104-106; DECISIONS G47).
   from the Package Manager handoff, matching CA policy `packages: [...]` and `signers: [...]` selectors;
   non-package instances carry neither).
 - **Freshness.** Identity, module, and package facts are fixed for an instance's life; `selection.signer`
-  is populated on the first verified Package Manager handoff and updated with decision-cache invalidation
-  on equal-commitment signer rotation (`PKG-0423`, `RUN-0996`); the only other transition is retirement.
-- **Failure.** A fact that is missing is an evaluation failure, never an allow or an invented deny.
+  is what the last Package Manager handoff of this run verified: none after a restart until the first
+  one, updated with decision-cache invalidation on equal-commitment signer rotation, and cleared when a
+  handoff is refused (`PKG-0423`, `PKG-0424`, `RUN-0996`; DECISIONS G726); the only other transition is
+  retirement.
+- **Failure.** A fact that is missing is an evaluation failure, never an allow or an invented deny. For a
+  missing signer that holds for the evaluations that depend on it (DECISIONS G727).
 - **Disclosure.** The facts go to the authority only.
 
 ## 12. Resource bounds
@@ -826,8 +829,11 @@ Items 18a–18c and 19.
   start; the operating system authenticates the owner ([DAEMON.md](DAEMON.md) §8). Whoever can write the
   session can change everything logosd does. Under an offline `issue` rule naming `lcn_call`,
   `logosctl grant issue` invokes `logos_capability_authority.issue_grant` via S15 within what the rule
-  allows (Step 5-8 Option 2); runtime-created package-backed instances also receive protected auto-grants
-  (source `logosd.runtime-package-grants`, revoked automatically on retirement).
+  allows (Step 5-8 Option 2), and under an offline `revoke` rule `logosctl grant revoke` invokes
+  `revoke_grant`; under an operator rule for `update_permission_settings`, `logosctl permissions set`
+  changes an operator instance's permission settings live. Runtime-created package-backed instances also
+  receive protected auto-grants (source `logosd.runtime-package-grants`). They stay when the instance
+  retires (RUNTIME l.3453; DECISIONS G728, G729).
 - **Approval presentation** (18b): none; nothing asks a user to approve anything (`logosctl module create`
   prints verified `package`, `version`, and `signer` key id/fingerprint from Runtime's execution summary
   clearly apart from manifest metadata, BCP l.386).
@@ -836,8 +842,8 @@ Items 18a–18c and 19.
   never reach a Runtime Control request or stand for the consumer.
 - **Activation** (19): the `logosctl` socket and instance, with BCP l.389's five items, are documented
   in [DAEMON.md](DAEMON.md) §7, "Activation": mechanism, admission (peer uid), selection (one instance,
-  eighteen methods, including live operator permission updates via `logosctl permissions set`, while
-  system instances are denied by S4, S5, S8 and S12), presentation handoff (socket path, worker count,
+  eighteen methods, live operator permission updates via `logosctl permissions set` only under an
+  operator rule, and system instances denied by S4, S5, S8 and S12), presentation handoff (socket path, worker count,
   idle timeout, deployment, trust
   revision, version, start time; nothing that authenticates), failure behaviour. The CLI module's socket
   is a second activation surface, documented with the same five items in [DAEMON.md](DAEMON.md) §7a:

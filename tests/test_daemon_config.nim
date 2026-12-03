@@ -17,8 +17,10 @@ import logos_sdk_common/cbor
 import logos_sdk_common/base/hex
 import logos_sdk_common/crypto/blake3
 import
-  ../logos_daemon/
-    [compose, daemon_config_types, evkey, session, sessioninit, trust_types, trustfile]
+  ../logos_daemon/[
+    compose, daemon_config_types, evkey, packagepins, session, sessioninit, trust_types,
+    trustfile,
+  ]
 import logos_core/runtime/authz
 from logos_core/runtime/store import openStore, close
 from logos_core/runtime/authscopes import evaluateRequest, AuthorityModule
@@ -1254,7 +1256,7 @@ suite "dc.policy: the system rules S1 to S5, decided by the Capability Authority
     check e.allows(rcReq(CtlInstance, "shutdown_runtime"))
     for m in [
       "start_module", "stop_module", "recover_module", "retire_module",
-      "update_configuration", "apply_configuration", "update_permission_settings",
+      "update_configuration", "apply_configuration",
     ]:
       checkpoint m
       check e.allows(rcReq(CtlInstance, m, "a"))
@@ -1272,6 +1274,42 @@ suite "dc.policy: the system rules S1 to S5, decided by the Capability Authority
     check not e.allows(rcReq(CtlInstance, "list_remote_listeners"))
     check not e.allows(eventReq(CtlInstance, "module_state_changed"))
     e.close()
+
+  test "[IMPL-DECISION G729] update_permission_settings needs an operator rule: not S3's, allowed by one at its modules, never against the system instances":
+    const method0 = "update_permission_settings"
+    var e = openPolicy(policyText())
+    check e.allows(rcReq(CtlInstance, "get_permission_settings", "a"))
+    check e.denial(rcReq(CtlInstance, method0, "a")) == DenialKind.Scope_denied
+    e.close()
+
+    proc withRule(targets: string): string =
+      dcText(
+        policy =
+          "{\"kind\": \"capability-authority\", \"source\": \"test\", \"rules\": [" &
+          """{"kind": "allow", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["update_permission_settings"]""" &
+          targets & "}]}]}",
+        extra = "\"modules\": [" & hostedModule("a") & ", " & hostedModule("b") & "]",
+      )
+
+    let system = [
+      LoaderInstanceId, AuthorityInstance, CtlInstance, OrchestratorInstance,
+      CliInstance,
+    ]
+    for (targets, allowed) in [
+      ("", true),
+      (""", "targets": {"modules": ["svc"]}""", true),
+      (""", "targets": {"modules": ["other"]}""", false),
+      # A request that changes one instance names its module only (DAEMON.md §5).
+      (""", "targets": {"instances": ["a"]}""", false),
+    ]:
+      checkpoint targets
+      e = openPolicy(withRule(targets), cli = true)
+      check e.allows(rcReq(CtlInstance, method0, "a")) == allowed
+      check not e.allows(rcReq("a", method0, "b"))
+      for s in system:
+        checkpoint s
+        check e.denial(rcReq(CtlInstance, method0, s)) == DenialKind.Target_denied
+      e.close()
 
   test "S5: orchestration is restored only by recover_module and configured only by daemon-config":
     var e = openPolicy(policyText())
@@ -1430,7 +1468,7 @@ suite "dc.policy.cli: lcn_call's system rules S6 to S8 and the events rule [IMPL
     ]:
       checkpoint m
       check e.denial(rcReq(CtlInstance, m, CliInstance)) == DenialKind.Target_denied
-      check e.allows(rcReq(CtlInstance, m, "a"))
+      check e.allows(rcReq(CtlInstance, m, "a")) == (m != "update_permission_settings")
     e.close()
 
   test "without lcn_call, none of S6 to S8":
@@ -2216,7 +2254,7 @@ suite "dc.package_manager: the Package Manager's section, its input and S9 to S1
     ]:
       checkpoint m
       check e.denial(rcReq(CtlInstance, m, PmInstance)) == DenialKind.Target_denied
-      check e.allows(rcReq(CtlInstance, m, "a"))
+      check e.allows(rcReq(CtlInstance, m, "a")) == (m != "update_permission_settings")
     e.close()
 
 suite "dc.trust: the trust file's continuity [IMPL-DECISION G137] [IMPL-DECISION G299] [D27]":
@@ -3337,7 +3375,46 @@ suite "dc.pkg: package-backed modules/declarations, PM-first ordering, allow_run
     check policyNamedModules(dc) ==
       toHashSet(["sub_m", "prov_m", "rc_m", "exec_m", "iss_t", "rev_t", "gr_t", "au_t"])
 
-  test "[5-8] S15, decided by the Capability Authority: lcn_call discovers authority and calls issue_grant only; no other method or caller":
+  test "[IMPL-DECISION G728] the index of automatic grants: what was written can be read, 4 MiB included; one byte more is refused, and so is any write over a file that cannot be read; the file stays as it is":
+    let s = freshSession()
+    let path = s.packageAutoGrantsPath
+    proc withId(size: int): Table[string, seq[string]] =
+      result["i-1"] = @["g-1", repeat('g', size)]
+
+    # Procs, so that a failed check does not print 4 MiB.
+    proc reads(entries: Table[string, seq[string]]): bool =
+      s.readAutoGrants.get == entries
+
+    proc still(bytes: string): bool =
+      readFile(path) == bytes
+
+    check s.readAutoGrants.get.len == 0
+    check s.writeAutoGrants(withId(1 shl 20)).isOk
+    let fits = (1 shl 20) + MaxAutoGrantsBytes - int(getFileSize(path))
+    check s.writeAutoGrants(withId(fits)).isOk
+    check getFileSize(path) == MaxAutoGrantsBytes
+    check reads(withId(fits))
+
+    let full = readFile(path)
+    check "larger than" in s.writeAutoGrants(withId(fits + 1)).error
+    check "larger than" in s.recordAutoGrants("i-2", @["g-2"]).error
+    check still(full)
+    check reads(withId(fits))
+
+    check s.writeAutoGrants(withId(1)).isOk
+    check s.recordAutoGrants("i-2", @["g-2", "g-3"]).isOk
+    var both = withId(1)
+    both["i-2"] = @["g-2", "g-3"]
+    check reads(both)
+
+    let good = readFile(path)
+    for bad in [good[0 .. ^2], full & "g", ""]:
+      writeFile(path, bad)
+      check s.readAutoGrants.isErr
+      check s.recordAutoGrants("i-3", @["g-4"]).isErr
+      check still(bad)
+
+  test "[5-8] [IMPL-DECISION G728] S15, decided by the Capability Authority: lcn_call discovers authority and calls issue_grant and revoke_grant only; no other method or caller":
     let caInfo = caContractInfo()
     let caRoot = caInfo.commitment.schema_root
     let issueRoot = caInfo.methods["issue_grant"]
@@ -3383,14 +3460,16 @@ suite "dc.pkg: package-backed modules/declarations, PM-first ordering, allow_run
       check e.allows(caReq(aaRoute, "renew_route", CliInstance, access = accessIssue)) ==
         cli
       check e.allows(caReq(aaCall, "issue_grant", CliInstance, decl = issueRoot)) == cli
-      # Other CA methods remain denied even with cli = true.
-      check not e.allows(
+      check e.allows(
         caReq(aaRoute, "establish_route", CliInstance, access = accessRevoke)
-      )
-      check not e.allows(caReq(aaCall, "revoke_grant", CliInstance, decl = revokeRoot))
+      ) == cli
+      check e.allows(caReq(aaCall, "revoke_grant", CliInstance, decl = revokeRoot)) ==
+        cli
+      # Other CA methods remain denied even with cli = true.
       check not e.allows(caReq(aaCall, "evaluate", CliInstance, decl = evalRoot))
       # Other instances never get S15.
       check not e.allows(caReq(aaCall, "issue_grant", "a", decl = issueRoot))
+      check not e.allows(caReq(aaCall, "revoke_grant", "a", decl = revokeRoot))
       e.close()
 
 suite "dc.facades: remote.facades, facade_freshness_ms, max_continuation_hops and composition [5-7b]":

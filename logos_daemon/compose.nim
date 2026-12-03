@@ -483,10 +483,10 @@ proc systemRules*(
         Opt.some(subjectOf("modules", [CliModule])),
       ),
     )
-    # S15 [5-8 Option 2]: lcn_call discovers the Capability Authority, holds a
-    # route to it, and calls `issue_grant` (`logosctl grant issue`). Actual
-    # grant issuance stays strictly gated by the operator's offline `issue`
-    # policy rules (CA §4).
+    # S15 [5-8 Option 2; G728]: lcn_call discovers the Capability Authority, holds
+    # a route to it, and calls `issue_grant` and `revoke_grant` (`logosctl grant
+    # issue|revoke`). The operator's offline `issue` and `revoke` policy rules
+    # decide both (CA §4, §7): without one neither does anything.
     rules.add rule(
       "allow",
       cliSubject,
@@ -500,7 +500,7 @@ proc systemRules*(
         (t("contract"), t("capability-authority")),
         (t("actions"), texts(["call", "establish-route", "renew-route"])),
         (t("providers"), subjectOf("instances", [AuthorityInstance])),
-        (t("access"), cborMap((t("methods"), texts(["issue_grant"])))),
+        (t("access"), cborMap((t("methods"), texts(["issue_grant", "revoke_grant"])))),
       ),
     )
   if pm.isSome:

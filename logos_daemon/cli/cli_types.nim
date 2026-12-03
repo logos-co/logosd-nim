@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; logos-core-nim.cli.v1: the protocol between the logosctl launcher and the\x0A; lcn_call instance\'s socket (Tier 5 step N-2; DECISIONS G344; BOOTSTRAP\x0A; l.389-395). BOOTSTRAP assigns no interoperable activation encoding or\x0A; terminal protocol, so this one is the implementation\'s own; docs/DAEMON.md\x0A; \xC2\xA77a documents it.\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; value. A connection carries one command: the launcher sends one\x0A; lcn.cli_request, with its descriptors attached to the frame\'s first byte as\x0A; SCM_RIGHTS ancillary data, in the order its fds list names them; lcn_call\x0A; answers accepted once it has taken the command, then done with the exit\x0A; status, or refused instead of both. lcn_call writes everything the user reads\x0A; to the passed descriptors itself; a reply carries no payload, argument or\x0A; provider text. The launcher cancels by shutting down its write side. (Names\x0A; ending in _request or _response are callable rules, INTERFACE \xC2\xA71.3; the\x0A; request here is lcn.cli_message.)\x0A\x0A; Lists are [* ...] (G10: no other occurrence); lcn_call checks the limits the\x0A; comments give.\x0Alcn.cli_message = {\x0A  protocol: \"logos-core-nim.cli.v1\",\x0A  ? target: lcn.cli_node_name,\x0A  output: lcn.cli_output,\x0A  fds: [* lcn.cli_fd_role],\x0A  ? deadline_ms: uint32,\x0A  command: lcn.cli_command,\x0A}\x0A\x0A; The target node\'s name: \"local\" is this Runtime (G347); absent, lcn_call\'s\x0A; default, \"local\" in N-2. lcn_call checks the name\'s syntax,\x0A; [a-z][a-z0-9_-]*.\x0Alcn.cli_node_name = tstr .size (1..63)\x0A\x0Alcn.cli_output = \"json\" / \"text\"\x0A\x0A; 2 to 16 descriptors: the first two are always stdout and stderr; each file is\x0A; the content of one @FILE argument (@- passes the launcher\'s stdin).\x0Alcn.cli_fd_role = \"stdout\" / \"stderr\" / \"file\"\x0A\x0Alcn.cli_command =\x0A  lcn.cli_call_command / lcn.cli_describe_command /\x0A  lcn.cli_subscribe_command / lcn.cli_events_command / lcn.cli_rc_command /\x0A  lcn.cli_package_command / lcn.cli_catalog_command / lcn.cli_grant_command\x0A\x0A; A provider: the instance or provider id of a module (instance and provider\x0A; are exclusive), and the contract to use, an implemented interface or earlier\x0A; contract by its root; absent, the primary contract.\x0Alcn.cli_provider = {\x0A  module: tstr .size (1..64),\x0A  ? instance: tstr .size (1..128),\x0A  ? provider: tstr .size (1..128),\x0A  ? contract: bstr .size 32,\x0A}\x0A\x0A; One call (D26: named arguments only). args (at most 256) and json are\x0A; exclusive; json is one JSON object, the whole request.\x0Alcn.cli_call_command = {\x0A  op: \"call\",\x0A  provider: lcn.cli_provider,\x0A  method: tstr .size (1..128),\x0A  ? args: [* lcn.cli_arg],\x0A  ? json: tstr .size (1..1048576),\x0A}\x0A\x0A; key=value, or key=@FILE: fd indexes the message\'s fds, a \"file\" role.\x0Alcn.cli_arg = lcn.cli_text_arg / lcn.cli_file_arg\x0A\x0Alcn.cli_text_arg = {\x0A  kind: \"text\",\x0A  name: tstr .size (1..128),\x0A  value: tstr .size (0..65536),\x0A}\x0A\x0Alcn.cli_file_arg = {\x0A  kind: \"file\",\x0A  name: tstr .size (1..128),\x0A  fd: uint8,\x0A}\x0A\x0Alcn.cli_describe_command = {\x0A  op: \"describe\",\x0A  provider: lcn.cli_provider,\x0A}\x0A\x0A; A stream ends at count events, after for_ms, at the launcher\'s EOF, or when\x0A; lcn_call ends it (G349).\x0Alcn.cli_subscribe_command = {\x0A  op: \"subscribe\",\x0A  provider: lcn.cli_provider,\x0A  event: tstr .size (1..128),\x0A  ? count: uint32,\x0A  ? for_ms: uint32,\x0A}\x0A\x0A; The target Runtime\'s own Runtime Control events; names (1 to 16) absent:\x0A; the default set, the three the events rule grants (G346).\x0Alcn.cli_events_command = {\x0A  op: \"events\",\x0A  ? names: [* tstr .size (1..128)],\x0A  ? count: uint32,\x0A  ? for_ms: uint32,\x0A}\x0A\x0A; Runtime Control at a named node, through lcn_call\'s binding for it (RUNTIME\x0A; l.229; G347): reserved for Tier 5 step 5-7a, refused until then. params is\x0A; the method\'s deterministic-CBOR request.\x0Alcn.cli_rc_command = {\x0A  op: \"rc\",\x0A  method: tstr .size (1..64),\x0A  params: bstr .size (0..1048576),\x0A}\x0A\x0A; The Package Manager\'s methods (PACKAGE MANAGER \xC2\xA715; Tier 5 step 5-6b-3;\x0A; DECISIONS G503), on the composed logos_package_manager instance through\x0A; lcn_call\'s routes. action names the method: list (list_installed_packages,\x0A; every page), inspect (inspect_package), install, remove and update (their\x0A; *_package methods; progress follows operation_progress), handoff\x0A; (get_runtime_handoff for module), and watch (watch_installed_packages and\x0A; installed_packages_changed: a stream, ended as subscribe\'s is). package and\x0A; version name a package, or filter list; to is update\'s target version. The\x0A; bounds are the Package Manager\'s (PM \xC2\xA74, \xC2\xA715); its own rules check every\x0A; value again.\x0Alcn.cli_package_command = {\x0A  op: \"package\",\x0A  action: lcn.cli_package_action,\x0A  ? package: tstr .size (1..128),\x0A  ? version: tstr .size (1..128),\x0A  ? to: tstr .size (1..128),\x0A  ? module: tstr .size (1..64),\x0A  ? progress: bool,\x0A  ? count: uint32,\x0A  ? for_ms: uint32,\x0A}\x0A\x0Alcn.cli_package_action =\x0A  \"list\" / \"inspect\" / \"install\" / \"remove\" / \"update\" / \"handoff\" / \"watch\"\x0A\x0A; The Package Manager\'s catalog (list_packages, every page), package a\x0A; filter.\x0Alcn.cli_catalog_command = {\x0A  op: \"catalog\",\x0A  action: \"list\",\x0A  ? package: tstr .size (1..128),\x0A}\x0A\x0A; Capability Authority grant issuance (Step 5-8 Option 2; S15), on the composed\x0A; logos_capability_authority instance through lcn_call\'s route. contract is a\x0A; 32-byte schema root; actions are provider-access actions; providers are local\x0A; instance ids or provider ids; methods / publish_events / subscribe_events are\x0A; 32-byte declaration roots; expires_in_ms is relative to issue time.\x0Alcn.cli_grant_command = {\x0A  op: \"grant\",\x0A  action: \"issue\",\x0A  target_instance: tstr .size (1..128),\x0A  contract: bstr .size 32,\x0A  actions: [* lcn.cli_grant_action],\x0A  ? providers: [* tstr .size (1..128)],\x0A  ? methods: [* bstr .size 32],\x0A  ? publish_events: [* bstr .size 32],\x0A  ? subscribe_events: [* bstr .size 32],\x0A  ? expires_in_ms: uint64,\x0A}\x0A\x0Alcn.cli_grant_action =\x0A  \"discover\" / \"establish-route\" / \"renew-route\" / \"call\" / \"publish-event\" /\x0A  \"subscribe-event\"\x0A\x0Alcn.cli_reply = {\x0A  protocol: \"logos-core-nim.cli.v1\",\x0A  outcome: lcn.cli_outcome,\x0A}\x0A\x0Alcn.cli_outcome = lcn.cli_accepted / lcn.cli_done / lcn.cli_refused\x0A\x0Alcn.cli_accepted = { status: \"accepted\" }\x0A\x0A; The launcher\'s exit status (G349).\x0Alcn.cli_done = { status: \"done\", exit: uint8 }\x0A\x0A; A frame or a command lcn_call refuses before taking it; the connection is\x0A; closed after it and every descriptor that arrived is closed.\x0Alcn.cli_refused = {\x0A  status: \"refused\",\x0A  reason: \"protocol\" / \"too-large\" / \"busy\" / \"closing\",\x0A  ? message: tstr .size (0..512),\x0A}\x0A"
+  primaryDocument = "; logos-core-nim.cli.v1: the protocol between the logosctl launcher and the\x0A; lcn_call instance\'s socket (Tier 5 step N-2; DECISIONS G344; BOOTSTRAP\x0A; l.389-395). BOOTSTRAP assigns no interoperable activation encoding or\x0A; terminal protocol, so this one is the implementation\'s own; docs/DAEMON.md\x0A; \xC2\xA77a documents it.\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; value. A connection carries one command: the launcher sends one\x0A; lcn.cli_request, with its descriptors attached to the frame\'s first byte as\x0A; SCM_RIGHTS ancillary data, in the order its fds list names them; lcn_call\x0A; answers accepted once it has taken the command, then done with the exit\x0A; status, or refused instead of both. lcn_call writes everything the user reads\x0A; to the passed descriptors itself; a reply carries no payload, argument or\x0A; provider text. The launcher cancels by shutting down its write side. (Names\x0A; ending in _request or _response are callable rules, INTERFACE \xC2\xA71.3; the\x0A; request here is lcn.cli_message.)\x0A\x0A; Lists are [* ...] (G10: no other occurrence); lcn_call checks the limits the\x0A; comments give.\x0Alcn.cli_message = {\x0A  protocol: \"logos-core-nim.cli.v1\",\x0A  ? target: lcn.cli_node_name,\x0A  output: lcn.cli_output,\x0A  fds: [* lcn.cli_fd_role],\x0A  ? deadline_ms: uint32,\x0A  command: lcn.cli_command,\x0A}\x0A\x0A; The target node\'s name: \"local\" is this Runtime (G347); absent, lcn_call\'s\x0A; default, \"local\" in N-2. lcn_call checks the name\'s syntax,\x0A; [a-z][a-z0-9_-]*.\x0Alcn.cli_node_name = tstr .size (1..63)\x0A\x0Alcn.cli_output = \"json\" / \"text\"\x0A\x0A; 2 to 16 descriptors: the first two are always stdout and stderr; each file is\x0A; the content of one @FILE argument (@- passes the launcher\'s stdin).\x0Alcn.cli_fd_role = \"stdout\" / \"stderr\" / \"file\"\x0A\x0Alcn.cli_command =\x0A  lcn.cli_call_command / lcn.cli_describe_command /\x0A  lcn.cli_subscribe_command / lcn.cli_events_command / lcn.cli_rc_command /\x0A  lcn.cli_package_command / lcn.cli_catalog_command / lcn.cli_grant_command /\x0A  lcn.cli_grant_revoke_command\x0A\x0A; A provider: the instance or provider id of a module (instance and provider\x0A; are exclusive), and the contract to use, an implemented interface or earlier\x0A; contract by its root; absent, the primary contract.\x0Alcn.cli_provider = {\x0A  module: tstr .size (1..64),\x0A  ? instance: tstr .size (1..128),\x0A  ? provider: tstr .size (1..128),\x0A  ? contract: bstr .size 32,\x0A}\x0A\x0A; One call (D26: named arguments only). args (at most 256) and json are\x0A; exclusive; json is one JSON object, the whole request.\x0Alcn.cli_call_command = {\x0A  op: \"call\",\x0A  provider: lcn.cli_provider,\x0A  method: tstr .size (1..128),\x0A  ? args: [* lcn.cli_arg],\x0A  ? json: tstr .size (1..1048576),\x0A}\x0A\x0A; key=value, or key=@FILE: fd indexes the message\'s fds, a \"file\" role.\x0Alcn.cli_arg = lcn.cli_text_arg / lcn.cli_file_arg\x0A\x0Alcn.cli_text_arg = {\x0A  kind: \"text\",\x0A  name: tstr .size (1..128),\x0A  value: tstr .size (0..65536),\x0A}\x0A\x0Alcn.cli_file_arg = {\x0A  kind: \"file\",\x0A  name: tstr .size (1..128),\x0A  fd: uint8,\x0A}\x0A\x0Alcn.cli_describe_command = {\x0A  op: \"describe\",\x0A  provider: lcn.cli_provider,\x0A}\x0A\x0A; A stream ends at count events, after for_ms, at the launcher\'s EOF, or when\x0A; lcn_call ends it (G349).\x0Alcn.cli_subscribe_command = {\x0A  op: \"subscribe\",\x0A  provider: lcn.cli_provider,\x0A  event: tstr .size (1..128),\x0A  ? count: uint32,\x0A  ? for_ms: uint32,\x0A}\x0A\x0A; The target Runtime\'s own Runtime Control events; names (1 to 16) absent:\x0A; the default set, the three the events rule grants (G346).\x0Alcn.cli_events_command = {\x0A  op: \"events\",\x0A  ? names: [* tstr .size (1..128)],\x0A  ? count: uint32,\x0A  ? for_ms: uint32,\x0A}\x0A\x0A; Runtime Control at a named node, through lcn_call\'s binding for it (RUNTIME\x0A; l.229; G347): reserved for Tier 5 step 5-7a, refused until then. params is\x0A; the method\'s deterministic-CBOR request.\x0Alcn.cli_rc_command = {\x0A  op: \"rc\",\x0A  method: tstr .size (1..64),\x0A  params: bstr .size (0..1048576),\x0A}\x0A\x0A; The Package Manager\'s methods (PACKAGE MANAGER \xC2\xA715; Tier 5 step 5-6b-3;\x0A; DECISIONS G503), on the composed logos_package_manager instance through\x0A; lcn_call\'s routes. action names the method: list (list_installed_packages,\x0A; every page), inspect (inspect_package), install, remove and update (their\x0A; *_package methods; progress follows operation_progress), handoff\x0A; (get_runtime_handoff for module), and watch (watch_installed_packages and\x0A; installed_packages_changed: a stream, ended as subscribe\'s is). package and\x0A; version name a package, or filter list; to is update\'s target version. The\x0A; bounds are the Package Manager\'s (PM \xC2\xA74, \xC2\xA715); its own rules check every\x0A; value again.\x0Alcn.cli_package_command = {\x0A  op: \"package\",\x0A  action: lcn.cli_package_action,\x0A  ? package: tstr .size (1..128),\x0A  ? version: tstr .size (1..128),\x0A  ? to: tstr .size (1..128),\x0A  ? module: tstr .size (1..64),\x0A  ? progress: bool,\x0A  ? count: uint32,\x0A  ? for_ms: uint32,\x0A}\x0A\x0Alcn.cli_package_action =\x0A  \"list\" / \"inspect\" / \"install\" / \"remove\" / \"update\" / \"handoff\" / \"watch\"\x0A\x0A; The Package Manager\'s catalog (list_packages, every page), package a\x0A; filter.\x0Alcn.cli_catalog_command = {\x0A  op: \"catalog\",\x0A  action: \"list\",\x0A  ? package: tstr .size (1..128),\x0A}\x0A\x0A; Capability Authority grant issuance (Step 5-8 Option 2; S15), on the composed\x0A; logos_capability_authority instance through lcn_call\'s route. contract is a\x0A; 32-byte schema root; actions are provider-access actions; providers are local\x0A; instance ids or provider ids; methods / publish_events / subscribe_events are\x0A; 32-byte declaration roots; expires_in_ms is relative to issue time.\x0Alcn.cli_grant_command = {\x0A  op: \"grant\",\x0A  action: \"issue\",\x0A  target_instance: tstr .size (1..128),\x0A  contract: bstr .size 32,\x0A  actions: [* lcn.cli_grant_action],\x0A  ? providers: [* tstr .size (1..128)],\x0A  ? methods: [* bstr .size 32],\x0A  ? publish_events: [* bstr .size 32],\x0A  ? subscribe_events: [* bstr .size 32],\x0A  ? expires_in_ms: uint64,\x0A}\x0A\x0A; Capability Authority grant revocation (revoke_grant), on the same route. The\x0A; operator\'s own revoke policy rules decide it (DECISIONS G728).\x0Alcn.cli_grant_revoke_command = {\x0A  op: \"grant\",\x0A  action: \"revoke\",\x0A  grant_id: tstr .size (1..128),\x0A}\x0A\x0Alcn.cli_grant_action =\x0A  \"discover\" / \"establish-route\" / \"renew-route\" / \"call\" / \"publish-event\" /\x0A  \"subscribe-event\"\x0A\x0Alcn.cli_reply = {\x0A  protocol: \"logos-core-nim.cli.v1\",\x0A  outcome: lcn.cli_outcome,\x0A}\x0A\x0Alcn.cli_outcome = lcn.cli_accepted / lcn.cli_done / lcn.cli_refused\x0A\x0Alcn.cli_accepted = { status: \"accepted\" }\x0A\x0A; The launcher\'s exit status (G349).\x0Alcn.cli_done = { status: \"done\", exit: uint8 }\x0A\x0A; A frame or a command lcn_call refuses before taking it; the connection is\x0A; closed after it and every descriptor that arrived is closed.\x0Alcn.cli_refused = {\x0A  status: \"refused\",\x0A  reason: \"protocol\" / \"too-large\" / \"busy\" / \"closing\",\x0A  ? message: tstr .size (0..512),\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -63,6 +63,7 @@ type
     lcn_Cli_describe_command
     lcn_Cli_events_command
     lcn_Cli_grant_command
+    lcn_Cli_grant_revoke_command
     lcn_Cli_package_command
     lcn_Cli_rc_command
     lcn_Cli_subscribe_command
@@ -79,6 +80,8 @@ type
       arm_lcn_Cli_events_command*: LcnCliEventsCommand
     of LcnCliCommandKind.lcn_Cli_grant_command:
       arm_lcn_Cli_grant_command*: LcnCliGrantCommand
+    of LcnCliCommandKind.lcn_Cli_grant_revoke_command:
+      arm_lcn_Cli_grant_revoke_command*: LcnCliGrantRevokeCommand
     of LcnCliCommandKind.lcn_Cli_package_command:
       arm_lcn_Cli_package_command*: LcnCliPackageCommand
     of LcnCliCommandKind.lcn_Cli_rc_command:
@@ -153,6 +156,11 @@ type
     publish_events*: Opt[seq[seq[byte]]]
     subscribe_events*: Opt[seq[seq[byte]]]
     target_instance*: string
+
+  LcnCliGrantRevokeCommand* = object
+    action*: string = "revoke"
+    grant_id*: string
+    op*: string = "grant"
 
   LcnCliMessage* = object
     command*: LcnCliCommand
@@ -323,6 +331,10 @@ proc toCbor*(x: LcnCliGrantCommand): CborValue
 proc fromChecked*(T: type LcnCliGrantCommand, v: CborValue): LcnCliGrantCommand
 proc stepEncLcnCliGrantCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnCliGrantCommand*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnCliGrantRevokeCommand): CborValue
+proc fromChecked*(T: type LcnCliGrantRevokeCommand, v: CborValue): LcnCliGrantRevokeCommand
+proc stepEncLcnCliGrantRevokeCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCliGrantRevokeCommand*(w: var DecWork, v: CborValue, dst: pointer)
 proc toCbor*(x: LcnCliMessage): CborValue
 proc fromChecked*(T: type LcnCliMessage, v: CborValue): LcnCliMessage
 proc stepEncLcnCliMessage*(w: var EncWork, src: pointer, dst: ptr CborValue)
@@ -525,6 +537,8 @@ proc stepEncLcnCliCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     w.later(stepEncLcnCliEventsCommand, addr x.arm_lcn_Cli_events_command, addr dst[])
   of LcnCliCommandKind.lcn_Cli_grant_command:
     w.later(stepEncLcnCliGrantCommand, addr x.arm_lcn_Cli_grant_command, addr dst[])
+  of LcnCliCommandKind.lcn_Cli_grant_revoke_command:
+    w.later(stepEncLcnCliGrantRevokeCommand, addr x.arm_lcn_Cli_grant_revoke_command, addr dst[])
   of LcnCliCommandKind.lcn_Cli_package_command:
     w.later(stepEncLcnCliPackageCommand, addr x.arm_lcn_Cli_package_command, addr dst[])
   of LcnCliCommandKind.lcn_Cli_rc_command:
@@ -559,6 +573,9 @@ proc stepDecLcnCliCommand*(w: var DecWork, v: CborValue, dst: pointer) =
   of 7:
     r[] = LcnCliCommand(kind: LcnCliCommandKind.lcn_Cli_subscribe_command)
     w.later(stepDecLcnCliSubscribeCommand, v, addr r.arm_lcn_Cli_subscribe_command)
+  of 8:
+    r[] = LcnCliCommand(kind: LcnCliCommandKind.lcn_Cli_grant_revoke_command)
+    w.later(stepDecLcnCliGrantRevokeCommand, v, addr r.arm_lcn_Cli_grant_revoke_command)
   else:
     raiseAssert "a checked value selects a known arm"
 
@@ -887,6 +904,34 @@ proc toCbor*(x: LcnCliGrantCommand): CborValue =
 proc fromChecked*(T: type LcnCliGrantCommand, v: CborValue): LcnCliGrantCommand =
   var r: LcnCliGrantCommand
   runDec(stepDecLcnCliGrantCommand, v, addr r)
+  r
+
+proc stepEncLcnCliGrantRevokeCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCliGrantRevokeCommand](src)
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](3))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("action")
+  node.entries[k].value = cbor("revoke")
+  inc k
+  node.entries[k].key = cbor("grant_id")
+  node.entries[k].value = cbor(x.grant_id)
+  inc k
+  node.entries[k].key = cbor("op")
+  node.entries[k].value = cbor("grant")
+  inc k
+
+proc stepDecLcnCliGrantRevokeCommand*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCliGrantRevokeCommand](dst)
+  r[] = LcnCliGrantRevokeCommand()
+  r.grant_id = v.lookup("grant_id").get.text
+
+proc toCbor*(x: LcnCliGrantRevokeCommand): CborValue =
+  runEnc(stepEncLcnCliGrantRevokeCommand, addr x)
+
+proc fromChecked*(T: type LcnCliGrantRevokeCommand, v: CborValue): LcnCliGrantRevokeCommand =
+  var r: LcnCliGrantRevokeCommand
+  runDec(stepDecLcnCliGrantRevokeCommand, v, addr r)
   r
 
 proc stepEncLcnCliMessage*(w: var EncWork, src: pointer, dst: ptr CborValue) =
@@ -1569,6 +1614,20 @@ proc encode*(x: LcnCliGrantCommand): Result[seq[byte], string] =
 proc decode*(T: type LcnCliGrantCommand, data: openArray[byte]): Result[LcnCliGrantCommand, string] =
   ## One deterministic-CBOR `lcn.cli_grant_command` value.
   let v = ?generatedSchema().decodeChecked("lcn.cli_grant_command", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnCliGrantRevokeCommand, v: CborValue): Result[LcnCliGrantRevokeCommand, string] =
+  ## A value checked against `lcn.cli_grant_revoke_command`.
+  ?generatedSchema().check("lcn.cli_grant_revoke_command", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnCliGrantRevokeCommand): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.cli_grant_revoke_command`.
+  generatedSchema().encodeChecked("lcn.cli_grant_revoke_command", toCbor(x))
+
+proc decode*(T: type LcnCliGrantRevokeCommand, data: openArray[byte]): Result[LcnCliGrantRevokeCommand, string] =
+  ## One deterministic-CBOR `lcn.cli_grant_revoke_command` value.
+  let v = ?generatedSchema().decodeChecked("lcn.cli_grant_revoke_command", data)
   ok(fromChecked(T, v))
 
 proc fromCbor*(T: type LcnCliMessage, v: CborValue): Result[LcnCliMessage, string] =

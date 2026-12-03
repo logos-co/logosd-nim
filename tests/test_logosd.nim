@@ -2257,12 +2257,49 @@ when defined(posix) or defined(windows):
       check "orchestrator: lcn_orchestrator: preparation" notin log
       check hostsGone()
 
-    test "permissions set: live clear/re-grant, @FILE, stale revision, system protection, and restart persistence":
+    test "[IMPL-DECISION G729] permissions set: refused without an operator rule; with one, live clear/re-grant, @FILE, stale revision, system protection, and restart persistence":
       let c = newCase()
       check c.initHosted(start = true).code == 0
       c.editConfig(
         proc(dc: var LcnDaemonConfig) =
           dc.cli = Opt.some(LcnDcCli(artifact: Opt.some(cliArt)))
+      )
+      # No system rule allows it.
+      let d0 = c.start("logosd-0")
+      c.expectReady(d0)
+      check c.reaches(ChatterInstance, "ready")
+      let (noRuleCode, noRule) =
+        c.ctlJson("permissions", "set", ChatterInstance, "--clear")
+      check noRuleCode == 4
+      check noRule{"code"}.getStr == "NOT_AUTHORISED"
+      check c.state(ChatterInstance) == "ready"
+      check d0.stopped == 0
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          var rules = dc.policy.arm_Capability_authority.rules
+          rules.add LcnApRule(
+            kind: LcnApRuleKind.lcn_Ap_allow,
+            arm_lcn_Ap_allow: LcnApAllow(
+              subject: LcnApSubject(instances: Opt.some(@[CtlInstance])),
+              scopes: @[
+                LcnApScope(
+                  kind: LcnApScopeKind.lcn_Ap_runtime_control,
+                  arm_lcn_Ap_runtime_control: LcnApRuntimeControl(
+                    methods: Opt.some(
+                      @[
+                        LcnApDecl(
+                          kind: LcnApDeclKind.Tstr,
+                          arm_Tstr: "update_permission_settings",
+                        )
+                      ]
+                    )
+                  ),
+                )
+              ],
+            ),
+          )
+          sortSet(rules)
+          dc.policy.arm_Capability_authority.rules = rules
       )
       let d = c.start()
       c.expectReady(d)

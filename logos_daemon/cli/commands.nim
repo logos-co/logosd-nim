@@ -2302,7 +2302,7 @@ proc runRc(c: Ctx, cmd: LcnCliRcCommand): Result[void, Stop] =
     return err(outputStop(error))
   ok()
 
-# Capability Authority grant issuance (Step 5-8 Option 2; S15) ------------------------------
+# Capability Authority grant issuance and revocation (Step 5-8 Option 2; S15) ------------------------------
 
 func grantActionName(a: LcnCliGrantActionKind): string =
   case a
@@ -2546,6 +2546,70 @@ proc runGrant(c: Ctx, cmd: LcnCliGrantCommand): Result[void, Stop] =
     return err(outputStop(error))
   ok()
 
+proc runGrantRevoke(c: Ctx, cmd: LcnCliGrantRevokeCommand): Result[void, Stop] =
+  ## [IMPL-DECISION G728; S15] `logos_capability_authority.revoke_grant` on
+  ## `authority`, through lcn_call's route. The operator's offline `revoke`
+  ## policy rules decide it, as `issue` rules decide `runGrant`.
+  let selfResp = rcCall(
+    c.rc,
+    "get_self",
+    LogosNSRuntimeControlGetSelfRequest(),
+    LogosNSRuntimeControlGetSelfResponse,
+    c.cancelFd,
+  ).valueOr:
+    return err(c.rcStop(error))
+  let p = ?c.provider(
+    LcnCliProvider(
+      module: "logos_capability_authority", instance: Opt.some("authority")
+    )
+  )
+  let request = cborMap(
+    (
+      cbor("consumer"),
+      cborMap(
+        (cbor("runtime_instance_id"), cbor(selfResp.consumer.runtime_instance_id)),
+        (cbor("module_instance_id"), cbor(selfResp.consumer.module_instance_id)),
+      ),
+    ),
+    (cbor("grant_id"), cbor(cmd.grant_id)),
+  )
+  let callRes = ?c.within.pmSend(p, "revoke_grant", request)
+  if callRes.cancelled:
+    return err(cancelled())
+  if not callRes.ok:
+    return err(classify(callRes))
+  let v = decodeCbor(callRes.response).valueOr:
+    return err(
+      Stop(
+        exit: ExitProvider,
+        code: $ecModule,
+        message: "the Capability Authority answer is not Logos deterministic CBOR",
+      )
+    )
+  let errArm = v.lookup("error")
+  if errArm.isSome:
+    let code = errArm.get.textOf("code")
+    let detail = errArm.get.textOf("message")
+    let msg =
+      "grant revocation failed (" & code & ")" &
+      (if detail.len > 0: ": " & detail else: "")
+    return err(Stop(exit: ExitProvider, code: code, message: msg))
+  let grant = v.lookup("grant")
+  if grant.isNone:
+    return err(
+      Stop(
+        exit: ExitProvider,
+        code: $ecModule,
+        message: "unexpected revoke_grant response shape",
+      )
+    )
+  let text =
+    "grant " & grant.get.textOf("grant_id") & " (status " & grant.get.textOf("status") &
+    ")"
+  c.pres.done(jsonOf(v), text).isOkOr:
+    return err(outputStop(error))
+  ok()
+
 # A request ---------------------------------------------------------------------------------
 
 func what(cmd: LcnCliCommand): string =
@@ -2572,6 +2636,8 @@ func what(cmd: LcnCliCommand): string =
     "catalog list"
   of LcnCliCommandKind.lcn_Cli_grant_command:
     "grant issue"
+  of LcnCliCommandKind.lcn_Cli_grant_revoke_command:
+    "grant revoke"
 
 proc run*(env: Env, job: Job): Done =
   ## [G344-G349, G418] One request: its output written to the launcher's
@@ -2653,6 +2719,8 @@ proc run*(env: Env, job: Job): Done =
       r = runCatalog(c, job.msg.command.arm_lcn_Cli_catalog_command)
     of LcnCliCommandKind.lcn_Cli_grant_command:
       r = runGrant(c, job.msg.command.arm_lcn_Cli_grant_command)
+    of LcnCliCommandKind.lcn_Cli_grant_revoke_command:
+      r = runGrantRevoke(c, job.msg.command.arm_lcn_Cli_grant_revoke_command)
     of LcnCliCommandKind.lcn_Cli_rc_command:
       r = runRc(c, job.msg.command.arm_lcn_Cli_rc_command)
   when defined(windows):

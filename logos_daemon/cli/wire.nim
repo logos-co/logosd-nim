@@ -606,14 +606,23 @@ func isJson*(m: LcnCliMessage): bool =
 
 func opName*(c: LcnCliCommand): string =
   case c.kind
-  of LcnCliCommandKind.lcn_Cli_call_command: "call"
-  of LcnCliCommandKind.lcn_Cli_describe_command: "describe"
-  of LcnCliCommandKind.lcn_Cli_subscribe_command: "subscribe"
-  of LcnCliCommandKind.lcn_Cli_events_command: "events"
-  of LcnCliCommandKind.lcn_Cli_rc_command: "rc"
-  of LcnCliCommandKind.lcn_Cli_package_command: "package"
-  of LcnCliCommandKind.lcn_Cli_catalog_command: "catalog"
-  of LcnCliCommandKind.lcn_Cli_grant_command: "grant"
+  of LcnCliCommandKind.lcn_Cli_call_command:
+    "call"
+  of LcnCliCommandKind.lcn_Cli_describe_command:
+    "describe"
+  of LcnCliCommandKind.lcn_Cli_subscribe_command:
+    "subscribe"
+  of LcnCliCommandKind.lcn_Cli_events_command:
+    "events"
+  of LcnCliCommandKind.lcn_Cli_rc_command:
+    "rc"
+  of LcnCliCommandKind.lcn_Cli_package_command:
+    "package"
+  of LcnCliCommandKind.lcn_Cli_catalog_command:
+    "catalog"
+  of LcnCliCommandKind.lcn_Cli_grant_command,
+      LcnCliCommandKind.lcn_Cli_grant_revoke_command:
+    "grant"
 
 func checkMessage*(m: LcnCliMessage, received: int): Result[void, string] =
   ## [G344] The bounds cli.cddl gives in comments (G10 has no occurrence
@@ -677,7 +686,9 @@ func checkMessage*(m: LcnCliMessage, received: int): Result[void, string] =
     if m.fds.len != 2:
       return err(c.opName & " takes no file")
   of LcnCliCommandKind.lcn_Cli_rc_command, LcnCliCommandKind.lcn_Cli_package_command,
-      LcnCliCommandKind.lcn_Cli_catalog_command, LcnCliCommandKind.lcn_Cli_grant_command:
+      LcnCliCommandKind.lcn_Cli_catalog_command,
+      LcnCliCommandKind.lcn_Cli_grant_command,
+      LcnCliCommandKind.lcn_Cli_grant_revoke_command:
     if m.fds.len != 2:
       return err(c.opName & " takes no file")
   ok()
