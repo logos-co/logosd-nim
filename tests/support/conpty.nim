@@ -149,8 +149,14 @@ proc spawn*(
   discard closeHandle(pi.hThread)
   PtyChild(pid: int(pi.dwProcessId), process: pi.hProcess)
 
+const
+  CtrlC* = "\x03"
+  CtrlBreak* = "\x1b[3;70;3;1;8;1_"
+    ## The key itself (VK_CANCEL, down, with Ctrl): no character means it. It is the
+    ## form that Windows' own terminal sends each key in.
+
 proc typeKeys*(p: ConPty, text: string) =
-  ## Keys, as a terminal sends them: "\x03" is Ctrl+C.
+  ## Keys, as a terminal sends them.
   var n: int32 = 0
   doAssert writeFile(p.keys, unsafeAddr text[0], int32(text.len), addr n, nil) != 0
 
