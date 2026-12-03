@@ -2228,15 +2228,21 @@ line, whoever wrote it, ends it, starts another or moves a terminal's cursor.
 
 The Runtime keeps a diagnostic for what it reports to no caller: a publication it could not deliver
 (RUNTIME l.1149), a call record it could not keep (RUNTIME l.1672), state it could not persist, a state
-transfer (§11), a module's or the Module Loader's reported failure, and the like. logosd logs each as
-`runtime: <text>`, at `warn` for a call record not kept and for state not persisted, at `info` otherwise.
+transfer (§11), a module's or the Module Loader's reported failure, what a failed `_MODULE_init` said, and
+the like. logosd logs each as `runtime: <text>`, at `warn` for a call record not kept and for state not
+persisted, at `info` otherwise.
 This is the logging integration BCP l.557-559 describes, and it states what that asks:
 
 - **Attribution.** Text the Runtime did not write is quoted, cut to 256 bytes (`...` marks a cut) and
-  followed by `(text from <who>)`: the instance whose reported failure it is, `logos_module_loader` for
-  the Loader's, or `the transport serving <provider>` for a publication or link failure a Module Host
-  reported. It is that supplier's word and no evidence of another module's identity (BCP l.558).
-  Everything else in a `runtime:` line is the Runtime's.
+  followed by `(text from <who>)`: the instance whose reported or initialization failure it is,
+  `logos_module_loader` for the Loader's, or `the transport serving <provider>` for a publication or link
+  failure a Module Host reported. It is that supplier's word and no evidence of another module's identity
+  (BCP l.558). Everything else in a `runtime:` line is the Runtime's.
+- **A module that does not start.** `runtime: the initialization of <instance> failed: <code>: "<message>"
+  (text from <instance>)` has what the module's `_MODULE_init` returned, such as the configuration field it
+  refused (core G796). It is only here: `logosctl` shows the instance as `initialization-failed`, and module
+  records carry no message. The text is the module's, so a module that quotes a secret there has put it in
+  this log.
 - **Who can read it.** The log is logosd's stderr, which only the service manager receives: the owner's
   user journal under systemd (`journalctl --user -u logosd`), `~/Library/Logs/logosd.log` under launchd
   (§13), or `<session>/logs/logosd.log` (0600 in a 0700 directory) when `logosctl daemon start` started
