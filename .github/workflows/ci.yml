@@ -24,30 +24,30 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: [bladerunner-linux, ubuntu-24.04-arm, bladerunner-macos]
         group: [orc-spec, refc, orc-release, asan, tsan, msan]
         shard: [1]
         exclude:
-          - os: macos-latest
+          - os: bladerunner-macos
             group: asan
-          - os: macos-latest
+          - os: bladerunner-macos
             group: tsan
-          - os: macos-latest
+          - os: bladerunner-macos
             group: msan
         include:
-          - os: ubuntu-latest
+          - os: bladerunner-linux
             group: asan
             shard: 2
           - os: ubuntu-24.04-arm
             group: asan
             shard: 2
-          - os: ubuntu-latest
+          - os: bladerunner-linux
             group: msan
             shard: 2
           - os: ubuntu-24.04-arm
             group: msan
             shard: 2
-          - os: ubuntu-latest
+          - os: bladerunner-linux
             group: msan
             shard: 3
           - os: ubuntu-24.04-arm
@@ -90,7 +90,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [bladerunner-linux, bladerunner-macos]
         task: [test, test_refc]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
