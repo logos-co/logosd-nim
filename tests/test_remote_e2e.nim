@@ -860,22 +860,45 @@ when defined(posix) or defined(windows):
       check c2Json{"result", "label"}.getStr == "ch8"
 
       # 3. subscribe --node b (channel 24 publishes meter.changed_event)
+      let subFor = $(15 * Slow) & "s" # [G951] scaled, as the triggers' deadline
       let subChild = spawnChild(
         ctlExe,
         @[
           "--session-dir", p.sA.dir, "--json", "subscribe", "meter_module", "changed",
-          "--count", "1", "--for", "15s", "--node", "b",
+          "--count", "1", "--for", subFor, "--node", "b",
         ],
         p.base,
         "sub-b",
       )
       sleep(800 * Slow)
-      let (trigCode, _, trigRaw) = ctlJson(
-        p.sA, p.base, "call", "meter_module", "read", "channel=24", "--node", "b"
-      )
+      # [DECISIONS G951] A publication before the subscription is active
+      # reaches no one, and is still answered OK; the `--json` subscriber says
+      # nothing until its event. So the trigger repeats until the subscriber
+      # has its one event, as at v0.5.0 (this reverses M12.1): under load node
+      # b computed the publication's targets before it recorded the
+      # subscription (winvm.lan, 5 of 20 runs; daemon CI run 47365409037).
+      let trigDeadline = getMonoTime() + initDuration(milliseconds = 15_000 * Slow)
+      var trigCode = -1
+      var trigRaw = ""
+      var subExit = -1
+      var triggers = 0
+      while getMonoTime() < trigDeadline:
+        let (tc, _, tr) = ctlJson(
+          p.sA, p.base, "call", "meter_module", "read", "channel=24", "--node", "b"
+        )
+        inc triggers
+        trigCode = tc
+        trigRaw = tr
+        if tc != 0:
+          break # the first trigger that fails is the one checked
+        subExit = waitExit(subChild, 1_000 * Slow)
+        if subExit >= 0:
+          break
+      echo "  ", triggers, " trigger(s) until the subscriber ended (exit ", subExit, ")"
       checkpoint trigRaw
       check trigCode == 0
-      let subExit = waitExit(subChild, 15_000 * Slow)
+      if subExit < 0:
+        subExit = waitExit(subChild, 15_000 * Slow)
       let subOut = readFile(subChild.outPath)
       checkpoint "sub out: " & subOut & "\nsub err: " & readFile(subChild.errPath)
       check subExit == 0

@@ -28,6 +28,52 @@
 when defined(posix) or defined(windows):
   const LivePrefix = "lcc" ## the short directories' prefix
   include ./support/lcncall_live
+
+  proc restarted(l: Live): bool =
+    ## The execution intent an explicit stop made `stopped` is `requested`
+    ## again: the instance was started after the stop (RUNTIME §9.3.17).
+    let r = l.rc(
+      LcnCtlMethodKind.Get_execution_summary,
+      LogosNSRuntimeControlGetExecutionSummaryRequest(target: l.target(CliInstance)),
+    )
+    LogosNSRuntimeControlGetExecutionSummaryResponse
+      .decode(r.okBytes)
+      .expect("a summary").execution.intent.kind ==
+      LogosNSRuntimeControlExecutionStateIntentChoiceKind.Requested
+
+  proc stopTaken(l: var Live, what: string): bool =
+    ## [IMPL; DECISIONS G951] Stops `lcn_call` while a stream's command waits
+    ## on its stalled reader; false when the stop came before `lcn_call` took
+    ## the command. With the pipe full nothing says when it is taken. A stop
+    ## that comes first finds the command not taken (still queued, the socket
+    ## gone, or `take` refusing it `closing`), so the launcher starts
+    ## `lcn_call` again and the command waits on its reader in that instance,
+    ## which no stop ends (CI run 47365409037, MSan: the case then failed after
+    ## two `Patience` waits). That start makes the intent `requested` again,
+    ## which shows it; the stream is then cancelled, as logosctl's SIGINT
+    ## would, and `lcn_call` stopped again. On POSIX a stop that cuts the
+    ## request's read ends the stream with "lcn_call did not take the command"
+    ## (exit 2): not taken either (on Windows that read answers `closing`, the
+    ## restart's way). Any other end, another exit 2 included, is the caller's
+    ## to check. Either false path still checks that the stop completes.
+    l.stop("lcn_call", CliInstance)
+    discard within(streamEnded() or l.restarted(), sleep(10))
+    if streamEnded():
+      if not watch.notTaken.load:
+        return true
+      echo "  premise failed: the stop cut ", what, "'s request (exit 2)"
+      discard endStream()
+    elif l.restarted():
+      echo "  premise failed: lcn_call started again after its stop; ",
+        what, " was not taken before it"
+      interrupt()
+      discard endStream()
+      l.stop("lcn_call", CliInstance)
+    else:
+      return true # the caller's `endStream` names the stream that did not end
+    check l.reaches(CliInstance, LogosNSRuntimeControlStateKind.Unloaded)
+    false
+
   import logos_core/testing/signals
   when defined(windows):
     from logos_core/transport/io/sock import sockSend
@@ -710,21 +756,30 @@ when defined(posix) or defined(windows):
       l = boot(newSession(Shape(providers: @[MeterInstance, ShapesInstance])))
       check l.run(meterRead(7)).exit == 0
       discard l.stream(describeOf("meter_module"), stalled = true, filled = true)
-      sleep(500)
+      sleep(500 * Slow * Load)
       check not streamEnded()
-      l.stop("lcn_call", CliInstance)
-      check endStream() == 130
-      check l.reaches(CliInstance, LogosNSRuntimeControlStateKind.Unloaded)
-      # Several events, so the stream's writes wait and not only its queue.
-      discard l.stream(eventsOf(), text = true, stalled = true, filled = true)
-      for _ in 0 ..< 3:
-        l.restart("shapes_module", ShapesInstance)
-      check not streamEnded()
-      l.stop("lcn_call", CliInstance)
-      check endStream() == 6
-      checkpoint saidStream()
-      check "lcn_call is stopping; the stream ended" in streamErrors()
-      check l.reaches(CliInstance, LogosNSRuntimeControlStateKind.Unloaded)
+      var taken = l.stopTaken("the describe")
+      if taken:
+        check endStream() == 130
+        check l.reaches(CliInstance, LogosNSRuntimeControlStateKind.Unloaded)
+        # Several events, so the stream's writes wait and not only its queue.
+        discard l.stream(eventsOf(), text = true, stalled = true, filled = true)
+        for _ in 0 ..< 3:
+          l.restart("shapes_module", ShapesInstance)
+        check not streamEnded()
+        taken = l.stopTaken("the events stream")
+      if taken:
+        check endStream() == 6
+        checkpoint saidStream()
+        check "lcn_call is stopping; the stream ended" in streamErrors()
+        check l.reaches(CliInstance, LogosNSRuntimeControlStateKind.Unloaded)
+      else:
+        when Slow > 1:
+          # `skip` would relabel a failed check before it SKIPPED.
+          if testStatusIMPL != TestStatus.FAILED:
+            skip()
+        else:
+          fail()
       when defined(windows):
         # On POSIX `SHUT_RD` cuts such a frame, which is a protocol refusal.
         check l.run(meterRead(7)).exit == 0

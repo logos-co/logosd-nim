@@ -98,23 +98,38 @@
         }
       );
 
-      # CI's groups (the SDK's nix/ci-layout.nix): asan (2 shards) and msan (3 shards) split across
-      # runners so ubuntu-latest finishes comfortably inside the 150-minute sanitizer budget; all
-      # other groups stay at one shard. The counts match .github/workflows/ci.yml's.
+      # CI's groups (the SDK's nix/ci-layout.nix), split into shards across runners. [DECISIONS G951]
+      # On Linux 2 for orc-spec, refc and tsan, 3 for asan and msan, 1 for orc-release; on macOS 2
+      # for orc-spec, 1 for the others. A check of 25 minutes or more heads its shard on Linux, so
+      # it starts with the job, as in core's flake. The weights (nix/ci-weights.json) are run
+      # 47365409037's (32a5d44), measured by the SDK's tools/ci_weights.py. The counts match
+      # .github/workflows/ci.yml's.
       legacyPackages = sdk.lib.forAllSystems (
         system:
+        let
+          s = sdk.lib.forSystem system;
+          isLinux = s.pkgs.stdenv.hostPlatform.isLinux;
+        in
         sdk.lib.ciLayout {
-          inherit (sdk.lib.forSystem system) pkgs;
+          inherit (s) pkgs;
           checks = self.checks.${system};
           shardCount =
             group:
-            if group == "msan" then
-              3
-            else if group == "asan" then
+            if isLinux then
+              {
+                orc-spec = 2;
+                refc = 2;
+                orc-release = 1;
+                asan = 3;
+                tsan = 2;
+                msan = 3;
+              }
+              .${group} or 1
+            else if group == "orc-spec" then
               2
             else
               1;
-          headMinutes = null;
+          headMinutes = if isLinux then 25 else null;
           weights =
             if builtins.pathExists ./nix/ci-weights.json then lib.importJSON ./nix/ci-weights.json else { };
         }

@@ -19,7 +19,7 @@ concurrency:
 jobs:
   nix:
     if: ${{ !inputs.nimble_only }}
-    name: nix (${{ matrix.os }}, ${{ matrix.group }} ${{ matrix.shard }}/${{ matrix.group == 'msan' && 3 || (matrix.group == 'asan' && 2 || 1) }})
+    name: nix (${{ matrix.os }}, ${{ matrix.group }} ${{ matrix.shard }}/${{ ((matrix.group == 'asan' || matrix.group == 'msan') && 3) || ((matrix.group == 'orc-release' || (matrix.group == 'refc' && matrix.os == 'macos-latest')) && 1) || 2 }})
     environment: ${{ github.ref == 'refs/heads/master' && 'public-cache' || '' }}
     strategy:
       fail-fast: false
@@ -34,7 +34,37 @@ jobs:
             group: tsan
           - os: macos-latest
             group: msan
+        # [DECISIONS G951] `shardCount` in flake.nix's `legacyPackages`: on Linux 2 for orc-spec,
+        # refc and tsan, 3 for asan and msan, 1 for orc-release; on macOS 2 for orc-spec and 1
+        # for refc and orc-release. The shards past 1 are in `include`.
         include:
+          - os: ubuntu-latest
+            group: orc-spec
+            shard: 2
+          - os: ubuntu-24.04-arm
+            group: orc-spec
+            shard: 2
+          - os: macos-latest
+            group: orc-spec
+            shard: 2
+          - os: ubuntu-latest
+            group: refc
+            shard: 2
+          - os: ubuntu-24.04-arm
+            group: refc
+            shard: 2
+          - os: ubuntu-latest
+            group: tsan
+            shard: 2
+          - os: ubuntu-24.04-arm
+            group: tsan
+            shard: 2
+          - os: ubuntu-latest
+            group: asan
+            shard: 3
+          - os: ubuntu-24.04-arm
+            group: asan
+            shard: 3
           - os: ubuntu-latest
             group: asan
             shard: 2
@@ -54,7 +84,11 @@ jobs:
             group: msan
             shard: 3
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ contains(fromJSON('["asan", "tsan", "msan"]'), matrix.group) && 150 || 90 }}
+    # [DECISIONS G951] 240 minutes for a sanitizer group, 120 for the others: in run 47365409037
+    # (32a5d44) single checks took longer than the former 150 under a sanitizer (test_logosd-asan
+    # about 162 minutes on x86_64, nix/ci-weights.json), and nine jobs stopped at 90 or 150
+    # while still building, as in every run since 46548950363.
+    timeout-minutes: ${{ contains(fromJSON('["asan", "tsan", "msan"]'), matrix.group) && 240 || 120 }}
     continue-on-error: ${{ contains(fromJSON('["asan", "tsan", "msan"]'), matrix.group) && vars.SANITIZERS_BLOCKING != 'true' }}
     env:
       GROUP: ${{ matrix.group }}
@@ -82,20 +116,46 @@ jobs:
         if: matrix.group == 'orc-spec' && matrix.shard == 1
         run: nix flake check --no-build
 
+      # A shard with a head (flake.nix `ciLayout.<label>.head`, "" for none) builds it with one
+      # build slot while its tail builds with the runner's other three, so the shard's longest
+      # check starts with the job; a shard without one builds whole. Both builds run to the end,
+      # and the step fails if either does. As core's workflow does.
       - name: Checks in group ${{ matrix.group }}
-        run: nix build -L --keep-going --no-link ".#ciShards.$GROUP-$SHARD"
+        run: |
+          label="$GROUP-$SHARD"
+          head=$(nix eval --raw ".#ciLayout.$label.head")
+          if [ -z "$head" ]; then
+            nix build -L --keep-going --no-link ".#ciShards.$label"
+            exit
+          fi
+          echo "head of $label: $head"
+          nix build -L --keep-going --no-link --max-jobs 1 ".#ciShardHeads.$label" &
+          headPid=$!
+          tailRc=0
+          nix build -L --keep-going --no-link --max-jobs 3 ".#ciShardTails.$label" || tailRc=$?
+          headRc=0
+          wait "$headPid" || headRc=$?
+          echo "head of $label: exit $headRc; tail: exit $tailRc"
+          [ "$headRc" = 0 ] && [ "$tailRc" = 0 ]
 
   nimble:
-    name: nimble (${{ matrix.os }}, ${{ matrix.task }})
+    # [DECISIONS G951] Two shards of the suites on Linux (`LCN_SHARD`, logos_daemon.nimble), one on
+    # macOS: in run 47365409037 the Linux `test` job stopped at 90 minutes after 17 of 21 suites.
+    name: nimble (${{ matrix.os }}, ${{ matrix.task }}, ${{ matrix.shard }}/${{ matrix.os == 'macos-latest' && 1 || 2 }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
         task: [test, test_refc]
+        shard: [1, 2]
+        exclude:
+          - os: macos-latest
+            shard: 2
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       TASK: ${{ matrix.task }}
+      LCN_SHARD: ${{ matrix.shard }}/${{ matrix.os == 'macos-latest' && 1 || 2 }}
     steps:
       - uses: actions/checkout@v4
 
@@ -119,7 +179,7 @@ jobs:
       # cache of ~/.nimble: a runner starts empty, so nothing an earlier run fetched or installed
       # decides this run's lock or packages.
       - name: nimble.lock matches logos_daemon.nimble
-        if: matrix.task == 'test'
+        if: matrix.task == 'test' && matrix.shard == 1
         run: |
           nix develop -c python3 -I tools/ci/lock_check.py --self-test
           nix develop -c python3 -I tools/ci/lock_check.py

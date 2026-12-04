@@ -848,6 +848,10 @@ type Watch = object ## One stream the launcher runs.
     stalled: cint ## the read end of a stdout pipe nothing reads; -1: none
     cancelR, cancelW: cint ## the launcher's cancel
   exit: Atomic[int] ## -1 while it runs
+  notTaken: Atomic[bool]
+    ## [G951] the launcher ended "lcn_call did not take the command"; set
+    ## before `exit`, and only a flag, since the text would live in the
+    ## stream thread's heap under refc
 
 var
   watch: Watch
@@ -871,6 +875,9 @@ proc streamed(arg: (ptr Live, ptr Watch)) {.thread.} =
     la.stderrFd = w.errFd
     la.cancelFd = w.cancelR
   let r = launch(la)
+  w.notTaken.store(
+    r.isErr and r.error.message.startsWith("lcn_call did not take the command")
+  )
   w.exit.store(if r.isOk: r.get else: r.error.exit)
   releasePerThread()
 
@@ -983,6 +990,7 @@ proc stream(
     (watch.cancelR, watch.cancelW) = cloexecPipe()
   if filled:
     result = fillStalled()
+  watch.notTaken.store(false)
   watch.exit.store(-1)
   createThread(watch.thread, streamed, (addr l, addr watch))
   watching = true
