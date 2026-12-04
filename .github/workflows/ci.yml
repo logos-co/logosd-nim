@@ -19,43 +19,48 @@ concurrency:
 jobs:
   nix:
     if: ${{ !inputs.nimble_only }}
-    name: nix (${{ matrix.os }}, ${{ matrix.group }} ${{ matrix.shard }}/${{ matrix.group == 'msan' && 3 || (matrix.group == 'asan' && 2 || 1) }})
+    name: nix (${{ matrix.os }}, ${{ matrix.group }}${{ matrix.shard && format(' {0}/{1}', matrix.shard, matrix.group == 'msan' && 3 || (matrix.group == 'asan' && 2 || 1)) || '' }})
     environment: ${{ github.ref == 'refs/heads/master' && 'public-cache' || '' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [bladerunner-linux, ubuntu-24.04-arm, bladerunner-macos]
+        # GitHub-hosted (Linux aarch64): one job per shard, as flake.nix's `shardCount` has them
+        # (asan 2, msan 3, the other groups 1).
+        os: [ubuntu-24.04-arm]
         group: [orc-spec, refc, orc-release, asan, tsan, msan]
         shard: [1]
-        exclude:
-          - os: bladerunner-macos
-            group: asan
-          - os: bladerunner-macos
-            group: tsan
-          - os: bladerunner-macos
-            group: msan
         include:
-          - os: bladerunner-linux
-            group: asan
-            shard: 2
           - os: ubuntu-24.04-arm
             group: asan
             shard: 2
-          - os: bladerunner-linux
+          - os: ubuntu-24.04-arm
             group: msan
             shard: 2
           - os: ubuntu-24.04-arm
             group: msan
-            shard: 2
+            shard: 3
+          # bladerunner: a job has no `shard` and builds its groups whole (`ciGroups`), one after
+          # the other, so a run holds four bladerunner runners here rather than twelve. The
+          # sanitizer groups are apart from the others, since they alone may fail without failing
+          # the run; macOS has no sanitizer checks. `minutes` is the job's limit: about one and a
+          # half times what its shards took together as jobs of their own on GitHub-hosted
+          # runners (run 46333585194: 223, 220, 163 and 186 minutes).
+          - os: bladerunner-linux
+            group: orc-spec refc orc-release
+            minutes: 330
+          - os: bladerunner-linux
+            group: asan tsan
+            minutes: 330
           - os: bladerunner-linux
             group: msan
-            shard: 3
-          - os: ubuntu-24.04-arm
-            group: msan
-            shard: 3
+            minutes: 240
+          - os: bladerunner-macos
+            group: orc-spec refc orc-release
+            minutes: 270
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ contains(fromJSON('["asan", "tsan", "msan"]'), matrix.group) && 150 || 90 }}
-    continue-on-error: ${{ contains(fromJSON('["asan", "tsan", "msan"]'), matrix.group) && vars.SANITIZERS_BLOCKING != 'true' }}
+    # `san` is in the name of each sanitizer group and of no other.
+    timeout-minutes: ${{ matrix.minutes || (contains(matrix.group, 'san') && 150 || 90) }}
+    continue-on-error: ${{ contains(matrix.group, 'san') && vars.SANITIZERS_BLOCKING != 'true' }}
     env:
       GROUP: ${{ matrix.group }}
       SHARD: ${{ matrix.shard }}
@@ -79,23 +84,37 @@ jobs:
           fi
 
       - name: Evaluate every flake output
-        if: matrix.group == 'orc-spec' && matrix.shard == 1
+        if: contains(matrix.group, 'orc-spec') && (!matrix.shard || matrix.shard == 1)
         run: nix flake check --no-build
 
+      # With a shard, that shard of the one group. Without, each group whole: one that fails does
+      # not stop the ones after it, and the step fails if any did.
       - name: Checks in group ${{ matrix.group }}
-        run: nix build -L --keep-going --no-link ".#ciShards.$GROUP-$SHARD"
+        run: |
+          if [ -n "$SHARD" ]; then
+            nix build -L --keep-going --no-link ".#ciShards.$GROUP-$SHARD"
+            exit
+          fi
+          failed=
+          for group in $GROUP; do
+            echo "== group $group"
+            nix build -L --keep-going --no-link ".#ciGroups.$group" || failed="$failed $group"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::failed:$failed"
+            exit 1
+          fi
 
   nimble:
-    name: nimble (${{ matrix.os }}, ${{ matrix.task }})
+    name: nimble (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [bladerunner-linux, bladerunner-macos]
-        task: [test, test_refc]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    env:
-      TASK: ${{ matrix.task }}
+    # Both tasks in one job (below). As jobs of their own on GitHub-hosted runners they took 55
+    # and 58 minutes on Linux and 53 and 50 on macOS (run 46333585194).
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
@@ -119,7 +138,6 @@ jobs:
       # cache of ~/.nimble: a runner starts empty, so nothing an earlier run fetched or installed
       # decides this run's lock or packages.
       - name: nimble.lock matches logos_daemon.nimble
-        if: matrix.task == 'test'
         run: |
           nix develop -c python3 -I tools/ci/lock_check.py --self-test
           nix develop -c python3 -I tools/ci/lock_check.py
@@ -130,8 +148,15 @@ jobs:
       - name: Each install carries the checksum nimble.lock records
         run: nix develop -c nim r --hints:off tools/check_installs.nim
 
-      - name: nimble ${{ matrix.task }}
-        run: nix develop -c nimble --useSystemNim "$TASK"
+      # Both tasks in one job, one after the other, so a run holds one bladerunner runner per OS
+      # here rather than two. test_refc runs whether or not test passed.
+      - name: nimble test
+        id: test
+        run: nix develop -c nimble --useSystemNim test
+
+      - name: nimble test_refc
+        if: ${{ !cancelled() && steps.test.outcome != 'skipped' }}
+        run: nix develop -c nimble --useSystemNim test_refc
 
   windows:
     name: windows (${{ matrix.os }}, ${{ matrix.shard }}/4)
