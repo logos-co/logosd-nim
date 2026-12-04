@@ -140,7 +140,7 @@
     },
     "logos_core": {
       "version": "0.5.1",
-      "vcsRevision": "525c06f0f2739dffd630a8b519bd491df00339cc",
+      "vcsRevision": "800677785450037a9e4c9b4ddffd1f9e6db60807",
       "url": "https://github.com/logos-co/logos-core-nim",
       "downloadMethod": "git",
       "dependencies": [
@@ -157,7 +157,7 @@
         "logos_sdk"
       ],
       "checksums": {
-        "sha1": "0dd0ebb7540e5c367e886609a4628bdd4c71cce7"
+        "sha1": "6bd38392b87c74d838becef17aad4f3bbcd52d32"
       }
     }
   },
