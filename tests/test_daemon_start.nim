@@ -546,14 +546,17 @@ when defined(posix) or defined(windows):
       check c.initWith(baseConfig()).code == 0
       check c.ctl("trust", "development", "on").code == 0
       # [G300] Each socket command waits ten times the timeout first.
-      # Under ASan/MSan on a busy CI runner, logosd's own start-up can take more
-      # than 9 s before its first log line reaches logosd.log. On Windows a debug
-      # build's load takes 2.2 s (winvm.lan, 2 cores), a release build's 0.2 s.
+      # The timeout runs from the command's start (logosctl.nim, `deadline`) and
+      # is all the time the spawn and logosd's load have before the tail is
+      # read. Under ASan/MSan on a busy CI runner that can take more than 9 s;
+      # on a busy Linux runner 3 s were not enough for a refc debug build
+      # (G951). On Windows a debug build's load takes 2.2 s (winvm.lan,
+      # 2 cores), a release build's 0.2 s.
       let timeoutMs =
-        when defined(asan) or defined(msan) or defined(windows):
-          10_000 * Slow
+        when defined(tsan):
+          3_000 * Slow # 30 s, as under ASan/MSan
         else:
-          3_000 * Slow
+          10_000 * Slow
       c.editConfig(
         proc(dc: var LcnDaemonConfig) =
           dc.test_hooks = Opt.some(
@@ -581,7 +584,19 @@ when defined(posix) or defined(windows):
       check took < 10 * timeoutMs
       check j{"result", "log"}.getStr == c.s.logPath
       check processLives(pid)
-      check ("logosd[" & $pid & "]") in j{"result", "log_tail"}.getStr
+      let firstLine = "logosd[" & $pid & "]"
+      check firstLine in j{"result", "log_tail"}.getStr
+      if firstLine notin j{"result", "log_tail"}.getStr:
+        # [G951] How late the first line came: the number the next red needs.
+        let until = getMonoTime() + initDuration(milliseconds = ReadyMs)
+        while firstLine notin c.logOf() and getMonoTime() < until:
+          sleep(50)
+        let after = inMilliseconds(getMonoTime() - began)
+        if firstLine in c.logOf():
+          echo "  logosd's first line came about ", after, " ms after the command began"
+        else:
+          echo "  logosd's first line had not come ",
+            after, " ms after the command began"
       when defined(posix):
         discard signalPid(Pid(pid), SIGTERM)
       elif defined(windows):
