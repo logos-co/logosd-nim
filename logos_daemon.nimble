@@ -20,15 +20,30 @@ bin = @["logosd", "logosctl", "logos_keyholder"]
 when (NimbleMajor, NimbleMinor) < (0, 26):
   {.error: "logos_daemon needs Nimble >= 0.26".}
 
-# Dependencies (DECISIONS G341, G433, G434)
+# Dependencies (DECISIONS G341, G433, G434, G950)
 #
-# Ranges, as the SDK's: each is a subset of what core pins exactly (logos_core.nimble), and
-# lint-packaging checks that core's lock lies inside them. The SDK and core by their addresses,
-# one minor version each (stepW2-X-plan §3.3, §6; G434, G457). No unittest2: nothing the daemon
-# installs imports it.
+# The SDK and core by their addresses, one minor version each (stepW2-X-plan §3.3, §6; G434, G457),
+# and Nim by its range, as the SDK's; lint-packaging checks that core's lock lies inside them.
+#
+# [G950] Every third-party package the daemon's lock holds is required exactly, as core requires it
+# (logos_core.nimble), and before the SDK and core, although the daemon's own sources import only
+# results. Nimble caches each download under the version range of the first requirement that names
+# it. When its discovery follows a range first (the SDK's chronos range, then chronos's own `>=`
+# ranges), the lock it writes records the newest tag's commit in that range under the pinned
+# version, and tools/ci/lock_check.py fails by the order Nimble happened to take (CI run
+# 47349634081: bearssl 0.2.13 at v0.3.1's commit, httputils 0.5.1 at v0.6.0's). Named exactly here
+# first, as core names them, no range comes first. results and unittest2 are pinned too, although
+# their newest tags are the versions pinned today, so that the next tag of either cannot bring it
+# back; nothing the daemon installs imports unittest2. zlib and boringssl are not named: only core
+# requires them, and exactly.
 
 requires "nim >= 2.2.14 & < 2.3.0"
-requires "results >= 0.5.0 & < 0.6.0"
+requires "results == 0.5.1"
+requires "unittest2 == 0.3.0"
+requires "stew == 0.5.2"
+requires "httputils == 0.5.1"
+requires "bearssl == 0.2.13"
+requires "chronos == 4.4.1"
 requires "https://github.com/logos-co/logos-sdk-common >= 0.1.3 & < 0.2.0"
 requires "https://github.com/logos-co/logos-sdk-nim >= 0.2.4 & < 0.3.0"
 requires "https://github.com/logos-co/logos-core-nim >= 0.5.0 & < 0.6.0"
