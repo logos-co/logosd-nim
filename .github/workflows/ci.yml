@@ -19,7 +19,7 @@ concurrency:
 jobs:
   nix:
     if: ${{ !inputs.nimble_only }}
-    name: nix (${{ matrix.os }}, ${{ matrix.group }} ${{ matrix.shard }}/${{ ((matrix.group == 'asan' || matrix.group == 'msan') && 3) || ((matrix.group == 'orc-release' || (matrix.group == 'refc' && matrix.os == 'macos-latest')) && 1) || 2 }})
+    name: nix (${{ matrix.os }}, ${{ matrix.group }} ${{ matrix.shard }}/${{ ((matrix.group == 'asan' || matrix.group == 'msan') && 3) || (((matrix.group == 'orc-release' && matrix.os != 'ubuntu-latest') || (matrix.group == 'refc' && matrix.os == 'macos-latest')) && 1) || 2 }})
     environment: ${{ github.ref == 'refs/heads/master' && 'public-cache' || '' }}
     strategy:
       fail-fast: false
@@ -35,11 +35,15 @@ jobs:
           - os: macos-latest
             group: msan
         # [DECISIONS G951] `shardCount` in flake.nix's `legacyPackages`: on Linux 2 for orc-spec,
-        # refc and tsan, 3 for asan and msan, 1 for orc-release; on macOS 2 for orc-spec and 1
-        # for refc and orc-release. The shards past 1 are in `include`.
+        # refc and tsan, 3 for asan and msan, and for orc-release 2 on x86_64 (ubuntu-latest) and
+        # 1 on aarch64; on macOS 2 for orc-spec and 1 for refc and orc-release. The shards past 1
+        # are in `include`.
         include:
           - os: ubuntu-latest
             group: orc-spec
+            shard: 2
+          - os: ubuntu-latest
+            group: orc-release
             shard: 2
           - os: ubuntu-24.04-arm
             group: orc-spec

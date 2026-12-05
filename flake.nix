@@ -99,11 +99,15 @@
       );
 
       # CI's groups (the SDK's nix/ci-layout.nix), split into shards across runners. [DECISIONS G951]
-      # On Linux 2 for orc-spec, refc and tsan, 3 for asan and msan, 1 for orc-release; on macOS 2
-      # for orc-spec, 1 for the others. A check of 25 minutes or more heads its shard on Linux, so
-      # it starts with the job, as in core's flake. The weights (nix/ci-weights.json) are run
-      # 47365409037's (32a5d44), measured by the SDK's tools/ci_weights.py. The counts match
-      # .github/workflows/ci.yml's.
+      # On Linux 2 for orc-spec, refc and tsan, 3 for asan and msan, and for orc-release 2 on
+      # x86_64 and 1 on aarch64; on macOS 2 for orc-spec, 1 for the others. A check of 25 minutes
+      # or more heads its shard on Linux, so it starts with the job, as in core's flake. The
+      # weights (nix/ci-weights.json) are run 47365409037's (32a5d44), measured by the SDK's
+      # tools/ci_weights.py. The counts match .github/workflows/ci.yml's.
+      # [IMPL] x86_64's orc-release ran into its 120-minute limit in runs 47440782215 and
+      # 47473516117 (01d0ffca: 20 of 21 checks done, about 409 check-minutes against the
+      # weights' 304), where aarch64's took 80 minutes and macOS's 90. Two shards of those
+      # minutes, with a head and a tail on three slots, come to about 60 to 78 minutes each.
       legacyPackages = sdk.lib.forAllSystems (
         system:
         let
@@ -119,7 +123,7 @@
               {
                 orc-spec = 2;
                 refc = 2;
-                orc-release = 1;
+                orc-release = if system == "x86_64-linux" then 2 else 1;
                 asan = 3;
                 tsan = 2;
                 msan = 3;
