@@ -32,6 +32,13 @@ when defined(posix) or defined(windows):
     StopDeadlineMs = 10_000 * Slow
     StopMs = 3 * StopDeadlineMs
     HostsGoneMs = 10_000 * Slow
+    CtlRunMs = 120_000 * Slow ## one logosctl run, ended past it
+    CtlTimeout = $(100_000 * Slow)
+      ## [IMPL] logosctl's --timeout, as test_local_store's: scaled as the waits here are
+      ## and under `CtlRunMs`, so a late command ends with logosctl's own answer. Its 65 s
+      ## default is the command's whole call deadline (DAEMON.md §7a, §14): the first
+      ## install of logos.meter ran past it under ThreadSanitizer (daemon CI 47473516117,
+      ## tsan 1/2), and the case's later waits failed with it.
     FakeInstance = "fetch-1"
     FakeState = "fetch-1"
     PmState = "pm"
@@ -234,17 +241,17 @@ when defined(posix) or defined(windows):
   proc ctl(c: Case, args: varargs[string]): Ran =
     runOnce(
       ctlExe,
-      @["--session-dir", c.s.dir, "--text"] & @args,
+      @["--session-dir", c.s.dir, "--text", "--timeout", CtlTimeout] & @args,
       c.dir,
-      timeoutMs = 120_000 * Slow,
+      timeoutMs = CtlRunMs,
     )
 
   proc ctlJson(c: Case, args: varargs[string]): (int, JsonNode, string) =
     let r = runOnce(
       ctlExe,
-      @["--session-dir", c.s.dir, "--json"] & @args,
+      @["--session-dir", c.s.dir, "--json", "--timeout", CtlTimeout] & @args,
       c.dir,
-      timeoutMs = 120_000 * Slow,
+      timeoutMs = CtlRunMs,
     )
     var j = newJNull()
     try:
@@ -467,10 +474,19 @@ when defined(posix) or defined(windows):
         code == 0 and ij{"status"}.getStr == "ok",
     )
 
-  proc installPackage(c: Case, pkg, ver: string) =
+  proc installPackage(c: Case, d: Child, pkg, ver: string) =
+    ## [IMPL] Each install prints its time, pass or fail, so a slow one shows before it
+    ## reaches `CtlTimeout`; one that fails names `d`'s stderr too, where the Package
+    ## Manager's side of it is.
+    let began = getMonoTime()
     let (code, j, raw) = c.ctlJson("package", "install", pkg, ver)
+    echo "  install ",
+      pkg, "@", ver, ": ", (getMonoTime() - began).inMilliseconds, " ms, exit ", code
     checkpoint raw
-    check code == 0 and j{"status"}.getStr == "ok"
+    let ok = code == 0 and j{"status"}.getStr == "ok"
+    if not ok:
+      checkpoint("logosd stderr:\n" & d.errText)
+    check ok
 
   proc autoGrantsOf(d: Child, instance: string): seq[string] =
     ## The ids of the automatic grants `d` logged for `instance`, in order.
@@ -517,7 +533,7 @@ when defined(posix) or defined(windows):
 
       # First start: install logos.meter@1.0.0 into the Package Manager.
       var d = c.readyWithCatalog()
-      c.installPackage("logos.meter", "1.0.0")
+      c.installPackage(d, "logos.meter", "1.0.0")
       check stopDaemonProc(d) == 0
 
       # Offline: add configured package-backed meter-1 ahead of fetch-1 in start list;
@@ -576,7 +592,7 @@ when defined(posix) or defined(windows):
       c.addAnchor("org1", orgPub1, "logos.meter")
 
       var d = c.readyWithCatalog()
-      c.installPackage("logos.meter", "1.0.0")
+      c.installPackage(d, "logos.meter", "1.0.0")
 
       # Create via `logosctl module create --package` (JSON output verifies selection).
       let (cc, cj, craw) = c.ctlJson(
@@ -777,9 +793,9 @@ when defined(posix) or defined(windows):
       c.addAnchor("org1", orgPub1, "logos.meter", "logos.other")
 
       var d = c.readyWithCatalog()
-      c.installPackage("logos.meter", "1.0.0")
-      c.installPackage("logos.meter", "2.0.0")
-      c.installPackage("logos.other", "1.0.0")
+      c.installPackage(d, "logos.meter", "1.0.0")
+      c.installPackage(d, "logos.meter", "2.0.0")
+      c.installPackage(d, "logos.other", "1.0.0")
 
       # Refusal 1: allow_runtime_pins is disabled.
       let rOff =
@@ -884,7 +900,7 @@ when defined(posix) or defined(windows):
 
       # Install logos.meter@1.0.0 (signed by orgKey1) and configure meter-1.
       var d = c.readyWithCatalog()
-      c.installPackage("logos.meter", "1.0.0")
+      c.installPackage(d, "logos.meter", "1.0.0")
       check stopDaemonProc(d) == 0
 
       c.editConfig(
@@ -934,8 +950,8 @@ when defined(posix) or defined(windows):
           dc.package_manager = Opt.some(pm)
       )
       d = c.readyWithCatalog("logos.meter", "1.0.0")
-      c.installPackage("logos.meter", "1.0.0")
-      c.installPackage("logos.meter", "2.0.0")
+      c.installPackage(d, "logos.meter", "1.0.0")
+      c.installPackage(d, "logos.meter", "2.0.0")
 
       # Recover / start meter-1 under rotated signer orgKey2 -> SUCCEEDS and retains
       # original signer orgPub1!
@@ -1052,8 +1068,8 @@ when defined(posix) or defined(windows):
       c.addAnchor("org1", orgPub1, "logos.meter", "logos.watch")
 
       var d = c.readyWithCatalog()
-      c.installPackage("logos.meter", "1.0.0")
-      c.installPackage("logos.watch", "1.0.0")
+      c.installPackage(d, "logos.meter", "1.0.0")
+      c.installPackage(d, "logos.watch", "1.0.0")
 
       # Create & start meter_module and watch_module via --package!
       let (mc, mj, mraw) =
@@ -1286,8 +1302,8 @@ when defined(posix) or defined(windows):
 
       # Start 1: install logos.meter@1.0.0 and logos.watch@1.0.0 (both signed by orgKey1).
       var d = c.readyWithCatalog()
-      c.installPackage("logos.meter", "1.0.0")
-      c.installPackage("logos.watch", "1.0.0")
+      c.installPackage(d, "logos.meter", "1.0.0")
+      c.installPackage(d, "logos.watch", "1.0.0")
       check stopDaemonProc(d) == 0
 
       # Configure package-backed meter-1 and watch-1; seed watch.cmd so watch-1 starts cleanly.
@@ -1376,7 +1392,7 @@ when defined(posix) or defined(windows):
       let (rmRc, _, rmRaw) = c.ctlJson("package", "remove", "logos.meter", "1.0.0")
       checkpoint rmRaw
       check rmRc == 0
-      c.installPackage("logos.meter", "1.0.0")
+      c.installPackage(d, "logos.meter", "1.0.0")
 
       let startRot = c.ctl("module", "start", "meter_module", "--instance", "meter-1")
       checkpoint startRot.stdout & "\n" & startRot.stderr
