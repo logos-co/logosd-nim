@@ -28,6 +28,7 @@
 when defined(posix) or defined(windows):
   const LivePrefix = "lcc" ## the short directories' prefix
   include ./support/lcncall_live
+  from ../logos_daemon/cli/wire import ExitRc
 
   proc restarted(l: Live): bool =
     ## The execution intent an explicit stop made `stopped` is `requested`
@@ -41,28 +42,42 @@ when defined(posix) or defined(windows):
       .expect("a summary").execution.intent.kind ==
       LogosNSRuntimeControlExecutionStateIntentChoiceKind.Requested
 
-  proc stopTaken(l: var Live, what: string): bool =
+  proc stopTaken(l: var Live, what: string, rcPhase = false): bool =
     ## [IMPL; DECISIONS G951] Stops `lcn_call` while a stream's command waits
     ## on its stalled reader; false when the stop came before `lcn_call` took
-    ## the command. With the pipe full nothing says when it is taken. A stop
-    ## that comes first finds the command not taken (still queued, the socket
-    ## gone, or `take` refusing it `closing`), so the launcher starts
-    ## `lcn_call` again and the command waits on its reader in that instance,
-    ## which no stop ends (CI run 47365409037, MSan: the case then failed after
-    ## two `Patience` waits). That start makes the intent `requested` again,
+    ## the command, or, with `rcPhase`, before it reached its output. With the
+    ## pipe full nothing says when it is taken. A stop that comes first finds
+    ## the command not taken (still queued, the socket gone, or `take` refusing
+    ## it `closing`), so the launcher starts `lcn_call` again and the command
+    ## waits on its reader in that instance, which no stop ends (CI run
+    ## 47365409037, MSan: the case then failed after two `Patience` waits).
+    ## That start makes the intent `requested` again,
     ## which shows it; the stream is then cancelled, as logosctl's SIGINT
     ## would, and `lcn_call` stopped again. On POSIX a stop that cuts the
     ## request's read ends the stream with "lcn_call did not take the command"
     ## (exit 2): not taken either (on Windows that read answers `closing`, the
-    ## restart's way). Any other end, another exit 2 included, is the caller's
-    ## to check. Either false path still checks that the stop completes.
+    ## restart's way). `rcPhase` is for a text command whose Runtime Control
+    ## phase comes before its output (the describe's, never a stream's): a
+    ## stop during that phase makes the Runtime refuse `lcn_call`, no longer
+    ## Loaded or Ready, with NOT_READY (RUNTIME §3.4), so the command ends with
+    ## exit 4 and `NOT_READY` on its stderr, a file, without waiting on its
+    ## reader (daemon CI 47473516117, ARM ASan). Only that end, exit and
+    ## stderr both, counts as not taken. The exit is read where `endStream`
+    ## still finds it. Any other end, another exit 2 or 4 included, is the
+    ## caller's to check. Each false path still checks that the stop completes.
     l.stop("lcn_call", CliInstance)
     discard within(streamEnded() or l.restarted(), sleep(10))
     if streamEnded():
-      if not watch.notTaken.load:
+      let errors = streamErrors()
+      if rcPhase and watch.exit.load == ExitRc and "logosctl: NOT_READY: " in errors:
+        echo "  premise failed: the stop came in ",
+          what, "'s Runtime Control phase (exit 4): ", errors.strip
+        discard endStream()
+      elif not watch.notTaken.load:
         return true
-      echo "  premise failed: the stop cut ", what, "'s request (exit 2)"
-      discard endStream()
+      else:
+        echo "  premise failed: the stop cut ", what, "'s request (exit 2)"
+        discard endStream()
     elif l.restarted():
       echo "  premise failed: lcn_call started again after its stop; ",
         what, " was not taken before it"
@@ -755,10 +770,24 @@ when defined(posix) or defined(windows):
     test "L-11: lcn_call stopping ends what waits for a launcher: a command whose reader is stalled (130), a stalled stream (6), and on Windows a request still being sent is refused closing":
       l = boot(newSession(Shape(providers: @[MeterInstance, ShapesInstance])))
       check l.run(meterRead(7)).exit == 0
-      discard l.stream(describeOf("meter_module"), stalled = true, filled = true)
-      sleep(500 * Slow * Load)
+      # [IMPL; DECISIONS G951] The stop must find the describe waiting on its
+      # reader, past its Runtime Control phase. That phase's time is measured
+      # with a plain describe, and the stop waits three times it, never less
+      # than the fixed wait (daemon CI 47473516117, ARM ASan: the stop came
+      # 1.5 s after the describe began, still in that phase). The describe is
+      # text, so a failure goes to its stderr, a file, where `stopTaken` reads
+      # it; its output waits on the stalled pipe as JSON's would.
+      let began = getMonoTime()
+      check l.run(describeOf("meter_module"), text = true).exit == 0
+      let describeMs = msSince(began)
+      let settleMs = max(int64(500 * Slow * Load), 3 * describeMs)
+      echo "  a plain describe took ",
+        describeMs, " ms; the stop comes ", settleMs, " ms into the stalled one"
+      discard
+        l.stream(describeOf("meter_module"), text = true, stalled = true, filled = true)
+      sleep(int(settleMs))
       check not streamEnded()
-      var taken = l.stopTaken("the describe")
+      var taken = l.stopTaken("the describe", rcPhase = true)
       if taken:
         check endStream() == 130
         check l.reaches(CliInstance, LogosNSRuntimeControlStateKind.Unloaded)
