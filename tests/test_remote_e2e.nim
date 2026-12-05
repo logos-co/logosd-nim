@@ -69,6 +69,10 @@ when defined(posix) or defined(windows):
     StopMs = 60_000 * Slow * Load
     Patience = 60 * Slow * Load
     Timeout = 30_000 * Slow * Load
+    HelloTimedOut = "timed out waiting for remote Hello response"
+      ## core's TRANSPORT_ERROR message when a remote Hello does not come in time
+    HelloTries = when Slow > 1: 3 else: 1
+      ## [IMPL] the first `call --node b`'s tries in all (that case's step 2)
     MeterInstance = "meter-1"
     VaultInstance = "vault-1"
     HopId = "3c4d5e6f-7a8b-4c9d-9e0f-1a2b3c4d5e6f"
@@ -845,9 +849,25 @@ when defined(posix) or defined(windows):
       check dJson{"result", "module"}.getStr == "meter_module"
 
       # 2. call --node b (establish_route, materialize over target leg, call, reuse)
-      let (c1Code, c1Json, c1Raw) = ctlJson(
-        p.sA, p.base, "call", "meter_module", "read", "channel=7", "--node", "b"
-      )
+      # [IMPL; DECISIONS G951] The route session's own Hello waits core's 10 s (G61,
+      # remote/target.nim), unscaled; on a slow runner a sanitizer build can pass it
+      # (daemon CI 47473516117, MSan: the instrumented suites ran 3 to 3.5 times their
+      # usual time, and the second call passed). There, and only on exactly that answer,
+      # the call is tried again: `HelloTries` in all, within `Patience`, each failed try
+      # printed. A plain build tries once.
+      let helloUntil = getMonoTime() + initDuration(seconds = Patience)
+      var c1Tries = 0
+      var (c1Code, c1Json, c1Raw) = (-1, newJNull(), "")
+      while true:
+        (c1Code, c1Json, c1Raw) = ctlJson(
+          p.sA, p.base, "call", "meter_module", "read", "channel=7", "--node", "b"
+        )
+        inc c1Tries
+        if c1Code == 0 or c1Tries >= HelloTries or getMonoTime() >= helloUntil or
+            c1Json{"message"}.getStr != HelloTimedOut:
+          break
+        echo "  first call --node b, try ", c1Tries, " (exit ", c1Code, "): ", c1Raw
+      echo "  first call --node b: ", c1Tries, " tr", (if c1Tries == 1: "y" else: "ies")
       checkpoint c1Raw
       check c1Code == 0
       check c1Json{"result", "label"}.getStr == "ch7"
