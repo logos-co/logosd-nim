@@ -1,6 +1,6 @@
 # Package
 
-version = "0.5.2"
+version = "0.5.3"
 author = "Logos Core Team"
 description = "The Logos Core daemon and its shell: logosd, logosctl and the key holder"
 license = "MIT OR Apache-2.0"
