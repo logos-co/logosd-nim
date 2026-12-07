@@ -322,3 +322,76 @@ proc generatedLocalStoreExports*(kind: ExportListKind): Result[string, string] =
   if localStoreExportsDir & "/" & name != localStoreExportsPath(kind):
     return err("lcn-gen names it " & name)
   ok(exportList(name, ?kitSymbols(set, opts, false), kind))
+
+const
+  uiBridgeTypesPath* = "logos_daemon/ui_bridge/ui_bridge_types.nim"
+  uiBridgePrimary* = "logos_daemon/ui_bridge/ui_bridge.cddl"
+  basecampBridgePrimary* = "logos_daemon/ui_bridge/basecamp_bridge.cddl"
+  basecampBridgeConfig* = "logos_daemon/ui_bridge/settings.cddl"
+  basecampBridgeConfigRoot* = "basecamp_bridge.settings"
+  basecampBridgeTypesPath* = "logos_daemon/ui_bridge/basecamp_bridge_types.nim"
+  basecampBridgeKitPath* = "logos_daemon/ui_bridge/basecamp_bridge_kit.nim"
+  basecampBridgeConfigTypesPath* =
+    "logos_daemon/ui_bridge/basecamp_bridge_configuration_types.nim"
+  basecampBridgeExportsDir* = "logos_daemon/ui_bridge"
+
+proc generatedUiBridgeTypes*(): Result[string, string] =
+  ## The Logos Basecamp presentation socket protocol (`logos-core-nim.ui-bridge.v1`).
+  try:
+    let set = ?acceptContractSet(readFile(uiBridgePrimary), [], [], AcceptOptions())
+    nimModule(
+      set,
+      NimOptions(
+        importPrefix: CommonImportRoot,
+        schemaAccessor: "uiBridgeSchema",
+        documentsAccessor: "uiBridgeDocuments",
+      ),
+      false,
+    )
+  except IOError as e:
+    err(e.msg)
+
+proc basecampBridgeKitParts(): Result[(ContractSet, KitOptions), string] =
+  try:
+    let set =
+      ?acceptContractSet(readFile(basecampBridgePrimary), [], [], AcceptOptions())
+    let cfg = ?configurationSet(readFile(basecampBridgeConfig))
+    ok(
+      (
+        set,
+        KitOptions(
+          importPrefix: SdkImportRoot,
+          configuration: Opt.some(
+            KitConfiguration(set: cfg, root: basecampBridgeConfigRoot, live: false)
+          ),
+        ),
+      )
+    )
+  except IOError as e:
+    err(e.msg)
+
+proc generatedBasecampBridgeTypes*(): Result[string, string] =
+  let (set, _) = ?basecampBridgeKitParts()
+  nimModule(set, NimOptions(importPrefix: CommonImportRoot), false)
+
+proc generatedBasecampBridgeConfigTypes*(): Result[string, string] =
+  let (set, opts) = ?basecampBridgeKitParts()
+  configurationTypesModule(set, opts.configuration.get, opts)
+
+proc generatedBasecampBridgeKit*(): Result[string, string] =
+  let (set, opts) = ?basecampBridgeKitParts()
+  kitModule(set, opts, false)
+
+func basecampBridgeExportsPath*(kind: ExportListKind): string =
+  basecampBridgeExportsDir & "/basecamp_bridge_kit." & (
+    case kind
+    of elDarwin: "exports"
+    of elGnu: "map"
+  )
+
+proc generatedBasecampBridgeExports*(kind: ExportListKind): Result[string, string] =
+  let (set, opts) = ?basecampBridgeKitParts()
+  let name = exportListName(set, kind)
+  if basecampBridgeExportsDir & "/" & name != basecampBridgeExportsPath(kind):
+    return err("lcn-gen names it " & name)
+  ok(exportList(name, ?kitSymbols(set, opts, false), kind))

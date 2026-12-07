@@ -1,0 +1,185 @@
+; logos-core-nim.ui-bridge.v1: multiplexed binary CBOR presentation protocol
+; between Logos Basecamp and the basecamp_bridge / basecamp_inspector module
+; instances over <session>/run/basecamp.sock (0600 POSIX peer-UID / Windows
+; owner-SID DACL verified; Basecamp Migration Phase 0B, §1A.2, BC-C1, BC-C2,
+; BC-C10).
+;
+; Frames are a 4-byte big-endian length (<= 16777216 bytes = 16 MiB) followed
+; by one Logos deterministic-CBOR value (lcn.ub_client_frame from the client,
+; lcn.ub_server_frame from the bridge). One connection multiplexes concurrent
+; app sessions, async RPC calls, invocation-scoped progress events, and route
+; subscriptions. (Names ending in _request, _response, or _event are callable
+; or event rules in INTERFACE §1.3, so wire message rule names avoid those
+; suffixes while preserving the exact on-wire op/ev discriminator strings.)
+;
+; Security invariants:
+; - [BC-C1] logos_route_handle_t and one-time 256-bit route tickets NEVER cross
+;   basecamp.sock; only opaque uint64 session_id, sub_id, and req_id values do.
+; - [BC-C2] App sessions bind strictly 1:1 (app_id -> <app>_backend). An app
+;   session can only invoke/subscribe on its single bound route, never open
+;   arbitrary routes to other modules. Shell admin_op connections are separate
+;   from app-view connections on basecamp_bridge, and basecamp_inspector
+;   provides dedicated principal attribution for Module Inspector traffic.
+; - [BC-C10] When sensitive: true is set on call_submit or returned on
+;   call_complete (or when the method is marked _sensitive), both ends wipe
+;   all wire frame and CBOR payload buffers immediately after use.
+
+lcn.ub_client_frame = {
+  protocol: "logos-core-nim.ui-bridge.v1",
+  msg: lcn.ui_bridge_client_msg,
+}
+
+lcn.ui_bridge_client_msg =
+  lcn.ub_open_session /
+  lcn.ub_close_session /
+  lcn.ub_call_submit /
+  lcn.ub_call_cancel /
+  lcn.ub_subscribe /
+  lcn.ub_unsubscribe /
+  lcn.ub_admin_op
+
+lcn.ub_open_session = {
+  op: "open_session",
+  req_id: uint64,
+  app_id: tstr .size (1..128),
+  target_module: tstr .size (1..64),
+  ? target_instance: tstr .size (1..128),
+  ? target_provider: tstr .size (1..128),
+  expected_contract_root: bstr .size 32,
+  ? schema_cbor: bstr .size (1..8388608),
+  ? allowed_methods: [* tstr .size (1..128)],
+  ? allowed_events: [* tstr .size (1..128)],
+}
+
+lcn.ub_close_session = {
+  op: "close_session",
+  req_id: uint64,
+  session_id: uint64,
+}
+
+lcn.ub_call_submit = {
+  op: "call_submit",
+  req_id: uint64,
+  session_id: uint64,
+  method: tstr .size (1..128),
+  params_cbor: bstr .size (0..16777216),
+  ? timeout_ms: uint64,
+  ? sensitive: bool,
+  ? scoped_events: [* tstr .size (1..128)],
+}
+
+lcn.ub_call_cancel = {
+  op: "call_cancel",
+  req_id: uint64,
+  target_req_id: uint64,
+}
+
+lcn.ub_subscribe = {
+  op: "subscribe",
+  req_id: uint64,
+  session_id: uint64,
+  event_name: tstr .size (1..128),
+}
+
+lcn.ub_unsubscribe = {
+  op: "unsubscribe",
+  req_id: uint64,
+  sub_id: uint64,
+}
+
+lcn.ub_admin_op = {
+  op: "admin_op",
+  req_id: uint64,
+  target: "runtime_control" / "capability_authority",
+  method: tstr .size (1..128),
+  params_cbor: bstr .size (0..8388608),
+  ? timeout_ms: uint64,
+}
+
+lcn.ub_server_frame = {
+  protocol: "logos-core-nim.ui-bridge.v1",
+  msg: lcn.ub_server_msg,
+}
+
+lcn.ub_server_msg =
+  lcn.ub_session_opened /
+  lcn.ub_session_closed /
+  lcn.ub_call_complete /
+  lcn.ub_scoped_event_msg /
+  lcn.ub_sub_opened /
+  lcn.ub_event_push /
+  lcn.ub_sub_ended /
+  lcn.ub_session_ended /
+  lcn.ub_admin_result /
+  lcn.ub_error
+
+lcn.ub_session_opened = {
+  ev: "session_opened",
+  req_id: uint64,
+  session_id: uint64,
+}
+
+lcn.ub_session_closed = {
+  ev: "session_closed",
+  req_id: uint64,
+  session_id: uint64,
+}
+
+lcn.ub_call_complete = {
+  ev: "call_complete",
+  req_id: uint64,
+  code: uint8,
+  ? payload_cbor: bstr .size (0..16777216),
+  ? message: tstr .size (0..512),
+  ? detail: bstr .size (0..4096),
+  ? sensitive: bool,
+}
+
+lcn.ub_scoped_event_msg = {
+  ev: "scoped_event",
+  req_id: uint64,
+  event_name: tstr .size (1..128),
+  payload_cbor: bstr .size (0..16777216),
+}
+
+lcn.ub_sub_opened = {
+  ev: "sub_opened",
+  req_id: uint64,
+  sub_id: uint64,
+}
+
+lcn.ub_event_push = {
+  ev: "event_push",
+  sub_id: uint64,
+  payload_cbor: bstr .size (0..16777216),
+}
+
+lcn.ub_sub_ended = {
+  ev: "sub_ended",
+  sub_id: uint64,
+  code: uint8,
+  ? message: tstr .size (0..512),
+}
+
+lcn.ub_session_ended = {
+  ev: "session_ended",
+  session_id: uint64,
+  code: uint8,
+  ? message: tstr .size (0..512),
+}
+
+lcn.ub_admin_result = {
+  ev: "admin_result",
+  req_id: uint64,
+  code: uint8,
+  ? payload_cbor: bstr .size (0..16777216),
+  ? message: tstr .size (0..512),
+  ? detail: bstr .size (0..4096),
+}
+
+lcn.ub_error = {
+  ev: "error",
+  req_id: uint64,
+  code: uint8,
+  message: tstr .size (0..512),
+}

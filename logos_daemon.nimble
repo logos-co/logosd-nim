@@ -9,8 +9,8 @@ license = "MIT OR Apache-2.0"
 # programs.
 installDirs = @["logos_daemon"]
 installFiles = @[
-  "logosd.nim", "logosctl.nim", "lcn_call.nim", "lcn_local_store.nim",
-  "logos_keyholder.nim",
+  "logosd.nim", "logosctl.nim", "lcn_call.nim", "basecamp_bridge.nim",
+  "lcn_local_store.nim", "logos_keyholder.nim",
 ]
 # The Module Host lands beside logosd, where its default lookup finds it, and so does the
 # key holder (DECISIONS G410), which `remote.key_holder` names; core's remote program

@@ -104,6 +104,30 @@ let
         '';
       };
 
+      # The Logos Basecamp presentation bridge module library (Phase 0B; BC-C1, BC-C2,
+      # BC-C10; [G277]): an orc release library with its own NimMain prefix, no signal
+      # handlers, and its export list.
+      basecampBridgeLib = nimDerivation {
+        pname = "libbasecamp_bridge";
+        version = daemonVersion;
+        src = tree.nimSources;
+        buildPhase = ''
+          runHook preBuild
+          nim c --mm:orc -d:release -d:noSignalHandler --app:lib \
+            --nimMainPrefix:libbasecamp_bridge ${
+              if pkgs.stdenv.hostPlatform.isDarwin then
+                "--passL:-Wl,-exported_symbols_list,${tree.src}/logos_daemon/ui_bridge/basecamp_bridge_kit.exports"
+                + " --passL:-Wl,-install_name,@rpath/libbasecamp_bridge${sharedLib}"
+              else
+                "--passL:-Wl,--version-script=${tree.src}/logos_daemon/ui_bridge/basecamp_bridge_kit.map"
+            } -o:build/lib/libbasecamp_bridge${sharedLib} ${tree.src}/basecamp_bridge.nim
+          runHook postBuild
+        '';
+        installPhase = ''
+          install -Dm444 build/lib/libbasecamp_bridge${sharedLib} $out/lib/logos-core/libbasecamp_bridge${sharedLib}
+        '';
+      };
+
       # The Package Manager module's library (Tier 5 step 5-6a-1; DECISIONS G491, G340,
       # G341): as liblcn_call, and its kit is confined, so it imports hostsignals first
       # (G340, P5). logosd composes it as the reserved instance `package_manager`, so logosd's
@@ -207,9 +231,10 @@ let
           runHook preBuild
           nim c -d:release --outdir:build/bin ${tree.tools}/artifact_hash.nim
           cliHash=$(build/bin/artifact_hash ${lcnCallLib}/lib/logos-core/liblcn_call${sharedLib})
+          bridgeHash=$(build/bin/artifact_hash ${basecampBridgeLib}/lib/logos-core/libbasecamp_bridge${sharedLib})
           pmHash=$(build/bin/artifact_hash ${pmLib}/lib/logos-core/liblogos_package_manager${sharedLib})
           nim c ${logosdSwitches} -d:lcnVersion=${daemonVersion} \
-            -d:lcnCallArtifactHash=$cliHash -d:pmArtifactHash=$pmHash \
+            -d:lcnCallArtifactHash=$cliHash -d:basecampBridgeArtifactHash=$bridgeHash -d:pmArtifactHash=$pmHash \
             --outdir:build/bin ${tree.src}/logosd.nim
           runHook postBuild
         '';
@@ -222,6 +247,8 @@ let
         postFixup = ''
           install -Dm444 ${lcnCallLib}/lib/logos-core/liblcn_call${sharedLib} \
             $out/lib/logos-core/liblcn_call${sharedLib}
+          install -Dm444 ${basecampBridgeLib}/lib/logos-core/libbasecamp_bridge${sharedLib} \
+            $out/lib/logos-core/libbasecamp_bridge${sharedLib}
           install -Dm444 ${pmLib}/lib/logos-core/liblogos_package_manager${sharedLib} \
             $out/lib/logos-core/liblogos_package_manager${sharedLib}
           install -Dm444 ${lcnLocalStoreLib}/lib/logos-core/liblcn_local_store${sharedLib} \
@@ -305,6 +332,7 @@ let
             # first CLI command; the build sandbox's store ownership does not matter
             # to an artifact, only its digest does.
             test -f ${logosd}/lib/logos-core/liblcn_call${sharedLib}
+            test -f ${logosd}/lib/logos-core/libbasecamp_bridge${sharedLib}
             # [G491] The companion Package Manager library, composed only with a
             # `package_manager` section (none here).
             test -f ${logosd}/lib/logos-core/liblogos_package_manager${sharedLib}
@@ -394,7 +422,7 @@ let
       # own unless its link gives one, so the check is macOS's alone.
       logosdInstallNames = pkgs.runCommandCC "logosd-install-names" { } ''
         set -eu
-        for f in liblcn_call liblogos_package_manager liblcn_local_store; do
+        for f in liblcn_call libbasecamp_bridge liblogos_package_manager liblcn_local_store; do
           p=${logosd}/lib/logos-core/$f${sharedLib}
           id=$(otool -D "$p" | sed -n 2p)
           if [ "$id" != "@rpath/$f${sharedLib}" ]; then
@@ -427,6 +455,7 @@ let
       # repository needs only the SDK and the daemon as inputs.
       packages = {
         logos-keyholder = logosKeyholder;
+        basecamp_bridge = basecampBridgeLib;
         inherit logosd logosctl;
         inherit (corePackages) logos-module-host;
       };

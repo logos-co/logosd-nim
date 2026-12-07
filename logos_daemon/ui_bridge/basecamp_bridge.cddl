@@ -1,0 +1,15 @@
+; -- metadata --
+_module = "basecamp_bridge"
+
+; The Logos Basecamp presentation bridge module (Basecamp Migration Phase 0B;
+; BC-C1, BC-C2, BC-C10; BOOTSTRAP l.389-395): a consumer-only hosted_dynamic
+; module with no method and no event. Its system instance `basecamp_bridge` (and
+; optional dedicated `basecamp_inspector` instance) runs in its own Module Host
+; (placement: "process", compiled with --mm:orc for marked contracts [G277]),
+; serves the owner-only presentation socket (ui_bridge.cddl), and makes calls
+; and event subscriptions through its own Runtime Control binding and routes.
+; Route handles and one-time 256-bit route tickets never cross the socket
+; (BC-C1). Its startup-only configuration is settings.cddl, provisioned by
+; logosd at every start.
+
+basecamp_bridge.name = "basecamp_bridge"

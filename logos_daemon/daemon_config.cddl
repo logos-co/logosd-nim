@@ -30,6 +30,7 @@ lcn.daemon_config = {
   ? state_transfers: [* lcn.app_state_transfer],
   ? ctl: lcn.dc_ctl,
   ? cli: lcn.dc_cli,
+  ? ui_bridge: lcn.dc_ui_bridge,
   ? package_manager: lcn.dc_package_manager,
   ? test_hooks: lcn.dc_test_hooks,
 }
@@ -179,6 +180,31 @@ lcn.dc_cli = {
   ? streams: uint8,
   ? idle_timeout_ms: uint32,
   ? route_idle_ms: uint32,
+}
+
+; The Logos Basecamp presentation bridge (Basecamp Migration Phase 0B; BC-C1,
+; BC-C2, BC-C10): logosd composes basecamp_bridge (and optional
+; basecamp_inspector) as hosted_dynamic(placement: "process") consumer-only
+; instances from artifact if given, else the companion library installed with
+; logosd. socket_dir and inspector_socket_dir must be owner-only, as
+; ctl.socket_dir; max_connections 1-64 (default 16), max_sessions_per_conn
+; 1-128 (default 32), idle_timeout_ms 100-600000 (default 30000).
+lcn.dc_ui_bridge = {
+  ? artifact: lcn.app_artifact,
+  ? socket_dir: lcn.app_path,
+  ? max_connections: uint8,
+  ? max_sessions_per_conn: uint8,
+  ? idle_timeout_ms: uint32,
+  ? allow_admin_ops: bool,
+  ? inspector: bool,
+  ? inspector_socket_dir: lcn.app_path,
+  ? auto_start: bool,
+  ? allowed_targets: [* lcn.dc_ui_bridge_target],
+}
+
+lcn.dc_ui_bridge_target = {
+  app_id: tstr .size (1..128),
+  target_module: tstr .size (1..64),
 }
 
 ; The Package Manager (DECISIONS G399, G491; DAEMON.md §3;

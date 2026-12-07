@@ -252,13 +252,15 @@ proc removePackagePin*(
 
 # Durable auto-grant index (`state/package-auto-grants.cbor`) -----------------
 
-proc readAutoGrants*(s: Session): Result[Table[string, seq[string]], string] =
-  ## Each instance's grant ids; empty when the file is absent; an error for a
-  ## file it cannot take whole.
+proc readAutoGrantsWithPackages*(
+    s: Session
+): Result[(Table[string, seq[string]], Table[string, string]), string] =
+  ## Each instance's grant ids and optional package association.
   var res = initTable[string, seq[string]]()
+  var pkgs = initTable[string, string]()
   let raw = ?readSessionFile(s.packageAutoGrantsPath, MaxAutoGrantsBytes)
   if raw.isNone:
-    return ok(res)
+    return ok((res, pkgs))
   let v = decodeCbor(raw.get).valueOr:
     return err("package-auto-grants.cbor is not deterministic CBOR: " & $error)
   if v.kind != ckMap:
@@ -278,10 +280,27 @@ proc readAutoGrants*(s: Session): Result[Table[string, seq[string]], string] =
       gids.add(item.text)
     if gids.len > 0:
       res[entry.key.text] = gids
-  ok(res)
+  let pMap = v.lookup("packages")
+  if pMap.isSome:
+    if pMap.get.kind != ckMap:
+      return err("package-auto-grants.cbor has malformed packages map")
+    for entry in pMap.get.entries:
+      if entry.key.kind != ckText or entry.value.kind != ckText:
+        return err("package-auto-grants.cbor has malformed package entry")
+      if entry.value.text.len > 0:
+        pkgs[entry.key.text] = entry.value.text
+  ok((res, pkgs))
+
+proc readAutoGrants*(s: Session): Result[Table[string, seq[string]], string] =
+  ## Each instance's grant ids; empty when the file is absent; an error for a
+  ## file it cannot take whole.
+  let (entries, _) = ?readAutoGrantsWithPackages(s)
+  ok(entries)
 
 proc writeAutoGrants*(
-    s: Session, entries: Table[string, seq[string]]
+    s: Session,
+    entries: Table[string, seq[string]],
+    packages: Table[string, string] = initTable[string, string](),
 ): Result[void, string] =
   ## [IMPL-DECISION G728] Refuses a document over `MaxAutoGrantsBytes`, so a
   ## file that was written can be read: logosd does not start with one it
@@ -297,9 +316,16 @@ proc writeAutoGrants*(
     for g in gids:
       items.add(cbor(g))
     mapEntries.add((cbor(k), CborValue(kind: ckArray, items: items)))
-  let doc = cborMap(
-    (cbor("format"), cbor(AutoGrantsFormat)), (cbor("entries"), cborMap(mapEntries))
-  )
+  var topEntries =
+    @[(cbor("format"), cbor(AutoGrantsFormat)), (cbor("entries"), cborMap(mapEntries))]
+  var pkgEntries: seq[CborEntry]
+  for k in keys:
+    let pkg = packages.getOrDefault(k)
+    if entries.getOrDefault(k).len > 0 and pkg.len > 0:
+      pkgEntries.add((cbor(k), cbor(pkg)))
+  if pkgEntries.len > 0:
+    topEntries.add((cbor("packages"), cborMap(pkgEntries)))
+  let doc = cborMap(topEntries)
   let bytes = encodeCbor(doc)
   if bytes.len > MaxAutoGrantsBytes:
     return err(
@@ -310,12 +336,14 @@ proc writeAutoGrants*(
   writeAtomic(s.stateDir, PackageAutoGrantsName, bytes)
 
 proc recordAutoGrants*(
-    s: Session, instance: string, grantIds: seq[string]
+    s: Session, instance: string, grantIds: seq[string], package = ""
 ): Result[void, string] =
   ## Adds `instance` to the index. A file that cannot be read stays as it is.
-  var entries = ?readAutoGrants(s)
+  var (entries, pkgs) = ?readAutoGrantsWithPackages(s)
   entries[instance] = grantIds
-  writeAutoGrants(s, entries)
+  if package.len > 0:
+    pkgs[instance] = package
+  writeAutoGrants(s, entries, pkgs)
 
 # Option 2 auto-grant construction --------------------------------------------
 
@@ -601,10 +629,139 @@ proc onInstanceCreated*(mgr: PinManager, instance: string) =
     if grantIds.len == 0:
       return
     withLock mgr.lock:
-      recordAutoGrants(s, instance, grantIds).isOkOr:
+      recordAutoGrants(s, instance, grantIds, hRes.get.package).isOkOr:
         logWarn(
           "package auto-grant: failed to persist grant tracking for " & instance & ": " &
             error
         )
+
+proc clearRuntimePin*(
+    mgr: PinManager, module: string, uid: uint32, pid: int32
+): Result[bool, (ErrorCode, string)] =
+  ## [BC-C5] Clears a live runtime package pin (`runtimeClearPackagePin`) and
+  ## removes `module` from persisted `state/package-pins.cbor`.
+  if mgr == nil:
+    return err((ecNotReady, "runtime package pins are not available"))
+  if module.len == 0 or module.len > 64:
+    return err((ecInvalidParams, "invalid module name"))
+  mgr.ensureReplayed()
+  withLock mgr.lock:
+    let s = Session(dir: $mgr.sessionDir)
+    let ctx = decodeContext(bytesOf(mgr.ctxCbor)).valueOr:
+      return err((ecModule, error))
+    if not ctx.allowRuntimePins:
+      return err(
+        (
+          ecNotAuthorised,
+          "runtime package pins are disabled; set package_manager.allow_runtime_pins " &
+            "to true offline in daemon-config",
+        )
+      )
+    let r = runtimeClearPackagePin(mgr.rt, module)
+    if int64(r.code) != 0:
+      let code = errorCode(int64(r.code)).get(ecModule)
+      let msg =
+        if r.message != nil:
+          $r.message
+        else:
+          $code
+      return err((code, msg))
+    let removed = removePackagePin(s, module).valueOr:
+      return err((ecModule, "failed to update package-pins.cbor: " & error))
+    logInfo(
+      "package pin cleared: module " & module & " (persisted=" & $removed.isSome &
+        ") from uid " & $uid & " pid " & $pid
+    )
+    return ok(removed.isSome)
+
+proc revokeAutoGrants*(
+    mgr: PinManager, instance, package: string, uid: uint32, pid: int32
+): Result[(uint32, seq[string]), (ErrorCode, string)] =
+  ## [BC-C5; CAP-0155] Iterates persisted `state/package-auto-grants.cbor`
+  ## entries matching `instance` and/or `package`, calls
+  ## `runtimeRevokeProtectedGrant` for each tracked protected grant, and
+  ## removes revoked entries from `state/package-auto-grants.cbor`.
+  if mgr == nil:
+    return err((ecNotReady, "package auto-grant manager is not available"))
+  if instance.len == 0 and package.len == 0:
+    return
+      err((ecInvalidParams, "specify instance and/or package to revoke auto-grants"))
+  let s = Session(dir: $mgr.sessionDir)
+  var revokedCount = 0'u32
+  var affectedInstances: seq[string]
+  withLock mgr.issueLock:
+    var entries: Table[string, seq[string]]
+    var pkgs: Table[string, string]
+    withLock mgr.lock:
+      let readRes = readAutoGrantsWithPackages(s).valueOr:
+        return err((ecModule, error))
+      entries = readRes[0]
+      pkgs = readRes[1]
+    if entries.len == 0:
+      return ok((0'u32, affectedInstances))
+    var matched: seq[string]
+    var allKeys = entries.keys.toSeq
+    allKeys.sort()
+    for inst in allKeys:
+      var hit = false
+      if instance.len > 0 and inst == instance:
+        hit = true
+      if not hit and package.len > 0:
+        if pkgs.getOrDefault(inst) == package:
+          hit = true
+        else:
+          let hRes = runtimeInstanceHandoff(mgr.rt, inst)
+          if hRes.isOk and hRes.get.resolved and hRes.get.package == package:
+            hit = true
+      if hit:
+        matched.add(inst)
+    if matched.len == 0:
+      return ok((0'u32, affectedInstances))
+    var remaining = entries
+    var remainingPkgs = pkgs
+    var firstErr = ""
+    for inst in matched:
+      let gids = entries.getOrDefault(inst)
+      var keptGids: seq[string]
+      var anyRevoked = false
+      for gid in gids:
+        if not mgr.authorityEnabled:
+          inc revokedCount
+          anyRevoked = true
+          continue
+        let rr = runtimeRevokeProtectedGrant(
+          mgr.rt, AutoGrantSource, gid, Opt.some("package uninstall cleanup (BC-C5)")
+        )
+        if rr.isOk:
+          inc revokedCount
+          anyRevoked = true
+        else:
+          let codeText = ($rr.error.code).toLowerAscii()
+          if "not_found" in codeText or "not-found" in codeText or "already" in codeText or
+              "revoked" in codeText:
+            # Already absent or revoked: safe to clean from persisted index.
+            anyRevoked = true
+          else:
+            keptGids.add(gid)
+            if firstErr.len == 0:
+              firstErr = $rr.error.code & ": " & rr.error.detail
+      if keptGids.len == 0:
+        remaining.del(inst)
+        remainingPkgs.del(inst)
+        affectedInstances.add(inst)
+      else:
+        remaining[inst] = keptGids
+        if anyRevoked:
+          affectedInstances.add(inst)
+    withLock mgr.lock:
+      writeAutoGrants(s, remaining, remainingPkgs).isOkOr:
+        return err((ecModule, "failed to persist package-auto-grants.cbor: " & error))
+    if firstErr.len > 0:
+      return err((ecModule, "partial auto-grant revocation failure: " & firstErr))
+    logInfo(
+      "package auto-grants revoked: " & $revokedCount & " grant(s) across " &
+        $affectedInstances.len & " instance(s) from uid " & $uid & " pid " & $pid
+    )
+  ok((revokedCount, affectedInstances))
 
 {.pop.}

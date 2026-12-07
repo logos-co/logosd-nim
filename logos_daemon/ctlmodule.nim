@@ -58,7 +58,10 @@ import logos_core/runtime/bell, logos_sdk_common/contracts/rc_types
 import logos_core/transport/io/[peercred, sock]
 from logos_core/orchestration import
   prepareForStop, prepareForShutdown, undoPreparation, endPreparation
-import ./[ctlwire, logging, logosctl_kit, packagepins, preparing]
+import
+  ./[
+    config, ctlwire, hoststats, logging, logosctl_kit, packagepins, pmreload, preparing
+  ]
 
 when defined(posix):
   import std/posix except Stat
@@ -137,6 +140,7 @@ var
   handoffLock: Lock
   handoff: Handoff
   pinManagerRef: Atomic[pointer]
+  pmReloaderRef: Atomic[pointer]
 
 initLock(handoffLock)
 
@@ -149,6 +153,16 @@ proc clearPinManager*() =
 
 proc currentPinManager(): PinManager =
   cast[PinManager](pinManagerRef.load)
+
+proc setPmReloader*(rel: PmReloader) =
+  ## [O-BC1; BC-C7/BC-C9] logosd's online PM reloader handoff, before `runtimeStart`.
+  pmReloaderRef.store(cast[pointer](rel))
+
+proc clearPmReloader*() =
+  pmReloaderRef.store(nil)
+
+proc currentPmReloader(): PmReloader =
+  cast[PmReloader](pmReloaderRef.load)
 
 proc clearPresentation*() =
   withLock handoffLock:
@@ -459,10 +473,13 @@ proc daemonInfo(s: ptr Server): (LcnCtlReply, string) =
       rcErrorReply(s.production, uint8(ord(ecModule)), Opt.some(m), Opt.none(seq[byte])),
       $ecModule,
     )
+  var trustRev = 0'u64
+  withLock s.lock:
+    trustRev = s.trustRevision
   let info = LcnCtlDaemonInfo(
     version: textOf(s.version),
     runtime_instance_id: me.consumer.runtime_instance_id,
-    trust_revision: s.trustRevision,
+    trust_revision: trustRev,
     started_at_ms: s.startedAtMs,
     socket: textOf(s.path),
   )
@@ -524,6 +541,70 @@ func shutdownRefused(o: Outcome): bool =
   ## the phase then (G563).
   o.code notin {ecOk, ecTimeout, ecCancelled, ecTransport}
 
+proc pmState(
+    s: ptr Server
+): Result[LogosNSRuntimeControlStateKind, (ErrorCode, string)] =
+  let req = LogosNSRuntimeControlListModulesRequest(
+    module: Opt.some(PmModule), instance: Opt.some(PmInstance)
+  ).encode.valueOr:
+    return err((ecModule, error))
+  let o = rcCall(s, "list_modules", req, MaxDeadlineMs)
+  if o.code != ecOk:
+    return err((o.code, o.message.get($o.code)))
+  let resp = LogosNSRuntimeControlListModulesResponse.decode(o.response).valueOr:
+    return err((ecModule, "list_modules decode failed: " & error))
+  for m in resp.modules:
+    if m.instance == Opt.some(PmInstance):
+      return ok(m.state.kind)
+  err((ecNotReady, "package_manager instance not found"))
+
+proc waitPmState(
+    s: ptr Server, want: LogosNSRuntimeControlStateKind, timeoutMs = 30_000
+): Result[void, (ErrorCode, string)] =
+  let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
+  while true:
+    let st = ?pmState(s)
+    if st == want:
+      return ok()
+    if want == LogosNSRuntimeControlStateKind.Ready and
+        st == LogosNSRuntimeControlStateKind.Error:
+      return err((ecModule, "package_manager entered error state after reload"))
+    if s.isClosing:
+      return err((ecCancelled, "logosd is shutting down"))
+    if getMonoTime() >= deadline:
+      return err((ecTimeout, "timed out waiting for package_manager to reach " & $want))
+    sleep(25)
+
+proc stopPmToUnloaded(s: ptr Server): Result[void, (ErrorCode, string)] =
+  ## [O-BC1; BC-C7; BC-C9] Stops `package_manager` (if not already unloaded) and
+  ## waits for it to reach `unloaded` while leaving sibling modules untouched.
+  let curSt = ?pmState(s)
+  if curSt != LogosNSRuntimeControlStateKind.Unloaded:
+    if curSt != LogosNSRuntimeControlStateKind.Stopping:
+      let stopReq = LogosNSRuntimeControlStopModuleRequest(
+        module: PmModule, instance: Opt.some(PmInstance)
+      ).encode.valueOr:
+        return err((ecModule, error))
+      let stopOut = rcCall(s, "stop_module", stopReq, MaxDeadlineMs)
+      if stopOut.code != ecOk:
+        return
+          err((stopOut.code, stopOut.message.get("stop_module package_manager failed")))
+    ?waitPmState(s, LogosNSRuntimeControlStateKind.Unloaded)
+  ok()
+
+proc startPmToReady(s: ptr Server): Result[void, (ErrorCode, string)] =
+  ## [O-BC1; BC-C7; BC-C9] Starts `package_manager` and waits for `ready`.
+  let startReq = LogosNSRuntimeControlStartModuleRequest(
+    module: PmModule, instance: Opt.some(PmInstance)
+  ).encode.valueOr:
+    return err((ecModule, error))
+  let startOut = rcCall(s, "start_module", startReq, MaxDeadlineMs)
+  if startOut.code != ecOk:
+    return
+      err((startOut.code, startOut.message.get("start_module package_manager failed")))
+  ?waitPmState(s, LogosNSRuntimeControlStateKind.Ready)
+  ok()
+
 proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
   ## [G296; BCP l.397] One command, one call; the request bytes are the
   ## shell's, the call the module's own. [G568] A stop or a shutdown is
@@ -547,6 +628,223 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
       result =
         rcErrorReply(s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte]))
       outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_clear_pin_command:
+    let cp = m.command.arm_lcn_Ctl_clear_pin_command
+    what = "clear-package-pin"
+    let cr = clearRuntimePin(currentPinManager(), cp.module, c.uid, c.pid)
+    if cr.isOk:
+      let res = LcnCtlClearPinResult(module: cp.module, cleared: cr.get).encode
+      if res.isOk:
+        result = okReply(s.production, Opt.some(res.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(res.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = cr.error
+      result =
+        rcErrorReply(s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte]))
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_revoke_auto_grants_command:
+    let rg = m.command.arm_lcn_Ctl_revoke_auto_grants_command
+    what = "revoke-auto-grants"
+    let rr = revokeAutoGrants(
+      currentPinManager(), rg.instance.get(""), rg.package.get(""), c.uid, c.pid
+    )
+    if rr.isOk:
+      let (count, insts) = rr.get
+      let res =
+        LcnCtlRevokeAutoGrantsResult(revoked_grants: count, instances: insts).encode
+      if res.isOk:
+        result = okReply(s.production, Opt.some(res.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(res.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = rr.error
+      result =
+        rcErrorReply(s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte]))
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_host_stats_command:
+    what = "host-stats"
+    let stats = collectHostStats()
+    let enc = stats.encode
+    if enc.isOk:
+      result = okReply(s.production, Opt.some(enc.get))
+      outcome = "ok"
+    else:
+      result = rcErrorReply(
+        s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+      )
+      outcome = $ecModule
+  of LcnCtlCommandKind.lcn_Ctl_reload_trust_command:
+    let rtCmd = m.command.arm_lcn_Ctl_reload_trust_command
+    what = "reload-package-trust"
+    let rel = currentPmReloader()
+    if rel == nil:
+      result = rcErrorReply(
+        s.production,
+        uint8(ord(ecNotReady)),
+        Opt.some("package_manager is not configured in this session"),
+        Opt.none(seq[byte]),
+      )
+      outcome = $ecNotReady
+    else:
+      lockReloader(rel)
+      defer:
+        unlockReloader(rel)
+      let plan = prepareTrustReload(rel, rtCmd.trust_cbor)
+      if plan.isErr:
+        let (code, msg) = plan.error
+        result = rcErrorReply(
+          s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+        )
+        outcome = $code
+      else:
+        let p = plan.get
+        # 1. Unload package_manager before persisting any disk state.
+        let stopped = stopPmToUnloaded(s)
+        if stopped.isErr:
+          let (code, msg) = stopped.error
+          result = rcErrorReply(
+            s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+          )
+          outcome = $code
+        else:
+          # 2. Persist trust.cbor + trust-mark.cbor only after unloaded.
+          let persisted = persistTrustPlan(rel, p)
+          if persisted.isErr:
+            let (code, msg) = persisted.error
+            result = rcErrorReply(
+              s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+            )
+            outcome = $code
+          else:
+            # 3. Swap protected input; roll back persisted trust state if swap fails.
+            let applied = applyProtectedInput(rel, p.pmInputBytes)
+            if applied.isErr:
+              rollbackTrustPlan(rel, p)
+              let (code, msg) = applied.error
+              result = rcErrorReply(
+                s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+              )
+              outcome = $code
+            else:
+              # 4. Commit in-memory state immediately after protected input swap succeeds,
+              #    before restarting package_manager so a start error never wedges retries.
+              commitTrustReload(rel, p.trustBytes, p.pmInputBytes)
+              withLock s.lock:
+                s.trustRevision = p.revision
+              let started = startPmToReady(s)
+              if started.isErr:
+                let (code, msg) = started.error
+                result = rcErrorReply(
+                  s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+                )
+                outcome = $code
+              else:
+                let enc =
+                  LcnCtlReloadTrustResult(
+                    previous_revision: p.previousRevision,
+                    revision: p.revision,
+                    anchors: p.anchors,
+                  ).encode
+                if enc.isOk:
+                  result = okReply(s.production, Opt.some(enc.get))
+                  outcome = "ok"
+                else:
+                  result = rcErrorReply(
+                    s.production,
+                    uint8(ord(ecModule)),
+                    Opt.some(enc.error),
+                    Opt.none(seq[byte]),
+                  )
+                  outcome = $ecModule
+  of LcnCtlCommandKind.lcn_Ctl_reload_catalog_command:
+    let rcCmd = m.command.arm_lcn_Ctl_reload_catalog_command
+    what = "reload-package-catalog"
+    let rel = currentPmReloader()
+    if rel == nil:
+      result = rcErrorReply(
+        s.production,
+        uint8(ord(ecNotReady)),
+        Opt.some("package_manager is not configured in this session"),
+        Opt.none(seq[byte]),
+      )
+      outcome = $ecNotReady
+    else:
+      lockReloader(rel)
+      defer:
+        unlockReloader(rel)
+      let plan = prepareCatalogReload(rel, rcCmd.storage, rcCmd.`object`, rcCmd.digest)
+      if plan.isErr:
+        let (code, msg) = plan.error
+        result = rcErrorReply(
+          s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+        )
+        outcome = $code
+      else:
+        let p = plan.get
+        # 1. Unload package_manager before persisting daemon-config.cbor.
+        let stopped = stopPmToUnloaded(s)
+        if stopped.isErr:
+          let (code, msg) = stopped.error
+          result = rcErrorReply(
+            s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+          )
+          outcome = $code
+        else:
+          # 2. Persist updated daemon-config.cbor only after unloaded.
+          let persisted = persistCatalogPlan(rel, p)
+          if persisted.isErr:
+            let (code, msg) = persisted.error
+            result = rcErrorReply(
+              s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+            )
+            outcome = $code
+          else:
+            # 3. Swap protected input; roll back daemon-config.cbor if swap fails.
+            let applied = applyProtectedInput(rel, p.pmInputBytes)
+            if applied.isErr:
+              rollbackCatalogPlan(rel, p)
+              let (code, msg) = applied.error
+              result = rcErrorReply(
+                s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+              )
+              outcome = $code
+            else:
+              # 4. Commit in-memory state immediately before restarting package_manager.
+              commitCatalogReload(rel, p.pmInputBytes)
+              let started = startPmToReady(s)
+              if started.isErr:
+                let (code, msg) = started.error
+                result = rcErrorReply(
+                  s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+                )
+                outcome = $code
+              else:
+                let enc =
+                  LcnCtlReloadCatalogResult(
+                    storage: rcCmd.storage,
+                    `object`: rcCmd.`object`,
+                    digest: rcCmd.digest,
+                  ).encode
+                if enc.isOk:
+                  result = okReply(s.production, Opt.some(enc.get))
+                  outcome = "ok"
+                else:
+                  result = rcErrorReply(
+                    s.production,
+                    uint8(ord(ecModule)),
+                    Opt.some(enc.error),
+                    Opt.none(seq[byte]),
+                  )
+                  outcome = $ecModule
   of LcnCtlCommandKind.lcn_Ctl_rc_command:
     let rc = m.command.arm_lcn_Ctl_rc_command
     let kind = rc.`method`.kind

@@ -398,4 +398,48 @@ proc reestablish*(
   ?writeMark(s, t)
   ok(t)
 
+func checkAdditiveTrust*(cur, next: LcnPackageTrust): Result[void, string] =
+  ## [O-BC1; BC-C7; I179] Online `reload-package-trust` accepts strictly
+  ## monotonically additive updates only:
+  ## - `next.revision > cur.revision`
+  ## - `development` switch unchanged (changing or turning it off requires a
+  ##   full logosd restart)
+  ## - Every anchor in `cur.signing.anchors` MUST still be present in
+  ##   `next.signing.anchors` with identical `kid`, `public_key`, and
+  ##   `development` marker, and every package name authorized by that anchor
+  ##   in `cur` MUST still be present in `next`.
+  ## Any withdrawal or key modification is refused with an explicit message
+  ## stating that withdrawals require a full `logosd` restart ([I179]).
+  if next.revision <= cur.revision:
+    return err(
+      "reload-package-trust requires a strictly higher revision (" & $next.revision &
+        " <= " & $cur.revision & ")"
+    )
+  if cur.development != next.development:
+    return err(
+      "changing the development switch is not permitted online and requires a full logosd restart (I179)"
+    )
+  for oldAnchor in cur.signing.anchors:
+    let idx = next.indexOfKid(oldAnchor.kid)
+    if idx < 0:
+      return err(
+        "removing trusted anchor kid " & oldAnchor.kid.toHex &
+          " is a trust withdrawal and requires a full logosd restart (I179)"
+      )
+    let newAnchor = next.signing.anchors[idx]
+    if newAnchor.public_key != oldAnchor.public_key or
+        newAnchor.development != oldAnchor.development:
+      return err(
+        "modifying trusted anchor kid " & oldAnchor.kid.toHex &
+          " is a trust withdrawal/modification and requires a full logosd restart (I179)"
+      )
+    for pkg in oldAnchor.packages:
+      if pkg notin newAnchor.packages:
+        return err(
+          "removing trusted package " & pkg.escape & " from anchor kid " &
+            oldAnchor.kid.toHex &
+            " is a trust withdrawal and requires a full logosd restart (I179)"
+        )
+  ok()
+
 {.pop.}

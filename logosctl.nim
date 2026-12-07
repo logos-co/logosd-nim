@@ -122,6 +122,11 @@ online (through logosd's socket):
   config stage INSTANCE @VALUE [--revision N --schema HEX]
   config discard INSTANCE [--revision N --schema HEX]
   config apply INSTANCE [--revision N]
+  revoke-auto-grants [--instance I] [--package P]
+  clear-package-pin MODULE
+  host-stats
+  reload-package-trust FILE
+  reload-package-catalog --storage BINDING --object LOCATOR --digest HEX
   daemon stop [--wait]
 
 online, through the lcn_call instance (it writes the result itself):
@@ -1241,6 +1246,123 @@ fields); --provider names an export of that listener."""
     else:
       err(usage("unknown permissions command " & sub))
 
+  proc cmdRevokeAutoGrants(cl: var Client, c: Cli): Result[Done, Fail] =
+    ## [BC-C5] Online cleanup of Option 2 protected grants on package uninstall.
+    let inst = c.opt("instance")
+    let pkg = c.opt("package")
+    if inst.isNone and pkg.isNone:
+      return err(usage("revoke-auto-grants requires --instance and/or --package"))
+    let r = cl.exchange(revokeAutoGrantsMessage(inst, pkg)).valueOr:
+      return err(error[0])
+    let bytes = ?outcomeOf(r)
+    let res = LcnCtlRevokeAutoGrantsResult.decode(bytes).valueOr:
+      return
+        err(fail(ExitRc, "revoke-auto-grants does not decode: " & error, $ecModule))
+    let text =
+      "revoked " & $res.revoked_grants & " auto-grant(s) across " & $res.instances.len &
+      " instance(s)"
+    ok(cl.done("revoke-auto-grants", jsonOf(res.toCbor), text))
+
+  proc cmdClearPackagePin(cl: var Client, c: Cli): Result[Done, Fail] =
+    ## [BC-C5] Online removal of a live runtime package pin and its persisted entry.
+    let module = ?c.arg(1, "MODULE")
+    let r = cl.exchange(clearPinMessage(module)).valueOr:
+      return err(error[0])
+    let bytes = ?outcomeOf(r)
+    let res = LcnCtlClearPinResult.decode(bytes).valueOr:
+      return err(fail(ExitRc, "clear-package-pin does not decode: " & error, $ecModule))
+    let text =
+      if res.cleared:
+        "cleared runtime package pin for " & res.module
+      else:
+        "cleared runtime package pin for " & res.module & " (none persisted)"
+    ok(cl.done("clear-package-pin", jsonOf(res.toCbor), text))
+
+  proc cmdHostStats(cl: var Client): Result[Done, Fail] =
+    ## OS PID, RSS bytes, and CPU time (ms) of live supervised logos-module-host children.
+    let r = cl.exchange(hostStatsMessage()).valueOr:
+      return err(error[0])
+    let bytes = ?outcomeOf(r)
+    let res = LcnCtlHostStatsResult.decode(bytes).valueOr:
+      return err(fail(ExitRc, "host-stats does not decode: " & error, $ecModule))
+    var rows: seq[seq[string]]
+    for h in res.hosts:
+      rows.add(
+        @[$h.pid, h.instance.get("-"), h.module.get("-"), $h.rss_bytes, $h.cpu_time_ms]
+      )
+    let text =
+      if rows.len == 0:
+        "daemon pid " & $res.daemon_pid & ": no running module hosts"
+      else:
+        "daemon pid " & $res.daemon_pid & "\n" &
+          table(["PID", "INSTANCE", "MODULE", "RSS_BYTES", "CPU_MS"], rows)
+    ok(cl.done("host-stats", jsonOf(res.toCbor), text))
+
+  proc cmdReloadPackageTrust(cl: var Client, c: Cli): Result[Done, Fail] =
+    ## [O-BC1; BC-C7] Monotonically additive online trust reload.
+    var path = ?c.arg(1, "FILE")
+    if path.startsWith("@"):
+      path = path[1 .. ^1]
+    var raw: seq[byte]
+    try:
+      let text = readFile(path)
+      raw = newSeq[byte](text.len)
+      if text.len > 0:
+        copyMem(addr raw[0], unsafeAddr text[0], text.len)
+    except IOError as e:
+      return err(fail(ExitUsage, path & ": " & e.msg))
+    # Accept either raw CBOR or CBOR diagnostic notation.
+    if decodeCbor(raw).isErr:
+      var str = newString(raw.len)
+      if raw.len > 0:
+        copyMem(addr str[0], unsafeAddr raw[0], raw.len)
+      let diag = parseDiag(str).valueOr:
+        return err(
+          fail(ExitUsage, path & ": neither CBOR nor diagnostic notation: " & $error)
+        )
+      raw = encodeCbor(diag)
+    let r = cl.exchange(reloadTrustMessage(raw)).valueOr:
+      return err(error[0])
+    let bytes = ?outcomeOf(r)
+    let res = LcnCtlReloadTrustResult.decode(bytes).valueOr:
+      return
+        err(fail(ExitRc, "reload-package-trust does not decode: " & error, $ecModule))
+    let text =
+      "reloaded package trust: revision " & $res.previous_revision & " -> " &
+      $res.revision & " (" & $res.anchors & " anchor(s))"
+    ok(cl.done("reload-package-trust", jsonOf(res.toCbor), text))
+
+  proc cmdReloadPackageCatalog(cl: var Client, c: Cli): Result[Done, Fail] =
+    ## [O-BC1; BC-C9] Online refresh of pinned pm_input.catalog digest.
+    let storage = c.opt("storage").valueOr:
+      return err(usage("reload-package-catalog requires --storage BINDING"))
+    let objArg = c.opt("object").valueOr:
+      return err(usage("reload-package-catalog requires --object LOCATOR"))
+    let digestHex = c.opt("digest").valueOr:
+      return err(usage("reload-package-catalog requires --digest HEX"))
+    var objBytes: seq[byte]
+    if objArg.startsWith("hex:"):
+      objBytes = hex.fromHex(objArg[4 .. ^1]).valueOr:
+        return err(usage("--object hex: " & error))
+    else:
+      objBytes = newSeq[byte](objArg.len)
+      if objArg.len > 0:
+        copyMem(addr objBytes[0], unsafeAddr objArg[0], objArg.len)
+    let digestBytes = hex.fromHex(digestHex).valueOr:
+      return err(usage("--digest: " & error))
+    if digestBytes.len != 32:
+      return err(usage("--digest must be 64 hex characters (32 bytes BLAKE3-256)"))
+    let r = cl.exchange(reloadCatalogMessage(storage, objBytes, digestBytes)).valueOr:
+      return err(error[0])
+    let bytes = ?outcomeOf(r)
+    let res = LcnCtlReloadCatalogResult.decode(bytes).valueOr:
+      return
+        err(fail(ExitRc, "reload-package-catalog does not decode: " & error, $ecModule))
+    let text =
+      "reloaded package catalog: storage " & res.storage & ", digest " &
+      toHex(res.digest).toLowerAscii
+    ok(cl.done("reload-package-catalog", jsonOf(res.toCbor), text))
+
   proc online(c: Cli, s: Session): Result[Done, Fail] =
     var cl = ?connect(s, c)
     defer:
@@ -1256,6 +1378,16 @@ fields); --provider names an export of that listener."""
       cl.cmdPermissions(c)
     of "config":
       cl.cmdConfig(c)
+    of "revoke-auto-grants":
+      cl.cmdRevokeAutoGrants(c)
+    of "clear-package-pin":
+      cl.cmdClearPackagePin(c)
+    of "host-stats":
+      cl.cmdHostStats()
+    of "reload-package-trust":
+      cl.cmdReloadPackageTrust(c)
+    of "reload-package-catalog":
+      cl.cmdReloadPackageCatalog(c)
     of "daemon":
       cl.cmdStop(c, s)
     else:

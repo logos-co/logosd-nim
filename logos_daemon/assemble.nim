@@ -28,8 +28,9 @@ from logos_core/transport/io/sock import fitsSunPath, sunPathMax
 from logos_core/durable import ensurePrivateDir
 import
   ./[
-    compose, credential, ctlmodule, diagdrain, evstore, logging, packagepins, preparing,
-    remoteexposure, remoteside, remotetrust, session, signsvc, supervise, trustfile,
+    compose, credential, ctlmodule, diagdrain, evstore, logging, packagepins, pmreload,
+    preparing, remoteexposure, remoteside, remotetrust, session, signsvc, supervise,
+    trustfile,
   ]
 
 when defined(posix):
@@ -94,6 +95,8 @@ type
       ## their log lines; freed once the Runtime is destroyed
     pinManager*: PinManager
       ## [5-8] durable runtime package pins and Option 2 auto-grants
+    pmReloader*: PmReloader
+      ## [O-BC1; BC-C7/BC-C9] online package_manager trust & catalog reloader
 
 func startError(exit: int, message: string): StartError =
   StartError(exit: exit, message: message)
@@ -386,6 +389,48 @@ proc assembleDaemon*(
     )
   else:
     logInfo("lcn_call: no CLI module (no cli.artifact and no compiled library hash)")
+  if c.uiBridge.isSome:
+    let ub = c.uiBridge.get
+    if ub.socketDir.len > 0:
+      ensurePrivateDir(ub.socketDir).isOkOr:
+        return err(startError(ExitRefused, "ui_bridge.socket_dir: " & error))
+    let ubPath = uiBridgeSocketPath(s, c)
+    if not fitsSunPath(ubPath):
+      return err(
+        startError(
+          ExitRefused,
+          "the ui_bridge socket path " & ubPath & " is longer than sun_path (" &
+            $(sunPathMax() - 1) & " bytes): choose a shorter ui_bridge.socket_dir",
+        )
+      )
+    when defined(windows):
+      checkSocketParents(ubPath).isOkOr:
+        return err(startError(ExitRefused, "the ui_bridge socket: " & error))
+    if ub.inspector:
+      if ub.inspectorSocketDir.len > 0:
+        ensurePrivateDir(ub.inspectorSocketDir).isOkOr:
+          return
+            err(startError(ExitRefused, "ui_bridge.inspector_socket_dir: " & error))
+      let inspPath = uiInspectorSocketPath(s, c)
+      if not fitsSunPath(inspPath):
+        return err(
+          startError(
+            ExitRefused,
+            "the ui_bridge inspector socket path " & inspPath &
+              " is longer than sun_path (" & $(sunPathMax() - 1) & " bytes)",
+          )
+        )
+      when defined(windows):
+        checkSocketParents(inspPath).isOkOr:
+          return
+            err(startError(ExitRefused, "the ui_bridge inspector socket: " & error))
+    let ubArt = uiBridgeArtifact(c, opts.exe)
+    if ubArt.isSome:
+      logInfo(
+        "basecamp_bridge: library is " & ubArt.get.local_path & (
+          if ub.artifact.isSome: " (ui_bridge.artifact)" else: " (installed with logosd)"
+        )
+      )
   if c.pm.isSome:
     # [G399; ruling C3] Which resolver limits this start composed, and where
     # they came from: the operator's log only (PM l.1514).
@@ -477,6 +522,25 @@ proc assembleDaemon*(
       signer.close()
     return err(startError(ExitRefused, "the package pins store: " & error))
   setPinManager(pinMgr)
+  var pmRel: PmReloader = nil
+  if c.pm.isSome and comp.appConfig.protected_inputs.isSome:
+    var pmProtectedBytes: seq[byte]
+    for pi in comp.appConfig.protected_inputs.get:
+      if pi.instance == PmInstance:
+        pmProtectedBytes = pi.input
+        break
+    if pmProtectedBytes.len > 0:
+      pmRel = newPmReloader(s, rt, trust, pmProtectedBytes, evidenceKeys).valueOr:
+        clearPinManager()
+        freePinManager(pinMgr)
+        discard runtimeDestroy(rt)
+        closeRemoteSide(side)
+        closeStore(store)
+        freeSupervisor(sv)
+        if signer != nil:
+          signer.close()
+        return err(startError(ExitRefused, "the pm reloader: " & error))
+      setPmReloader(pmRel)
   let started = uint64(toUnix(getTime()) * 1000 + getTime().nanosecond div 1_000_000)
   setPresentation(
     Presentation(
@@ -518,6 +582,7 @@ proc assembleDaemon*(
       signer: signer,
       remoteSide: side,
       pinManager: pinMgr,
+      pmReloader: pmRel,
       graceMs:
         if grace.isSome:
           int(grace.get)
@@ -553,8 +618,11 @@ proc release*(d: var Daemon) =
   clearPresentation()
   clearPrepInput()
   clearPinManager()
+  clearPmReloader()
   setOrchestratorDiagnostics(nil)
   if d.rt == nil:
+    freePmReloader(d.pmReloader)
+    d.pmReloader = nil
     freePinManager(d.pinManager)
     d.pinManager = nil
     closeRemoteSide(d.remoteSide)

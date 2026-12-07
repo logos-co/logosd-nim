@@ -1,0 +1,29 @@
+; basecamp_bridge configuration (Basecamp Migration Phase 0B; BC-C1, BC-C2,
+; BC-C10): what logosd provisions for its basecamp_bridge (and optional
+; basecamp_inspector) instance at every start, from daemon-config ui_bridge
+; and the trust file. Startup-only configuration.
+
+basecamp_bridge.settings = {
+  ; The owner-only presentation socket the instance binds (ui_bridge.cddl).
+  socket: tstr .size (1..1024),
+  ; "bridge" enforces 1:1 app_id -> <app>_backend routing (BC-C2);
+  ; "inspector" attributes shell Module Inspector traffic under basecamp_inspector.
+  mode: "bridge" / "inspector",
+  ; The trust file's development switch (D27).
+  deployment: "production" / "non-production",
+  ; Concurrent client connections admitted at once (1-64).
+  max_connections: uint8,
+  ; Maximum active route sessions per client connection (1-128).
+  max_sessions_per_conn: uint8,
+  ; Socket I/O idle timeout in milliseconds (100-600000).
+  idle_timeout_ms: uint32,
+  ; Whether shell-only admin_op requests are permitted on this instance.
+  allow_admin_ops: bool,
+  ; Optional explicit app_id -> target_module allowlist overrides (BC-C2).
+  ? allowed_targets: [* basecamp_bridge.app_target],
+}
+
+basecamp_bridge.app_target = {
+  app_id: tstr .size (1..128),
+  target_module: tstr .size (1..64),
+}

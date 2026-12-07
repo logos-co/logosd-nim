@@ -62,6 +62,7 @@ from logos_sdk_common/pins import CommitmentModelId, HashProfileId, HashSuiteId
 import logos_sdk_common/contracts/generated/lcn_storage_fetch_root
 import logos_core/orchestration/[settings, needs]
 import ./cli/callsettings
+import ./ui_bridge/bridgesettings
 from logos_core/pm/contractset import pmContractSet
 import ./[config, remoteexposure, session, trustfile]
 
@@ -88,6 +89,7 @@ const
   LibexecRemote* = ".." / "libexec" / "logos-core" / RemoteProgramName
   LibDir* = ".." / "lib" / "logos-core" ## [G343] the companion library's directory
   CliLibrary* = DynlibFormat.replace("$1", CliModule) ## `liblcn_call.so` or `.dylib`
+  UiBridgeLibrary* = DynlibFormat.replace("$1", UiBridgeModule)
   PmLibrary* = DynlibFormat.replace("$1", PmModule)
     ## [G491] `liblogos_package_manager.so` or `.dylib`
   PmArtifactId* = PmModule ## [G491] the composed artifact's id
@@ -95,10 +97,18 @@ const
   lcnCallArtifactHash* {.strdefine.} = ""
     ## [G343 Q3 (a)] BLAKE3-256 of the companion `liblcn_call`, in hex, compiled
     ## into a packaged logosd; empty: only `cli.artifact` composes lcn_call
+  basecampBridgeArtifactHash* {.strdefine.} = ""
+    ## [BC-C1] BLAKE3-256 of the companion `libbasecamp_bridge`, in hex, compiled
+    ## into a packaged logosd; empty: only `ui_bridge.artifact` composes basecamp_bridge
   CliMethods* = [
     "get_self", "list_modules", "describe_provider", "establish_route", "renew_route",
     "close_route",
   ] ## [G345] S6: what the lcn_call instance may call
+  UiBridgeMethods* = [
+    "get_self", "list_modules", "list_routes", "get_readiness", "get_execution_summary",
+    "get_permission_settings", "describe_provider", "establish_route", "renew_route",
+    "close_route",
+  ] ## [BC-C1/BC-C2] what basecamp_bridge / basecamp_inspector may call on RC
   CliEvents* = ["module_state_changed", "execution_state_changed", "inventory_changed"]
     ## [G346] the events rule: the events `logosctl events` follows by default
 
@@ -111,9 +121,13 @@ const PmCompanion* = pmArtifactHash.len > 0
   ## [G491] This build composes the Package Manager from its companion library
   ## when `package_manager.artifact` is absent; a test logosd and logosctl never do
 
+const UiBridgeCompanion* = basecampBridgeArtifactHash.len > 0
+
 static:
   doAssert lcnCallArtifactHash.len in [0, 64],
     "lcnCallArtifactHash is 64 hex digits (BLAKE3-256)"
+  doAssert basecampBridgeArtifactHash.len in [0, 64],
+    "basecampBridgeArtifactHash is 64 hex digits (BLAKE3-256)"
   doAssert pmArtifactHash.len in [0, 64], "pmArtifactHash is 64 hex digits (BLAKE3-256)"
 
 type
@@ -302,6 +316,8 @@ proc systemRules*(
     cli = false,
     pm = Opt.none(PmSettings),
     prep: openArray[PrepGrant] = [],
+    uiBridge = false,
+    uiInspector = false,
 ): Result[seq[CborValue], string] =
   ## [G295] S1 to S5 (DAEMON.md §5), and S6 to S8 when the lcn_call instance
   ## is composed (`cli`; G345, G346). Every start rule holds its execution scope and
@@ -639,6 +655,83 @@ proc systemRules*(
           (t("providers"), pmSubject),
         ),
       )
+  if uiBridge:
+    var ubInstances = @[UiBridgeInstance]
+    if uiInspector:
+      ubInstances.add(UiInspectorInstance)
+    for ubInst in ubInstances:
+      let ubSubject = subjectOf("instances", [ubInst])
+      rules.add rule(
+        "allow", ubSubject, rcScope(UiBridgeMethods, Opt.none(seq[string]))
+      )
+      var otherUbEvents: seq[string]
+      for name in rcContractInfo().events.keys:
+        if name notin CliEvents:
+          otherUbEvents.add(name)
+      otherUbEvents.sort()
+      if otherUbEvents.len > 0:
+        rules.add denyRule(
+          "consumer-denied",
+          ubSubject,
+          rcScope(newSeq[string](), Opt.some(otherUbEvents)),
+        )
+      rules.add denyRule(
+        "consumer-denied", ubSubject, execScope(cborMap(), ["start", "stop"])
+      )
+      rules.add rule(
+        "allow",
+        ubSubject,
+        cborMap(
+          (t("kind"), t("provider-access")),
+          (t("contract"), t("capability-authority")),
+          (t("actions"), texts(["discover"])),
+        ),
+        cborMap(
+          (t("kind"), t("provider-access")),
+          (t("contract"), t("capability-authority")),
+          (t("actions"), texts(["call", "establish-route", "renew-route"])),
+          (t("providers"), subjectOf("instances", [AuthorityInstance])),
+          (
+            t("access"),
+            cborMap(
+              (t("methods"), texts(["issue_grant", "revoke_grant", "list_grants"]))
+            ),
+          ),
+        ),
+      )
+      if pm.isSome:
+        let pmSubject = subjectOf("instances", [pm.get.instance])
+        let contract = ?pmContract()
+        rules.add rule(
+          "allow",
+          ubSubject,
+          cborMap(
+            (t("kind"), t("provider-access")),
+            (t("contract"), contract),
+            (t("actions"), texts(["discover"])),
+          ),
+          cborMap(
+            (t("kind"), t("provider-access")),
+            (t("contract"), contract),
+            (
+              t("actions"),
+              texts(["call", "establish-route", "renew-route", "subscribe-event"]),
+            ),
+            (t("providers"), pmSubject),
+          ),
+        )
+    rules.add denyRule(
+      "target-denied",
+      ctlSubject,
+      rcScope(
+        [
+          "retire_module", "update_configuration", "apply_configuration",
+          "update_permission_settings",
+        ],
+        Opt.none(seq[string]),
+        Opt.some(subjectOf("modules", [UiBridgeModule])),
+      ),
+    )
   ok(rules)
 
 proc mergedPolicy*(
@@ -647,10 +740,12 @@ proc mergedPolicy*(
     cli = false,
     pm = Opt.none(PmSettings),
     prep: openArray[PrepGrant] = [],
+    uiBridge = false,
+    uiInspector = false,
 ): Result[LcnAuthorityPolicy, string] =
   ## [G295] The operator's rules and options with the system rules, as one
   ## `lcn.authority_policy`, every array canonical.
-  var rules = ?systemRules(orch, cli, pm, prep)
+  var rules = ?systemRules(orch, cli, pm, prep, uiBridge, uiInspector)
   for r in p.rules:
     rules.add(toCbor(r))
   var entries: seq[CborEntry] = @[
@@ -721,6 +816,14 @@ proc orchestratorValue*(dc: LcnDaemonConfig): Result[OrchestratorSettings, strin
     defaults.add(LcnOrchestratorDefault(module: PmModule, instance: PmInstance))
   for entry in pkgDefaults:
     defaults.add(entry)
+  if dc.ui_bridge.isSome and dc.ui_bridge.get.auto_start.get(false):
+    defaults.add(
+      LcnOrchestratorDefault(module: UiBridgeModule, instance: UiBridgeInstance)
+    )
+    if dc.ui_bridge.get.inspector.get(false):
+      defaults.add(
+        LcnOrchestratorDefault(module: UiBridgeModule, instance: UiInspectorInstance)
+      )
   s.defaults = Opt.some(defaults)
   let ord = effectiveOrdering(dc)
   if ord.isSome:
@@ -776,7 +879,9 @@ func permissionProfileName*(p: LcnAppPermissionsProfileChoice): string =
 func ambient(): LcnAppPermissionSetting =
   LcnAppPermissionSetting(permission: HostAmbient, constraints: @AmbientConstraints)
 
-func permissionsOf(dc: LcnDaemonConfig, cli: bool): LcnAppPermissions =
+func permissionsOf(
+    dc: LcnDaemonConfig, cli: bool, uiBridge = false, uiInspector = false
+): LcnAppPermissions =
   ## [G491] The composed Package Manager gets host-ambient for `process`
   ## placement, or empty default-deny `[]` when opted into `sandbox`.
   ## [G294; decision 3; G110, G284; Track B] The reference profile (`v1`) unless
@@ -812,6 +917,22 @@ func permissionsOf(dc: LcnDaemonConfig, cli: bool): LcnAppPermissions =
         module: CliModule, instance: Opt.some(CliInstance), permissions: @[ambient()]
       )
     )
+  if uiBridge:
+    initial.add(
+      LcnAppInitialSettings(
+        module: UiBridgeModule,
+        instance: Opt.some(UiBridgeInstance),
+        permissions: @[ambient()],
+      )
+    )
+    if uiInspector:
+      initial.add(
+        LcnAppInitialSettings(
+          module: UiBridgeModule,
+          instance: Opt.some(UiInspectorInstance),
+          permissions: @[ambient()],
+        )
+      )
   if dc.package_manager.isSome:
     let pmSandbox =
       dc.package_manager.get.placement.isSome and
@@ -939,6 +1060,31 @@ proc cliArtifact*(c: DaemonConfig, exe: string): Opt[LcnAppArtifact] =
       return Opt.none(LcnAppArtifact)
     Opt.some(LcnAppArtifact(id: LcnCallArtifactId, local_path: path, hash: hash))
 
+proc uiBridgeArtifact*(c: DaemonConfig, exe: string): Opt[LcnAppArtifact] =
+  ## [BC-C1] `ui_bridge.artifact`, else the companion `libbasecamp_bridge` with
+  ## the compiled hash.
+  if c.uiBridge.isNone:
+    return Opt.none(LcnAppArtifact)
+  if c.uiBridge.get.artifact.isSome:
+    return c.uiBridge.get.artifact
+  when basecampBridgeArtifactHash.len == 0:
+    Opt.none(LcnAppArtifact)
+  else:
+    let path = companionLibrary(exe, UiBridgeLibrary).valueOr:
+      return Opt.none(LcnAppArtifact)
+    let hash = hex.fromHex(basecampBridgeArtifactHash).valueOr:
+      return Opt.none(LcnAppArtifact)
+    Opt.some(LcnAppArtifact(id: BasecampBridgeArtifactId, local_path: path, hash: hash))
+
+proc standInUiBridgeArtifact(exe: string): LcnAppArtifact =
+  let fallback =
+    when defined(windows):
+      "C:\\lib\\logos-core\\" & UiBridgeLibrary
+    else:
+      "/" & "lib" / "logos-core" / UiBridgeLibrary
+  let path = companionLibrary(exe, UiBridgeLibrary).get(fallback)
+  LcnAppArtifact(id: BasecampBridgeArtifactId, local_path: path, hash: newSeq[byte](32))
+
 proc pmArtifact*(c: DaemonConfig, exe: string): Opt[LcnAppArtifact] =
   ## [G491] `package_manager.artifact`, else the companion library with the
   ## compiled hash; none: this logosd cannot compose the Package Manager.
@@ -1005,6 +1151,80 @@ func cliSocketPath*(s: Session, socketDir: string): string =
 func cliSocketPath*(s: Session, c: DaemonConfig): string =
   cliSocketPath(s, c.cli.socketDir)
 
+func uiBridgeSocketPath*(s: Session, socketDir: string): string =
+  (if socketDir.len > 0: socketDir else: s.runDir) / BasecampSocketName
+
+func uiBridgeSocketPath*(s: Session, c: DaemonConfig): string =
+  if c.uiBridge.isSome:
+    uiBridgeSocketPath(s, c.uiBridge.get.socketDir)
+  else:
+    uiBridgeSocketPath(s, "")
+
+func uiInspectorSocketPath*(s: Session, socketDir: string): string =
+  (if socketDir.len > 0: socketDir else: s.runDir) / BasecampInspectorSocketName
+
+func uiInspectorSocketPath*(s: Session, c: DaemonConfig): string =
+  if c.uiBridge.isSome:
+    let dir =
+      if c.uiBridge.get.inspectorSocketDir.len > 0:
+        c.uiBridge.get.inspectorSocketDir
+      else:
+        c.uiBridge.get.socketDir
+    uiInspectorSocketPath(s, dir)
+  else:
+    uiInspectorSocketPath(s, "")
+
+proc uiBridgeRecord(
+    s: Session, c: DaemonConfig, artifact: LcnAppArtifact, inspector: bool
+): Result[LcnAppModule, string] =
+  let ub = c.uiBridge.get
+  var targets: seq[BasecampBridgeAppTarget]
+  for t in ub.allowedTargets:
+    targets.add(
+      BasecampBridgeAppTarget(app_id: t.app_id, target_module: t.target_module)
+    )
+  let settings = BasecampBridgeSettings(
+    socket: (if inspector: uiInspectorSocketPath(s, c)
+    else: uiBridgeSocketPath(s, c)),
+    mode: BasecampBridgeSettingsModeChoice(
+      kind:
+        if inspector:
+          BasecampBridgeSettingsModeChoiceKind.Inspector
+        else:
+          BasecampBridgeSettingsModeChoiceKind.Bridge
+    ),
+    deployment: BasecampBridgeSettingsDeploymentChoice(
+      kind:
+        if c.production:
+          BasecampBridgeSettingsDeploymentChoiceKind.Production
+        else:
+          BasecampBridgeSettingsDeploymentChoiceKind.Non_production
+    ),
+    max_connections: uint8(ub.maxConnections),
+    max_sessions_per_conn: uint8(ub.maxSessionsPerConn),
+    idle_timeout_ms: uint32(ub.idleTimeoutMs),
+    allow_admin_ops: ub.allowAdminOps,
+    allowed_targets: (
+      if targets.len > 0: Opt.some(targets)
+      else: Opt.none(seq[BasecampBridgeAppTarget])
+    ),
+  )
+  let declaration = ?basecampBridgeDeclaration()
+  let provisioned = ?encodeSettings(settings)
+  ok(
+    LcnAppModule(
+      instance: (if inspector: UiInspectorInstance else: UiBridgeInstance),
+      module: UiBridgeModule,
+      implementation: LcnAppImplementation(
+        kind: LcnAppImplementationKind.Process_hosted_dynamic,
+        arm_Process_hosted_dynamic:
+          LcnAppImplementationARProcessHostedDynamicMap(artifact: artifact),
+      ),
+      configuration: Opt.some(declaration),
+      provisioned_configuration: Opt.some(provisioned),
+    )
+  )
+
 proc cliRecord(
     s: Session, c: DaemonConfig, artifact: LcnAppArtifact
 ): Result[LcnAppModule, string] =
@@ -1049,13 +1269,16 @@ proc cliRecord(
   )
 
 proc pmInputOf(
-    c: DaemonConfig, cliComposed: bool, modules: openArray[LcnAppModule]
+    c: DaemonConfig,
+    cliComposed, uiBridgeComposed, uiInspectorComposed: bool,
+    modules: openArray[LcnAppModule],
 ): Result[seq[byte], string] =
-  ## [IMPL-DECISION G399, G498] The composed `lcn.pm_input`: the checked section's,
-  ## with its readers (C4) and the Runtime their calls come from. Without
-  ## `package_manager.readers` the reader is `lcn_call` when this start composes it,
-  ## and there is none when it does not; a listed reader is an instance this start
-  ## runs, never the Package Manager itself.
+  ## [IMPL-DECISION G399, G498; BC-C5] The composed `lcn.pm_input`: the checked
+  ## section's, with its readers (C4) and the Runtime their calls come from.
+  ## Without `package_manager.readers` the default readers are every composed
+  ## daemon consumer (`lcn_call`, `basecamp_bridge`, `basecamp_inspector`), and
+  ## none when none is composed; a listed reader is an instance this start runs,
+  ## never the Package Manager itself.
   let dc = c.value
   let given = dc.package_manager.get.readers
   var readers: seq[string]
@@ -1075,8 +1298,13 @@ proc pmInputOf(
             ", which is not an instance this start runs"
         )
       readers.add(r)
-  elif cliComposed:
-    readers = @[CliInstance]
+  else:
+    if cliComposed:
+      readers.add(CliInstance)
+    if uiBridgeComposed:
+      readers.add(UiBridgeInstance)
+    if uiInspectorComposed:
+      readers.add(UiInspectorInstance)
   let v = decodeCbor(c.pm.get.input).valueOr:
     return err("package_manager: the composed input does not decode: " & $error)
   var entries = v.entries
@@ -1089,13 +1317,15 @@ proc pmInputOf(
   ok(encodeCbor(cborMap(entries)))
 
 proc protectedInputsOf(
-    c: DaemonConfig, cliComposed: bool, modules: openArray[LcnAppModule]
+    c: DaemonConfig,
+    cliComposed, uiBridgeComposed, uiInspectorComposed: bool,
+    modules: openArray[LcnAppModule],
 ): Result[Opt[seq[LcnAppProtectedInput]], string] =
   ## [IMPL-DECISION G399, G400] With `package_manager`, its instance's
   ## `lcn.pm_input`, the one protected realization input logosd writes.
   if c.pm.isNone:
     return ok(Opt.none(seq[LcnAppProtectedInput]))
-  let input = ?pmInputOf(c, cliComposed, modules)
+  let input = ?pmInputOf(c, cliComposed, uiBridgeComposed, uiInspectorComposed, modules)
   ok(Opt.some(@[LcnAppProtectedInput(instance: c.pm.get.instance, input: input)]))
 
 # Composition ------------------------------------------------------------------------
@@ -1153,6 +1383,7 @@ proc compose*(
     exe = "",
     remote = Opt.none(RemoteSeen),
     pmCompanion = PmCompanion,
+    uiBridgeCompanion = UiBridgeCompanion,
 ): Result[Composition, string] =
   ## [G294] The derived host configuration. `exe` is logosd's executable, for
   ## the default `module_host` and `remote_program`; empty: none. `remote` is
@@ -1170,13 +1401,36 @@ proc compose*(
   let cliArt = cliArtifact(c, exe)
   if cliArt.isSome:
     modules.add(?cliRecord(s, c, cliArt.get))
+  var uiBridgeComposed = false
+  var uiInspectorComposed = false
+  if c.uiBridge.isSome:
+    var art = uiBridgeArtifact(c, exe)
+    if art.isNone and uiBridgeCompanion:
+      art = Opt.some(standInUiBridgeArtifact(exe))
+    if art.isNone:
+      return err(
+        "ui_bridge: this logosd has no basecamp_bridge library; give ui_bridge.artifact"
+      )
+    modules.add(?uiBridgeRecord(s, c, art.get, inspector = false))
+    uiBridgeComposed = true
+    if c.uiBridge.get.inspector:
+      modules.add(?uiBridgeRecord(s, c, art.get, inspector = true))
+      uiInspectorComposed = true
   var policy = LcnAppPolicy(kind: LcnAppPolicyKind.Allow_all)
   if dc.policy.kind == LcnDcPolicyKind.Capability_authority:
     let p = dc.policy.arm_Capability_authority
     var ca = staticModule(AuthorityInstance, AuthorityModule, AuthorityModule)
     ca.state_assignment = Opt.some(AuthorityState)
     modules.add(ca)
-    let merged = ?mergedPolicy(p, orch, cliArt.isSome, c.pm, preparationGrants(c))
+    let merged = ?mergedPolicy(
+      p,
+      orch,
+      cliArt.isSome,
+      c.pm,
+      preparationGrants(c),
+      uiBridgeComposed,
+      uiInspectorComposed,
+    )
     policy = LcnAppPolicy(
       kind: LcnAppPolicyKind.Capability_authority,
       arm_Capability_authority: LcnAppPolicyARCapabilityAuthorityMap(
@@ -1212,6 +1466,10 @@ proc compose*(
   var adoption: seq[string]
   if cliArt.isSome:
     adoption.add(CliInstance)
+  if uiBridgeComposed:
+    adoption.add(UiBridgeInstance)
+  if uiInspectorComposed:
+    adoption.add(UiInspectorInstance)
   if pmMark.isSome:
     adoption.add(PmInstance)
   var moduleHost = dc.runtime.module_host
@@ -1221,7 +1479,8 @@ proc compose*(
   var remoteProgram = r.remote_program
   if c.remote.enabled and remoteProgram.isNone:
     remoteProgram = defaultRemoteProgram(exe)
-  let protectedInputs = ?protectedInputsOf(c, cliArt.isSome, modules)
+  let protectedInputs =
+    ?protectedInputsOf(c, cliArt.isSome, uiBridgeComposed, uiInspectorComposed, modules)
   var app = LcnAppConfig(
     runtime: LcnAppRuntime(
       work_dir: s.workDir,
@@ -1250,7 +1509,8 @@ proc compose*(
     declarations: dc.declarations,
     routing: dc.routing,
     transport: dc.transport,
-    permissions: Opt.some(permissionsOf(dc, cliArt.isSome)),
+    permissions:
+      Opt.some(permissionsOf(dc, cliArt.isSome, uiBridgeComposed, uiInspectorComposed)),
     # [I96; G306; decision 9] The operator's transfers as they are: protected
     # offline input, applied once at the next start (DAEMON.md §11).
     state_transfers: dc.state_transfers,
@@ -1287,7 +1547,8 @@ proc prepareDaemon*(
   ## processes. `pmCompanion` as for `compose`.
   let dc = ?decodeDaemonConfig(bytes)
   let c = ?checkDaemonConfig(dc, trust, hooksBuild, checkKey)
-  let comp = ?compose(s, c, exe, remote, pmCompanion)
+  let ubComp = if pmCompanion and not PmCompanion: true else: UiBridgeCompanion
+  let comp = ?compose(s, c, exe, remote, pmCompanion, uiBridgeCompanion = ubComp)
   let hc = parseHostConfig(AppConfigFormat, comp.bytes).valueOr:
     return err("the derived host configuration is refused: " & error.message)
   ok(Prepared(config: c, composition: comp, policyReport: hc.policyReport))

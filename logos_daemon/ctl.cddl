@@ -18,8 +18,22 @@ lcn.ctl_message = {
 ; id. rc: one Runtime Control call by the logosctl instance, with these
 ; request bytes; the response bytes come back verbatim. set-package-pin:
 ; records a durable runtime package pin before a subsequent create_module
-; (Step 5-8; RUNTIME l.3483-3490).
-lcn.ctl_command = lcn.ctl_info_command / lcn.ctl_rc_command / lcn.ctl_pin_command
+; (Step 5-8; RUNTIME l.3483-3490). clear-package-pin / revoke-auto-grants:
+; uninstall cleanup for runtime package pins and Option 2 protected grants
+; (BC-C5; CAP-0155). host-stats: OS PID, RSS and CPU time of live supervised
+; logos-module-host children. reload-package-trust / reload-package-catalog:
+; owner-only online refresh of package_manager's protected input via
+; SideTable.replaceProtected while leaving sibling modules running (O-BC1;
+; BC-C7; BC-C9).
+lcn.ctl_command =
+  lcn.ctl_info_command /
+  lcn.ctl_rc_command /
+  lcn.ctl_pin_command /
+  lcn.ctl_clear_pin_command /
+  lcn.ctl_revoke_auto_grants_command /
+  lcn.ctl_host_stats_command /
+  lcn.ctl_reload_trust_command /
+  lcn.ctl_reload_catalog_command
 
 lcn.ctl_info_command = { op: "daemon-info" }
 
@@ -28,6 +42,31 @@ lcn.ctl_pin_command = {
   module: tstr .size (1..64),
   package: tstr .size (1..128),
   version: tstr .size (1..128),
+}
+
+lcn.ctl_clear_pin_command = {
+  op: "clear-package-pin",
+  module: tstr .size (1..64),
+}
+
+lcn.ctl_revoke_auto_grants_command = {
+  op: "revoke-auto-grants",
+  ? instance: tstr .size (1..128),
+  ? package: tstr .size (1..128),
+}
+
+lcn.ctl_host_stats_command = { op: "host-stats" }
+
+lcn.ctl_reload_trust_command = {
+  op: "reload-package-trust",
+  trust_cbor: bstr .size (1..1048576),
+}
+
+lcn.ctl_reload_catalog_command = {
+  op: "reload-package-catalog",
+  storage: tstr .size (1..128),
+  object: bstr .size (1..4096),
+  digest: bstr .size 32,
 }
 
 lcn.ctl_rc_command = {
@@ -80,4 +119,39 @@ lcn.ctl_daemon_info = {
   trust_revision: uint64,
   started_at_ms: uint64,
   socket: tstr,
+}
+
+lcn.ctl_clear_pin_result = {
+  module: tstr .size (1..64),
+  cleared: bool,
+}
+
+lcn.ctl_revoke_auto_grants_result = {
+  revoked_grants: uint32,
+  instances: [* tstr .size (1..128)],
+}
+
+lcn.ctl_host_stat_entry = {
+  pid: uint32,
+  ? instance: tstr .size (1..128),
+  ? module: tstr .size (1..64),
+  rss_bytes: uint64,
+  cpu_time_ms: uint64,
+}
+
+lcn.ctl_host_stats_result = {
+  daemon_pid: uint32,
+  hosts: [* lcn.ctl_host_stat_entry],
+}
+
+lcn.ctl_reload_trust_result = {
+  previous_revision: uint64,
+  revision: uint64,
+  anchors: uint32,
+}
+
+lcn.ctl_reload_catalog_result = {
+  storage: tstr .size (1..128),
+  object: bstr .size (1..4096),
+  digest: bstr .size 32,
 }

@@ -143,7 +143,8 @@ const
     "lcn.dc_permissions", "lcn.dc_ctl", "lcn.dc_cli", "lcn.dc_package_manager",
     "lcn.dc_test_hooks", "lcn.dc_test_diagnostics", "lcn.dc_remote",
     "lcn.dc_remote_endpoint", "lcn.dc_remote_node", "lcn.dc_remote_signing",
-    "lcn.dc_preparation", "lcn.dc_preparation_undo",
+    "lcn.dc_preparation", "lcn.dc_preparation_undo", "lcn.dc_ui_bridge",
+    "lcn.dc_ui_bridge_target",
   ]
   TrustRules = ["lcn.trust_mark", "lcn.ev_key_binding"]
   TrustdocRules = [

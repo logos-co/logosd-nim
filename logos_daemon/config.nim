@@ -24,6 +24,7 @@ from logos_core/orchestration/prepare import
   validatePrepareGrace
 from logos_core/runtime/host_config import checkProgramFile, PackageManagerModule
 from ./cli/callsettings import LcnCallArtifactId
+from ./ui_bridge/bridgesettings import BasecampBridgeArtifactId
 import ./[daemon_config_types, evkey, session, trustfile]
 # [IMPL-DECISION G399, G443] logosd's preset of the resolver limits: core's constants, beside the
 # maxima, since core's suites measure it (stepW2-X-plan §4 X0.3).
@@ -51,16 +52,19 @@ const
   CtlBinding* = "logosctl"
   CliInstance* = "lcn_call" ## [G343] the CLI module's instance id and name
   CliModule* = "lcn_call"
+  UiBridgeInstance* = "basecamp_bridge" ## [BC-C1/BC-C2] Basecamp bridge instance
+  UiInspectorInstance* = "basecamp_inspector" ## [BC-C2] Basecamp inspector instance
+  UiBridgeModule* = "basecamp_bridge"
   PmInstance* = "package_manager"
     ## [G491] the Package Manager's reserved instance id, which logosd composes
   PmModule* = PackageManagerModule ## [SPEC RUNTIME l.293; PM App A]
   ReservedInstances* = [
-    OrchestratorInstance, AuthorityInstance, CtlInstance, CliInstance, LoaderInstanceId,
-    PmInstance,
+    OrchestratorInstance, AuthorityInstance, CtlInstance, CliInstance, UiBridgeInstance,
+    UiInspectorInstance, LoaderInstanceId, PmInstance,
   ]
   ReservedModules* = [
-    LoaderModuleName, AuthorityModule, CtlModule, CliModule, OrchestratorModule,
-    PmModule,
+    LoaderModuleName, AuthorityModule, CtlModule, CliModule, UiBridgeModule,
+    OrchestratorModule, PmModule,
   ]
   SystemPrefix* = "logos_"
     ## [G490] the reserved module-name prefix: only logosd composes such a module
@@ -81,6 +85,10 @@ const
   DefaultCliWorkers* = 8 ## [G344] `cli`
   MaxCliStreams* = 64
   DefaultCliStreams* = 8
+  DefaultUiBridgeConnections* = 16
+  MaxUiBridgeConnections* = 64
+  DefaultUiBridgeSessions* = 32
+  MaxUiBridgeSessions* = 128
   DefaultRouteIdleMs* = 600_000 ## [G348] ten minutes
   MinRouteIdleMs* = 1_000
   MaxRouteIdleMs* = 86_400_000
@@ -108,6 +116,17 @@ type
     artifact*: Opt[LcnAppArtifact] ## none: the library installed with logosd
     socketDir*: string ## empty: `run/`
     workers*, streams*, idleTimeoutMs*, routeIdleMs*: int
+
+  UiBridgeSettings* = object
+    ## [BC-C1/BC-C2] the basecamp_bridge / basecamp_inspector instances
+    artifact*: Opt[LcnAppArtifact] ## none: the library installed with logosd
+    socketDir*: string ## empty: `run/`
+    inspectorSocketDir*: string ## empty: `run/`
+    maxConnections*, maxSessionsPerConn*, idleTimeoutMs*: int
+    allowAdminOps*: bool
+    inspector*: bool
+    autoStart*: bool
+    allowedTargets*: seq[LcnDcUiBridgeTarget]
 
   StoreSettings* = object ## [G301] the call-evidence store
     maxRecords*: int
@@ -180,6 +199,7 @@ type
     prep*: PrepSettings ## [G568] `orchestration.preparations`, `prepare_grace_ms`
     ctl*: CtlSettings
     cli*: CliSettings
+    uiBridge*: Opt[UiBridgeSettings] ## [BC-C1/BC-C2] the `ui_bridge` section, checked
     pm*: Opt[PmSettings] ## [G399] the `package_manager` section, checked
     production*: bool ## the trust file's development switch is off
     store*: Opt[StoreSettings]
@@ -737,6 +757,52 @@ proc checkCli(dc: LcnDaemonConfig): Result[CliSettings, string] =
       return err("cli.route_idle_ms must be 1000 to 86400000")
   ok(c)
 
+proc checkUiBridge(dc: LcnDaemonConfig): Result[Opt[UiBridgeSettings], string] =
+  ## [BC-C1/BC-C2/BC-C10] Validates the optional `ui_bridge` section.
+  if dc.ui_bridge.isNone:
+    return ok(Opt.none(UiBridgeSettings))
+  let x = dc.ui_bridge.get
+  var c = UiBridgeSettings(
+    maxConnections: DefaultUiBridgeConnections,
+    maxSessionsPerConn: DefaultUiBridgeSessions,
+    idleTimeoutMs: DefaultIdleTimeoutMs,
+    allowAdminOps: x.allow_admin_ops.get(true),
+    inspector: x.inspector.get(false),
+    autoStart: x.auto_start.get(false),
+  )
+  if x.artifact.isSome:
+    if not isAbsolute(x.artifact.get.local_path):
+      return err("ui_bridge.artifact.local_path must be an absolute path")
+    if x.artifact.get.id != BasecampBridgeArtifactId:
+      return err(
+        "ui_bridge.artifact.id must be " & BasecampBridgeArtifactId &
+          ", the companion library's id"
+      )
+    c.artifact = x.artifact
+  if x.socket_dir.isSome:
+    if not isAbsolute(x.socket_dir.get):
+      return err("ui_bridge.socket_dir must be an absolute path")
+    c.socketDir = x.socket_dir.get
+  if x.inspector_socket_dir.isSome:
+    if not isAbsolute(x.inspector_socket_dir.get):
+      return err("ui_bridge.inspector_socket_dir must be an absolute path")
+    c.inspectorSocketDir = x.inspector_socket_dir.get
+  if x.max_connections.isSome:
+    c.maxConnections = int(x.max_connections.get)
+    if c.maxConnections < 1 or c.maxConnections > MaxUiBridgeConnections:
+      return err("ui_bridge.max_connections must be 1 to 64")
+  if x.max_sessions_per_conn.isSome:
+    c.maxSessionsPerConn = int(x.max_sessions_per_conn.get)
+    if c.maxSessionsPerConn < 1 or c.maxSessionsPerConn > MaxUiBridgeSessions:
+      return err("ui_bridge.max_sessions_per_conn must be 1 to 128")
+  if x.idle_timeout_ms.isSome:
+    c.idleTimeoutMs = int(x.idle_timeout_ms.get)
+    if c.idleTimeoutMs < MinIdleTimeoutMs or c.idleTimeoutMs > MaxIdleTimeoutMs:
+      return err("ui_bridge.idle_timeout_ms must be 100 to 600000")
+  if x.allowed_targets.isSome:
+    c.allowedTargets = x.allowed_targets.get
+  ok(Opt.some(c))
+
 proc checkAudit(
     dc: LcnDaemonConfig, checkKey: bool
 ): Result[Opt[StoreSettings], string] =
@@ -1037,6 +1103,7 @@ proc checkDaemonConfig*(
   let hooks = ?checkGates(dc, trust, hooksBuild)
   let ctl = ?checkCtl(dc)
   let cli = ?checkCli(dc)
+  let uiBridge = ?checkUiBridge(dc)
   let store = ?checkAudit(dc, checkKey)
   let remote = ?checkRemote(dc)
   let prep = ?checkPreparations(dc)
@@ -1046,6 +1113,7 @@ proc checkDaemonConfig*(
       prep: prep,
       ctl: ctl,
       cli: cli,
+      uiBridge: uiBridge,
       pm: pm,
       production: not trust.file.development,
       store: store,

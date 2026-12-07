@@ -45,5 +45,16 @@ proc main() =
   for kind in ExportListKind:
     writeFile(localStoreExportsPath(kind), generatedLocalStoreExports(kind).get)
     echo localStoreExportsPath(kind)
+  writeFile(uiBridgeTypesPath, generatedUiBridgeTypes().get)
+  echo uiBridgeTypesPath
+  writeFile(basecampBridgeTypesPath, generatedBasecampBridgeTypes().get)
+  echo basecampBridgeTypesPath
+  writeFile(basecampBridgeConfigTypesPath, generatedBasecampBridgeConfigTypes().get)
+  echo basecampBridgeConfigTypesPath
+  writeFile(basecampBridgeKitPath, generatedBasecampBridgeKit().get)
+  echo basecampBridgeKitPath
+  for kind in ExportListKind:
+    writeFile(basecampBridgeExportsPath(kind), generatedBasecampBridgeExports(kind).get)
+    echo basecampBridgeExportsPath(kind)
 
 main()

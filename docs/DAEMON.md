@@ -158,6 +158,7 @@ lcn.daemon_config = {
   ? state_transfers: [* lcn.app_state_transfer],
   ? ctl: lcn.dc_ctl,
   ? cli: lcn.dc_cli,
+  ? ui_bridge: lcn.dc_ui_bridge,
   ? package_manager: lcn.dc_package_manager,
   ? test_hooks: lcn.dc_test_hooks,
 }
@@ -307,6 +308,31 @@ lcn.dc_cli = {
   ? streams: uint8,
   ? idle_timeout_ms: uint32,
   ? route_idle_ms: uint32,
+}
+
+; The Logos Basecamp presentation bridge (Basecamp Migration Phase 0B; BC-C1,
+; BC-C2, BC-C10): logosd composes basecamp_bridge (and optional
+; basecamp_inspector) as hosted_dynamic(placement: "process") consumer-only
+; instances from artifact if given, else the companion library installed with
+; logosd. socket_dir and inspector_socket_dir must be owner-only, as
+; ctl.socket_dir; max_connections 1-64 (default 16), max_sessions_per_conn
+; 1-128 (default 32), idle_timeout_ms 100-600000 (default 30000).
+lcn.dc_ui_bridge = {
+  ? artifact: lcn.app_artifact,
+  ? socket_dir: lcn.app_path,
+  ? max_connections: uint8,
+  ? max_sessions_per_conn: uint8,
+  ? idle_timeout_ms: uint32,
+  ? allow_admin_ops: bool,
+  ? inspector: bool,
+  ? inspector_socket_dir: lcn.app_path,
+  ? auto_start: bool,
+  ? allowed_targets: [* lcn.dc_ui_bridge_target],
+}
+
+lcn.dc_ui_bridge_target = {
+  app_id: tstr .size (1..128),
+  target_module: tstr .size (1..64),
 }
 
 ; The Package Manager (DECISIONS G399, G491; DAEMON.md §3;
@@ -1338,8 +1364,22 @@ lcn.ctl_message = {
 ; id. rc: one Runtime Control call by the logosctl instance, with these
 ; request bytes; the response bytes come back verbatim. set-package-pin:
 ; records a durable runtime package pin before a subsequent create_module
-; (Step 5-8; RUNTIME l.3483-3490).
-lcn.ctl_command = lcn.ctl_info_command / lcn.ctl_rc_command / lcn.ctl_pin_command
+; (Step 5-8; RUNTIME l.3483-3490). clear-package-pin / revoke-auto-grants:
+; uninstall cleanup for runtime package pins and Option 2 protected grants
+; (BC-C5; CAP-0155). host-stats: OS PID, RSS and CPU time of live supervised
+; logos-module-host children. reload-package-trust / reload-package-catalog:
+; owner-only online refresh of package_manager's protected input via
+; SideTable.replaceProtected while leaving sibling modules running (O-BC1;
+; BC-C7; BC-C9).
+lcn.ctl_command =
+  lcn.ctl_info_command /
+  lcn.ctl_rc_command /
+  lcn.ctl_pin_command /
+  lcn.ctl_clear_pin_command /
+  lcn.ctl_revoke_auto_grants_command /
+  lcn.ctl_host_stats_command /
+  lcn.ctl_reload_trust_command /
+  lcn.ctl_reload_catalog_command
 
 lcn.ctl_info_command = { op: "daemon-info" }
 
@@ -1348,6 +1388,31 @@ lcn.ctl_pin_command = {
   module: tstr .size (1..64),
   package: tstr .size (1..128),
   version: tstr .size (1..128),
+}
+
+lcn.ctl_clear_pin_command = {
+  op: "clear-package-pin",
+  module: tstr .size (1..64),
+}
+
+lcn.ctl_revoke_auto_grants_command = {
+  op: "revoke-auto-grants",
+  ? instance: tstr .size (1..128),
+  ? package: tstr .size (1..128),
+}
+
+lcn.ctl_host_stats_command = { op: "host-stats" }
+
+lcn.ctl_reload_trust_command = {
+  op: "reload-package-trust",
+  trust_cbor: bstr .size (1..1048576),
+}
+
+lcn.ctl_reload_catalog_command = {
+  op: "reload-package-catalog",
+  storage: tstr .size (1..128),
+  object: bstr .size (1..4096),
+  digest: bstr .size 32,
 }
 
 lcn.ctl_rc_command = {
@@ -1400,6 +1465,41 @@ lcn.ctl_daemon_info = {
   trust_revision: uint64,
   started_at_ms: uint64,
   socket: tstr,
+}
+
+lcn.ctl_clear_pin_result = {
+  module: tstr .size (1..64),
+  cleared: bool,
+}
+
+lcn.ctl_revoke_auto_grants_result = {
+  revoked_grants: uint32,
+  instances: [* tstr .size (1..128)],
+}
+
+lcn.ctl_host_stat_entry = {
+  pid: uint32,
+  ? instance: tstr .size (1..128),
+  ? module: tstr .size (1..64),
+  rss_bytes: uint64,
+  cpu_time_ms: uint64,
+}
+
+lcn.ctl_host_stats_result = {
+  daemon_pid: uint32,
+  hosts: [* lcn.ctl_host_stat_entry],
+}
+
+lcn.ctl_reload_trust_result = {
+  previous_revision: uint64,
+  revision: uint64,
+  anchors: uint32,
+}
+
+lcn.ctl_reload_catalog_result = {
+  storage: tstr .size (1..128),
+  object: bstr .size (1..4096),
+  digest: bstr .size 32,
 }
 ```
 
@@ -2035,6 +2135,41 @@ l.1435); an error exits 5 with the code. Revoking a revoked grant answers the sa
 | Call deadline | the shell's `--timeout` (default 65 s), what remains of it after activation |
 | Hops | 4 continuations on one call (remote nodes, Tier 5 step 5-7a) |
 | Listen backlog | 64 |
+
+## 7b. The Logos Basecamp presentation bridge (`basecamp_bridge` / `basecamp_inspector`)
+
+When `ui_bridge` is present in `daemon-config.cbor`, logosd composes the consumer-only
+`hosted_dynamic(placement: "process")` module `basecamp_bridge` (compiled with `--mm:orc` per `[G277]`
+for `_sensitive` marked contracts), and optionally a second dedicated instance `basecamp_inspector` when
+`ui_bridge.inspector` is `true` (`BC-C1`, `BC-C2`, `BC-C10`).
+
+- **Sockets:** `<session>/run/basecamp.sock` (or in `ui_bridge.socket_dir`) and, when enabled,
+  `<session>/run/basecamp-inspector.sock` (or in `ui_bridge.inspector_socket_dir`), bound `0600` on
+  POSIX (owner-only DACL on Windows) with peer UID / owner-SID verification before a byte is read.
+- **Route isolation (`BC-C1`):** `logos_route_handle_t`, route IDs, and one-time 256-bit route tickets
+  never cross `basecamp.sock`; only opaque `uint64` `session_id`, `sub_id`, and `req_id` identifiers do.
+- **Per-app routing (`BC-C2`):** In `bridge` mode, `open_session` enforces strict 1:1
+  `app_id -> <app>_backend` routing (or an explicit `ui_bridge.allowed_targets` entry), refuses
+  reserved/system targets, and separates app-view connections from shell-only `admin_op` connections.
+  In `inspector` mode (`basecamp_inspector`), shell Module Inspector sessions carry their own distinct
+  Runtime principal attribution.
+- **Sensitive payload wiping (`BC-C10`):** Inbound wire frame buffers are wiped immediately after CBOR
+  decoding, `params_cbor` is wiped after `prepare_call`, and when `sensitive: true` is set or the
+  contract method is marked `_sensitive`, outbound payload and wire frame buffers are zero-wiped
+  immediately after transmission.
+- **Online `logosctl.sock` extensions (`BC-C5`, `BC-C7`, `BC-C9`, `O-BC1`):**
+  - `revoke-auto-grants`: revokes persisted Option 2 protected grants (`state/package-auto-grants.cbor`)
+    via `runtimeRevokeProtectedGrant` (`CAP-0155`) on package uninstall.
+  - `clear-package-pin`: clears a live runtime package pin (`runtimeClearPackagePin`) and removes it
+    from `state/package-pins.cbor`.
+  - `host-stats`: reports OS PID, RSS bytes, and CPU time (ms) of live supervised `logos-module-host`
+    children.
+  - `reload-package-trust`: owner-only **monotonically additive** trust update (`revision > cur`, zero
+    anchor/key/package withdrawals — withdrawals require a full `logosd` restart per `[I179]`),
+    refreshing `package_manager`'s protected input via `stop_module` -> `SideTable.replaceProtected` ->
+    `start_module` without interrupting other running modules (`O-BC1`).
+  - `reload-package-catalog`: owner-only refresh of `pm_input.catalog` (`{ storage, object, digest }`)
+    across the same `package_manager` stop/replace/start cycle without interrupting sibling modules.
 
 ## 8. Administration
 

@@ -239,6 +239,60 @@ func pinMessage*(module, package, version: string): LcnCtlMessage =
     )
   )
 
+func clearPinMessage*(module: string): LcnCtlMessage =
+  ## [BC-C5] `clear-package-pin`: clears a live runtime package pin and removes
+  ## it from persisted `state/package-pins.cbor`.
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_clear_pin_command,
+      arm_lcn_Ctl_clear_pin_command: LcnCtlClearPinCommand(module: module),
+    )
+  )
+
+func revokeAutoGrantsMessage*(
+    instance = Opt.none(string), package = Opt.none(string)
+): LcnCtlMessage =
+  ## [BC-C5] `revoke-auto-grants`: revokes persisted Option 2 protected grants
+  ## for a package/instance during uninstall cleanup.
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_revoke_auto_grants_command,
+      arm_lcn_Ctl_revoke_auto_grants_command:
+        LcnCtlRevokeAutoGrantsCommand(instance: instance, package: package),
+    )
+  )
+
+func hostStatsMessage*(): LcnCtlMessage =
+  ## `host-stats`: OS PID, RSS bytes, and CPU time for live `logos-module-host`
+  ## children.
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_host_stats_command,
+      arm_lcn_Ctl_host_stats_command: LcnCtlHostStatsCommand(),
+    )
+  )
+
+func reloadTrustMessage*(trustCbor: seq[byte]): LcnCtlMessage =
+  ## [O-BC1; BC-C7] `reload-package-trust`: monotonically additive online trust
+  ## reload across `package_manager` stop -> replaceProtected -> start.
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_reload_trust_command,
+      arm_lcn_Ctl_reload_trust_command: LcnCtlReloadTrustCommand(trust_cbor: trustCbor),
+    )
+  )
+
+func reloadCatalogMessage*(storage: string, obj, digest: seq[byte]): LcnCtlMessage =
+  ## [O-BC1; BC-C9] `reload-package-catalog`: online refresh of `pm_input.catalog`
+  ## across `package_manager` stop -> replaceProtected -> start.
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_reload_catalog_command,
+      arm_lcn_Ctl_reload_catalog_command:
+        LcnCtlReloadCatalogCommand(storage: storage, `object`: obj, digest: digest),
+    )
+  )
+
 func rcMessage*(
     m: LcnCtlMethodKind, params: seq[byte], deadlineMs = Opt.none(uint32)
 ): LcnCtlMessage =
