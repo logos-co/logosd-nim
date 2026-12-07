@@ -97,20 +97,20 @@ reason = "docs/DEPLOYMENT.md rows 4a to 4d and §4: the local profile logos.loca
 ids = ["BCP-0042"]
 reason = "docs/DEPLOYMENT.md rows 5a to 5d and §5: call-evidence signing is Supported (one key per session bound to the Runtime, rotated offline; G149). Package-signing trust is Supported since step 5-3a-2: the package trust file holds the anchors, each kid's key and exact names and its development marker under one revision, administered offline by logosctl trust (G396, G397; tests tagged PKG-0418 to PKG-0421 in tests/test_daemon_config.nim and tests/test_logosd.nim). Package provenance and source evidence (row 5c): None with no planned change — baseline package-signature verification is claimed, no provenance profile is selected, and any selection is refused (G398; step 5-11 dropped under E2). Remote Runtime enrollment is Supported since step 5-7a-1: the remote trust input holds the anchors and the enrollment records in RUNTIME's published schema under one revision with its own mark, administered offline by logosctl remote trust and applied at the next start (G408; tests tagged RUN-0493 to RUN-0500 in tests/test_remote_trust.nim)."
 
-# bcp-deploy-loader (DECISIONS I97, G309, G312)
+# bcp-deploy-loader (DECISIONS I97, G309, G312; updated for Track B sandbox)
 [[item]]
 ids = ["BCP-0043"]
-reason = "docs/DEPLOYMENT.md rows 6a and 6b and §6: the three strategies with where each runs and how it is selected, and the process mechanism (Supported; test [BCP-0043] in tests/test_deployment.nim compares the Loader's advertised capabilities with the facts block). sandbox and container are Not supported: unadvertised, refused with unsupported-strategy (L l.377); outside Tier 5, no change is planned (DECISIONS D16)."
+reason = "docs/DEPLOYMENT.md rows 6a and 6b and §6: the three strategies with where each runs and how it is selected, and the process and sandbox mechanisms (Supported; sandbox is advertised when the startup OS sandbox probe succeeds and omitted fail-closed when unavailable; test [BCP-0043] in tests/test_deployment.nim compares the Loader's advertised capabilities with the facts block). container is Not supported: unadvertised, refused with unsupported-strategy (L l.377); outside Tier 5, no change is planned (DECISIONS D16)."
 
-# bcp-deploy-permissions (DECISIONS I97, G309)
+# bcp-deploy-permissions (DECISIONS I97, G309; updated for Track B v2)
 [[item]]
 ids = ["BCP-0044"]
-reason = "docs/DEPLOYMENT.md row 7 and §7: the one definition, logos-core-nim.host-ambient, its empty constraint map, its facility classes, its enforcer (Runtime admission) and what happens when it cannot be enforced or is revoked (logos-core-nim/docs/PERMISSIONS.md). Supported; test [BCP-0044] in tests/test_deployment.nim compares the registry with the facts block."
+reason = "docs/DEPLOYMENT.md row 7 and §7: default profile logos-core-nim.permission-profile.v1 (logos-core-nim.host-ambient, empty constraint map, enforced by Runtime admission) and opt-in logos-core-nim.permission-profile.v2 (adding six OS-enforced sandbox permissions fs-read, fs-write, net-outbound, net-listen, process-spawn, resources for placement sandbox; CAP-0084), with their constraint mappings, enforcers, unenforceable and revocation behaviour (logos-core-nim/docs/PERMISSIONS.md). Supported; test [BCP-0044] in tests/test_deployment.nim compares the registry with the facts block."
 
-# bcp-deploy-isolation (DECISIONS I97, G309, G265)
+# bcp-deploy-isolation (DECISIONS I97, G309, G265; updated for Track B sandbox)
 [[item]]
 ids = ["BCP-0045"]
-reason = "docs/DEPLOYMENT.md rows 8a and 8b and §8: isolation and process behaviour are Supported as described (direct modules share logosd's address space; a hosted module has its own process, process group and environment, under logosd's user; test [BCP-0045] in tests/test_deployment.nim checks the uid). Filesystem, network, device, credential and resource controls are Not supported: placement process is not a sandbox (G265). Outside Tier 5, no change is planned (DECISIONS D16). §8 also states the data path."
+reason = "docs/DEPLOYMENT.md rows 8a, 8b and 8c and §8: isolation and process behaviour (8a) and OS-enforced filesystem, network, process and resource controls under placement sandbox with permission-profile.v2 (8b) are Supported (direct modules share logosd's address space; a hosted module has its own process, process group and environment, under logosd's user; sandbox confines the host at the OS kernel boundary before dlopen(); test [BCP-0045] in tests/test_deployment.nim checks the uid, and tests/test_daemon_sandbox.nim verifies end-to-end sandbox enforcement). Device and credential controls, and OS controls under placement process (8c), are Not supported: placement process is not a sandbox (G265), and outside Tier 5 no change is planned (DECISIONS D16). §8 also states the data path."
 
 # bcp-deploy-directories (DECISIONS I97, G309)
 [[item]]

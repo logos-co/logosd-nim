@@ -659,14 +659,14 @@ suite "dc.remote: allow-all, listeners and exports [IMPL-DECISION G412] [IMPL-DE
     let a = tlsAddress(7400)
     let p = prepared(remoteText(withRecords(@[listener(a)], @[export1(a)]))).get
     let r = p.composition.appConfig.remote.get
-    let m = LcnRchMessage.decode(r.snapshot).get
+    let m = LcnRchMessage.decode(r.snapshot.get).get
     check m.kind == LcnRchMessageKind.lcn_Rch_snapshot
     check m.arm_lcn_Rch_snapshot.records.len == 0
     check r.listeners.get.len == 1 and r.exports.get.len == 1
     check r.listeners.get[0].address.arm_lcn_Rc_tls_tcp_runtime_address.port == 7400
     let t = newTrustSnapshot(3, [], []).get
     let q = prepared(remoteText("{\"enabled\": true}"), Opt.some(t)).get
-    let s = LcnRchMessage.decode(q.composition.appConfig.remote.get.snapshot).get
+    let s = LcnRchMessage.decode(q.composition.appConfig.remote.get.snapshot.get).get
     check s.arm_lcn_Rch_snapshot.revision == 3
     check q.composition.appConfig.remote.get.listeners.isNone
     # without remote.enabled, no remote section
@@ -933,7 +933,7 @@ suite "dc.compose: the derived host configuration [IMPL-DECISION G294] [IMPL-DEC
     let ca = app.policy.arm_Capability_authority
     check ca.authority == AuthorityInstance and ca.recovery == Opt.some(true)
     check ca.policy.source == DefaultPolicySource and ca.policy.format == PolicyFormat
-    check app.permissions.get.profile == PermissionProfileId
+    check app.permissions.get.profile.permissionProfileName == PermissionProfileId
     let ambient = @[HostAmbient & "=a0"]
     check p.composition.entryFor(OrchestratorModule, OrchestratorInstance) == ambient
     check p.composition.entryFor(CtlModule, CtlInstance) == ambient

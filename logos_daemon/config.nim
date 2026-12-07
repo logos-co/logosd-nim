@@ -160,6 +160,7 @@ type
     artifact*: Opt[LcnAppArtifact]
       ## `package_manager.artifact`; none: the companion library installed with
       ## logosd (`compose.pmArtifact`)
+    placement*: string ## `"process"` (default) or `"sandbox"` (opt-in)
     input*: seq[byte] ## deterministic CBOR, passed by the Package Manager's own decoder
     providers*: seq[string] ## each binding's provider instance, in binding order
     resolverLimits*: ResolverLimits
@@ -223,8 +224,16 @@ func isStatic(i: LcnAppImplementation): bool =
   i.kind == LcnAppImplementationKind.Direct_static
 
 func isPackageBacked*(i: LcnAppImplementation): bool =
-  ## [5-8] Package-backed hosted_dynamic selection (`strategy: "package"`).
-  i.kind == LcnAppImplementationKind.Process_package
+  ## [5-8; Track B] Package-backed hosted_dynamic selection (`strategy: "package"`).
+  i.kind in
+    {LcnAppImplementationKind.Process_package, LcnAppImplementationKind.Sandbox_package}
+
+func isSandbox*(i: LcnAppImplementation): bool =
+  ## [Track B] Whether an implementation runs with `placement: "sandbox"`.
+  i.kind in {
+    LcnAppImplementationKind.Sandbox_hosted_dynamic,
+    LcnAppImplementationKind.Sandbox_package,
+  }
 
 func hasPackageBacked*(dc: LcnDaemonConfig): bool =
   ## [5-8] Whether any configured module or declaration uses package selection.
@@ -233,6 +242,17 @@ func hasPackageBacked*(dc: LcnDaemonConfig): bool =
       return true
   for d in dc.declarations.get(@[]):
     if d.implementation.isPackageBacked:
+      return true
+  false
+
+func hasProcessPackageBacked*(dc: LcnDaemonConfig): bool =
+  ## [5-8; Track B] Whether any configured module or declaration uses
+  ## `placement: "process"` package selection.
+  for m in dc.modules.get(@[]):
+    if m.implementation.kind == LcnAppImplementationKind.Process_package:
+      return true
+  for d in dc.declarations.get(@[]):
+    if d.implementation.kind == LcnAppImplementationKind.Process_package:
       return true
   false
 
@@ -526,7 +546,10 @@ func presetResolverLimits*(): LcnPmResolverLimits =
   )
 
 func isHosted(m: LcnAppModule): bool =
-  m.implementation.kind == LcnAppImplementationKind.Process_hosted_dynamic
+  m.implementation.kind in {
+    LcnAppImplementationKind.Process_hosted_dynamic,
+    LcnAppImplementationKind.Sandbox_hosted_dynamic,
+  }
 
 proc pmInputBytes(
     p: LcnDcPackageManager, trust: TrustFileState, limits: LcnPmResolverLimits
@@ -597,12 +620,19 @@ proc checkPackageManager(
   let bytes = ?pmInputBytes(p, trust, limits)
   let checked = decodePmInput(bytes).valueOr:
     return err("package_manager: " & error)
+  let placement =
+    if p.placement.isSome and
+        p.placement.get.kind == LcnDcPackageManagerPlacementChoiceKind.Sandbox:
+      "sandbox"
+    else:
+      "process"
   ok(
     Opt.some(
       PmSettings(
         instance: PmInstance,
         state: p.state,
         artifact: p.artifact,
+        placement: placement,
         input: bytes,
         providers: providers,
         resolverLimits: checked.resolverLimits,

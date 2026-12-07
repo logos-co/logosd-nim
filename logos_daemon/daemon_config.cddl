@@ -150,11 +150,13 @@ lcn.dc_evidence_store = {
   ? queue: uint32,
 }
 
-; profile: absent selects the reference profile, since logosd always selects
-; one (decision 3). initial: the operator instances' settings; logosd adds the
-; system instances' host-ambient settings.
+; profile: absent selects the reference profile (v1), since logosd always selects
+; one (decision 3). v2 adds OS-enforced sandbox permissions for placement "sandbox".
+; initial: the operator instances' settings; logosd adds the system instances'
+; settings (host-ambient for process/direct, empty default-deny for a sandboxed
+; Package Manager).
 lcn.dc_permissions = {
-  ? profile: "logos-core-nim.permission-profile.v1",
+  ? profile: "logos-core-nim.permission-profile.v1" / "logos-core-nim.permission-profile.v2",
   ? initial: [* lcn.app_initial_settings],
 }
 
@@ -181,19 +183,20 @@ lcn.dc_cli = {
 
 ; The Package Manager (DECISIONS G399, G491; DAEMON.md §3;
 ; docs/PACKAGE-MANAGER.md): logosd composes it as the reserved hosted_dynamic
-; instance package_manager of logos_package_manager (placement process), from
-; artifact if given, else the companion library installed with logosd, whose
-; BLAKE3-256 is compiled in; with neither, the section refuses to start. state
-; is the instance's state_assignment. storage holds at least one binding, each
-; naming a hosted_dynamic entry of modules, with unique names; catalog.storage
-; names one of them. resolver_limits, when present, holds all four limits;
-; absent, logosd's preset applies (DAEMON.md §3). The lcn.pm_* rules are
-; pm/input.cddl's, resolved in one document as lcn.app_* are. logosd composes
-; the instance's lcn.pm_input from this section and the trust file the start
-; accepted. The former instance field is refused, naming state and artifact.
+; instance package_manager of logos_package_manager (placement process by default,
+; or opt-in sandbox), from artifact if given, else the companion library installed
+; with logosd, whose BLAKE3-256 is compiled in; with neither, the section refuses
+; to start. state is the instance's state_assignment. storage holds at least one
+; binding, each naming a hosted_dynamic entry of modules, with unique names;
+; catalog.storage names one of them. resolver_limits, when present, holds all four
+; limits; absent, logosd's preset applies (DAEMON.md §3). The lcn.pm_* rules are
+; pm/input.cddl's, resolved in one document as lcn.app_* are. logosd composes the
+; instance's lcn.pm_input from this section and the trust file the start accepted.
+; The former instance field is refused, naming state and artifact.
 lcn.dc_package_manager = {
   state: tstr .size (1..128),
   ? artifact: lcn.app_artifact,
+  ? placement: "process" / "sandbox",
   storage: [* lcn.pm_binding],
   catalog: lcn.pm_catalog_ref,
   ? resolver_limits: lcn.pm_resolver_limits,

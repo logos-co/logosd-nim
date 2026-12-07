@@ -18,6 +18,7 @@ when defined(posix) or defined(windows):
   import logos_core/testing/sanitizerenv
   import logos_sdk_common/crypto/blake3
   import logos_core/permissions
+  from logos_core/sandbox import sandboxSupported
   import
     logos_core/runtime/[engine, host],
     logos_sdk_common/contracts/rc_types,
@@ -59,7 +60,8 @@ when defined(posix) or defined(windows):
   import
     ../logos_daemon/
       [assemble, ctlwire, daemon_config_types, logging, session, sessioninit]
-  from ../logos_daemon/compose import prepareDaemon, CliEvents, cliSocketPath
+  from ../logos_daemon/compose import
+    prepareDaemon, CliEvents, cliSocketPath, permissionProfileName
   from ../logos_daemon/trustfile import TrustFileState, floorTrust
   import
     logos_sdk/testing/kitbuild,
@@ -408,7 +410,7 @@ when defined(posix) or defined(windows):
       # The case's directories: kept if it failed (`shortdir`).
       endCaseBases(testStatusIMPL == TestStatus.FAILED)
 
-    test "[BCP-0043] the Module Loader, wired as logosd wires it, advertises the facts' strategies and placements and never force_release; a sandbox or container placement is unsupported-strategy before anything is read":
+    test "[BCP-0043] the Module Loader, wired as logosd wires it, advertises the facts' strategies and placements and never force_release; unadvertised placements are unsupported-strategy before anything is read":
       let f = facts["loader"]
       let work = makeShortBase("dplldr", perCase = true)
       var h = openHarness(@[], work, hosted = true).expect("the Loader")
@@ -435,9 +437,15 @@ when defined(posix) or defined(windows):
         placements.add("sandbox")
       if p.container == Opt.some(true):
         placements.add("container")
-      check placements == f["hosted_placements"].strings
+      var wantHosted = f["hosted_placements"].strings
+      var wantUnsupported = f["unsupported_placements"].strings
+      if sandboxSupported():
+        wantHosted.add(f["conditional_placements"].strings)
+      else:
+        wantUnsupported.add(f["conditional_placements"].strings)
+      check placements == wantHosted
       check c.force_release.isSome == f["force_release"].getBool
-      for name in f["unsupported_placements"].strings:
+      for name in wantUnsupported:
         let placement =
           if name == "sandbox":
             LogosNSModuleLoaderHostedPlacement(
@@ -516,7 +524,7 @@ when defined(posix) or defined(windows):
             sockets.add(path.extractFilename)
       check sockets == @["logos_beacon_module.sock"]
 
-    test "[BCP-0044] the selected permission profile defines what the facts list, each enforced by Runtime admission, and logosd always selects it":
+    test "[BCP-0044] the selected permission profiles define what the facts list, and logosd selects v1 by default":
       let f = facts["permissions"]
       let profile = builtinProfile(f["profile"].getStr)
       check profile.isSome
@@ -532,11 +540,18 @@ when defined(posix) or defined(windows):
           check d.active
           check d.name == HostAmbient
           check hex(HostAmbientConstraints) == want["constraints"].getStr
+      check f["profiles"].strings == @[ProfileV1, ProfileV2]
+      let v2 = build(builtinProfile(ProfileV2).get)
+      var sbDefs: seq[string]
+      for d in v2.definitions:
+        if d.enforcement == epOperatingSystem:
+          sbDefs.add(d.name)
+      check sbDefs == f["sandbox_definitions"].strings
       l = boot(newSession(hosted = false))
       let perms = l.d.prepared.composition.appConfig.permissions
       check perms.isSome
       if perms.isSome:
-        check perms.get.profile == f["profile"].getStr
+        check perms.get.profile.permissionProfileName == f["profile"].getStr
 
     test "[BCP-0104] [TXT-0351] [TXT-0349] [TXT-0368] [TXT-0369] every `logos.` identifier the daemon names is one a Logos specification assigns: a name in core's or the SDK's mirrors, or its namespace; none names a provenance profile":
       # Core's sources and the SDK's are their packages' cases, against their

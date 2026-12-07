@@ -55,7 +55,7 @@ from logos_sdk_common/abi/host import AppConfigFormat
 from logos_core/runtime/authscopes import AuthorityModule
 from logos_core/authority/scopes import rcContractInfo
 from logos_core/runtime/host_config import parseHostConfig
-from logos_core/permissions import HostAmbient
+from logos_core/permissions import HostAmbient, ProfileV1, ProfileV2
 from logos_core/transport/tls/trustsnap import TrustSnapshot, newTrustSnapshot
 import logos_core/remote/carrier
 from logos_sdk_common/pins import CommitmentModelId, HashProfileId, HashSuiteId
@@ -74,7 +74,8 @@ export results, config
 
 const
   PolicyFormat* = "logos-core-nim.authority-policy.v1"
-  PermissionProfileId* = "logos-core-nim.permission-profile.v1"
+  PermissionProfileId* = ProfileV1
+  PermissionProfileV2Id* = ProfileV2
   DefaultPolicySource* = "logosd-default" ## [G295] `logosctl init`'s policy source
   AmbientConstraints* = [0xA0'u8] ## host-ambient's constraints: the empty map
   OrchestratorState* = "orchestrator"
@@ -755,22 +756,44 @@ proc orchestratorValue*(dc: LcnDaemonConfig): Result[OrchestratorSettings, strin
 
 # Permissions ------------------------------------------------------------------------
 
+func permissionProfileChoice*(dc: LcnDaemonConfig): LcnAppPermissionsProfileChoice =
+  ## [G294; decision 3; Track B] The selected permission profile: `v1` when
+  ## absent, or the configured profile (`v1` or `v2`).
+  if dc.permissions.isSome and dc.permissions.get.profile.isSome:
+    case dc.permissions.get.profile.get.kind
+    of LcnDcPermissionsProfileChoiceKind.Case0:
+      LcnAppPermissionsProfileChoice(kind: LcnAppPermissionsProfileChoiceKind.Case0)
+    of LcnDcPermissionsProfileChoiceKind.Case1:
+      LcnAppPermissionsProfileChoice(kind: LcnAppPermissionsProfileChoiceKind.Case1)
+  else:
+    LcnAppPermissionsProfileChoice(kind: LcnAppPermissionsProfileChoiceKind.Case0)
+
+func permissionProfileName*(p: LcnAppPermissionsProfileChoice): string =
+  case p.kind
+  of LcnAppPermissionsProfileChoiceKind.Case0: ProfileV1
+  of LcnAppPermissionsProfileChoiceKind.Case1: ProfileV2
+
 func ambient(): LcnAppPermissionSetting =
   LcnAppPermissionSetting(permission: HostAmbient, constraints: @AmbientConstraints)
 
 func permissionsOf(dc: LcnDaemonConfig, cli: bool): LcnAppPermissions =
-  ## [G491] The composed Package Manager gets host-ambient too.
-  ## [G294; decision 3; G110, G284] The reference profile unless one is named;
-  ## the operator's entries; host-ambient for each system instance; and, for
-  ## each operator module the operator gave no module entry, the module entry
-  ## host-ambient, the minimum every realization needs (G280).
+  ## [G491] The composed Package Manager gets host-ambient for `process`
+  ## placement, or empty default-deny `[]` when opted into `sandbox`.
+  ## [G294; decision 3; G110, G284; Track B] The reference profile (`v1`) unless
+  ## one is named (`v1` or `v2`); the operator's entries; system instances'
+  ## settings; and for each operator module without an explicit module entry,
+  ## `host-ambient` for `direct_*`/`process` placements and `[]` (default-deny)
+  ## for `sandbox` placements (handling mixed-placement modules per instance).
   var initial: seq[LcnAppInitialSettings]
-  var named = initHashSet[string]()
+  var namedModules = initHashSet[string]()
+  var namedInstances = initHashSet[(string, string)]()
   if dc.permissions.isSome and dc.permissions.get.initial.isSome:
     for e in dc.permissions.get.initial.get:
       initial.add(e)
       if e.instance.isNone:
-        named.incl(e.module)
+        namedModules.incl(e.module)
+      else:
+        namedInstances.incl((e.module, e.instance.get))
   initial.add(
     LcnAppInitialSettings(
       module: OrchestratorModule,
@@ -790,9 +813,15 @@ func permissionsOf(dc: LcnDaemonConfig, cli: bool): LcnAppPermissions =
       )
     )
   if dc.package_manager.isSome:
+    let pmSandbox =
+      dc.package_manager.get.placement.isSome and
+      dc.package_manager.get.placement.get.kind ==
+      LcnDcPackageManagerPlacementChoiceKind.Sandbox
     initial.add(
       LcnAppInitialSettings(
-        module: PmModule, instance: Opt.some(PmInstance), permissions: @[ambient()]
+        module: PmModule,
+        instance: Opt.some(PmInstance),
+        permissions: (if pmSandbox: @[] else: @[ambient()]),
       )
     )
   if dc.policy.kind == LcnDcPolicyKind.Capability_authority:
@@ -803,23 +832,49 @@ func permissionsOf(dc: LcnDaemonConfig, cli: bool): LcnAppPermissions =
         permissions: @[ambient()],
       )
     )
+  var declSandbox = initTable[string, bool]()
+  var hasNonSandbox = initHashSet[string]()
   var modules: seq[string]
   for m in dc.modules.get(@[]):
     modules.add(m.module)
+    if not m.implementation.isSandbox:
+      hasNonSandbox.incl(m.module)
   for d in dc.declarations.get(@[]):
     modules.add(d.module)
-  for m in modules:
-    if not named.containsOrIncl(m):
-      initial.add(LcnAppInitialSettings(module: m, permissions: @[ambient()]))
+    declSandbox[d.module] = d.implementation.isSandbox
+  for mName in modules:
+    if not namedModules.containsOrIncl(mName):
+      let modDefaultSandbox =
+        if mName in declSandbox:
+          declSandbox.getOrDefault(mName)
+        else:
+          mName notin hasNonSandbox
+      initial.add(
+        LcnAppInitialSettings(
+          module: mName, permissions: (if modDefaultSandbox: @[]
+          else: @[ambient()])
+        )
+      )
+      for m in dc.modules.get(@[]):
+        if m.module == mName and m.implementation.isSandbox != modDefaultSandbox and
+            (m.module, m.instance) notin namedInstances:
+          initial.add(
+            LcnAppInitialSettings(
+              module: m.module,
+              instance: Opt.some(m.instance),
+              permissions: (if m.implementation.isSandbox: @[]
+              else: @[ambient()]),
+            )
+          )
   let allowPins =
     dc.package_manager.isSome and dc.package_manager.get.allow_runtime_pins.get(false)
   let defaultPkgPerms =
-    if allowPins or hasPackageBacked(dc):
+    if allowPins or hasProcessPackageBacked(dc):
       Opt.some(@[ambient()])
     else:
       Opt.none(seq[LcnAppPermissionSetting])
   LcnAppPermissions(
-    profile: PermissionProfileId,
+    profile: permissionProfileChoice(dc),
     initial: Opt.some(initial),
     default_package_permissions: defaultPkgPerms,
   )
@@ -915,19 +970,29 @@ proc standInPmArtifact(exe: string): LcnAppArtifact =
 func pmRecord(
     pm: PmSettings, artifact: LcnAppArtifact, root: openArray[byte]
 ): LcnAppModule =
-  ## [G491] The Package Manager instance: hosted in its own process (C1), its
-  ## primary contract PM App A (`root`, so that the Runtime gives it a provider
-  ## record, RUNTIME l.2799-2806), its state assignment `package_manager.state`,
-  ## no configuration (its input is protected, G400), no `requires` or
+  ## [G491; Track B] The Package Manager instance: hosted in its own process
+  ## (`process` by default, or opt-in `sandbox`), its primary contract PM App A
+  ## (`root`, so that the Runtime gives it a provider record, RUNTIME
+  ## l.2799-2806), its state assignment `package_manager.state`, no
+  ## configuration (its input is protected, G400), no `requires` or
   ## `requested_permissions`.
+  let impl =
+    if pm.placement == "sandbox":
+      LcnAppImplementation(
+        kind: LcnAppImplementationKind.Sandbox_hosted_dynamic,
+        arm_Sandbox_hosted_dynamic:
+          LcnAppImplementationARSandboxHostedDynamicMap(artifact: artifact),
+      )
+    else:
+      LcnAppImplementation(
+        kind: LcnAppImplementationKind.Process_hosted_dynamic,
+        arm_Process_hosted_dynamic:
+          LcnAppImplementationARProcessHostedDynamicMap(artifact: artifact),
+      )
   LcnAppModule(
     instance: PmInstance,
     module: PmModule,
-    implementation: LcnAppImplementation(
-      kind: LcnAppImplementationKind.Process_hosted_dynamic,
-      arm_Process_hosted_dynamic:
-        LcnAppImplementationARProcessHostedDynamicMap(artifact: artifact),
-    ),
+    implementation: impl,
     primary_contract: Opt.some(SchemaCommitment(schema_root: @root)),
     state_assignment: Opt.some(pm.state),
   )
@@ -1070,7 +1135,7 @@ proc remoteValue*(
     (
       Opt.some(
         LcnAppRemote(
-          snapshot: snapshot,
+          snapshot: Opt.some(snapshot),
           listeners: x.listeners,
           exports: x.exports,
           facades: x.facades,

@@ -28,7 +28,7 @@ CONFORMANCE and `conformance/`.
   by the `package_manager` section, realizing `lgx` sources and exact package-backed selection —
   configured entries and opt-in runtime pins, Step 5-8). No Credential Store is deployed or claimed
   (optional per BCP l.287-290; §25). Optional profiles not selected (`logos.remote.quic`, `nix`
-  realization, package provenance profiles, and `sandbox`/`container` placements; Batch E decision
+  realization, package provenance profiles, and `container` placement; Batch E decision
   E2) are refused fail-closed (§1, §4, §5, §6, §8). This document answers every BCP §5.4 item.
 - **Windows, outside that claim.** A session on Windows makes no complete-system claim: the owner's answer of
   2026-12-02 is "not yet", and a claim for Windows is a later decision of its own (DECISIONS G768). logosd
@@ -87,11 +87,12 @@ CONFORMANCE and `conformance/`.
 | 5b | l.367 | package-signing trust | Supported | — | the package trust file: anchors with exact names under one revision, administered offline by `logosctl trust` | [§5](#5-trust-inputs) | BCP-0042 |
 | 5c | l.367 | package-provenance and source-evidence requirements | None | — | none selected; baseline package-signature verification is claimed, and a provenance profile selection is refused (dropped 5-11 under E2) | [§5](#5-trust-inputs) | BCP-0042 |
 | 5d | l.367 | remote Runtime enrollment | Supported | — | the remote trust input: anchors and enrollment records under one revision with its mark, administered offline by `logosctl remote trust`, applied at the next start | [§5](#5-trust-inputs) | BCP-0042 |
-| 6a | l.368 | Module Loader mappings; the `process` mechanism | Supported | — | `direct_static`, `direct_dynamic`, `hosted_dynamic` with placement `process`; the CLI module `lcn_call` hosted | [§6](#6-module-loader-mappings) | BCP-0043 |
-| 6b | l.368 | `sandbox` and `container` mechanisms | Not supported | — | not advertised; a request for one is `unsupported-strategy`; outside Tier 5 (D16) | [§6](#6-module-loader-mappings) | BCP-0043 |
-| 7 | l.369 | permission definitions, constraint mappings, enforcers | Supported | — | one definition, host-ambient, empty constraints, enforced by Runtime admission | [§7](#7-permission-definitions) | BCP-0044 |
-| 8a | l.370 | isolation and process behaviour | Supported | — | separate address spaces for hosted modules, the CLI module included; one OS user, a process group per host | [§8](#8-isolation-and-the-data-path) | BCP-0045 |
-| 8b | l.370 | filesystem, network, device, credential and resource controls | Not supported | — | none: a module has its OS user's access; outside Tier 5 (D16) | [§8](#8-isolation-and-the-data-path) | BCP-0045 |
+| 6a | l.368 | Module Loader mappings; the `process` and `sandbox` mechanisms | Supported | — | `direct_static`, `direct_dynamic`, `hosted_dynamic` with placement `process` or `sandbox` (advertised when the startup OS sandbox probe succeeds; omitted and refused `unsupported-strategy` when unavailable); the CLI module `lcn_call` hosted (`process`) | [§6](#6-module-loader-mappings) | BCP-0043 |
+| 6b | l.368 | `container` mechanism | Not supported | — | not advertised; a request for `container` is `unsupported-strategy`; outside Tier 5 (D16) | [§6](#6-module-loader-mappings) | BCP-0043 |
+| 7 | l.369 | permission definitions, constraint mappings, enforcers | Supported | — | default `logos-core-nim.permission-profile.v1` (`host-ambient`, Runtime admission); opt-in `logos-core-nim.permission-profile.v2` adds six OS-enforced sandbox permissions (`fs-read`, `fs-write`, `net-outbound`, `net-listen`, `process-spawn`, `resources`) for `placement: "sandbox"` (`CAP-0084`) | [§7](#7-permission-definitions) | BCP-0044 |
+| 8a | l.370 | isolation and process behaviour | Supported | — | separate address spaces for hosted modules, the CLI module included; one OS user, a process group per host; `placement: "sandbox"` confines the Module Host at the OS kernel boundary before `dlopen()` | [§8](#8-isolation-and-the-data-path) | BCP-0045 |
+| 8b | l.370 | filesystem, network, process and resource controls under `placement: "sandbox"` | Supported | — | under `placement: "sandbox"` with `permission-profile.v2`, OS confinement (Linux Landlock+seccomp+rlimits, macOS Seatbelt+rlimits, Windows AppContainer+Job Object) enforces `fs-read`, `fs-write`, `net-outbound`, `net-listen`, `process-spawn` and `resources` fail-closed | [§8](#8-isolation-and-the-data-path) | BCP-0045 |
+| 8c | l.370 | device and credential controls; OS controls under `placement: "process"` | Not supported | — | no per-module device or credential controls, and `placement: "process"` has its OS user's access; outside Tier 5 (D16) | [§8](#8-isolation-and-the-data-path) | BCP-0045 |
 | 9 | l.371 | directories, state, retention, cleanup, recovery, migration | Supported | — | the session tree (`run/lcn_call.sock` included); state kept after retirement; restart lock; `state_transfers` | [§9](#9-directories-and-state) | BCP-0046 |
 | 10a | l.372 | accepted-declaration selection | Supported | — | daemon-config `modules` and `declarations`, one declaration per module name | [§10](#10-declaration-selection) | BCP-0076 |
 | 10b | l.372 | exact package/version pinning | Supported | — | configured package-backed `modules` & `declarations` (`strategy: "package"`), plus opt-in runtime pins (`allow_runtime_pins`, `state/package-pins.cbor`, `logosctl module create --package`, offline `logosctl pin`) | [§10](#10-declaration-selection) | BCP-0076 |
@@ -379,31 +380,45 @@ Items 6a and 6b. The Loader is built in, `direct_static`, bound first, never con
 |---|---|---|
 | `direct_static` | in logosd | logosd's own two bindings, `lcn_orchestrator` and `logosctl`, and the library's `logos_capability_authority`; an operator `direct_static` module is refused |
 | `direct_dynamic` | in logosd: a verified copy of the artifact under `work/`, mapped | a `modules` or `declarations` entry |
-| `hosted_dynamic`, placement `process` | in a `logos-module-host` process of its own, under logosd's user | the same, with `runtime.module_host` set (logosd's default sets it); the CLI module `lcn_call`, from the library installed with logosd or `cli.artifact` ([DAEMON.md](DAEMON.md) §7a) |
+| `hosted_dynamic`, placement `process` | in a `logos-module-host` process of its own, under logosd's user | the same, with `runtime.module_host` set (logosd's default sets it); the CLI module `lcn_call`, from the library installed with logosd or `cli.artifact` ([DAEMON.md](DAEMON.md) §7a); `package_manager` by default |
+| `hosted_dynamic`, placement `sandbox` | in a `logos-module-host` process confined at the OS kernel boundary before `dlopen()` | a `modules` or `declarations` entry (including `strategy: "package"`), or opt-in `package_manager.placement: "sandbox"`, when the startup OS sandbox probe succeeds |
 
-- `sandbox` and `container` are not advertised. A descriptor naming one is refused with
-  `unsupported-strategy` before any artifact is read (L l.377); this Runtime never selects another
-  strategy in its place. Outside Tier 5: DECISIONS D16 leaves sandbox and container placements out,
-  and the Tier 5 plan keeps them out (its area K).
+- `sandbox` is advertised only when the startup platform probe succeeds (Linux Landlock+seccomp,
+  macOS Seatbelt outside an outer Seatbelt sandbox, Windows AppContainer+Job Object); when
+  unavailable (for example, Linux kernels without Landlock, or macOS inside an outer Seatbelt
+  sandbox such as Nix builds), the Loader omits `sandbox` and fails closed with
+  `unsupported-strategy` (`LDR-0067`) without loading module code.
+- `container` is never advertised. A descriptor naming it is refused with `unsupported-strategy`
+  before any artifact is read (L l.377); this Runtime never selects another strategy in its place.
 - `force_release` is never advertised.
 - The strategy is required in every entry: logosd chooses none. `logosctl init --print-template`
   writes `hosted_dynamic` with placement `process` for operator modules.
 
 ## 7. Permission definitions
 
-Item 7. The profile `logos-core-nim.permission-profile.v1` is always selected. It defines one
-permission, `logos-core-nim.host-ambient` (DECISIONS G110, G279, G283):
+Item 7. logosd always selects a permission profile: `logos-core-nim.permission-profile.v1` (frozen)
+by default, or opt-in `logos-core-nim.permission-profile.v2` via `permissions.profile` (DECISIONS
+G110, G279, G283).
 
-| Permission | Constraints | Facility classes | Enforced by | When it cannot be enforced | When revoked |
-|---|---|---|---|---|---|
-| `logos-core-nim.host-ambient` | the empty map | all seven (CA l.396-402) | Runtime admission | the start or recovery is refused | the Runtime stops the execution form; intent is kept |
+| Permission | Profile | Constraints | Facility classes | Enforced by | When it cannot be enforced | When revoked |
+|---|---|---|---|---|---|---|
+| `logos-core-nim.host-ambient` | `v1`, `v2` | the empty map (`0xa0`) | all seven (CA l.396-402) | Runtime admission (`direct_*`, `process` only; refused on `sandbox`) | the start or recovery is refused | the Runtime stops the execution form; intent is kept |
+| `logos-core-nim.fs-read` | `v2` | `{ paths: [* tstr] }` | filesystem | OS sandbox (`sandbox` only; refused on `direct_*`/`process`) | the start or recovery is refused (`CAP-0084`) | the Runtime stops the execution form; intent is kept |
+| `logos-core-nim.fs-write` | `v2` | `{ paths: [* tstr] }` | filesystem (noexec) | OS sandbox (`sandbox` only) | the start or recovery is refused (`CAP-0084`) | the Runtime stops the execution form; intent is kept |
+| `logos-core-nim.net-outbound` | `v2` | `{ ? protocols, ? scope, ? tcp_ports }` | network | OS sandbox (`sandbox` only) | the start or recovery is refused (`CAP-0084`) | the Runtime stops the execution form; intent is kept |
+| `logos-core-nim.net-listen` | `v2` | `{ ? protocols, ? scope, ? tcp_ports }` | network | OS sandbox (`sandbox` only) | the start or recovery is refused (`CAP-0084`) | the Runtime stops the execution form; intent is kept |
+| `logos-core-nim.process-spawn` | `v2` | `{ ? max_processes }` | process | OS sandbox (`sandbox` only) | the start or recovery is refused (`CAP-0084`) | the Runtime stops the execution form; intent is kept |
+| `logos-core-nim.resources` | `v2` | `{ ? max_memory_bytes, ? max_open_files, ? max_file_size_bytes, ? max_cpu_seconds }` | resources | OS sandbox (`sandbox` only) | the start or recovery is refused (`CAP-0084`) | the Runtime stops the execution form; intent is kept |
 
-An unknown permission and one that cannot be enforced are refused (CAP-0074, CAP-0084). No per-class or
-per-resource limit can be expressed. Details: [PERMISSIONS.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PERMISSIONS.md).
+An unknown permission and one that cannot be enforced are refused (CAP-0074, CAP-0084). Operator
+`sandbox` instances without an explicit `permissions.initial` entry default to `[]` (default-deny
+OS sandbox); `direct_*` and `process` instances default to `logos-core-nim.host-ambient`. Details
+and the platform enforcement matrix:
+[PERMISSIONS.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PERMISSIONS.md).
 
 ## 8. Isolation and the data path
 
-Items 8a and 8b.
+Items 8a, 8b and 8c.
 
 **Isolation (8a).** A `direct_*` module shares logosd's address space. A `hosted_dynamic` module runs in
 a separate process: its own address space, a process group of its own that is killed after every end
@@ -411,19 +426,29 @@ of the host, an environment of only `module_host_env`, and the descriptors liste
 [HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "Module Hosts". Every process runs as logosd's user. The CLI module
 `lcn_call` is such a module; the terminal descriptors a launcher hands it are its own for the command.
 The Package Manager and its Storage providers are such modules too: logosd composes the Package Manager
-`hosted_dynamic` and refuses a `package_manager` section whose Storage instances are not (DECISIONS
+`hosted_dynamic` (defaulting to `placement: "process"`, with opt-in `package_manager.placement: "sandbox"`)
+and refuses a `package_manager` section whose Storage instances are not `hosted_dynamic` (DECISIONS
 G399, G491), so no archive enters logosd's process.
 
-**Not supported (8b).** Placement `process` is a separate address space, **not a sandbox** (DECISIONS
-G265): a hosted module has the filesystem, network, device, process and credential access of logosd's
-user, and no operating-system resource control is applied. A process the module moves out of its
+**Sandbox controls (8b).** Under `placement: "sandbox"` (with `permission-profile.v2`), the Module Host
+installs OS kernel confinement on its single-threaded main thread before spawning worker threads or
+calling `dlopen()`: Landlock LSM + `NO_NEW_PRIVS` + seccomp-bpf + `setrlimit` on Linux, Seatbelt
+(`sandbox_init`) + `setrlimit` on macOS, and AppContainer + extended Job Object + child-process
+mitigation + scoped DACLs on Windows. Sandboxed hosts default to deny-all outside their own
+`state_dir` (RW/noexec) and Runtime-brokered local-transport route connections (no `AF_UNIX` socket
+access to `endpoint_dir`), and enforce the six `v2` permissions fail-closed (unforceable constraints
+refuse start without loading module code; see
+[PERMISSIONS.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PERMISSIONS.md)).
+
+**Not supported (8c).** Placement `process` is a separate address space, **not a sandbox** (DECISIONS
+G265): a `process`-placed hosted module has the filesystem, network, device, process and credential
+access of logosd's user, and no operating-system resource control is applied. Per-module device and
+credential controls are not supported on any placement. A process the module moves out of its
 group or session outlives the host. Processes of the same user can reach each other's sockets and
 files (CONFORMANCE, "Properties not claimed"). So it is with the Package Manager's protected input: its
 file is written by logosd's Runtime, owner-only, which keeps other users out; any process of logosd's
 user can replace it between the write and the Package Manager's read ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md),
-`protected_inputs`). Outside Tier 5: DECISIONS D16 leaves sandbox and container
-placements and their controls out, and so does the Tier 5 plan (its area K). A payload module's own
-network behaviour, beside its peers, is in §26.
+`protected_inputs`). A payload module's own network behaviour, beside its peers, is in §26.
 
 **The data path.**
 
@@ -1034,8 +1059,8 @@ SECURITY §13 (l.517-533) lists defaults a production deployment should begin fr
 | unverified dynamic code and unregistered static binding refused | a `direct_dynamic` or `hosted_dynamic` artifact is loaded only with its daemon-config digest; static bindings are logosd's two and the authority's |
 | trust configured separately by purpose | evidence key, package trust file (`trust.cbor`) and remote enrollment trust (`remote/trust.cbor`) kept apart, with separate keys and continuity marks (§5) |
 | direct loading only for trusted code | `init` writes `hosted_dynamic`; `direct_dynamic` is the operator's explicit choice (§8) |
-| third-party native code behind a process or application isolation profile | `process` only, not a sandbox (§8); no profile with stronger controls yet |
-| permissions denied unless allowed and enforceable | host-ambient only, enforced at admission; the policy decides (§7) |
+| third-party native code behind a process or application isolation profile | `process` by default, or opt-in `sandbox` with OS kernel confinement (§8) |
+| permissions denied unless allowed and enforceable | default-deny `[]` on `sandbox` with `v2` OS-enforced permissions; `host-ambient` at admission on `process`/`direct_*`; the policy decides (§7) |
 | remote surfaces disabled | `remote.enabled` is false by default, and listeners and exports are disabled by default (§4) |
 | no fallback from a remote profile | `logos.remote.tls-tcp` fails closed on handshake, enrollment or unsupported-profile errors (`quic` is refused, never downgraded) |
 | only what the consumer may see is exposed | the Runtime's visibility rules |
@@ -1188,7 +1213,8 @@ The values `tests/test_deployment.nim` checks against the code. Times are millis
   "loader": {
     "strategies": ["direct_static", "direct_dynamic", "hosted_dynamic"],
     "hosted_placements": ["process"],
-    "unsupported_placements": ["sandbox", "container"],
+    "conditional_placements": ["sandbox"],
+    "unsupported_placements": ["container"],
     "force_release": false
   },
   "transport": {
@@ -1200,8 +1226,17 @@ The values `tests/test_deployment.nim` checks against the code. Times are millis
   },
   "permissions": {
     "profile": "logos-core-nim.permission-profile.v1",
+    "profiles": ["logos-core-nim.permission-profile.v1", "logos-core-nim.permission-profile.v2"],
     "definitions": [
       {"name": "logos-core-nim.host-ambient", "constraints": "a0", "enforcer": "Runtime admission"}
+    ],
+    "sandbox_definitions": [
+      "logos-core-nim.fs-read",
+      "logos-core-nim.fs-write",
+      "logos-core-nim.net-listen",
+      "logos-core-nim.net-outbound",
+      "logos-core-nim.process-spawn",
+      "logos-core-nim.resources"
     ]
   },
   "deadlines": {
