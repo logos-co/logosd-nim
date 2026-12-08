@@ -40,6 +40,7 @@ nimble --useSystemNim regen
 
 ## Documentation
 
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — first-principles architectural guide to `logosd-nim` (process topology, key custody, composition engine, control/call/UI planes, remote transport, evidence store, and spec traceability).
 - [docs/TUTORIAL.md](docs/TUTORIAL.md) — quickstart for `logosd` and `logosctl`, building example modules in Rust, Nim, C++, and Plain C with Nix, and a tour of `logosctl` capabilities.
 - [docs/RUN-A-NODE.md](docs/RUN-A-NODE.md) — building and running a Storage + Delivery + RLN + Blockchain node with Nix, `logosd`, and `logosctl`.
 - [docs/DAEMON.md](docs/DAEMON.md) — `logosd` and `logosctl` architecture, configuration, and shell commands.

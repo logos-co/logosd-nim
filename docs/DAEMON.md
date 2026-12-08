@@ -1,6 +1,7 @@
 # logosd and logosctl
 
 `logosd` hosts one Logos Runtime as a long-running process for one user; `logosctl` is its shell.
+For a high-level architectural overview with diagrams and end-to-end walkthroughs of all `logosd-nim` subsystems, see [ARCHITECTURE.md](ARCHITECTURE.md).
 This page is the daemon's chapter of the deployment documentation (BOOTSTRAP-COMPOSITION-PROFILES,
 BCP), and the documentation BCP l.364 asks for of `logos-core-nim.daemon-config.v1`, logosd's
 deployment input. The host configuration logosd derives from it is documented in
