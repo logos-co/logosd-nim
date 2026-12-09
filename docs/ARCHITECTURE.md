@@ -19,7 +19,7 @@
 7. [Remote Transport Integration (`logos.remote.tls-tcp`)](#7-remote-transport-integration-logosremotetls-tcp)
 8. [Call-Evidence Store & Diagnostics](#8-call-evidence-store--diagnostics)
 9. [Local Content Store (`lcn_local_store`)](#9-local-content-store-lcn_local_store)
-10. [UI Presentation Bridge (`basecamp_bridge` & `basecamp_inspector`)](#10-ui-presentation-bridge-basecamp_bridge--basecamp_inspector)
+10. [Per-App UI Views (`basecamp_shell` & `basecamp_view`)](#10-per-app-ui-views-basecamp_shell--basecamp_view)
 11. [Operational Lifecycle End-to-End Walkthroughs](#11-operational-lifecycle-end-to-end-walkthroughs)
 12. [Source Tree Quick Reference](#12-source-tree-quick-reference)
 
@@ -51,7 +51,7 @@ flowchart LR
     LOGOSCTL_BIN["logosctl\nCLI Client & Offline Admin"]
     KEYHOLDER["logos_keyholder\nIsolated TLS Key Holder"]
     CALL_LIB["liblcn_call\nHosted CLI Consumer Module"]
-    BRIDGE_LIB["libbasecamp_bridge\nHosted Desktop UI Bridge"]
+    VIEW_LIB["libbasecamp_view\nHosted Per-App UI Relay"]
     STORE_LIB["liblcn_local_store\nRead-Only Storage Provider"]
   end
 
@@ -81,7 +81,7 @@ flowchart LR
   LOGOSCTL_BIN -->|"ctl.v1 (logosctl.sock)"| LOGOSD
   LOGOSCTL_BIN -->|"cli.v1 + SCM_RIGHTS"| CALL_LIB
   MODHOST -->|"dlopen + BLAKE3 verify"| CALL_LIB
-  MODHOST -->|"dlopen + BLAKE3 verify"| BRIDGE_LIB
+  MODHOST -->|"dlopen + BLAKE3 verify"| VIEW_LIB
   MODHOST -->|"dlopen + BLAKE3 verify"| STORE_LIB
   MODHOST -->|"dlopen + BLAKE3 verify"| PM_LIB
   HostLayer --> SdkLayer
@@ -96,12 +96,12 @@ flowchart LR
 
 | Artifact | Entrypoint | Kind & Build Mode | Packaged Location | Role |
 |---|---|---|---|---|
-| `logosd` | [logosd.nim](../logosd.nim) | Executable (`--mm:orc -d:release`, dead-stripped) | `bin/logosd` | Long-running user-session Runtime host. Compiles `lcnCallArtifactHash`, `basecampBridgeArtifactHash`, and `pmArtifactHash` (BLAKE3-256) directly into the binary as protected bootstrap digests. |
+| `logosd` | [logosd.nim](../logosd.nim) | Executable (`--mm:orc -d:release`, dead-stripped) | `bin/logosd` | Long-running user-session Runtime host. Compiles `lcnCallArtifactHash`, `basecampViewArtifactHash`, and `pmArtifactHash` (BLAKE3-256) directly into the binary as protected bootstrap digests. |
 | `logosctl` | [logosctl.nim](../logosctl.nim) | Executable (`--mm:orc -d:release`) | `bin/logosctl` (with symlink `bin/logosd`) | Control-plane socket client, `lcn_call` launcher, detached `logosd` starter (`daemon start`), and offline session/trust/evidence/state administrator. |
 | `logos_keyholder` | [logos_keyholder.nim](../logos_keyholder.nim) | Executable (`--mm:orc -d:release`, core dumps always off) | `libexec/logos-core/logos_keyholder` (started from the absolute path in `remote.key_holder`) | Optional isolated process holding `remote/credential/key.p8` in `remote.signing = "key-holder"` mode so `logosd` never opens the private TLS key. |
 | `liblcn_call` | [lcn_call.nim](../lcn_call.nim) | Shared library (`--mm:orc --app:lib`, `.so`/`.dylib`/`.dll`) | `lib/logos-core/liblcn_call.*` | Consumer-only hosted CLI module serving `run/lcn_call.sock` (`logos-core-nim.cli.v1`). Compiled with `--mm:orc` so `_sensitive` marked contracts can erase memory reliably. |
 | `liblcn_local_store` | [lcn_local_store.nim](../lcn_local_store.nim) | Shared library (`--mm:orc --app:lib`) + `.cddl`/`.lcnbd`/config decl | `lib/logos-core/liblcn_local_store.*` & `share/logos-core/lcn_local_store/` | Zero-dependency, read-only local content-addressed `lcn.storage_fetch` provider for air-gapped or local LGX package catalogs and archives. |
-| `libbasecamp_bridge` | [basecamp_bridge.nim](../basecamp_bridge.nim) | Shared library (`--mm:orc --app:lib`) | `lib/logos-core/libbasecamp_bridge.*` | Consumer-only hosted presentation bridge for desktop shells (Logos Basecamp), serving `run/basecamp.sock` and optional `run/basecamp-inspector.sock` (`logos-core-nim.ui-bridge.v1`). |
+| `libbasecamp_view` | [basecamp_view.nim](../basecamp_view.nim) | Shared library (`--mm:orc --app:lib`) | `lib/logos-core/libbasecamp_view.*` | Consumer-only hosted relay for desktop shells (Logos Basecamp): `basecamp_shell` serves `run/basecamp-shell.sock`, and each UI app's view instance serves `run/views/v<pair>.sock` (`logos-core-nim.ui-view.v1`). |
 | *Companion:* `logos-module-host` | *(from `logos-core-nim`)* | Executable | `libexec/logos-core/logos-module-host` | Isolated child process executing each `hosted_dynamic` module (`process` or kernel-confined `sandbox`). |
 | *Companion:* `logos_remote` | *(from `logos-core-nim`)* | Executable | `libexec/logos-core/logos_remote` | Isolated TLS-TCP listener and outbound target process handling mTLS peer handshakes and remote route forwarding. |
 | *Companion:* `liblogos_package_manager` | *(compiled by `nix/daemon.nix` from `logos-core-nim`'s sources)* | Shared library (`--mm:orc --app:lib`) | `lib/logos-core/liblogos_package_manager.*` | Hosted `package_manager` instance verifying SLH-DSA-SHA2-192s `.lgx` packages, managing `install/`, and issuing Runtime handoffs. |
@@ -132,8 +132,8 @@ flowchart TB
 
   subgraph HostedProcs["Supervised logos-module-host Children (Direct Unix-Stream Routes)"]
     LCNCALL["lcn_call\n(process, lazy start)"]
-    BRIDGE["basecamp_bridge\n(process, 1:1 app binding)"]
-    INSP["basecamp_inspector\n(process, inspector principal)"]
+    SHELLI["basecamp_shell\n(process, PM reader, presenter)"]
+    VIEWI["view instances\n(process, one per UI app)"]
     PM["package_manager\n(process or sandbox)"]
     LOCALSTORE["lcn_local_store / storage\n(lcn.storage_fetch)"]
     OPMOD["Operator Modules\n(hosted_dynamic / package)"]
@@ -151,8 +151,8 @@ flowchart TB
 
   SHELL -->|"run/logosctl.sock\n(ctl.v1, <= 32 MiB)"| CTLMOD
   SHELL -->|"run/lcn_call.sock\n(cli.v1 + SCM_RIGHTS)"| LCNCALL
-  BASECAMP -->|"run/basecamp.sock\n(ui-bridge.v1, <= 16 MiB)"| BRIDGE
-  BASECAMP -->|"run/basecamp-inspector.sock\n(ui-bridge.v1)"| INSP
+  BASECAMP -->|"run/basecamp-shell.sock\n(ui-view.v1, <= 16 MiB)"| SHELLI
+  BASECAMP -->|"run/views/v<pair>.sock\n(ui-view.v1, one per app)"| VIEWI
 
   CTLMOD -->|"RC Binding"| RT
   ORCH -->|"RC Binding + W3-S Prep"| RT
@@ -162,8 +162,8 @@ flowchart TB
 
   LCNCALL <-->|"Direct Unix-Stream Routes\n(run/ep/*)"| OPMOD
   LCNCALL <-->|"Direct Routes (S14)"| PM
-  BRIDGE <-->|"Direct 1:1 Routes"| OPMOD
-  INSP <-->|"Direct Routes"| OPMOD
+  VIEWI <-->|"Direct Route to its app's backend"| OPMOD
+  SHELLI <-->|"Direct Routes (S17)"| PM
   PM <-->|"lcn.storage_fetch (S9-S11)"| LOCALSTORE
 
   SIGNSVC <-->|"fd 3 holder_sign"| KH
@@ -187,15 +187,15 @@ Every section citation below is verified directly against the Logos Core specifi
 | `spec-module-runtime.md` **§3** (Service Registry: §3.4–§3.7), **§4** (Module Routing and Handle Acquisition: §4.1–§4.4), **§5** (Process Model: §5.1, §5.3) | Local realization via `logos-module-host`, route establishment/renewal, exact package-backed selection, runtime pins, and hybrid direct/hosted process model | `logos_daemon/compose.nim`, `logos_daemon/assemble.nim`, `logos_daemon/packagepins.nim`, `logos_daemon/package_pins.cddl`, `logos_daemon/cli/routes.nim` | [DAEMON.md](DAEMON.md) §3, §4, §7; [DEPLOYMENT.md](DEPLOYMENT.md) §6, §10 |
 | `spec-module-runtime.md` **§9** (Runtime-Control Interface: §9.1–§9.3), **Appendix B** (Runtime Control Record Examples: B.1–B.5) | In-runtime `logosctl` consumer binding for 18 RC methods; remote enrollment (`logos.runtime_enrollment`), listeners, exports, and remote-module facades (`remote-transport`) | `logos_daemon/ctlmodule.nim`, `logos_daemon/ctl.cddl`, `logos_daemon/remotetrust.nim`, `logos_daemon/remote_trust.cddl`, `logos_daemon/remoteexposure.nim`, `logos_daemon/remote_exposure.cddl`, `logos_daemon/cli/nodes.nim`, `logos_daemon/cli/hops.nim` | [DAEMON.md](DAEMON.md) §6a, §6c, §7, §10; [DEPLOYMENT.md](DEPLOYMENT.md) §4 |
 | `spec-module-runtime.md` **§10** (Error Handling and Recovery: §10.1–§10.2), **§11** (Presentation Boundary), **§13** (Host Embedding API: §13.1–§13.4) | Host lifecycle (`runtimeCreate`/`runtimeStart`/`runtimeRequestShutdown`/`runtimeWaitForShutdown`/`runtimeDestroy`), W3-S clean shutdown preparations, Loader-loss process termination (`_exit(4)`), and presentation boundary isolation | `logosd.nim`, `logos_daemon/assemble.nim`, `logos_daemon/supervise.nim`, `logos_daemon/preparing.nim`, `logos_daemon/cli/server.nim`, `logos_daemon/ui_bridge/server.nim` | [DAEMON.md](DAEMON.md) §1, §7, §7a, §7b, §13, §15 |
-| `spec-module-capability-authority.md` **§2** (Authenticated Call Context), **§3** (Authority Scopes: §3.1–§3.5), **§5–§8** (Decisions, Grants & Revocation, Errors, Enforcement) | Merged `authority-policy.v1` system rules (`S1`–`S15` + UI bridge rules), deny-wins target protection, `permission-profile.v1`/`v2` provisioning, `logosctl grant issue/revoke`, Option 2 protected auto-grants, and `permissions set` | `logos_daemon/compose.nim`, `logos_daemon/config.nim`, `logos_daemon/packagepins.nim`, `logos_daemon/ctlmodule.nim`, `logos_daemon/cli/commands.nim`, `logos_daemon/cli/cli.cddl` | [DAEMON.md](DAEMON.md) §5, §7, §7a; [DEPLOYMENT.md](DEPLOYMENT.md) §3, §7, §11 |
+| `spec-module-capability-authority.md` **§2** (Authenticated Call Context), **§3** (Authority Scopes: §3.1–§3.5), **§5–§8** (Decisions, Grants & Revocation, Errors, Enforcement) | Merged `authority-policy.v1` system rules (`S1`–`S15` + `ui_views` rules `S16`–`S18`), deny-wins target protection, `permission-profile.v1`/`v2` provisioning, `logosctl grant issue/revoke`, Option 2 protected auto-grants, and `permissions set` | `logos_daemon/compose.nim`, `logos_daemon/config.nim`, `logos_daemon/packagepins.nim`, `logos_daemon/ctlmodule.nim`, `logos_daemon/cli/commands.nim`, `logos_daemon/cli/cli.cddl` | [DAEMON.md](DAEMON.md) §5, §7, §7a; [DEPLOYMENT.md](DEPLOYMENT.md) §3, §7, §11 |
 | `spec-module-capability-authority.md` **§9** (Audit Records: §9.1 Call-Evidence Profile), **§11** (Route and Credential Boundary), **§13** (Security and Privacy Requirements) | Persistent call-evidence segment store (`evstore.cddl`), Runtime-bound SLH-DSA-SHA2-192s evidence keys (`evkey.nim`), offline COSE_Sign1 evidence export (`evexport.nim`), and zero-secret logging | `logos_daemon/evstore.nim`, `logos_daemon/evstore.cddl`, `logos_daemon/evkey.nim`, `logos_daemon/evexport.nim`, `logos_daemon/trust.cddl`, `logos_daemon/logging.nim` | [DAEMON.md](DAEMON.md) §9, §12; [DEPLOYMENT.md](DEPLOYMENT.md) §5, §19 |
-| `spec-module-configuration.md` **§1** (Responsibility And Invariants), **§4** (Sources And Provenance), **§5** (Runtime Control Operations), **§6** (Startup Delivery And Promotion), **§8** (Live Reconfiguration) | Separation of protected host inputs (`daemon-config.cbor`, `trust.cbor`, `lcn.pm_input`) from schema-typed module configuration (`config schema/summary/get/stage/discard/apply`), and startup-only settings for `lcn_call`, `basecamp_bridge`, and `lcn_local_store` | `logos_daemon/config.nim`, `logos_daemon/daemon_config.cddl`, `logos_daemon/cli/callsettings.nim`, `logos_daemon/cli/settings.cddl`, `logos_daemon/ui_bridge/bridgesettings.nim`, `logos_daemon/ui_bridge/settings.cddl`, `logos_daemon/local_store/lcn_local_store_config.cddl`, `logosctl.nim` | [DAEMON.md](DAEMON.md) §3, §7, §8; [DEPLOYMENT.md](DEPLOYMENT.md) §2, §14 |
+| `spec-module-configuration.md` **§1** (Responsibility And Invariants), **§4** (Sources And Provenance), **§5** (Runtime Control Operations), **§6** (Startup Delivery And Promotion), **§8** (Live Reconfiguration) | Separation of protected host inputs (`daemon-config.cbor`, `trust.cbor`, `lcn.pm_input`) from schema-typed module configuration (`config schema/summary/get/stage/discard/apply`), and startup-only settings for `lcn_call`, `basecamp_view`, and `lcn_local_store` | `logos_daemon/config.nim`, `logos_daemon/daemon_config.cddl`, `logos_daemon/cli/callsettings.nim`, `logos_daemon/cli/settings.cddl`, `logos_daemon/ui_views/viewsettings.nim`, `logos_daemon/ui_views/settings.cddl`, `logos_daemon/local_store/lcn_local_store_config.cddl`, `logosctl.nim` | [DAEMON.md](DAEMON.md) §3, §7, §8; [DEPLOYMENT.md](DEPLOYMENT.md) §2, §14 |
 | `spec-module-loader.md` **§1** (Responsibility Split), **§3–§5** (Realization Descriptors, Capabilities, Handoffs: §5.1–§5.4), **§12** (Security Requirements) | Bootstrap of `logos_module_loader` first, realization of every system and operator instance through the Loader, compiled-in BLAKE3-256 companion artifact digests, `artifact_adoption`, and `placement: "sandbox"` fail-closed refusal | `logos_daemon/compose.nim`, `logos_daemon/assemble.nim`, `logos_daemon/config.nim`, `nix/daemon.nix` | [DAEMON.md](DAEMON.md) §4, §7a; [DEPLOYMENT.md](DEPLOYMENT.md) §1, §6, §8 |
 | `spec-module-transport.md` **§2** (Stream Binding: §2.1–§2.3), **§5** (Event Subscriptions: §5.1–§5.3), **§8** (Security: §8.1–§8.4), **§9** (Transport Selection: §9.1–§9.2) | `logos.local.unix-stream` under `run/ep/` with `sun_path` validation and peer UID/SID checks; `logos.remote.tls-tcp` mTLS credential management, signing service / `logos_keyholder`, and bounded event queues | `logos_daemon/session.nim`, `logos_daemon/ctlwire.nim`, `logos_daemon/credential.nim`, `logos_daemon/signsvc.nim`, `logos_daemon/keyholder.nim`, `logos_daemon/remoteside.nim`, `logos_daemon/cli/streams.nim` | [DAEMON.md](DAEMON.md) §2, §6b, §7a, §10, §14; [DEPLOYMENT.md](DEPLOYMENT.md) §4, §12 |
 | `spec-module-package-manager.md` **§4** (Manifest Schema Identity: §4.1–§4.5), **§7** (Realization Profiles: §7.1 LGX), **§12** (Runtime Handoff Records), **§13** (Storage Distribution Role), **§15** (Package Manager Methods) | Package trust file (`trust.cbor` + `trust-mark.cbor` anti-rollback), composed `package_manager` protected `lcn.pm_input`, `lcn_local_store` (`lcn.storage_fetch`), `logosctl package/catalog` commands, and live `pmreload.nim` trust/catalog reload | `logos_daemon/trustfile.nim`, `logos_daemon/trust.cddl`, `logos_daemon/compose.nim`, `logos_daemon/pmreload.nim`, `logos_daemon/local_store/store.nim`, `logos_daemon/cli/commands.nim` | [DAEMON.md](DAEMON.md) §3, §5, §6, §7a, §7b; [DEPLOYMENT.md](DEPLOYMENT.md) §1, §5; [RUN-A-NODE.md](RUN-A-NODE.md) §1, §4 |
-| `spec-module-interface.md` **§1** (CDDL Schema Conventions: §1.1–§1.7), **§2** (CDDL-to-C Canonical Mapping: §2.6–§2.8), **§4** (CDDL-to-CBOR Canonical Encoding: §4.4–§4.6), **§5** (Logos Common Schema Surface) | Deterministic CBOR validation on all wire protocols and session files, dynamic request typing from accepted call-surface descriptors (`args.nim`), `_sensitive` marked payload zero-wiping (`markedout.nim`, `ui_bridge/server.nim`), and generated module kits (`*_kit.nim`) | `logos_daemon/cli/args.nim`, `logos_daemon/cli/markedout.nim`, `logos_daemon/cli/present.nim`, `logos_daemon/cli/rpc.nim`, `logos_daemon/ui_bridge/wire.nim`, `logos_daemon/ui_bridge/server.nim`, `logos_daemon/*_types.nim` | [DAEMON.md](DAEMON.md) §7a, §7b; [DEPLOYMENT.md](DEPLOYMENT.md) §12, §18 |
+| `spec-module-interface.md` **§1** (CDDL Schema Conventions: §1.1–§1.7), **§2** (CDDL-to-C Canonical Mapping: §2.6–§2.8), **§4** (CDDL-to-CBOR Canonical Encoding: §4.4–§4.6), **§5** (Logos Common Schema Surface) | Deterministic CBOR validation on all wire protocols and session files, dynamic request typing from accepted call-surface descriptors (`args.nim`), `_sensitive` marked payload zero-wiping (`markedout.nim`, `ui_views/server.nim`), and generated module kits (`*_kit.nim`) | `logos_daemon/cli/args.nim`, `logos_daemon/cli/markedout.nim`, `logos_daemon/cli/present.nim`, `logos_daemon/cli/rpc.nim`, `logos_daemon/ui_views/wire.nim`, `logos_daemon/ui_views/server.nim`, `logos_daemon/*_types.nim` | [DAEMON.md](DAEMON.md) §7a, §7b; [DEPLOYMENT.md](DEPLOYMENT.md) §12, §18 |
 | `spec-module-security-considerations.md` **§3** (Independent Trust Decisions), **§4–§6** (Isolation, Remote Access), **§9** (Audit & Trust Binding), **§11–§14** (Platform Models, Baseline Properties, Safe Defaults, Boundary Summary) | Owner-only session modes (`0700`/`0600` POSIX, self-only protected DACLs + backup-privilege drop on Windows), core-dump suppression, non-production banner propagation, key separation (TLS vs. evidence vs. package anchors), and fail-closed defaults | `logosd.nim`, `logos_daemon/session.nim`, `logos_daemon/winutil.nim`, `logos_daemon/credential.nim`, `logos_daemon/evkey.nim`, `logos_daemon/trustfile.nim`, `logos_daemon/logging.nim` | [DAEMON.md](DAEMON.md) §2, §6, §11, §12, §13; [DEPLOYMENT.md](DEPLOYMENT.md) §0, §8, §19–§21 |
-| `spec-module-system-bcp.md` **§1–§3** (Three-Layer Stack, System Roles: §2.1, Layer Responsibilities), **§5** (Core Profiles & Conformance: §5.1, §5.4), **§7** (Host-Shell Applications Above The Core Stack (Informative)) | Complete-system bootstrap (Loader first), consumer-only activation sockets (`logosctl`, `lcn_call`, `basecamp_bridge`), requester provenance separation, offline administration, diagnostics attribution (`diagdrain.nim`), and full §5.4 deployment documentation | `logos_daemon/assemble.nim`, `logos_daemon/ctlmodule.nim`, `logos_daemon/cli/launcher.nim`, `logos_daemon/ui_bridge/server.nim`, `logos_daemon/diagdrain.nim`, `conformance/claims/*.toml`, `conformance/inspection/*.toml` | [DAEMON.md](DAEMON.md) §1, §4, §7–§8, §12; [DEPLOYMENT.md](DEPLOYMENT.md) §0–§26; [TUTORIAL.md](TUTORIAL.md) |
+| `spec-module-system-bcp.md` **§1–§3** (Three-Layer Stack, System Roles: §2.1, Layer Responsibilities), **§5** (Core Profiles & Conformance: §5.1, §5.4), **§7** (Host-Shell Applications Above The Core Stack (Informative)) | Complete-system bootstrap (Loader first), consumer-only activation sockets (`logosctl`, `lcn_call`, `basecamp_shell` and the per-app view instances), requester provenance separation, offline administration, diagnostics attribution (`diagdrain.nim`), and full §5.4 deployment documentation | `logos_daemon/assemble.nim`, `logos_daemon/ctlmodule.nim`, `logos_daemon/cli/launcher.nim`, `logos_daemon/ui_views/server.nim`, `logos_daemon/diagdrain.nim`, `conformance/claims/*.toml`, `conformance/inspection/*.toml` | [DAEMON.md](DAEMON.md) §1, §4, §7–§8, §12; [DEPLOYMENT.md](DEPLOYMENT.md) §0–§26; [TUTORIAL.md](TUTORIAL.md) |
 
 ---
 
@@ -218,7 +218,7 @@ Inside `logosd`'s process live only:
 - The core Runtime's own threads (engine, call workers, lifecycle pool, I/O loop and the rest; see `logos-core-nim`'s ARCHITECTURE.md §4).
 
 Everything else runs in supervised child processes:
-- **`logos-module-host` children:** One dedicated OS process per `hosted_dynamic` or `package`-backed instance (`lcn_call`, `package_manager`, `basecamp_bridge`, `basecamp_inspector`, and operator modules). Each child holds a restart lock in `work/hosts/` and terminates automatically if its control carrier to `logosd` breaks (or via a kill-on-close Job Object on Windows).
+- **`logos-module-host` children:** One dedicated OS process per `hosted_dynamic` or `package`-backed instance (`lcn_call`, `package_manager`, `basecamp_shell`, each UI app's view instance, and operator modules). Each child holds a restart lock in `work/hosts/` and terminates automatically if its control carrier to `logosd` breaks (or via a kill-on-close Job Object on Windows).
 - **`logos_remote` children:** One process per enabled listener (`work/remote/listener-<hash>.lock`) and one process per outbound target Runtime (`work/remote/target-<hash>.lock`), spawned on demand when a route or a started facade needs it and ended after a 2 s idle grace.
 - **`logos_keyholder` child (optional):** One isolated process holding the Runtime's TLS private key when `remote.signing = "key-holder"`.
 
@@ -344,8 +344,8 @@ A session directory defaults to `--session-dir DIR`, else `$LOGOSCTL_SESSION_DIR
 ├── run/                            0700  Emptied & recreated on every logosd start under session lock
 │   ├── logosctl.sock               0600  Control-plane Unix stream socket (ctl.v1)
 │   ├── lcn_call.sock               0600  Operator call-plane socket (cli.v1, bound when lcn_call starts)
-│   ├── basecamp.sock               0600  UI presentation bridge socket (ui-bridge.v1, optional)
-│   ├── basecamp-inspector.sock     0600  UI Module Inspector socket (ui-bridge.v1, optional)
+│   ├── basecamp-shell.sock         0600  basecamp_shell's socket (ui-view.v1, with ui_views)
+│   ├── views/v<pair>.sock          0600  A UI app's view instance socket (ui-view.v1, with ui_views)
 │   └── ep/<8-hex>/logos_<mod>.sock 0600  Direct inter-module local transport endpoints
 └── logs/                           0700  Created by `logosctl daemon start`
     └── logosd.log[.1..3]           0600  Rotated at each detached start (untouched by state purge/restore)
@@ -373,10 +373,10 @@ flowchart TD
   T2["logosd only, after: (remote.enabled) credential.takeUpCredential\n+ trustfile.establishTrust (read #2, rollback mark)"]
 
   subgraph Derived["Derived logos-core-nim.app-config.v1"]
-    SYSMOD["System Instances\norchestrator, authority, logosctl,\nlcn_call, package_manager,\nbasecamp_bridge, basecamp_inspector"]
-    SYSPOL["Merged Authority Policy\nSystem Rules S1-S15 + UI Bridge Rules\n+ Operator Rules (canonical sorted sets)"]
+    SYSMOD["System Instances\norchestrator, authority, logosctl,\nlcn_call, package_manager,\nbasecamp_shell"]
+    SYSPOL["Merged Authority Policy\nSystem Rules S1-S15 + ui_views Rules S16-S18\n+ Operator Rules (canonical sorted sets)"]
     SYSPERM["Permission Profile (v1 or v2)\nSystem host-ambient + Operator defaults\n+ default_package_permissions"]
-    ORCHCFG["lcn_orchestrator Settings\nauthority -> logosctl -> non-pkg ->\npackage_manager -> pkg-backed -> ui_bridge"]
+    ORCHCFG["lcn_orchestrator Settings\nauthority -> logosctl -> non-pkg ->\npackage_manager -> pkg-backed -> basecamp_shell"]
     PMIN["Protected Inputs\nlcn.pm_input (trust bytes + catalog\n+ storage bindings + readers + runtime_id)"]
     XFER["state_transfers + artifact_adoption\n+ remote snapshot & retained disables"]
   end
@@ -393,7 +393,7 @@ flowchart TD
 
 1. **System Instances & Artifact Adoption:**
    - Static in-process instances: `orchestrator` (`lcn_orchestrator`, state `orchestrator`), `authority` (`logos_capability_authority`, state `authority`, when `capability-authority`), and `logosctl` (`logosctl`, no state).
-   - Hosted companion instances: `lcn_call` (when `cli.artifact` or compiled `lcnCallArtifactHash` is present), `package_manager` (when `package_manager` section is present, `process` or opt-in `sandbox`, state `package_manager.state`), and `basecamp_bridge` + optional `basecamp_inspector` (when `ui_bridge` section is present).
+   - Hosted companion instances: `lcn_call` (when `cli.artifact` or compiled `lcnCallArtifactHash` is present), `package_manager` (when `package_manager` section is present, `process` or opt-in `sandbox`, state `package_manager.state`), and `basecamp_shell` (when the `ui_views` section is present).
    - All four hosted daemon instances are listed in `artifact_adoption` so upgrading `logosd` adopts updated companion library digests in place while preserving grants and `package_manager`'s installed store (operator instances never use `artifact_adoption`).
 2. **System Authority Policy Rules (`systemRules` + `mergedPolicy`):**
    - Under `capability-authority`, `compose.nim` adds non-configurable system rules to the operator's rules and canonicalizes every array, the rule list included, into a strictly ascending, deduplicated set in CBOR byte order (so the system rules are not "first"). Because **deny wins over allow**, operator rules can never weaken system protections:
@@ -402,13 +402,13 @@ flowchart TD
      - **S3–S5:** `logosctl` may call 17 of its 18 RC methods (`update_permission_settings` requires an explicit operator allow rule), subscribe to zero RC events (`consumer-denied`), and start/stop operator instances; **S4** denies modifying `logos_module_loader`, `authority`, or `logosctl` (`target-denied`); **S5** denies stopping, starting, reconfiguring, retiring and `update_permission_settings` on `orchestrator` (`recover_module` remains allowed).
      - **S6–S8 & S15** *(with `lcn_call`)*: `lcn_call` gets discovery/route RC methods (**S6**), read-only RC events `{module_state_changed, execution_state_changed, inventory_changed}` with zero execution authority (**S7**), protection against `logosctl` retiring/reconfiguring it (**S8**), and route/call access to `authority.{issue_grant, revoke_grant}` (**S15**, still gated by operator `issue`/`revoke` policy rules).
      - **S9–S14** *(with `package_manager`)*: `package_manager` gets route RC methods + `lcn.storage_fetch` (`stat_object`, `read_object`, `fetch_readiness`) and `fetch_readiness_changed` subscription on its storage bindings (**S9–S10**); storage bindings get `publish-event` for `fetch_readiness_changed` (**S11**); `logosctl` is denied retiring/reconfiguring `package_manager` (**S12**); `package_manager` may publish `installed_packages_changed` and `operation_progress` (**S13**); and, when `lcn_call` is composed, it gets full access to `package_manager` (**S14**).
-     - **UI Bridge Rules** *(with `ui_bridge`)*: `basecamp_bridge` (and `basecamp_inspector`) receive the RC methods in `UiBridgeMethods` (discovery and inspection plus the route methods, so not purely read-only), the 3 read-only RC events, zero execution authority (`consumer-denied`), access to `authority.{issue_grant, revoke_grant, list_grants}`, access to `package_manager` when present, and `target-denied` protection against `logosctl` retiring/reconfiguring them.
+     - **S16–S18** *(with `ui_views`)*: `basecamp_shell` gets the route RC methods only (`get_self`, `describe_provider`, `establish_route`, `renew_route`, `close_route`), no RC events and no execution authority (`consumer-denied`) (**S16**); discover, route and call access to its targets, the Package Manager's read methods and `installed_packages_changed_event`, and with `ui_views.intents` the presenter methods and events of that instance (**S17**); and `logosctl` is denied `retire_module`, `update_configuration`, `apply_configuration` and `update_permission_settings` on module `basecamp_view` (**S18**).
 3. **Permission Profiles (`permissionsOf`):**
    - Selects `logos-core-nim.permission-profile.v1` by default (`host-ambient`), or opt-in `logos-core-nim.permission-profile.v2` enabling OS-kernel confinement (`fs-read`, `fs-write`, `net-outbound`, `net-listen`, `process-spawn`, `resources`) for `placement: "sandbox"` instances.
    - System instances receive `host-ambient` (except a sandboxed `package_manager`, which receives empty default-deny `[]`). Operator `sandbox` instances without explicit entries default to `[]` (fail-closed); `direct_*`/`process` instances default to `host-ambient`.
    - When `allow_runtime_pins` or any process package-backed module is present, `default_package_permissions` is set to `[host-ambient]`.
 4. **Orchestration Start Ordering & PM-First Ordering (`orchestratorValue`, `effectiveOrdering`):**
-   - `orchestrator` boots `authority` -> `logosctl` -> non-package-backed `orchestration.start` entries -> `package_manager` -> package-backed `orchestration.start` entries -> `basecamp_bridge` / `basecamp_inspector` (if `auto_start: true`).
+   - `orchestrator` boots `authority` -> `logosctl` -> non-package-backed `orchestration.start` entries -> `package_manager` -> package-backed `orchestration.start` entries -> `basecamp_shell` (if `ui_views.auto_start: true`).
    - Automatically appends deduplicated `(package_manager, <pkg-instance>)` ordering edges and cycle-checks the graph.
 5. **Trust Continuity & Anti-Rollback (`trustfile.nim`, `trust.cddl`):**
    - `<session>/trust.cbor` (`lcn.package_trust`) unifies the `development` switch, SLH-DSA-SHA2-192s signing anchors (strictly ascending `kid` and exact package names), and catalog/provenance selections under one monotonic `revision`.
@@ -661,72 +661,44 @@ Its purpose is to give `logos_package_manager` a self-contained local/air-gapped
 
 ---
 
-## 10. UI Presentation Bridge (`basecamp_bridge` & `basecamp_inspector`)
+## 10. Per-App UI Views (`basecamp_shell` & `basecamp_view`)
 
-When `ui_bridge` is present in `daemon-config.cbor`, `logosd` composes `libbasecamp_bridge` ([basecamp_bridge.nim](../basecamp_bridge.nim), [logos_daemon/ui_bridge/](../logos_daemon/ui_bridge/)) as one (or two) consumer-only `hosted_dynamic(placement: "process")` module instances compiled with `--mm:orc`:
-- **`basecamp_bridge`** (`mode: "bridge"`): Binds `<session>/run/basecamp.sock` (or `ui_bridge.socket_dir`). Serves application views and optional shell `admin_op` connections.
-- **Payload path:** `logosd` is not on it: app payloads go between the bridge's Module Host and each backend's Module Host. But `basecamp_bridge` is one shared hosted process that relays the payloads of every app view (`params_cbor`, `call_complete`, `scoped_event`, `event_push`) on routes it holds as the only Runtime consumer, so every app's traffic takes one extra hop through it and all apps share one Runtime principal. Splitting it per app exists only on an unmerged branch.
-- **`basecamp_inspector`** (`mode: "inspector"`, optional when `ui_bridge.inspector: true`): Binds `basecamp-inspector.sock` in `ui_bridge.inspector_socket_dir`, else `ui_bridge.socket_dir`, else `<session>/run/`. Provides a dedicated Runtime principal for Logos Basecamp's Module Inspector so inspector activity is attributed and authorized separately from app views.
+When `ui_views` is present in `daemon-config.cbor`, `logosd` composes `libbasecamp_view` ([basecamp_view.nim](../basecamp_view.nim), [logos_daemon/ui_views/](../logos_daemon/ui_views/)) as consumer-only `hosted_dynamic(placement: "process")` module instances compiled with `--mm:orc` (DECISIONS G967 on). The module is a relay with fixed targets: each instance serves one socket, and its protected settings name the only providers it may reach. No instance names a target at run time, carries an app id, or reaches the Runtime Control administration methods.
+- **`basecamp_shell`** (shape `shell`): Binds `<session>/run/basecamp-shell.sock` (or `ui_views.socket_dir`), one connection at a time. Its targets are the composed Package Manager (read methods and `installed_packages_changed_event`, as a Package Manager reader) and, with `ui_views.intents`, the presenter methods and events of the named `intents_module` instance.
+- **View instances** (shape `view`, one per UI app; the pairing in `logosctl module create --package` is being built): each binds `<session>/run/views/v<pair>.sock` and has exactly one target, its app's backend instance. It serves at most one view connection and one shell connection.
+- **Administration** (grants, the Module Inspector, starts and stops) goes through `run/logosctl.sock` and `run/lcn_call.sock`; there is no `admin_op` and no inspector socket.
 
-### Wire Protocol `logos-core-nim.ui-bridge.v1` (`ui_bridge.cddl`, `wire.nim`)
+### Wire Protocol `logos-core-nim.ui-view.v1` ([ui_view.cddl](../logos_daemon/ui_views/ui_view.cddl), [wire.nim](../logos_daemon/ui_views/wire.nim), [server.nim](../logos_daemon/ui_views/server.nim))
 
-Unlike `ctl.v1` (sequential request/reply) and `cli.v1` (one command per connection), `ui-bridge.v1` is a **full-duplex multiplexed binary CBOR protocol** designed for desktop UI shells:
-- **Framing:** 4-byte big-endian length (≤ **16 MiB** = 16,777,216 bytes) + one deterministic-CBOR `lcn.ub_client_frame` or `lcn.ub_server_frame`.
-- **Bounded concurrency:** Up to `max_connections` (1–64, default 16), `max_sessions_per_conn` (1–128, default 32), outbound queue capped at 2,048 frames / 32 MiB, and per-subscription queue capped at 1,024 deliveries (`MaxSubQueued`).
-- **Client messages (`lcn.ui_bridge_client_msg`):**
-  - `open_session` / `close_session`: Binds an opaque `session_id` to a target module's route (verifying `expected_contract_root` and optional `allowed_methods`/`allowed_events`). A client may send the contract's `schema_cbor`, checked against `expected_contract_root`, which skips `describe_provider`.
-  - `call_submit` / `call_cancel`: Submits async RPC calls (`req_id`, `session_id`, `method`, `params_cbor`, optional `timeout_ms`, `sensitive`, `scoped_events`) and cancels in-flight calls by `target_req_id`.
-  - `subscribe` / `unsubscribe`: Opens/closes route event subscriptions (`sub_id`).
-  - `admin_op`: Shell-only dispatch to `runtime_control` (7 read-only methods: `get_self`, `list_modules`, `list_routes`, `get_readiness`, `get_execution_summary`, `get_permission_settings`, `describe_provider`) or `capability_authority` (`issue_grant`, `revoke_grant`, `list_grants`).
-- **Server messages (`lcn.ub_server_msg`):** `session_opened`, `session_closed`, `call_complete`, `scoped_event` (invocation-scoped progress), `sub_opened`, `event_push`, `sub_ended`, `session_ended`, `admin_result`, and `error`.
-
-### Hardened Security Invariants
-
-The `BC-C1`, `BC-C2` and `BC-C10` labels used in the code and in [DAEMON.md](DAEMON.md) §7b come from the Basecamp migration plan; no `DECISIONS.md` row defines them.
-
-1. **`[BC-C1]` Zero Leaked Route Credentials:** `LogosRouteHandle`, `route_id`, and one-time 256-bit route tickets never cross `basecamp.sock` or `basecamp-inspector.sock`. Clients only ever see opaque `uint64` `session_id`, `sub_id`, and `req_id` values.
-2. **`[BC-C2]` Strict 1:1 App Binding & Principal Isolation:**
-   - In `"bridge"` mode, `validateAppTarget` enforces canonical 1:1 `app_id -> <app>_backend` routing (or an explicit `ui_bridge.allowed_targets` override), rejects all reserved/system modules (`logos_*`, `logos_module_loader`, `logos_capability_authority`, `logosctl`, `lcn_call`, `lcn_orchestrator`, `logos_package_manager`, `basecamp_bridge`, `basecamp_inspector`), and forbids rebinding an `app_id` to another module within one connection. This check exists in bridge mode only: inspector mode allows reserved targets and keeps no per-app binding.
-   - Connections that open app sessions are segregated from shell-only `admin_op` connections (`allow_admin_ops`), and Module Inspector sessions run on the separate `basecamp_inspector` instance with its own Runtime identity and Capability Authority rules.
-3. **`[BC-C10]` End-to-End Sensitive Payload Erasure:**
-   - Raw inbound frame buffers are zero-wiped immediately after CBOR decoding.
-   - `params_cbor` is wiped immediately after `prepare_call`.
-   - Shared-memory response buffers are released with `freeWiped`.
-   - Whenever `sensitive: true` is flagged or the invoked contract method is marked `_sensitive`, outbound payload bytes and encoded wire frame buffers are zero-wiped immediately after `sockSend` (`wire.nim`).
+- **Framing:** 4-byte big-endian length (at most 16 MiB) and one deterministic-CBOR frame.
+- **Roles:** the first frame is `hello {role}` (`view` or `shell`), answered by `ready` with the instance's targets. A second connection of a role is refused and logged; a second `hello` closes the connection.
+- **View role:** `call`, `cancel`, `subscribe`, `unsubscribe`, and `read {file_id, offset, length}` (at most 1 MiB).
+- **Shell role on a view instance:** `file` (a descriptor passed as `SCM_RIGHTS`, answered with a `file_id` valid until the view connection ends) and `close_file`. On `basecamp_shell`: `call`, `cancel`, `subscribe`, `unsubscribe`, each naming a target by its index.
+- Responses and events carry contract bytes and Core error codes unchanged; frames and payload buffers are wiped after use, and always for `_sensitive` methods.
+- **Settings:** [settings.cddl](../logos_daemon/ui_views/settings.cddl) (shape, socket, targets with their contract roots and access), provisioned by `logosd`; `logosctl` is refused `retire_module`, `update_configuration`, `apply_configuration` and `update_permission_settings` on module `basecamp_view` (rule S18).
+- **The pair record:** `state/view-pairs.cbor` ([view_pairs.cddl](../logos_daemon/ui_views/view_pairs.cddl), [pairs.nim](../logos_daemon/ui_views/pairs.nim)) names, per app, the backend and view instances, the socket, the approved manifest root and the pair's state.
 
 ```mermaid
 sequenceDiagram
   autonumber
-  participant AppView as Basecamp App View (wallet)
-  participant ShellAdmin as Basecamp Shell (Admin / Inspector)
-  participant Bridge as basecamp_bridge (run/basecamp.sock)
-  participant Insp as basecamp_inspector (basecamp-inspector.sock)
-  participant RT as Runtime + CA
-  participant Backend as wallet_backend (Module Host)
+  participant View as App view host
+  participant Shell as Basecamp shell
+  participant VI as View instance (app A)
+  participant SH as basecamp_shell
+  participant RT as Runtime Engine
+  participant BE as App A backend
 
-  Note over AppView,Backend: App-View Connection (BC-C1, BC-C2, BC-C10)
-  AppView->>Bridge: Connect (peer UID/SID verified)
-  AppView->>Bridge: open_session(req_id=1, app_id="wallet", target_module="wallet_backend", expected_contract_root)
-  Bridge->>Bridge: validateAppTarget("wallet" -> "wallet_backend") [BC-C2]
-  Bridge->>RT: describe_provider + establish_route (route handle stays inside Bridge [BC-C1])
-  RT-->>Bridge: LogosRouteHandle + 256-bit ticket
-  Bridge-->>AppView: session_opened(req_id=1, session_id=101)
-
-  AppView->>Bridge: call_submit(req_id=2, session_id=101, method="sign_tx", params_cbor, sensitive=true)
-  Bridge->>Bridge: Wipe raw inbound frame & params_cbor after prepare_call [BC-C10]
-  Bridge->>Backend: Direct Unix-stream Call(sign_tx) [bypasses logosd]
-  Backend-->>Bridge: Scoped progress + Final response
-  Bridge-->>AppView: scoped_event(req_id=2) + call_complete(req_id=2, sensitive=true)
-  Bridge->>Bridge: freeWiped(response) + wipe outbound wire frame [BC-C10]
-
-  Note over ShellAdmin,RT: Separate Shell Admin & Inspector Traffic (BC-C2)
-  ShellAdmin->>Bridge: Separate connection: admin_op(target="capability_authority", method="list_grants")
-  Bridge->>RT: Route to authority (rejected if connection holds app sessions)
-  RT-->>Bridge: Grants list
-  Bridge-->>ShellAdmin: admin_result(req_id=10, code=0, payload_cbor)
-
-  ShellAdmin->>Insp: Module Inspector over run/basecamp-inspector.sock
-  Insp->>RT: Calls attributed to distinct principal "basecamp_inspector"
+  Shell->>VI: hello{role: shell} over run/views/v<pair>.sock
+  Shell->>View: spawn with the view connection (inherited descriptor)
+  View->>VI: hello{role: view}
+  VI-->>View: ready{targets: [A backend]}
+  View->>VI: call{target 0, method, params}
+  VI->>RT: route by contract root (granted provider only)
+  RT->>BE: invoke
+  BE-->>VI: response bytes
+  VI-->>View: result (contract bytes, Core code)
+  Shell->>SH: hello{role: shell} over run/basecamp-shell.sock
+  SH->>RT: Package Manager reads, intents presenter calls
 ```
 
 ---
@@ -814,9 +786,9 @@ flowchart LR
 ### Walkthrough D: Connecting a Desktop Shell (Logos Basecamp) & Enrolling a Remote Peer
 
 1. **Desktop UI Shell (`Logos Basecamp`):**
-   - Add a `ui_bridge` section to `daemon-config.cbor` (`auto_start: true`, `inspector: true`, `allow_admin_ops: true`, optional `allowed_targets`) and grant `basecamp_bridge` (and `basecamp_inspector`) provider-access rules for installed app backends.
-   - Start `logosd`; `orchestrator` boots `basecamp_bridge` (`run/basecamp.sock`) and `basecamp_inspector` (`run/basecamp-inspector.sock`).
-   - Basecamp opens multiplexed `ui-bridge.v1` connections: each app view binds strictly 1:1 to `<app>_backend`, shell admin tasks use a dedicated `admin_op` connection, and the Module Inspector connects to `basecamp-inspector.sock`.
+   - Add a `ui_views` section to `daemon-config.cbor` (`auto_start: true`, `system_packages`, `in_process`, optional `intents`).
+   - Start `logosd`; `orchestrator` boots `basecamp_shell` (`run/basecamp-shell.sock`), which reads the Package Manager and presents `intents_module`'s requests.
+   - Each UI app installed with `logosctl module create --package` gets its own view instance (`run/views/v<pair>.sock`) whose one target is that app's backend; the shell hands its connection to the app's view host as an inherited descriptor. Administration and the Module Inspector use `logosctl.sock` and `lcn_call.sock`.
 2. **Remote Peer Enrollment (`logos.remote.tls-tcp`):**
    - On both nodes (offline): run `logosctl remote trust init` and `logosctl remote credential new`, and enable `remote.enabled: true` in `daemon-config` (optionally `signing: "key-holder"`).
    - Exchange `remote/credential/peer.cbor` out-of-band and run `logosctl remote trust import @peer.cbor --node peer-b --address host-b:9443`. The `--node` form adds to `remote.nodes` and is refused unless `remote.enabled` is already on.
@@ -831,7 +803,7 @@ The hand-written sources and schemas in `logosd-nim`, grouped by subsystem. The 
 
 | Subsystem | Files |
 |---|---|
-| **Entrypoints & Build** | [logosd.nim](../logosd.nim), [logosctl.nim](../logosctl.nim), [logos_keyholder.nim](../logos_keyholder.nim), [lcn_call.nim](../lcn_call.nim), [lcn_local_store.nim](../lcn_local_store.nim), [basecamp_bridge.nim](../basecamp_bridge.nim), `logos_daemon.nimble`, `flake.nix`, [nix/daemon.nix](../nix/daemon.nix), [tools/lint/layers.toml](../tools/lint/layers.toml), [logos_daemon/version.nim](../logos_daemon/version.nim) |
+| **Entrypoints & Build** | [logosd.nim](../logosd.nim), [logosctl.nim](../logosctl.nim), [logos_keyholder.nim](../logos_keyholder.nim), [lcn_call.nim](../lcn_call.nim), [lcn_local_store.nim](../lcn_local_store.nim), [basecamp_view.nim](../basecamp_view.nim), `logos_daemon.nimble`, `flake.nix`, [nix/daemon.nix](../nix/daemon.nix), [tools/lint/layers.toml](../tools/lint/layers.toml), [logos_daemon/version.nim](../logos_daemon/version.nim) |
 | **Session, Config & Composition** | [logos_daemon/session.nim](../logos_daemon/session.nim), [logos_daemon/sessioninit.nim](../logos_daemon/sessioninit.nim), [logos_daemon/config.nim](../logos_daemon/config.nim), [logos_daemon/daemon_config.cddl](../logos_daemon/daemon_config.cddl), [logos_daemon/compose.nim](../logos_daemon/compose.nim), [logos_daemon/assemble.nim](../logos_daemon/assemble.nim), [logos_daemon/trustfile.nim](../logos_daemon/trustfile.nim), [logos_daemon/trust.cddl](../logos_daemon/trust.cddl), [logos_daemon/packagepins.nim](../logos_daemon/packagepins.nim), [logos_daemon/package_pins.cddl](../logos_daemon/package_pins.cddl), [logos_daemon/pmreload.nim](../logos_daemon/pmreload.nim) |
 | **Supervision, Shutdown Preparation & Platform** | [logos_daemon/supervise.nim](../logos_daemon/supervise.nim), [logos_daemon/preparing.nim](../logos_daemon/preparing.nim), [logos_daemon/winutil.nim](../logos_daemon/winutil.nim), [contrib/systemd/logosd.service](../contrib/systemd/logosd.service), [contrib/launchd/org.logos-core.logosd.plist](../contrib/launchd/org.logos-core.logosd.plist) |
 | **Control Plane (`logosctl`)** | [logos_daemon/ctlmodule.nim](../logos_daemon/ctlmodule.nim), [logos_daemon/ctlwire.nim](../logos_daemon/ctlwire.nim), [logos_daemon/ctl.cddl](../logos_daemon/ctl.cddl), [logos_daemon/logosctl.cddl](../logos_daemon/logosctl.cddl), [logos_daemon/hoststats.nim](../logos_daemon/hoststats.nim), [logos_daemon/render.nim](../logos_daemon/render.nim), [logos_daemon/cli/daemonstart.nim](../logos_daemon/cli/daemonstart.nim), [logos_daemon/cli/daemonspawn.c](../logos_daemon/cli/daemonspawn.c), [logos_daemon/cli/daemonspawn.h](../logos_daemon/cli/daemonspawn.h), [logos_daemon/cli/startwait.nim](../logos_daemon/cli/startwait.nim) |
@@ -839,5 +811,5 @@ The hand-written sources and schemas in `logosd-nim`, grouped by subsystem. The 
 | **Remote Transport & Key Custody** | [logos_daemon/credential.nim](../logos_daemon/credential.nim), [logos_daemon/signsvc.nim](../logos_daemon/signsvc.nim), [logos_daemon/keyholder.nim](../logos_daemon/keyholder.nim), [logos_daemon/remoteside.nim](../logos_daemon/remoteside.nim), [logos_daemon/remotetrust.nim](../logos_daemon/remotetrust.nim), [logos_daemon/remote_trust.cddl](../logos_daemon/remote_trust.cddl), [logos_daemon/remoteexposure.nim](../logos_daemon/remoteexposure.nim), [logos_daemon/remote_exposure.cddl](../logos_daemon/remote_exposure.cddl) |
 | **Evidence Store & Diagnostics** | [logos_daemon/evstore.nim](../logos_daemon/evstore.nim), [logos_daemon/evstore.cddl](../logos_daemon/evstore.cddl), [logos_daemon/evkey.nim](../logos_daemon/evkey.nim), [logos_daemon/evexport.nim](../logos_daemon/evexport.nim), [logos_daemon/diagdrain.nim](../logos_daemon/diagdrain.nim), [logos_daemon/logging.nim](../logos_daemon/logging.nim) |
 | **Local Content Store** | [logos_daemon/local_store/store.nim](../logos_daemon/local_store/store.nim), [logos_daemon/local_store/declaration.nim](../logos_daemon/local_store/declaration.nim), [logos_daemon/local_store/lcn_local_store.cddl](../logos_daemon/local_store/lcn_local_store.cddl), [logos_daemon/local_store/lcn_local_store_config.cddl](../logos_daemon/local_store/lcn_local_store_config.cddl), [tools/local_store_decl.nim](../tools/local_store_decl.nim) |
-| **UI Presentation Bridge** | [logos_daemon/ui_bridge/server.nim](../logos_daemon/ui_bridge/server.nim), [logos_daemon/ui_bridge/wire.nim](../logos_daemon/ui_bridge/wire.nim), [logos_daemon/ui_bridge/bridgesettings.nim](../logos_daemon/ui_bridge/bridgesettings.nim), [logos_daemon/ui_bridge/ui_bridge.cddl](../logos_daemon/ui_bridge/ui_bridge.cddl), [logos_daemon/ui_bridge/basecamp_bridge.cddl](../logos_daemon/ui_bridge/basecamp_bridge.cddl), [logos_daemon/ui_bridge/settings.cddl](../logos_daemon/ui_bridge/settings.cddl) |
+| **Per-App UI Views** | [logos_daemon/ui_views/server.nim](../logos_daemon/ui_views/server.nim), [logos_daemon/ui_views/wire.nim](../logos_daemon/ui_views/wire.nim), [logos_daemon/ui_views/files.nim](../logos_daemon/ui_views/files.nim), [logos_daemon/ui_views/viewsettings.nim](../logos_daemon/ui_views/viewsettings.nim), [logos_daemon/ui_views/pairs.nim](../logos_daemon/ui_views/pairs.nim), [logos_daemon/ui_views/ui_view.cddl](../logos_daemon/ui_views/ui_view.cddl), [logos_daemon/ui_views/basecamp_view.cddl](../logos_daemon/ui_views/basecamp_view.cddl), [logos_daemon/ui_views/settings.cddl](../logos_daemon/ui_views/settings.cddl), [logos_daemon/ui_views/view_pairs.cddl](../logos_daemon/ui_views/view_pairs.cddl) |
 | **Conformance & Regeneration Tools** | [conformance/claims/](../conformance/claims/), [conformance/inspection/](../conformance/inspection/), [tools/artifact_hash.nim](../tools/artifact_hash.nim), [tools/check_installs.nim](../tools/check_installs.nim), [tools/regen_daemon.nim](../tools/regen_daemon.nim) |

@@ -159,7 +159,7 @@ lcn.daemon_config = {
   ? state_transfers: [* lcn.app_state_transfer],
   ? ctl: lcn.dc_ctl,
   ? cli: lcn.dc_cli,
-  ? ui_bridge: lcn.dc_ui_bridge,
+  ? ui_views: lcn.dc_ui_views,
   ? package_manager: lcn.dc_package_manager,
   ? test_hooks: lcn.dc_test_hooks,
 }
@@ -311,29 +311,44 @@ lcn.dc_cli = {
   ? route_idle_ms: uint32,
 }
 
-; The Logos Basecamp presentation bridge (Basecamp Migration Phase 0B; BC-C1,
-; BC-C2, BC-C10): logosd composes basecamp_bridge (and optional
-; basecamp_inspector) as hosted_dynamic(placement: "process") consumer-only
-; instances from artifact if given, else the companion library installed with
-; logosd. socket_dir and inspector_socket_dir must be owner-only, as
-; ctl.socket_dir; max_connections 1-64 (default 16), max_sessions_per_conn
-; 1-128 (default 32), idle_timeout_ms 100-600000 (default 30000).
-lcn.dc_ui_bridge = {
+; Logos Basecamp's per-app views (DECISIONS G967 on; DAEMON.md section 7b;
+; tier5-plans/basecamp-per-app-plan.md): logosd composes basecamp_shell, the
+; shell's own consumer instance of the module basecamp_view, as
+; hosted_dynamic(placement: "process"), from artifact if given, else the
+; companion library installed with logosd, whose BLAKE3-256 is compiled in. Its
+; targets are the composed Package Manager (its read methods) and, with intents,
+; the intents module's instance (its presenter methods). Each UI app's view
+; instance (logos_view_<pair>) is created with the app's backend by logosctl
+; module create --package, never from this section.
+; - socket_dir: where basecamp_shell binds basecamp-shell.sock; owner-only, as
+;   ctl.socket_dir; absent: run/.
+; - idle_timeout_ms: 100 to 600000 (default 30000), every instance's.
+; - auto_start: the orchestrator starts basecamp_shell (default false: the shell
+;   starts it through logosctl.sock).
+; - system_packages: the package names whose backends keep the placement their
+;   manifest asks; any other package's backend runs in sandbox (Windows: is
+;   refused unless the development switch is on). Changed offline only.
+; - in_process: the package names whose views may run inside the shell's own
+;   process (macOS and Windows have no confined view host); any other app's view
+;   is refused there. Changed offline only.
+; - intents: the intents module's instance, its primary contract root, and the
+;   declaration roots of its presenter methods and events, which only
+;   basecamp_shell is granted.
+lcn.dc_ui_views = {
   ? artifact: lcn.app_artifact,
   ? socket_dir: lcn.app_path,
-  ? max_connections: uint8,
-  ? max_sessions_per_conn: uint8,
   ? idle_timeout_ms: uint32,
-  ? allow_admin_ops: bool,
-  ? inspector: bool,
-  ? inspector_socket_dir: lcn.app_path,
   ? auto_start: bool,
-  ? allowed_targets: [* lcn.dc_ui_bridge_target],
+  ? system_packages: [* tstr .size (1..128)],
+  ? in_process: [* tstr .size (1..128)],
+  ? intents: lcn.dc_ui_views_intents,
 }
 
-lcn.dc_ui_bridge_target = {
-  app_id: tstr .size (1..128),
-  target_module: tstr .size (1..64),
+lcn.dc_ui_views_intents = {
+  instance: tstr .size (1..128),
+  contract_root: bstr .size 32,
+  presenter_methods: [* bstr .size 32],
+  ? presenter_events: [* bstr .size 32],
 }
 
 ; The Package Manager (DECISIONS G399, G491; DAEMON.md §3;
@@ -601,6 +616,13 @@ When logosd composes the CLI module `lcn_call` (§7a), it adds five more:
   establish/renew a route to `authority`, and call `issue_grant` and `revoke_grant` (`logosctl grant
   issue`, `logosctl grant revoke`). Actual issuance and revocation stay strictly gated by the operator's
   offline `issue` and `revoke` policy rules (CA §4, §7).
+- **S16 to S18** (with `ui_views`; DECISIONS G967 on; §7c): `basecamp_shell` may call Runtime Control's
+  `get_self`, `describe_provider`, `establish_route`, `renew_route` and `close_route` only, and is denied
+  every Runtime Control event and every execution decision (`consumer-denied`) (**S16**); it may discover,
+  route to and call its targets, the Package Manager's read methods and `installed_packages_changed_event`
+  and, with `ui_views.intents`, that instance's presenter methods and events, each scope naming the
+  provider (**S17**); `logosctl` may not retire, reconfigure, apply the configuration of or change the
+  permission settings of any instance of module `basecamp_view` (**S18**).
 - **What an operator rule can add.** The system rules give `lcn_call` no provider access besides S14's
   (the Package Manager) and S15's (`issue_grant` and `revoke_grant`): operator rules grant it the rest, provider by
   provider (§7a, "Grants"), or protected auto-grants cover runtime-created package instances. An operator rule may also grant it more Runtime Control
@@ -2154,27 +2176,11 @@ l.1435); an error exits 5 with the code. Revoking a revoked grant answers the sa
 | Hops | 4 continuations on one call (remote nodes, Tier 5 step 5-7a) |
 | Listen backlog | 64 |
 
-## 7b. The Logos Basecamp presentation bridge (`basecamp_bridge` / `basecamp_inspector`)
+## 7b. logosd's own online commands on `logosctl.sock`
 
-When `ui_bridge` is present in `daemon-config.cbor`, logosd composes the consumer-only
-`hosted_dynamic(placement: "process")` module `basecamp_bridge` (compiled with `--mm:orc` per `[G277]`
-for `_sensitive` marked contracts), and optionally a second dedicated instance `basecamp_inspector` when
-`ui_bridge.inspector` is `true` (`BC-C1`, `BC-C2`, `BC-C10`).
+Besides one Runtime Control call per command (§7), the `logosctl` instance serves logosd's own commands
+(`daemon-info` and `set-package-pin` there).
 
-- **Sockets:** `<session>/run/basecamp.sock` (or in `ui_bridge.socket_dir`) and, when enabled,
-  `<session>/run/basecamp-inspector.sock` (or in `ui_bridge.inspector_socket_dir`), bound `0600` on
-  POSIX (owner-only DACL on Windows) with peer UID / owner-SID verification before a byte is read.
-- **Route isolation (`BC-C1`):** `logos_route_handle_t`, route IDs, and one-time 256-bit route tickets
-  never cross `basecamp.sock`; only opaque `uint64` `session_id`, `sub_id`, and `req_id` identifiers do.
-- **Per-app routing (`BC-C2`):** In `bridge` mode, `open_session` enforces strict 1:1
-  `app_id -> <app>_backend` routing (or an explicit `ui_bridge.allowed_targets` entry), refuses
-  reserved/system targets, and separates app-view connections from shell-only `admin_op` connections.
-  In `inspector` mode (`basecamp_inspector`), shell Module Inspector sessions carry their own distinct
-  Runtime principal attribution.
-- **Sensitive payload wiping (`BC-C10`):** Inbound wire frame buffers are wiped immediately after CBOR
-  decoding, `params_cbor` is wiped after `prepare_call`, and when `sensitive: true` is set or the
-  contract method is marked `_sensitive`, outbound payload and wire frame buffers are zero-wiped
-  immediately after transmission.
 - **Online `logosctl.sock` extensions (`BC-C5`; DECISIONS G966, the owner's O-BC1):**
   - `revoke-auto-grants`: revokes persisted Option 2 protected grants (`state/package-auto-grants.cbor`)
     via `runtimeRevokeProtectedGrant` (`CAP-0155`) on package uninstall.
@@ -2195,6 +2201,79 @@ for `_sensitive` marked contracts), and optionally a second dedicated instance `
     `package_manager` again with it, and the error reply says whether it is running again or left
     stopped.
 
+## 7c. Per-app UI views (`basecamp_shell` and the view instances)
+
+With a `ui_views` section (§3; DECISIONS G967 on), logosd composes the consumer-only module
+`basecamp_view` (`libbasecamp_view`, `hosted_dynamic(placement: "process")`, compiled with `--mm:orc` for
+`_sensitive` marked contracts). It is a relay: each instance serves one owner-only socket, and its
+protected settings (`logos_daemon/ui_views/settings.cddl`) fix its targets, each with the contract root
+it is routed by and the methods and events it may reach. No frame names a module, an application or an
+instance.
+
+- **`basecamp_shell`** (shape `shell`), composed at start: `<session>/run/basecamp-shell.sock` (or in
+  `ui_views.socket_dir`), one connection at a time. Its targets are the composed Package Manager (its read
+  methods and `installed_packages_changed_event`, as a Package Manager reader) and, with
+  `ui_views.intents`, the presenter methods and events of the named `intents_module` instance. Rules S16
+  to S18 (§5): the route methods of Runtime Control only, no Runtime Control event and no execution
+  authority (S16); discover, route and call access to its targets, providers named (S17); `logosctl` is
+  refused `retire_module`, `update_configuration`, `apply_configuration` and
+  `update_permission_settings` on module `basecamp_view` (S18).
+- **View instances** (shape `view`), one per UI application, created with the application by
+  `logosctl module create --package` (the pairing is being built): `<session>/run/views/v<pair>.sock`,
+  one view connection and one shell connection at a time, the application's backend as the only target.
+  Which application a view instance serves comes from the pair record below, never from a name.
+- **The wire `logos-core-nim.ui-view.v1`** (`logos_daemon/ui_views/ui_view.cddl`): 4-byte big-endian
+  length (at most 16 MiB), one deterministic-CBOR frame. The first frame is `hello {role}` (`view` or
+  `shell`), answered by `ready` with the targets; a second connection of a role is refused and logged, and
+  a second `hello` closes the connection. View role: `call`, `cancel`, `subscribe`, `unsubscribe`,
+  `read {file_id, offset, length}` (at most 1 MiB). Shell role on a view instance: `file` (a descriptor
+  as `SCM_RIGHTS`, answered with a `file_id` valid until the view connection ends; POSIX only) and
+  `close_file`. On `basecamp_shell`: `call`, `cancel`, `subscribe`, `unsubscribe`, each naming a target
+  by its index. Answers and events carry contract bytes and Core codes unchanged.
+- **Admission:** the peer's uid (Windows: the owner SID) before a byte is read; a refused peer is logged.
+- **Wiping:** frame buffers after decoding, parameters after the call, and for `_sensitive` methods the
+  answer's bytes and frames after they are sent.
+- **Administration** is not on these sockets: grants, the Module Inspector, starts and stops go through
+  `logosctl.sock` (§7) and `lcn_call.sock` (§7a).
+
+The pair record, `<session>/state/view-pairs.cbor` (0600, beside `package-auto-grants.cbor`), one entry
+per UI application:
+
+```cddl
+; logos-core-nim.view-pairs.v1: logosd's pairs of a UI app's backend and its
+; view instance (DECISIONS G967 on; tier5-plans/basecamp-per-app-plan.md §2.2).
+; One Logos deterministic-CBOR lcn.view_pairs value in
+; <session>/state/view-pairs.cbor (mode 0600), beside package-auto-grants.cbor.
+; docs/DAEMON.md documents each field.
+
+lcn.view_pairs = {
+  format: "logos-core-nim.view-pairs.v1",
+  revision: uint64,
+  pairs: [* lcn.view_pair],
+}
+
+; pair: 8 lowercase hex digits, random, unique in the session. app: the
+; package's name as the Package Manager records it, byte for byte; one pair per
+; app. backend: the instance `module create --package` made from it; view: its
+; view instance; each absent until it is created. socket: "v" and the pair; the
+; view instance serves <session>/run/views/<socket>.sock. commitment: the value
+; root of the manifest commitment the owner approved, which the backend's pin
+; carries. state: "creating" until both instances and the view's grant exist,
+; then "ready"; "removing" from the start of an uninstall until the pair is
+; gone.
+lcn.view_pair = {
+  pair: tstr .size 8,
+  app: tstr .size (1..128),
+  ? backend: tstr .size (1..128),
+  ? view: tstr .size (1..128),
+  socket: tstr .size 9,
+  commitment: bstr .size 32,
+  state: lcn.view_pair_state,
+}
+
+lcn.view_pair_state = "creating" / "ready" / "removing"
+```
+
 ## 8. Administration
 
 No client command changes the policy. Two changes to the trust input may be applied while logosd runs,
@@ -2203,8 +2282,7 @@ protected input (§7b): an addition to the package-signing trust (`reload-packag
 revision, with nothing withdrawn or changed) and a new catalog pin (`reload-package-catalog`). Everything
 else, and every withdrawal, changes offline through the owner-only files: `logosctl init`, `logosctl
 daemon config set`, `logosctl trust …`, or the owner's own edits, each applying at the next start (BCP
-l.385-387). With `ui_bridge`, `admin_op` on `basecamp.sock` issues and revokes grants within an offline
-`issue` or `revoke` rule (§7b; [DEPLOYMENT.md](DEPLOYMENT.md) §17).
+l.385-387). The `ui_views` sockets administer nothing (§7c; [DEPLOYMENT.md](DEPLOYMENT.md) §17).
 
 - **Authentication** of that path is the operating system's: the files are the session owner's, mode
   0600 in 0700 directories, and logosd refuses a session others can access.

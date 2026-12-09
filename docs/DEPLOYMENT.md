@@ -15,17 +15,19 @@ CONFORMANCE and `conformance/`.
 ## 0. This document
 
 - **What logosd claims.** A logosd session on Linux or macOS whose daemon-config has a `package_manager`
-  section and no `ui_bridge` section claims conformance as a **complete Logos module system** (Tier 5 Step
+  section and no `ui_views` section claims conformance as a **complete Logos module system** (Tier 5 Step
   5-13; Batch E decision E1 / TF-43; BCP §5.1 l.283-296; CONFORMANCE, "Claims"). The section is optional
   ([DAEMON.md](DAEMON.md) §3) and `logosctl init` without `--config` writes none. A session without it
   deploys no Package Manager, so it makes no complete-system claim: it claims the individual specifications
   only (BCP l.283-284).
-- **A session with `ui_bridge` makes no complete-system claim.** With that section logosd serves the Logos
-  Basecamp presentation surface (§15, §17), and that surface does not yet meet BCP l.386: its approval
-  sheets show requester-supplied descriptions as if they were authenticated facts (§17). Its consumer model
-  is also being replaced: one bridge instance serves every application's view today, and the owner chose
-  one consumer instance per application on 2026-12-09. Until both are fixed, such a session claims the
-  individual specifications only, and this document describes what it does without claiming it.
+- **A session with `ui_views` makes no complete-system claim.** With that section logosd serves the Logos
+  Basecamp presentation surface (§15, §17): the `basecamp_shell` instance and, one per UI application,
+  a view instance whose only target is that application's backend (the owner's choice of 2026-12-09;
+  DECISIONS G967 on). The surface does not yet meet BCP l.386: Basecamp's approval sheets still show
+  requester-supplied descriptions as if they were authenticated facts (§17), and the pairing that creates
+  each application's view instance is still being built. Until both are done, such a session claims the
+  individual specifications only, and this document describes what it does without claiming it. The
+  claim, once restored, is joint: logosd at one version with Logos Basecamp at another as presenter.
   The claiming session follows BCP §5.1's bootstrap: it binds a Module Loader first (`direct_static`) and
   realizes every other instance through it (BCP l.292-296), including the hosted Package Manager and
   its Storage providers. Its member set is: the Runtime (`logos-core-nim` engine with the reference
@@ -111,16 +113,16 @@ CONFORMANCE and `conformance/`.
 | 13 | l.376 | deadlines: start points, phases, effects, escalation, shared-process limits | Supported | — | five deadlines; a Module Host may be ended by force; a direct realization never | [§13](#13-deadlines) | BCP-0078 |
 | 14 | l.377 | configuration-preserving upgrade; verified defaults | Supported | — | the operator carries configuration; defaults come from accepted declarations | [§14](#14-upgrade-and-verified-defaults) | BCP-0079 |
 | 15a | l.378 | presentation profile | None | — | none selected, and Core assigns none (BCP l.346); the CLI writes to the launcher's terminal, which is not a presentation profile | [§15](#15-presentation) | BCP-0048 |
-| 15b | l.378 | platform integration of a presentation surface (with `ui_bridge`) | Supported | — | the consumer-only module `basecamp_bridge` (and `basecamp_inspector`) serves Logos Basecamp over `run/basecamp.sock` (and `run/basecamp-inspector.sock`) with the `logos-core-nim.ui-bridge.v1` wire; Basecamp's view hosts are its own processes, not Loader realizations | [§15](#15-presentation) | BCP-0048 |
+| 15b | l.378 | platform integration of a presentation surface (with `ui_views`) | Supported | — | the consumer-only module `basecamp_view` serves Logos Basecamp as `basecamp_shell` over `run/basecamp-shell.sock` and, per UI application, as its view instance over `run/views/v<pair>.sock`, with the `logos-core-nim.ui-view.v1` wire; Basecamp's view hosts are its own processes, not Loader realizations | [§15](#15-presentation) | BCP-0048 |
 | 16a | l.380 | Package Manager installation, inventory, shared state | Supported | — | the packaged Package Manager (`logos_package_manager`, composed hosted with a `package_manager` section) installs into its own instance's `install/` state directory, one inventory per instance, never shared | [§1](#1-package-manager) | BCP-0080 |
 | 16b | l.380 | operating-system integration material | Supported | — | a systemd user unit and a launchd agent, owner-installed | [§16](#16-facilities-that-cannot-be-supplied) | BCP-0080 |
 | 17 | l.380-382 | a facility or constraint that cannot be supplied fails | Supported | — | the dependent realization fails; nothing falls back | [§16](#16-facilities-that-cannot-be-supplied) | BCP-0081 |
 | 25 | l.383 | each finite admission pool shared by consumers or providers: whether a per-consumer or per-provider limit applies | Supported | — | each pool with its total and its per-consumer or per-provider limit, or none | [§12](#admission-pools) | BCP-0102 |
-| 18a | l.385 | the administrative path and its authentication | Supported | — | offline edits of owner-only files; online, the owner-only `logosctl` socket's commands and, with `ui_bridge`, `admin_op` on `basecamp.sock` (Capability Authority grants within an offline `issue` rule); the OS authenticates the session's user, and nothing finer | [§17](#17-approval-and-activation) | BCP-0082 |
-| 18b | l.385-386 | approval presentation | None | — | logosd presents no approval; with `ui_bridge`, Logos Basecamp's consent sheets, intent chooser and password prompt do, and they do not yet meet l.386, so such a session makes no complete-system claim (§0) | [§17](#17-approval-and-activation) | BCP-0083 |
-| 18c | l.387 | requester provenance kept apart | Supported | — | peer uid and pid logged, never the consumer, on the `logosctl` and `lcn_call` sockets; the bridge's sockets record no requester, and a client's `app_id` is never recorded as provenance | [§17](#17-approval-and-activation) | BCP-0084 |
-| 19 | l.389-395 | activation: mechanism, admission, selection, presentation handoff, failure | Supported | — | the `logosctl` socket and its instance; the `lcn_call` socket and its instance, started through the first; with `ui_bridge`, `basecamp.sock` and `basecamp-inspector.sock`, and Logos Basecamp's `basecamp://` links | [§17](#17-approval-and-activation) | BCP-0085, BCP-0086, BCP-0087, BCP-0088, BCP-0089 |
-| 20 | l.397 | deployment representations keep Core meaning | Supported | — | the ctl wire, the CLI wire, the CLI and, with `ui_bridge`, the `logos-core-nim.ui-bridge.v1` wire carry Core values unchanged | [§18](#18-deployment-representations) | BCP-0090 |
+| 18a | l.385 | the administrative path and its authentication | Supported | — | offline edits of owner-only files; online, the owner-only `logosctl` and `lcn_call` sockets' commands; the `ui_views` sockets administer nothing; the OS authenticates the session's user, and nothing finer | [§17](#17-approval-and-activation) | BCP-0082 |
+| 18b | l.385-386 | approval presentation | None | — | logosd presents no approval; with `ui_views`, Logos Basecamp's consent sheets, intent chooser and password prompt do, and they do not yet meet l.386, so such a session makes no complete-system claim (§0) | [§17](#17-approval-and-activation) | BCP-0083 |
+| 18c | l.387 | requester provenance kept apart | Supported | — | peer uid and pid logged, never the consumer, on the `logosctl` and `lcn_call` sockets; the `ui_views` sockets record no requester, and every call there is its instance's own, as consumer | [§17](#17-approval-and-activation) | BCP-0084 |
+| 19 | l.389-395 | activation: mechanism, admission, selection, presentation handoff, failure | Supported | — | the `logosctl` socket and its instance; the `lcn_call` socket and its instance, started through the first; with `ui_views`, `basecamp-shell.sock` and each view instance's socket, and Logos Basecamp's `basecamp://` links | [§17](#17-approval-and-activation) | BCP-0085, BCP-0086, BCP-0087, BCP-0088, BCP-0089 |
+| 20 | l.397 | deployment representations keep Core meaning | Supported | — | the ctl wire, the CLI wire, the CLI and, with `ui_views`, the `logos-core-nim.ui-view.v1` wire carry Core values unchanged | [§18](#18-deployment-representations) | BCP-0090 |
 | 21 | l.399-401 | state at rest, principals, secrets, backup, restore and rollback, retention and deletion | Supported | — | file modes only; no secret store; `state purge` is the deletion | [§19](#19-state-at-rest) | BCP-0091, BCP-0092 |
 | 22 | l.403-406 | non-production mechanisms: development trust anchors, relaxed debugging entitlements, Transport test hooks, unknown-artifact analysis | Supported | — | development anchors are in force only with the trust file's development switch on, and the other three are not in a deployed logosd; what the switch gates is announced everywhere | [§20](#20-non-production) | BCP-0103, BCP-0094, BCP-0095, BCP-0096 |
 | 23 | l.408-410 | fail closed, no weaker mechanism | Supported | — | every refusal below; no fallback anywhere | [§21](#21-failing-closed) | BCP-0049, BCP-0050 |
@@ -896,20 +898,22 @@ Item 15.
 - **Profile** (15a). No presentation profile is selected and none is assigned (BCP l.346). logosctl is a
   terminal command, not a presentation profile; neither is the CLI module, which writes a command's result
   to the terminal descriptors its launcher handed it ([DAEMON.md](DAEMON.md) §7a).
-- **The Logos Basecamp surface** (15b), only with a `ui_bridge` section ([DAEMON.md](DAEMON.md) §7b).
-  logosd composes the consumer-only module `basecamp_bridge` as the instance `basecamp_bridge`
-  (`hosted_dynamic`, placement `process`), and with `ui_bridge.inspector` a second instance,
-  `basecamp_inspector`. Each binds an owner-only socket, `run/basecamp.sock` and
-  `run/basecamp-inspector.sock` (or in `ui_bridge.socket_dir` and `inspector_socket_dir`), and speaks the
-  `logos-core-nim.ui-bridge.v1` wire (`logos_daemon/ui_bridge/ui_bridge.cddl`): length-prefixed
-  deterministic CBOR frames of at most 16 MiB, which open sessions to providers, submit and cancel calls,
-  and subscribe to events. Route handles and tickets never cross it, only opaque numbers. Its client is
-  Logos Basecamp, a desktop application of the same OS user. Basecamp runs an application's view inside
+- **The Logos Basecamp surface** (15b), only with a `ui_views` section ([DAEMON.md](DAEMON.md) §7c).
+  logosd composes the consumer-only module `basecamp_view` (`hosted_dynamic`, placement `process`; DECISIONS
+  G967 on), a relay whose protected settings fix its targets. As the instance `basecamp_shell` it binds the
+  owner-only `run/basecamp-shell.sock` (or in `ui_views.socket_dir`) and reaches the Package Manager's
+  read methods and, with `ui_views.intents`, the presenter methods of the named `intents_module` instance.
+  As an application's view instance (one per UI application, created with the application by
+  `logosctl module create --package`; this pairing is still being built) it binds
+  `run/views/v<pair>.sock` and reaches that application's backend only. Both speak the
+  `logos-core-nim.ui-view.v1` wire (`logos_daemon/ui_views/ui_view.cddl`): length-prefixed deterministic
+  CBOR frames of at most 16 MiB, a first `hello` naming the connection's role, then calls, cancels and
+  event subscriptions to a target named by its index. Route handles and tickets never cross it. Its client
+  is Logos Basecamp, a desktop application of the same OS user. Basecamp runs an application's view inside
   its own process or, on Linux and when chosen, in a separate view-host process. Neither is realized by the
   Module Loader: a view is presentation, outside the participant model (RUNTIME l.133), and what it does on
-  the node it does through the bridge, under the bridge instance's identity. The view host confines itself
-  only when an environment variable asks, and carries on unconfined when that fails, so this surface
-  promises no confinement of views.
+  the node it does through its application's view instance, under that instance's identity. This surface
+  promises no confinement of views yet.
 
 ## 16. Facilities that cannot be supplied
 
@@ -930,43 +934,39 @@ Items 18a–18c and 19.
 - **The administrative path** (18a). The policy (its `issue` rules included),
   `package_manager.allow_runtime_pins`, the evidence key and the trust file's withdrawals and switch change
   only through the owner-only files, offline, applying at the next start ([DAEMON.md](DAEMON.md) §8).
-  Online, three surfaces act inside what those files allow, and the operating system is what authenticates
+  Online, two surfaces act inside what those files allow, and the operating system is what authenticates
   each: the peer must run as the session's user, and nothing finer is checked. Whoever runs as that user
-  can use all three, and whoever can write the session can change everything logosd does.
+  can use both, and whoever can write the session can change everything logosd does.
   - **The `logosctl` socket** ([DAEMON.md](DAEMON.md) §7, §7b). Under an offline `issue` rule naming
     `lcn_call`, `logosctl grant issue` invokes `logos_capability_authority.issue_grant` via S15 within what
     the rule allows (Step 5-8 Option 2), and under an offline `revoke` rule `logosctl grant revoke`
     invokes `revoke_grant`; under an operator rule for `update_permission_settings`, `logosctl
-    permissions set` changes an operator instance's permission settings live. `set-package-pin` (with
-    `allow_runtime_pins`) and `create_module` bring a runtime-created package-backed instance its
-    protected auto-grants (source `logosd.runtime-package-grants`), which stay when the instance retires
-    (RUNTIME l.3453; DECISIONS G728, G729); `revoke-auto-grants` and `clear-package-pin` undo them at an
-    uninstall. `reload-package-trust` and `reload-package-catalog` replace the Package Manager's protected
+    permissions set` changes an operator instance's permission settings live; on a package-backed
+    instance only to permissions its verified manifest requests, with the requested constraints.
+    `set-package-pin` (with `allow_runtime_pins`) and `create_module` bring a runtime-created
+    package-backed instance its protected auto-grants (source `logosd.runtime-package-grants`), which stay
+    when the instance retires (RUNTIME l.3453; DECISIONS G728, G729); with `--expect-commitment` a create
+    whose package does not carry the approved manifest commitment is retired at once and gets none.
+    `revoke-auto-grants` and `clear-package-pin` undo them at an uninstall. `reload-package-trust` and `reload-package-catalog` replace the Package Manager's protected
     input (§2, "Online replacement").
   - **The `lcn_call` socket** ([DAEMON.md](DAEMON.md) §7a): provider calls under `lcn_call`'s grants only.
-  - **`admin_op` on `basecamp.sock`**, with `ui_bridge` and unless `ui_bridge.allow_admin_ops` is false
-    (it is true by default; [DAEMON.md](DAEMON.md) §7b). The first `admin_op` makes its connection an
-    administrative one, which then opens no application session. It reaches the Capability Authority's
-    `issue_grant`, `revoke_grant` and `list_grants` and seven Runtime Control reads (`get_self`,
-    `list_modules`, `list_routes`, `get_readiness`, `get_execution_summary`, `get_permission_settings`,
-    `describe_provider`), under the `basecamp_bridge` instance's own identity: an `issue_grant` succeeds
-    only within an offline `issue` rule that names that instance. On `basecamp-inspector.sock` the same
-    operations run under `basecamp_inspector`. The socket checks the OS user only, so an application's
-    view host, or a backend placed `process`, can open it and use `admin_op` as Basecamp's shell does.
-    The per-application design the owner chose on 2026-12-09 takes `admin_op` off this socket.
+  - **The `ui_views` sockets administer nothing.** `basecamp_shell` has the route methods of Runtime
+    Control only, no Runtime Control event and no execution authority (rule S16), and a view instance has
+    its application's backend as its only target; neither reaches the Capability Authority. Basecamp's
+    grants, Module Inspector, starts and stops go through the two sockets above.
 - **Approval presentation** (18b). logosd presents no approval: `logosctl module create` prints the
   verified `package`, `version` and signer key id and fingerprint from the Runtime's execution summary,
-  apart from the manifest's descriptions (BCP l.386), and asks nothing. With `ui_bridge`, Logos Basecamp
+  apart from the manifest's descriptions (BCP l.386), and asks nothing. With `ui_views`, Logos Basecamp
   presents approvals: consent sheets for what a package asks for, the intent chooser of `intents_module`,
   and a password prompt. They do not meet BCP l.386 yet: the fields the intent chooser shows as
   authenticated are fields of the request, and the first caller of the presenter's method becomes the
-  presenter. A session with `ui_bridge` therefore makes no complete-system claim (§0).
+  presenter. A session with `ui_views` therefore makes no complete-system claim (§0).
 - **Requester provenance** (18c). The peer uid and pid of each socket command, on the logosctl socket and
   on `lcn_call`'s, are logged with it (and recorded in `state/package-pins.cbor` for runtime pins) and
-  never reach a Runtime Control request or stand for the consumer. The bridge's sockets log a refused
-  peer (at most one line a second) and record nothing about an admitted one: every call there is the
-  bridge instance's, as consumer, and the `app_id` a client states selects a route without being recorded
-  as provenance or standing for anyone.
+  never reach a Runtime Control request or stand for the consumer. The `ui_views` sockets log a refused
+  peer and record nothing about an admitted one: every call there is its instance's own, as consumer. No
+  client states an application: which application a view instance serves comes from the pair record
+  (`state/view-pairs.cbor`), never from a name or a frame.
 - **Activation** (19).
   - **The `logosctl` socket** and instance, with BCP l.389's five items, are documented in
     [DAEMON.md](DAEMON.md) §7, "Activation": mechanism, admission (peer uid), selection (one instance; the
@@ -980,18 +980,20 @@ Items 18a–18c and 19.
     instance (`start_module` or `recover_module` under that instance's authority, never the launcher's),
     admission by peer uid, selection of one instance fixed by composition, a handoff of settings at
     initialization and terminal descriptors per command, and its exit codes.
-  - **The bridge's sockets** (with `ui_bridge`; [DAEMON.md](DAEMON.md) §7b). *Mechanism:* the instance
-    binds its socket, mode 0600, during its initialization. *Admission:* the peer's uid, before a byte is
-    read; at most `max_connections` (default 16) and `max_sessions_per_conn` (default 32). *Selection:*
-    `open_session` names an `app_id` and a target module, and on `basecamp.sock` the target must be
-    `<app_id>_backend` or the module an `allowed_targets` entry gives that `app_id`; reserved and
-    `logos_` modules are refused, an `app_id` stays bound to its first target on a connection, and the
-    target must serve the contract whose root the client names (`expected_contract_root`). The `app_id` is the client's statement,
-    so any admitted client can open any application's backend. On `basecamp-inspector.sock` any module
-    may be named. No request chooses an artifact or creates an instance. *Presentation handoff:* opaque
-    `session_id`, `sub_id` and `req_id` numbers; never a route handle, a ticket or an address that
-    authenticates. *Failure:* an `error` or `call_complete` with the Core code, `session_ended` when a
-    route ends; a closed connection ends its sessions.
+  - **The `ui_views` sockets** (with `ui_views`; [DAEMON.md](DAEMON.md) §7c). *Mechanism:* the instance
+    binds its socket, mode 0600, during its initialization and serves it after initialization returns.
+    *Admission:* the peer's uid, before a byte is read; `basecamp_shell` serves one connection at a time,
+    and a view instance one view connection and one shell connection; the first frame, `hello`, names the
+    role, and a second connection of a role is refused and logged. *Selection:* the instance's targets are
+    fixed by its protected settings (the Package Manager and the `intents_module` instance for
+    `basecamp_shell`; the application's backend for a view instance), each with its contract root and the
+    methods and events it may reach; a frame names a target by its index in `ready`, and the route goes by
+    that root to the granted provider. No frame names a module, an application or an instance, and no
+    request chooses an artifact or creates an instance. *Presentation handoff:* `ready` with the targets,
+    and opaque request and subscription numbers; never a route handle, a ticket or an address that
+    authenticates. *Failure:* an `error` with the Core code; a frame that does not decode, an oversized
+    header or a second `hello` closes the connection, and a closed connection ends its calls and
+    subscriptions.
   - **Logos Basecamp's `basecamp://` links** (Basecamp's `app/links/`). *Mechanism:* Basecamp registers
     the scheme with the operating system for its user (macOS: the bundle's `CFBundleURLTypes`; Linux: a
     desktop entry in `~/.local/share/applications`; Windows: `HKCU\Software\Classes\basecamp`), and
@@ -1014,10 +1016,10 @@ them ([DAEMON.md](DAEMON.md) §7, §12; DECISIONS G89, D26). The CLI wire `logos
 a provider call's arguments as the user typed them; `lcn_call` types them from the method's request rule,
 refuses an ambiguous value rather than choose a reading (BCP l.397), and checks the assembled value
 against the rule before the call, which the provider's host checks again ([DAEMON.md](DAEMON.md) §7a,
-DECISIONS G349). The bridge's wire `logos-core-nim.ui-bridge.v1` carries a call's parameters and its
+DECISIONS G349). The `ui_views` wire `logos-core-nim.ui-view.v1` carries a call's parameters and its
 answer as the contract's deterministic-CBOR bytes, unchanged in both directions, with the Core result
 code as its number; the provider's host validates the parameters as for any consumer
-([DAEMON.md](DAEMON.md) §7b).
+([DAEMON.md](DAEMON.md) §7c).
 
 ## 19. State at rest
 

@@ -1273,12 +1273,13 @@ proc shellRecord(
     s: Session, c: DaemonConfig, artifact: LcnAppArtifact
 ): Result[LcnAppModule, string] =
   ## [G967 on] basecamp_shell: hosted, its settings provisioned.
+  let targets = ?shellTargets(c)
   let settings = BasecampViewSettings(
     socket: shellSocketPath(s, c),
     shape:
       BasecampViewSettingsShapeChoice(kind: BasecampViewSettingsShapeChoiceKind.Shell),
     deployment: deploymentOf(c),
-    targets: ?shellTargets(c),
+    targets: targets,
     idle_timeout_ms: uint32(c.uiViews.get.idleTimeoutMs),
   )
   let declaration = ?basecampViewDeclaration()
