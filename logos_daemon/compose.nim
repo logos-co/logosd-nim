@@ -713,11 +713,19 @@ proc systemRules*(
         ),
       )
   if views.isSome:
-    # S16 [G967 on]: basecamp_shell's Runtime Control: routes by root to its
-    # targets and their descriptions (no `list_modules`), no Runtime Control
-    # event, no execution.
+    # S16 [G967, G975]: every basecamp_view instance's Runtime Control
+    # (basecamp_shell and each view, module-wide: one of Fable's two module-wide
+    # rules): its own id (`get_self`, for `ready`), routes by root to its
+    # targets and their descriptions (no `list_modules`). A module-wide
+    # `establish_route` opens nothing by itself: each target's access is a
+    # grant naming the instance (S17, the view's grant). basecamp_shell: no
+    # Runtime Control event, no execution.
     let shellSubject = subjectOf("instances", [ShellInstance])
-    rules.add rule("allow", shellSubject, rcScope(ViewRcMethods, Opt.none(seq[string])))
+    rules.add rule(
+      "allow",
+      subjectOf("modules", [ViewModule]),
+      rcScope(ViewRcMethods, Opt.none(seq[string])),
+    )
     rules.add denyRule(
       "consumer-denied", shellSubject, rcScope(newSeq[string](), Opt.none(seq[string]))
     )

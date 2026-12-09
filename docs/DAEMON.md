@@ -2224,12 +2224,20 @@ instance.
   Which application a view instance serves comes from the pair record below, never from a name.
 - **The wire `logos-core-nim.ui-view.v1`** (`logos_daemon/ui_views/ui_view.cddl`): 4-byte big-endian
   length (at most 16 MiB), one deterministic-CBOR frame. The first frame is `hello {role}` (`view` or
-  `shell`), answered by `ready` with the targets; a second connection of a role is refused and logged, and
-  a second `hello` closes the connection. View role: `call`, `cancel`, `subscribe`, `unsubscribe`,
-  `read {file_id, offset, length}` (at most 1 MiB). Shell role on a view instance: `file` (a descriptor
-  as `SCM_RIGHTS`, answered with a `file_id` valid until the view connection ends; POSIX only) and
+  `shell`), answered by `ready` with the instance's own id (from `get_self`; the shell compares it with
+  the pair's `view`) and the targets; a second connection of a role is refused and logged, and a second
+  `hello` closes the connection. View role: `call`, `cancel`, `subscribe`, `unsubscribe`,
+  `read {file_id, offset, length}` (at most 1 MiB). Shell role on a view instance: `file` and
   `close_file`. On `basecamp_shell`: `call`, `cancel`, `subscribe`, `unsubscribe`, each naming a target
   by its index. Answers and events carry contract bytes and Core codes unchanged.
+- **Files by id** (G974; POSIX only; RUNTIME l.3779's five items, in `ui_view.cddl`): the shell sends one
+  descriptor of a regular file opened read-only in a `file` frame on the view instance's shell
+  connection, and gets a `file_id`. Only the same instance's view connection reads it, with `pread` at
+  an offset. It dies with `close_file`, the end of either connection, or the instance's stop; ids are
+  never reused. A view instance holds at most 64 files. Only that shell connection accepts descriptors:
+  elsewhere frames are read with no ancillary buffer, so the kernel discards one, and the connection
+  ends. Two costs: the bytes cross the relay twice and the view host's QML engine, and a secret file read
+  this way stays in that engine's memory, which nothing erases.
 - **Admission:** the peer's uid (Windows: the owner SID) before a byte is read; a refused peer is logged.
 - **Wiping:** frame buffers after decoding, parameters after the call, and for `_sensitive` methods the
   answer's bytes and frames after they are sent.

@@ -23,8 +23,8 @@ when defined(posix):
     let flags = fcntl(fd, F_GETFL)
     if flags < 0:
       return err("fcntl: " & $strerror(errno))
-    if (flags and O_ACCMODE) == O_WRONLY:
-      return err("not opened for reading")
+    if (flags and O_ACCMODE) != O_RDONLY:
+      return err("not opened read-only")
     if st.st_size < 0:
       return err("a negative size")
     ok(uint64(st.st_size))
@@ -32,8 +32,8 @@ when defined(posix):
   proc readAt*(fd: cint, offset: uint64, length: int): Result[seq[byte], string] =
     ## Up to `length` bytes at `offset`; fewer only at the end of the file. The
     ## descriptor's own offset is not moved (pread).
-    if offset > uint64(high(int64)):
-      return err("the offset is past any file")
+    if offset > uint64(high(int64)) - uint64(length):
+      return err("the offset and length are past any file")
     var buf = newSeq[byte](length)
     var got = 0
     while got < length:

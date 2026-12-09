@@ -158,7 +158,9 @@ suite "ui_views.unit: the wire, the settings, the files":
       check clientBytes(back) == clientBytes(m)
     let servers = @[
       uvReady(
-        false, @[LcnUvTargetInfo(name: "package_manager", contract_root: root32(1))]
+        false,
+        "m-1a2b-3",
+        @[LcnUvTargetInfo(name: "package_manager", contract_root: root32(1))],
       ),
       uvCallComplete(
         1, 0, Opt.some(@[0xA0'u8]), Opt.some("m"), Opt.some(@[1'u8]), Opt.some(true)
@@ -285,10 +287,14 @@ suite "ui_views.unit: the wire, the settings, the files":
       check readAt(rfd, 8, 10).get == @[byte('8'), byte('9')]
       check readAt(rfd, 50, 10).get.len == 0
       check readAt(rfd, uint64(high(int64)) + 1, 1).isErr
-      let wfd = posix.open(cstring(p), O_WRONLY)
-      check wfd >= 0
-      check readableFileSize(wfd).isErr
-      discard posix.close(wfd)
+      # Offset plus length past any file (G974 rule 7).
+      check readAt(rfd, uint64(high(int64)) - 2, 4).isErr
+      # Opened for writing, or for reading and writing: refused (rule 3).
+      for mode in [O_WRONLY, O_RDWR]:
+        let wfd = posix.open(cstring(p), mode)
+        check wfd >= 0
+        check readableFileSize(wfd).isErr
+        discard posix.close(wfd)
       let dfd = posix.open(cstring(dir), O_RDONLY)
       check dfd >= 0
       check readableFileSize(dfd).isErr
@@ -313,7 +319,9 @@ suite "ui_views.unit: the wire, the settings, the files":
       check sendFds(sv[0], addr framed[0], csize_t(framed.len), addr one[0], 1) ==
         clong(framed.len)
       discard posix.close(one[0])
-      var got = readViewFrame(sv[1], 2_000).expect("a frame with one descriptor")
+      var got = readViewFrame(sv[1], 2_000, acceptFds = true).expect(
+        "a frame with one descriptor"
+      )
       check got.fds.len == 1
       check decodeClientFrame(got.bytes).get.kind == LcnUvClientMsgKind.lcn_Uv_hello
       closeFds(got.fds)
@@ -323,7 +331,23 @@ suite "ui_views.unit: the wire, the settings, the files":
         clong(framed.len)
       discard posix.close(two[0])
       discard posix.close(two[1])
-      check readViewFrame(sv[1], 2_000).isErr
+      check readViewFrame(sv[1], 2_000, acceptFds = true).isErr
+      # Where none is accepted (hello, the view connection; G974 rule 4): the
+      # kernel discards it, and the frame is refused.
+      var three = [posix.open("/dev/null", O_RDONLY)]
+      check sendFds(sv[0], addr framed[0], csize_t(framed.len), addr three[0], 1) ==
+        clong(framed.len)
+      discard posix.close(three[0])
+      let r3 = readViewFrame(sv[1], 2_000)
+      check r3.isErr and r3.error.kind == feTooLarge
+      # (The connection then ends: the rest of that frame is never read.)
+      var sv2: array[2, cint]
+      check socketPair(addr sv2) == 0
+      defer:
+        discard posix.close(sv2[0])
+        discard posix.close(sv2[1])
+      check posix.write(sv2[0], addr framed[0], framed.len) == framed.len
+      check readViewFrame(sv2[1], 2_000).isOk
       # A partial frame and a closed peer.
       var part = [0'u8, 0, 0, 10, 1, 2, 3]
       check posix.write(sv[0], addr part[0], part.len) == part.len
@@ -817,6 +841,8 @@ when defined(posix) or defined(windows):
         discard fdClose(fd)
       must ready.kind == LcnUvServerMsgKind.lcn_Uv_ready
       check ready.arm_lcn_Uv_ready.role.kind == LcnUvReadyRoleChoiceKind.Shell
+      # [G975] its own id, for the shell to compare with the pair's view
+      check ready.arm_lcn_Uv_ready.instance == ShellInstance
       must ready.arm_lcn_Uv_ready.targets.len == 1
       check ready.arm_lcn_Uv_ready.targets[0].name == "intents"
       check ready.arm_lcn_Uv_ready.targets[0].contract_root == meterRoot

@@ -4,9 +4,12 @@
 ##
 ## A frame is a 4-byte big-endian length (at most 16 MiB) and one Logos
 ## deterministic-CBOR value (`ui_view.cddl`). On POSIX the instance reads every
-## byte with recvmsg, so a descriptor sent with a frame is always received, never
-## left in the socket: the caller keeps the one a `file` frame carries and closes
-## any other. When a call or its answer is sensitive, the frame, the CBOR value and
+## byte with recvmsg. Where descriptors are accepted (a view instance's shell
+## connection) one sent with a frame is always received, never left in the
+## socket: the caller keeps the one a `file` frame carries and closes any other.
+## Elsewhere (hello, the view connection, basecamp_shell) it reads with no
+## ancillary buffer, so the kernel discards a descriptor, and the frame is
+## refused (G974). When a call or its answer is sensitive, the frame, the CBOR value and
 ## the payload buffers are wiped after use.
 
 {.push raises: [], gcsafe.}
@@ -70,18 +73,59 @@ elif defined(windows):
     let (ready, _) = ?winWaitSocket(fd, writeMode, remaining(deadline))
     ok(ready)
 
+when defined(posix):
+  proc recvNoFds(fd: cint, p: pointer, n: int, discarded: var bool): int =
+    ## recvmsg with no ancillary buffer: the kernel discards any descriptor
+    ## and marks the message MSG_CTRUNC. Returns as `sockRecv` does.
+    var iov = IOVec(iov_base: p, iov_len: csize_t(n))
+    var m: Tmsghdr
+    m.msg_iov = addr iov
+    m.msg_iovlen = 1
+    while true:
+      let r = recvmsg(SocketHandle(fd), addr m, 0)
+      if r >= 0:
+        if (m.msg_flags and MSG_CTRUNC) != 0:
+          discarded = true
+        return int(r)
+      if errno != EINTR:
+        return -int(errno)
+
 proc readExact(
     fd: cint,
     buf: var openArray[byte],
     fds: var seq[cint],
     deadline: MonoTime,
     started: bool,
+    acceptFds: bool,
 ): Result[void, FrameError] =
-  ## Fills `buf`; on POSIX collects the descriptors that arrive with it.
+  ## Fills `buf`; on POSIX collects the descriptors that arrive with it when
+  ## `acceptFds`, and otherwise refuses a frame that carried one.
   when defined(posix) or defined(windows):
     var got = 0
     while got < buf.len:
       when defined(posix):
+        if not acceptFds:
+          var discarded = false
+          let r = recvNoFds(fd, addr buf[got], buf.len - got, discarded)
+          if discarded:
+            return err(frameError(feTooLarge, "a descriptor came where none is accepted"))
+          if r > 0:
+            got += r
+            continue
+          if r == 0:
+            if got == 0 and not started:
+              return err(frameError(feEof, "the peer closed the connection"))
+            return
+              err(frameError(fePartial, "the peer closed the connection mid-frame"))
+          if not wouldBlock(r):
+            return err(frameError(feIo, "recv: " & errText(cint(-r))))
+          let ready = waitFd(fd, POLLIN, deadline).valueOr:
+            return err(frameError(feIo, error))
+          if not ready:
+            if got == 0 and not started:
+              return err(frameError(feTimeout, "no frame before timeout"))
+            return err(frameError(fePartial, "partial frame at timeout"))
+          continue
         var arrived: array[MaxFrameFds, cint]
         var n = cint(0)
         var dropped = cint(0)
@@ -133,14 +177,14 @@ proc readExact(
     err(frameError(feIo, "unix-stream sockets are not supported on this platform"))
 
 proc readViewFrame*(
-    fd: cint, timeoutMs: int, maxBytes = MaxUiViewFrameBytes
+    fd: cint, timeoutMs: int, maxBytes = MaxUiViewFrameBytes, acceptFds = false
 ): Result[ViewFrame, FrameError] =
-  ## One frame within `timeoutMs`. On an error every descriptor that arrived is
-  ## closed and the bytes read are wiped.
+  ## One frame within `timeoutMs`; descriptors only with `acceptFds`. On an
+  ## error every descriptor that arrived is closed and the bytes read are wiped.
   let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
   var fds: seq[cint]
   var header: array[HeaderBytes, byte]
-  let h = readExact(fd, header, fds, deadline, false)
+  let h = readExact(fd, header, fds, deadline, false, acceptFds)
   if h.isErr:
     closeFds(fds)
     return err(h.error)
@@ -157,7 +201,7 @@ proc readViewFrame*(
     )
   var body = newSeq[byte](length)
   if length > 0:
-    let r = readExact(fd, body, fds, deadline, true)
+    let r = readExact(fd, body, fds, deadline, true, acceptFds)
     if r.isErr:
       wipe(body)
       closeFds(fds)
@@ -327,7 +371,9 @@ proc connectView*(
 
 # Builders ---------------------------------------------------------------------------
 
-func uvReady*(view: bool, targets: seq[LcnUvTargetInfo]): LcnUvServerMsg =
+func uvReady*(
+    view: bool, instance: string, targets: seq[LcnUvTargetInfo]
+): LcnUvServerMsg =
   LcnUvServerMsg(
     kind: LcnUvServerMsgKind.lcn_Uv_ready,
     arm_lcn_Uv_ready: LcnUvReady(
@@ -335,6 +381,7 @@ func uvReady*(view: bool, targets: seq[LcnUvTargetInfo]): LcnUvServerMsg =
         kind:
           (if view: LcnUvReadyRoleChoiceKind.View else: LcnUvReadyRoleChoiceKind.Shell)
       ),
+      instance: instance,
       targets: targets,
     ),
   )

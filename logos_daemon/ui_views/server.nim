@@ -574,7 +574,8 @@ type
     quiet: int
     viewOpen, shellOpen: bool ## a connection of the role is being served
     files: array[MaxFiles, FileSlot]
-    nextFileId: uint64
+    nextFileId: uint64 ## never reused within the instance's life (G974)
+    selfId: SharedBuf ## the instance's own id, from get_self at the first hello
 
   ViewServer* = ref object
     s: ptr Server
@@ -688,7 +689,7 @@ proc decodedTargets(s: ptr Server): seq[Target] =
 # Files (a view instance's) ----------------------------------------------------------
 
 proc closeAllFiles(s: ptr Server) =
-  ## Every file id ends with the view connection.
+  ## [G974] Every file id ends with either connection of a view instance.
   var fds: seq[cint]
   withLock s.lock:
     for f in s.files.mitems:
@@ -1391,6 +1392,24 @@ proc handleCloseFile(cs: var ConnState, req: LcnUvCloseFile): Result[void, strin
     )
   )
 
+proc selfIdOf(s: ptr Server): Result[string, string] =
+  ## [G975] The instance's own id, from get_self (asked once, then kept).
+  withLock s.lock:
+    if s.selfId.len > 0:
+      return ok(textOf(s.selfId))
+  let reqBytes = LogosNSRuntimeControlGetSelfRequest().encode.valueOr:
+    return err(error)
+  let o = rcCallSync(s.rc, "get_self", reqBytes, RcCallTimeoutMs, addr s.stopping)
+  if o.code != ecOk:
+    return err("get_self: " & o.message.get($o.code))
+  let me = LogosNSRuntimeControlGetSelfResponse.decode(o.response).valueOr:
+    return err("get_self's answer: " & error)
+  let id = me.consumer.module_instance_id
+  withLock s.lock:
+    if s.selfId.len == 0:
+      s.selfId = share(id)
+  ok(id)
+
 proc handleHello(cs: var ConnState, req: LcnUvHello): Result[void, string] =
   ## Fixes the role; a second connection of a role is refused and logged.
   let s = cs.server
@@ -1418,10 +1437,13 @@ proc handleHello(cs: var ConnState, req: LcnUvHello): Result[void, string] =
     discard cs.refuse(0, ecNotReady, "a " & role & " connection is already open")
     return err("refused")
   cs.role = if view: roView else: roShell
+  let me = selfIdOf(s).valueOr:
+    discard cs.refuse(0, ecNotReady, "this instance cannot name itself: " & error)
+    return err("refused")
   var infos: seq[LcnUvTargetInfo]
   for t in cs.targets:
     infos.add(LcnUvTargetInfo(name: t.name, contract_root: @(t.root)))
-  cs.sendMsg(uvReady(view, infos))
+  cs.sendMsg(uvReady(view, me, infos))
 
 proc dispatch(
     cs: var ConnState, msg: var LcnUvClientMsg, fds: var seq[cint]
@@ -1495,8 +1517,12 @@ proc teardown(cs: var ConnState) =
     t.routeId = ""
 
 proc readAndDispatch(cs: var ConnState): bool =
-  ## One frame: decoded, wiped, dispatched. False ends the connection.
-  var f = readViewFrame(cs.fd, cs.server.idleTimeoutMs).valueOr:
+  ## One frame: decoded, wiped, dispatched. False ends the connection. Only a
+  ## view instance's shell connection accepts descriptors (G974 rule 4).
+  let acceptFds = cs.server.viewShape and cs.role == roShell
+  var f = readViewFrame(
+    cs.fd, cs.server.idleTimeoutMs, acceptFds = acceptFds
+  ).valueOr:
     if error.kind notin {feEof, feTimeout}:
       discard cs.refuse(0, ecInvalidParams, error.message)
     return false
@@ -1546,13 +1572,13 @@ proc serveConn(s: ptr Server, c: ConnInfo) =
           s.viewOpen = false
         elif cs.role == roShell:
           s.shellOpen = false
-      if cs.role == roView:
+      if s.viewShape:
         closeAllFiles(s)
     if not leakHub:
       closeAndFreeOutHub(hub)
   # The first frame is hello.
   block hello:
-    var first = readViewFrame(c.fd, s.idleTimeoutMs).valueOr:
+    var first = readViewFrame(c.fd, s.idleTimeoutMs, acceptFds = false).valueOr:
       if error.kind notin {feEof, feTimeout}:
         discard cs.refuse(0, ecInvalidParams, error.message)
       return
@@ -1816,6 +1842,7 @@ proc unlinkOwn(s: ptr Server) =
 proc freeServer(s: ptr Server) =
   free(s.path)
   free(s.targetsCbor)
+  free(s.selfId)
   if s.queue != nil:
     deallocShared(s.queue)
   if s.active != nil:

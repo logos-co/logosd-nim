@@ -1,7 +1,8 @@
 ; logos-core-nim.ui-view.v1: the presentation protocol between Logos Basecamp and
-; one basecamp_view instance: an app's view instance (logos_view_<pair>) or the
-; shell's instance (basecamp_shell), over the instance's owner-only socket
-; (DECISIONS G967 on; tier5-plans/basecamp-per-app-plan.md section 2.3).
+; one basecamp_view instance: an app's view instance (whose id the Runtime gave
+; at its create) or the shell's instance (basecamp_shell), over the instance's
+; owner-only socket (DECISIONS G967, G974; tier5-plans/basecamp-per-app-plan.md
+; section 2.3).
 ;
 ; Frames are a 4-byte big-endian length (<= 16777216 bytes = 16 MiB) followed by
 ; one Logos deterministic-CBOR value (lcn.uv_client_frame from the client,
@@ -16,7 +17,10 @@
 ;   give and take back the files the user picked for this app. On basecamp_shell:
 ;   the shell's own calls and subscriptions, each naming one of its targets.
 ; An instance serves at most one connection of each role at a time (basecamp_shell
-; only "shell"); a second is refused with an error frame, closed and logged.
+; only "shell"); a second is refused with an error frame, closed and logged. A
+; second hello on a connection is refused. The shell sends hello on both of a
+; view instance's connections and reads both ready answers before it starts the
+; view host, so the view host never chooses a role.
 ;
 ; There is no app id, module, instance, contract root, schema or administration on
 ; the wire: the instance's targets are fixed by its settings (settings.cddl),
@@ -94,10 +98,28 @@ lcn.uv_read = {
 }
 
 ; On a view instance's shell connection (POSIX only): the frame carries one
-; descriptor of a regular file opened for reading, as SCM_RIGHTS ancillary data
-; on the same sendmsg. The answer is file_opened, whose file_id the shell passes
-; to the view host; it is valid on this instance only, until close_file or the end
-; of the current view connection. A view instance holds at most 64 files.
+; descriptor of a regular file opened read-only, as SCM_RIGHTS ancillary data on
+; the same sendmsg. The answer is file_opened, whose file_id the shell passes to
+; the view host. This transfers a platform capability to a module instance, so
+; RUNTIME l.3779's five items (G974):
+; - Recipient binding: this view instance, over the shell connection the shell
+;   opened to its owner-only socket; only this instance's view connection reads
+;   it. file and close_file come on the shell connection only, read and call on
+;   the view connection only.
+; - Permitted operations: read only, at an offset (pread), at most 1048576 bytes
+;   a frame, on a regular file whose descriptor is read-only (fstat, F_GETFL);
+;   anything else is closed and refused. Writing a file is not in this protocol.
+; - Lifetime: until close_file, the end of the view connection, the end of the
+;   shell connection, or the instance's stop, whichever is first. Ids are never
+;   reused within the instance's life; they need not be secret, being valid on
+;   one connection of one instance.
+; - Revocation: close_file, or closing either connection; the descriptor is
+;   closed at once.
+; - Failure: an unknown or dead file_id, a refused descriptor and a passed limit
+;   (64 files a view instance holds) each answer an error frame or a read_result
+;   with a code, and the connection stays. The view connection accepts no
+;   descriptor: one sent there is discarded by the kernel and the connection
+;   ends.
 lcn.uv_file = {
   op: "file",
   req_id: uint64,
@@ -128,11 +150,13 @@ lcn.uv_server_msg =
   lcn.uv_file_closed /
   lcn.uv_error
 
-; The answer to hello: the role, and the instance's targets in index order (a
-; view instance lists its one backend).
+; The answer to hello: the role, the instance's own id (get_self; the shell
+; compares it with the pair's view, G975), and its targets in index order (a view
+; instance lists its one backend).
 lcn.uv_ready = {
   ev: "ready",
   role: "view" / "shell",
+  instance: tstr .size (1..128),
   targets: [* lcn.uv_target_info],
 }
 
