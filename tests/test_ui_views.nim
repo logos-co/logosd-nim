@@ -363,7 +363,7 @@ proc libPath(name: string): string =
   else:
     "/opt/lib/lib" & name & ".so"
 
-proc daemonDiag(uiViews: string, modules = "", withPm = true): string =
+proc daemonDiag(uiViews: string, modules = "", withPm = true, profile = ""): string =
   let host = getAppFilename().replace("\\", "/")
   result =
     """{"format": "logos-core-nim.daemon-config.v1",
@@ -383,6 +383,8 @@ proc daemonDiag(uiViews: string, modules = "", withPm = true): string =
     )
   if uiViews.len > 0:
     result.add(""", "ui_views": """ & uiViews)
+  if profile.len > 0:
+    result.add(""", "permissions": {"profile": """" & profile & """"}""")
   result.add("}")
 
 proc prepared(diag: string): Result[Prepared, string] =
@@ -653,6 +655,61 @@ suite "ui_views.unit: daemon-config ui_views and basecamp_shell's composition":
     let none = prepared(daemonDiag("""{"artifact": """ & viewArt & "}", withPm = false))
     check none.isErr
     check "no target" in none.error
+
+  test "[G973; Fable's stage-2 points §6] S19: logosctl may start sandbox instances with v2's OS permissions, only with ui_views under v2":
+    proc s19Of(p: Prepared): seq[CborValue] =
+      let pol = p.composition.appConfig.policy.arm_Capability_authority.policy.toCbor
+      for r in pol.lookup("rules").get.items:
+        for sc in r.lookup("scopes").get.items:
+          if sc.lookup("placements").isSome:
+            result.add(r)
+    let p = prepared(
+        daemonDiag("""{"artifact": """ & viewArt & "}", profile = PermissionProfileV2Id)
+      )
+      .expect("ui_views under v2")
+    let rs = s19Of(p)
+    check rs.len == 1
+    if rs.len == 1:
+      let r = rs[0]
+      check r.lookup("kind").get.text == "allow"
+      var subject: seq[string]
+      for x in r.lookup("subject").get.lookup("instances").get.items:
+        subject.add(x.text)
+      check subject == @[CtlInstance]
+      var names: seq[string]
+      var execs = 0
+      for sc in r.lookup("scopes").get.items:
+        case sc.lookup("kind").get.text
+        of "module-execution":
+          inc execs
+          check sc.lookup("targets").get == cborMap()
+          var acts, modes, places: seq[string]
+          for x in sc.lookup("actions").get.items:
+            acts.add(x.text)
+          for x in sc.lookup("modes").get.items:
+            modes.add(x.text)
+          for x in sc.lookup("placements").get.items:
+            places.add(x.text)
+          check acts == @["start"]
+          check modes == @["local-transport"]
+          check places == @["sandbox"]
+        of "permission":
+          check sc.lookup("constraints").isNone
+          names.add(sc.lookup("permission").get.text)
+        else:
+          check false
+      check execs == 1
+      names.sort()
+      var want = sandboxPermissionNames()
+      want.sort()
+      check names == want
+      check names.len == 6
+      check "logos-core-nim.host-ambient" notin names
+    # Under v1 its names would not load, and without ui_views there is none.
+    let v1 = prepared(daemonDiag("""{"artifact": """ & viewArt & "}")).expect("ui_views, v1")
+    check s19Of(v1).len == 0
+    let noViews = prepared(daemonDiag("", profile = PermissionProfileV2Id)).expect("v2, no ui_views")
+    check s19Of(noViews).len == 0
 
   test "[G975] reserved names: basecamp_shell and the module basecamp_view":
     for (inst, module) in [("basecamp_shell", "x_module"), ("x-1", "basecamp_view")]:

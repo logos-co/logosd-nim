@@ -163,7 +163,7 @@ over the lines the revision changed: it added IF l.1473 and PM l.1727, the Crede
 | PM | l.857 | the retrieval API and locator encoding of each Storage binding | every binding is an `lcn.storage_fetch` provider instance; the locators of `lcn_local_store`, `storage_module` and `https_fetch_module` ([§1](#1-package-manager), "Storage bindings and their locators") | PKG-0474 |
 | PM | l.926-931 | the installation and inventory scope, shared state, and the root's path-comparison rules | the instance's own `install/`, never shared, its rules found at each start ([§1](#1-package-manager)) | PKG-0487, PKG-0488, PKG-0489 |
 | PM | l.950 | the supported `os`, `architecture` and `abi` values and their matching rules | the host's platform, G73's values and rules ([§1](#1-package-manager)) | PKG-0493 |
-| PM | l.1181-1183 | how a module reaches its packaged resources and data | through its schema-typed configuration only ([§1](#1-package-manager)) | PKG-0498 |
+| PM | l.1181-1183 | how a module reaches its packaged resources and data | through its schema-typed configuration only ([§1](#1-package-manager)); with `ui_views`, logosd itself reads a UI app's `basecamp-app-meta` and `resource` artifacts from the installed store, read-only and verified, for its pairing (G977; [§15](#15-presentation)) | PKG-0498 |
 | PM | l.1721-1727 | the storage failure model under which installed state is committed | a write is complete once synced; the index replaced atomically ([§19](#19-state-at-rest)) | PKG-0610 |
 | PM | l.1731 | the retention policy, reclamation and overload behaviour of installed-state snapshots and cursors | 8 cursors per origin, 256 aggregate; idle 60 s / max 10 min; per-origin LRU eviction; aggregate overload `MODULE_ERROR`; superseded snapshots not retained ([PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md) §15; [§12](#12-resource-bounds)) | PKG-0538, PKG-0539, PKG-0540, PKG-0541 |
 
@@ -904,8 +904,10 @@ Item 15.
   owner-only `run/basecamp-shell.sock` (or in `ui_views.socket_dir`) and reaches the Package Manager's
   read methods and, with `ui_views.intents`, the presenter methods of the named `intents_module` instance.
   As an application's view instance (one per UI application, created with the application by
-  `logosctl module create --package`; this pairing is still being built) it binds
-  `run/views/v<pair>.sock` and reaches that application's backend only. Both speak the
+  `logosctl module create --package`; DECISIONS G975) it binds `run/views/v<pair>.sock` and reaches that
+  application's backend only. Its id is the Runtime's; the pair record `state/view-pairs.cbor` says which
+  application it serves, and `logosctl view-pairs` reports it. Its settings are its protected input,
+  set by logosd between the create and the first start and again at each start (G976; G400 as amended). Both speak the
   `logos-core-nim.ui-view.v1` wire (`logos_daemon/ui_views/ui_view.cddl`): length-prefixed deterministic
   CBOR frames of at most 16 MiB, a first `hello` naming the connection's role, then calls, cancels and
   event subscriptions to a target named by its index. Route handles and tickets never cross it. Its client
@@ -914,6 +916,27 @@ Item 15.
   Module Loader: a view is presentation, outside the participant model (RUNTIME l.133), and what it does on
   the node it does through its application's view instance, under that instance's identity. This surface
   promises no confinement of views yet.
+- **In-process applications** (G972, owner's choice). On macOS and Windows Basecamp runs an application's
+  QML inside its own process only when the operator lists the package in `ui_views.in_process`
+  (protected, offline); `logosctl view-pairs` reports the list. Such an application holds the shell's whole
+  authority, the owner's `logosctl.sock` included: its view instance gives attribution, not isolation.
+- **Placement of package instances** (G973, owner's choice: "screens only"). In a `ui_views` session every
+  package instance that is not a system package (`ui_views.system_packages`) is to run in `sandbox`.
+  The policy part is built: under `permission-profile.v2` the system rule S19 ([DAEMON.md](DAEMON.md) §5)
+  lets the owner's `logosctl` instance start a `sandbox` instance with the OS permissions its settings
+  hold, and nothing more. **Not built yet:** the Runtime's run-time pins select `process`, so an installed
+  application's backend still runs there. Windows has no `sandbox`, so such a session there will run no
+  third-party package.
+- **A UI application's resource** (PM l.1182-1183, the access convention; G977). A package is a UI
+  application when its signed record has a `basecamp-app-meta` artifact (`lcn.basecamp_app_meta.v1`). At
+  `module create --package` logosd reads it from the Package Manager's installation root, read-only,
+  through core's decoders (`install/index`, then the record's `m/manifest.cbor`, `m/record.<g>`,
+  `a/<path>`; another `format` refuses): the owner's approved commitment must equal the one recomputed
+  over the installed manifest, the artifact's bytes must give its signed hash, and it must name the module
+  being created. Reading is below the record's directory by descriptor, no link followed, regular files
+  only, bounded. logosd holds nothing in the store and takes none of its locks; a read that fails refuses
+  the create. A `resource` artifact that is native code (a shared library by its bytes or its name), or
+  a `qmldir` with a `plugin` line, refuses it too.
 
 ## 16. Facilities that cannot be supplied
 

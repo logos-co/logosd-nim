@@ -57,7 +57,8 @@ from logos_sdk_common/abi/host import AppConfigFormat
 from logos_core/runtime/authscopes import AuthorityModule
 from logos_core/authority/scopes import rcContractInfo
 from logos_core/runtime/host_config import parseHostConfig
-from logos_core/permissions import HostAmbient, ProfileV1, ProfileV2
+from logos_core/permissions import
+  EnforcementPoint, HostAmbient, ProfileV1, ProfileV2, profileV2
 from logos_core/transport/tls/trustsnap import TrustSnapshot, newTrustSnapshot
 import logos_core/remote/carrier
 from logos_sdk_common/pins import CommitmentModelId, HashProfileId, HashSuiteId
@@ -237,6 +238,25 @@ func execScope(targets: CborValue, actions: openArray[string]): CborValue =
     (t("actions"), texts(actions)),
   )
 
+func sandboxStartScope(): CborValue =
+  ## [G973] A start of any local instance, by a Module Host, into `sandbox`.
+  cborMap(
+    (t("kind"), t("module-execution")),
+    (t("targets"), cborMap()),
+    (t("actions"), texts(["start"])),
+    (t("modes"), texts(["local-transport"])),
+    (t("placements"), texts(["sandbox"])),
+  )
+
+proc sandboxPermissionNames*(): seq[string] =
+  ## [G973; Fable's stage-2 points §6 condition 3] Profile v2's OS-enforced
+  ## permissions, read from the profile when the policy is written: a name the
+  ## profile gains later is covered only once `daemon config set` writes the
+  ## policy again, and a start that carries it is denied until then.
+  for d in profileV2().definitions:
+    if d.enforcement == EnforcementPoint.epOperatingSystem:
+      result.add(d.name)
+
 func ambientScope(): CborValue =
   ## [G207; G110] host-ambient, with any conforming constraints.
   cborMap((t("kind"), t("permission")), (t("permission"), t(HostAmbient)))
@@ -376,6 +396,7 @@ proc systemRules*(
     pm = Opt.none(PmSettings),
     prep: openArray[PrepGrant] = [],
     views = Opt.none(UiViewsSettings),
+    sandboxStarts = false,
 ): Result[seq[CborValue], string] =
   ## [G295] S1 to S5 (DAEMON.md §5), and S6 to S8 when the lcn_call instance
   ## is composed (`cli`; G345, G346). Every start rule holds its execution scope and
@@ -385,6 +406,8 @@ proc systemRules*(
   ## [G503] S13 too, and S14 when lcn_call is composed as well.
   ## [G568] S2 also holds P5's preparations (`prep`).
   ## [G967 on] S16 to S18 with a `ui_views` section (`views`).
+  ## [G973] S19 with `views` under profile v2 (`sandboxStarts`): its names are
+  ## v2's, and under v1 they would not load.
   ## The composed Package Manager's start is S2's: `orchestratorValue` puts it in
   ## the orchestrator's start list, so its needs include it.
   let n = ?orchestratorNeeds(orch)
@@ -561,8 +584,9 @@ proc systemRules*(
     )
     # S15 [5-8 Option 2; G728]: lcn_call discovers the Capability Authority, holds
     # a route to it, and calls `issue_grant` and `revoke_grant` (`logosctl grant
-    # issue|revoke`). The operator's offline `issue` and `revoke` policy rules
-    # decide both (CA §4, §7): without one neither does anything.
+    # issue|revoke`) and, for Basecamp's grant list (G978), `list_grants`. The
+    # operator's offline `issue`, `revoke` and `inspect` policy rules decide all
+    # three (CA §4, §7, l.806): without one, none does or shows anything.
     rules.add rule(
       "allow",
       cliSubject,
@@ -576,7 +600,10 @@ proc systemRules*(
         (t("contract"), t("capability-authority")),
         (t("actions"), texts(["call", "establish-route", "renew-route"])),
         (t("providers"), subjectOf("instances", [AuthorityInstance])),
-        (t("access"), cborMap((t("methods"), texts(["issue_grant", "revoke_grant"])))),
+        (
+          t("access"),
+          cborMap((t("methods"), texts(["issue_grant", "list_grants", "revoke_grant"]))),
+        ),
       ),
     )
   if pm.isSome:
@@ -816,6 +843,20 @@ proc systemRules*(
         Opt.some(subjectOf("modules", [ViewModule])),
       ),
     )
+    # S19 [G973; Fable's stage-2 points §6]: S3's counterpart for `sandbox`.
+    # The logosctl instance may start any local instance into `sandbox` with
+    # any of profile v2's OS-enforced permissions: what an instance holds is
+    # its settings', which the owner's approval sets within its manifest's
+    # requests (G970). `start` only, `sandbox` only, never `host-ambient` (a
+    # sandbox refuses it, PERMISSIONS.md l.196); names no instance, module or
+    # signer, so an app installed later is covered; S3 covers the stop.
+    if sandboxStarts:
+      var sandboxPatterns = @[sandboxStartScope()]
+      for name in sandboxPermissionNames():
+        sandboxPatterns.add(
+          cborMap((t("kind"), t("permission")), (t("permission"), t(name)))
+        )
+      rules.add rule("allow", ctlSubject, sandboxPatterns)
   ok(rules)
 
 proc mergedPolicy*(
@@ -825,10 +866,11 @@ proc mergedPolicy*(
     pm = Opt.none(PmSettings),
     prep: openArray[PrepGrant] = [],
     views = Opt.none(UiViewsSettings),
+    sandboxStarts = false,
 ): Result[LcnAuthorityPolicy, string] =
   ## [G295] The operator's rules and options with the system rules, as one
   ## `lcn.authority_policy`, every array canonical.
-  var rules = ?systemRules(orch, cli, pm, prep, views)
+  var rules = ?systemRules(orch, cli, pm, prep, views, sandboxStarts)
   for r in p.rules:
     rules.add(toCbor(r))
   var entries: seq[CborEntry] = @[
@@ -1529,8 +1571,16 @@ proc compose*(
     var ca = staticModule(AuthorityInstance, AuthorityModule, AuthorityModule)
     ca.state_assignment = Opt.some(AuthorityState)
     modules.add(ca)
-    let merged =
-      ?mergedPolicy(p, orch, cliArt.isSome, c.pm, preparationGrants(c), c.uiViews)
+    let merged = ?mergedPolicy(
+      p,
+      orch,
+      cliArt.isSome,
+      c.pm,
+      preparationGrants(c),
+      c.uiViews,
+      sandboxStarts =
+        c.uiViews.isSome and permissionProfileName(permissionProfileChoice(dc)) == ProfileV2,
+    )
     policy = LcnAppPolicy(
       kind: LcnAppPolicyKind.Capability_authority,
       arm_Capability_authority: LcnAppPolicyARCapabilityAuthorityMap(
