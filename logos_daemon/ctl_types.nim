@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; logos-core-nim.ctl.v1: the protocol between the logosctl shell and the\x0A; logosctl instance\'s socket (Tier 4b step 4b-6; DECISIONS G296; BOOTSTRAP\x0A; l.389-395). BOOTSTRAP assigns no interoperable encoding, so this one is the\x0A; implementation\'s own; docs/DAEMON.md \xC2\xA77 documents it.\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; value of at most 33554432 bytes. One connection carries any number of\x0A; request and response pairs, in sequence: an lcn.ctl_message from the shell,\x0A; then an lcn.ctl_reply from the module. (Names ending in _request or\x0A; _response are callable rules, INTERFACE \xC2\xA71.3, so these are not.)\x0A\x0Alcn.ctl_message = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  command: lcn.ctl_command,\x0A}\x0A\x0A; daemon-info: the presentation logosd handed to the module, and the Runtime\'s\x0A; id. rc: one Runtime Control call by the logosctl instance, with these\x0A; request bytes; the response bytes come back verbatim. set-package-pin:\x0A; records a durable runtime package pin before a subsequent create_module\x0A; (Step 5-8; RUNTIME l.3483-3490). clear-package-pin / revoke-auto-grants:\x0A; uninstall cleanup for runtime package pins and Option 2 protected grants\x0A; (BC-C5; CAP-0155). host-stats: OS PID, RSS and CPU time of live supervised\x0A; logos-module-host children. reload-package-trust / reload-package-catalog:\x0A; owner-only online refresh of package_manager\'s protected input via\x0A; SideTable.replaceProtected while leaving sibling modules running (O-BC1;\x0A; BC-C7; BC-C9).\x0Alcn.ctl_command =\x0A  lcn.ctl_info_command /\x0A  lcn.ctl_rc_command /\x0A  lcn.ctl_pin_command /\x0A  lcn.ctl_clear_pin_command /\x0A  lcn.ctl_revoke_auto_grants_command /\x0A  lcn.ctl_host_stats_command /\x0A  lcn.ctl_reload_trust_command /\x0A  lcn.ctl_reload_catalog_command\x0A\x0Alcn.ctl_info_command = { op: \"daemon-info\" }\x0A\x0Alcn.ctl_pin_command = {\x0A  op: \"set-package-pin\",\x0A  module: tstr .size (1..64),\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_clear_pin_command = {\x0A  op: \"clear-package-pin\",\x0A  module: tstr .size (1..64),\x0A}\x0A\x0Alcn.ctl_revoke_auto_grants_command = {\x0A  op: \"revoke-auto-grants\",\x0A  ? instance: tstr .size (1..128),\x0A  ? package: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_host_stats_command = { op: \"host-stats\" }\x0A\x0Alcn.ctl_reload_trust_command = {\x0A  op: \"reload-package-trust\",\x0A  trust_cbor: bstr .size (1..1048576),\x0A}\x0A\x0Alcn.ctl_reload_catalog_command = {\x0A  op: \"reload-package-catalog\",\x0A  storage: tstr .size (1..128),\x0A  object: bstr .size (1..4096),\x0A  digest: bstr .size 32,\x0A}\x0A\x0Alcn.ctl_rc_command = {\x0A  op: \"rc\",\x0A  method: lcn.ctl_method,\x0A  params: bstr .size (0..33554432),\x0A  ? deadline_ms: uint32,\x0A}\x0A\x0Alcn.ctl_method = \"get_self\" / \"list_modules\" / \"list_routes\" / \"get_readiness\" /\x0A  \"get_execution_summary\" / \"get_permission_settings\" /\x0A  \"update_permission_settings\" / \"get_configuration_schema\" /\x0A  \"get_configuration_summary\" / \"get_configuration\" / \"update_configuration\" /\x0A  \"apply_configuration\" / \"create_module\" / \"start_module\" / \"stop_module\" /\x0A  \"recover_module\" / \"retire_module\" / \"shutdown_runtime\"\x0A\x0Alcn.ctl_reply = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  deployment: lcn.ctl_deployment,\x0A  outcome: lcn.ctl_outcome,\x0A}\x0A\x0Alcn.ctl_deployment = \"production\" / \"non-production\"\x0A\x0Alcn.ctl_outcome = lcn.ctl_ok / lcn.ctl_rc_error / lcn.ctl_refused\x0A\x0A; result: the Runtime Control response, or for daemon-info an\x0A; lcn.ctl_daemon_info value.\x0Alcn.ctl_ok = { status: \"ok\", ? result: bstr }\x0A\x0A; The shared error channel\'s values (INTERFACE \xC2\xA75.1, \xC2\xA75.2): the code, and\x0A; the message and detail the Runtime forwarded.\x0Alcn.ctl_rc_error = {\x0A  status: \"rc-error\",\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A  ? detail: bstr .size (0..4096),\x0A}\x0A\x0A; A frame or a command the module refuses; the connection is closed after it.\x0Alcn.ctl_refused = {\x0A  status: \"refused\",\x0A  reason: \"protocol\" / \"command\" / \"too-large\" / \"busy\" / \"closing\",\x0A  ? message: tstr,\x0A}\x0A\x0Alcn.ctl_daemon_info = {\x0A  version: tstr,\x0A  runtime_instance_id: tstr,\x0A  trust_revision: uint64,\x0A  started_at_ms: uint64,\x0A  socket: tstr,\x0A}\x0A\x0Alcn.ctl_clear_pin_result = {\x0A  module: tstr .size (1..64),\x0A  cleared: bool,\x0A}\x0A\x0Alcn.ctl_revoke_auto_grants_result = {\x0A  revoked_grants: uint32,\x0A  instances: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ctl_host_stat_entry = {\x0A  pid: uint32,\x0A  ? instance: tstr .size (1..128),\x0A  ? module: tstr .size (1..64),\x0A  rss_bytes: uint64,\x0A  cpu_time_ms: uint64,\x0A}\x0A\x0Alcn.ctl_host_stats_result = {\x0A  daemon_pid: uint32,\x0A  hosts: [* lcn.ctl_host_stat_entry],\x0A}\x0A\x0Alcn.ctl_reload_trust_result = {\x0A  previous_revision: uint64,\x0A  revision: uint64,\x0A  anchors: uint32,\x0A}\x0A\x0Alcn.ctl_reload_catalog_result = {\x0A  storage: tstr .size (1..128),\x0A  object: bstr .size (1..4096),\x0A  digest: bstr .size 32,\x0A}\x0A"
+  primaryDocument = "; logos-core-nim.ctl.v1: the protocol between the logosctl shell and the\x0A; logosctl instance\'s socket (Tier 4b step 4b-6; DECISIONS G296; BOOTSTRAP\x0A; l.389-395). BOOTSTRAP assigns no interoperable encoding, so this one is the\x0A; implementation\'s own; docs/DAEMON.md \xC2\xA77 documents it.\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; value of at most 33554432 bytes. One connection carries any number of\x0A; request and response pairs, in sequence: an lcn.ctl_message from the shell,\x0A; then an lcn.ctl_reply from the module. (Names ending in _request or\x0A; _response are callable rules, INTERFACE \xC2\xA71.3, so these are not.)\x0A\x0Alcn.ctl_message = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  command: lcn.ctl_command,\x0A}\x0A\x0A; daemon-info: the presentation logosd handed to the module, and the Runtime\'s\x0A; id. rc: one Runtime Control call by the logosctl instance, with these\x0A; request bytes; the response bytes come back verbatim. set-package-pin:\x0A; records a durable runtime package pin before a subsequent create_module\x0A; (Step 5-8; RUNTIME l.3483-3490). clear-package-pin / revoke-auto-grants:\x0A; uninstall cleanup for runtime package pins and Option 2 protected grants\x0A; (BC-C5; CAP-0155). host-stats: OS PID, RSS and CPU time of live supervised\x0A; logos-module-host children. reload-package-trust / reload-package-catalog:\x0A; owner-only online refresh of package_manager\'s protected input via\x0A; SideTable.replaceProtected while leaving sibling modules running (O-BC1;\x0A; BC-C7; BC-C9).\x0Alcn.ctl_command =\x0A  lcn.ctl_info_command /\x0A  lcn.ctl_rc_command /\x0A  lcn.ctl_pin_command /\x0A  lcn.ctl_clear_pin_command /\x0A  lcn.ctl_revoke_auto_grants_command /\x0A  lcn.ctl_host_stats_command /\x0A  lcn.ctl_reload_trust_command /\x0A  lcn.ctl_reload_catalog_command\x0A\x0Alcn.ctl_info_command = { op: \"daemon-info\" }\x0A\x0A; [G967 on; plan \xC2\xA72.6] expected_manifest_root: the value_root of the manifest\x0A; commitment the owner approved (inspect_package\'s manifest_commitment). With\x0A; it, a create_module of this module whose verified handoff carries another\x0A; commitment is refused: logosd retires the instance it made and issues none of\x0A; its automatic grants.\x0Alcn.ctl_pin_command = {\x0A  op: \"set-package-pin\",\x0A  module: tstr .size (1..64),\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A  ? expected_manifest_root: bstr .size 32,\x0A}\x0A\x0Alcn.ctl_clear_pin_command = {\x0A  op: \"clear-package-pin\",\x0A  module: tstr .size (1..64),\x0A}\x0A\x0Alcn.ctl_revoke_auto_grants_command = {\x0A  op: \"revoke-auto-grants\",\x0A  ? instance: tstr .size (1..128),\x0A  ? package: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_host_stats_command = { op: \"host-stats\" }\x0A\x0Alcn.ctl_reload_trust_command = {\x0A  op: \"reload-package-trust\",\x0A  trust_cbor: bstr .size (1..1048576),\x0A}\x0A\x0Alcn.ctl_reload_catalog_command = {\x0A  op: \"reload-package-catalog\",\x0A  storage: tstr .size (1..128),\x0A  object: bstr .size (1..4096),\x0A  digest: bstr .size 32,\x0A}\x0A\x0Alcn.ctl_rc_command = {\x0A  op: \"rc\",\x0A  method: lcn.ctl_method,\x0A  params: bstr .size (0..33554432),\x0A  ? deadline_ms: uint32,\x0A}\x0A\x0Alcn.ctl_method = \"get_self\" / \"list_modules\" / \"list_routes\" / \"get_readiness\" /\x0A  \"get_execution_summary\" / \"get_permission_settings\" /\x0A  \"update_permission_settings\" / \"get_configuration_schema\" /\x0A  \"get_configuration_summary\" / \"get_configuration\" / \"update_configuration\" /\x0A  \"apply_configuration\" / \"create_module\" / \"start_module\" / \"stop_module\" /\x0A  \"recover_module\" / \"retire_module\" / \"shutdown_runtime\"\x0A\x0Alcn.ctl_reply = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  deployment: lcn.ctl_deployment,\x0A  outcome: lcn.ctl_outcome,\x0A}\x0A\x0Alcn.ctl_deployment = \"production\" / \"non-production\"\x0A\x0Alcn.ctl_outcome = lcn.ctl_ok / lcn.ctl_rc_error / lcn.ctl_refused\x0A\x0A; result: the Runtime Control response, or for daemon-info an\x0A; lcn.ctl_daemon_info value.\x0Alcn.ctl_ok = { status: \"ok\", ? result: bstr }\x0A\x0A; The shared error channel\'s values (INTERFACE \xC2\xA75.1, \xC2\xA75.2): the code, and\x0A; the message and detail the Runtime forwarded.\x0Alcn.ctl_rc_error = {\x0A  status: \"rc-error\",\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A  ? detail: bstr .size (0..4096),\x0A}\x0A\x0A; A frame or a command the module refuses; the connection is closed after it.\x0Alcn.ctl_refused = {\x0A  status: \"refused\",\x0A  reason: \"protocol\" / \"command\" / \"too-large\" / \"busy\" / \"closing\",\x0A  ? message: tstr,\x0A}\x0A\x0Alcn.ctl_daemon_info = {\x0A  version: tstr,\x0A  runtime_instance_id: tstr,\x0A  trust_revision: uint64,\x0A  started_at_ms: uint64,\x0A  socket: tstr,\x0A}\x0A\x0Alcn.ctl_clear_pin_result = {\x0A  module: tstr .size (1..64),\x0A  cleared: bool,\x0A}\x0A\x0Alcn.ctl_revoke_auto_grants_result = {\x0A  revoked_grants: uint32,\x0A  instances: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ctl_host_stat_entry = {\x0A  pid: uint32,\x0A  ? instance: tstr .size (1..128),\x0A  ? module: tstr .size (1..64),\x0A  rss_bytes: uint64,\x0A  cpu_time_ms: uint64,\x0A}\x0A\x0Alcn.ctl_host_stats_result = {\x0A  daemon_pid: uint32,\x0A  hosts: [* lcn.ctl_host_stat_entry],\x0A}\x0A\x0Alcn.ctl_reload_trust_result = {\x0A  previous_revision: uint64,\x0A  revision: uint64,\x0A  anchors: uint32,\x0A}\x0A\x0Alcn.ctl_reload_catalog_result = {\x0A  storage: tstr .size (1..128),\x0A  object: bstr .size (1..4096),\x0A  digest: bstr .size 32,\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -185,6 +185,7 @@ type
       arm_lcn_Ctl_refused*: LcnCtlRefused
 
   LcnCtlPinCommand* = object
+    expected_manifest_root*: Opt[seq[byte]]
     module*: string
     op*: string = "set-package-pin"
     package*: string
@@ -840,9 +841,16 @@ proc fromChecked*(T: type LcnCtlOutcome, v: CborValue): LcnCtlOutcome =
 
 proc stepEncLcnCtlPinCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnCtlPinCommand](src)
-  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](4))
+  var n = 4
+  if x.expected_manifest_root.isSome:
+    inc n
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
   dst[] = node
   var k = 0
+  if x.expected_manifest_root.isSome:
+    node.entries[k].key = cbor("expected_manifest_root")
+    node.entries[k].value = cbor(x.expected_manifest_root.get)
+    inc k
   node.entries[k].key = cbor("module")
   node.entries[k].value = cbor(x.module)
   inc k
@@ -859,6 +867,9 @@ proc stepEncLcnCtlPinCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) 
 proc stepDecLcnCtlPinCommand*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlPinCommand](dst)
   r[] = LcnCtlPinCommand()
+  let f9 = v.lookup("expected_manifest_root")
+  if f9.isSome:
+    r.expected_manifest_root = Opt.some(f9.get.bytes)
   r.module = v.lookup("module").get.text
   r.package = v.lookup("package").get.text
   r.version = v.lookup("version").get.text
@@ -896,11 +907,11 @@ proc stepEncLcnCtlRcCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnCtlRcCommand*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlRcCommand](dst)
   r[] = LcnCtlRcCommand()
-  let f9 = v.lookup("deadline_ms")
-  if f9.isSome:
-    r.deadline_ms = Opt.some(uint32(f9.get.uint))
-  let f10 = v.lookup("method").get
-  w.later(stepDecLcnCtlMethod, f10, addr r.`method`)
+  let f10 = v.lookup("deadline_ms")
+  if f10.isSome:
+    r.deadline_ms = Opt.some(uint32(f10.get.uint))
+  let f11 = v.lookup("method").get
+  w.later(stepDecLcnCtlMethod, f11, addr r.`method`)
   r.params = v.lookup("params").get.bytes
 
 proc toCbor*(x: LcnCtlRcCommand): CborValue =
@@ -940,12 +951,12 @@ proc stepDecLcnCtlRcError*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlRcError](dst)
   r[] = LcnCtlRcError()
   r.code = uint8(v.lookup("code").get.uint)
-  let f11 = v.lookup("detail")
-  if f11.isSome:
-    r.detail = Opt.some(f11.get.bytes)
-  let f12 = v.lookup("message")
+  let f12 = v.lookup("detail")
   if f12.isSome:
-    r.message = Opt.some(f12.get.text)
+    r.detail = Opt.some(f12.get.bytes)
+  let f13 = v.lookup("message")
+  if f13.isSome:
+    r.message = Opt.some(f13.get.text)
 
 proc toCbor*(x: LcnCtlRcError): CborValue =
   runEnc(stepEncLcnCtlRcError, addr x)
@@ -1015,11 +1026,11 @@ proc stepEncLcnCtlRefused*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnCtlRefused*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlRefused](dst)
   r[] = LcnCtlRefused()
-  let f13 = v.lookup("message")
-  if f13.isSome:
-    r.message = Opt.some(f13.get.text)
-  let f14 = v.lookup("reason").get
-  w.later(stepDecLcnCtlRefusedReasonChoice, f14, addr r.reason)
+  let f14 = v.lookup("message")
+  if f14.isSome:
+    r.message = Opt.some(f14.get.text)
+  let f15 = v.lookup("reason").get
+  w.later(stepDecLcnCtlRefusedReasonChoice, f15, addr r.reason)
 
 proc toCbor*(x: LcnCtlRefused): CborValue =
   runEnc(stepEncLcnCtlRefused, addr x)
@@ -1165,10 +1176,10 @@ proc stepEncLcnCtlReply*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnCtlReply*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlReply](dst)
   r[] = LcnCtlReply()
-  let f15 = v.lookup("deployment").get
-  w.later(stepDecLcnCtlDeployment, f15, addr r.deployment)
-  let f16 = v.lookup("outcome").get
-  w.later(stepDecLcnCtlOutcome, f16, addr r.outcome)
+  let f16 = v.lookup("deployment").get
+  w.later(stepDecLcnCtlDeployment, f16, addr r.deployment)
+  let f17 = v.lookup("outcome").get
+  w.later(stepDecLcnCtlOutcome, f17, addr r.outcome)
 
 proc toCbor*(x: LcnCtlReply): CborValue =
   runEnc(stepEncLcnCtlReply, addr x)
@@ -1203,12 +1214,12 @@ proc stepEncLcnCtlRevokeAutoGrantsCommand*(w: var EncWork, src: pointer, dst: pt
 proc stepDecLcnCtlRevokeAutoGrantsCommand*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlRevokeAutoGrantsCommand](dst)
   r[] = LcnCtlRevokeAutoGrantsCommand()
-  let f17 = v.lookup("instance")
-  if f17.isSome:
-    r.instance = Opt.some(f17.get.text)
-  let f18 = v.lookup("package")
+  let f18 = v.lookup("instance")
   if f18.isSome:
-    r.package = Opt.some(f18.get.text)
+    r.instance = Opt.some(f18.get.text)
+  let f19 = v.lookup("package")
+  if f19.isSome:
+    r.package = Opt.some(f19.get.text)
 
 proc toCbor*(x: LcnCtlRevokeAutoGrantsCommand): CborValue =
   runEnc(stepEncLcnCtlRevokeAutoGrantsCommand, addr x)
@@ -1224,10 +1235,10 @@ proc stepEncLcnCtlRevokeAutoGrantsResult*(w: var EncWork, src: pointer, dst: ptr
   dst[] = node
   var k = 0
   node.entries[k].key = cbor("instances")
-  let a19 = newCborArray(x.instances.len)
-  node.entries[k].value = a19
-  for i20 in 0 ..< x.instances.len:
-    a19.items[i20] = cbor(x.instances[i20])
+  let a20 = newCborArray(x.instances.len)
+  node.entries[k].value = a20
+  for i21 in 0 ..< x.instances.len:
+    a20.items[i21] = cbor(x.instances[i21])
   inc k
   node.entries[k].key = cbor("revoked_grants")
   node.entries[k].value = cbor(uint64(x.revoked_grants))
@@ -1236,10 +1247,10 @@ proc stepEncLcnCtlRevokeAutoGrantsResult*(w: var EncWork, src: pointer, dst: ptr
 proc stepDecLcnCtlRevokeAutoGrantsResult*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlRevokeAutoGrantsResult](dst)
   r[] = LcnCtlRevokeAutoGrantsResult()
-  let f21 = v.lookup("instances").get
-  r.instances.setLen(f21.items.len)
-  for i22 in 0 ..< f21.items.len:
-    r.instances[i22] = f21.items[i22].text
+  let f22 = v.lookup("instances").get
+  r.instances.setLen(f22.items.len)
+  for i23 in 0 ..< f22.items.len:
+    r.instances[i23] = f22.items[i23].text
   r.revoked_grants = uint32(v.lookup("revoked_grants").get.uint)
 
 proc toCbor*(x: LcnCtlRevokeAutoGrantsResult): CborValue =

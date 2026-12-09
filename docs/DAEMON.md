@@ -1241,6 +1241,14 @@ package-backed entries or `package_manager.allow_runtime_pins = true` are config
   `create_module`. After `create_module` succeeds, `logosctl` queries `get_execution_summary` and prints
   verified `package`, `version`, and `signer` key id/fingerprint clearly apart from manifest metadata
   (BCP l.386).
+- **The approved commitment (`--expect-commitment HEX`, G967 on).** With `--package`, the shell may name
+  the `value_root` of the manifest commitment the owner approved (64 hex digits, from `package inspect`).
+  `set-package-pin` carries it as `expected_manifest_root` and logosd keeps it with the pin. After each
+  `create_module` of that module, the `logosctl` instance reads the new instance's verified handoff
+  (`runtimeInstanceHandoff`); when its commitment is not the approved one (or uses another model,
+  profile or suite), the instance retires it before anyone can start it, issues none of its automatic
+  grants, and answers `invalid-params` with the reason. A create with no `--package` after a restart is
+  checked the same way, since the pin keeps the root; a new `set-package-pin` replaces it.
 - **Offline pin administration (`logosctl pin list`, `logosctl pin remove MODULE`).** Runs under the
   session lock against `state/package-pins.cbor` and never alters existing Runtime instances (R l.3490).
 - **Option 2 protected auto-grants.** Under `capability-authority`, when `create_module` succeeds for a
@@ -1275,10 +1283,12 @@ lcn.package_pins = {
   pins: [* lcn.package_pin_entry],
 }
 
+; expected_manifest_root [G967 on]: set-package-pin's, kept with the pin.
 lcn.package_pin_entry = {
   module: tstr .size (1..64),
   package: tstr .size (1..128),
   version: tstr .size (1..128),
+  ? expected_manifest_root: bstr .size 32,
   requested_by: lcn.package_pin_peer,
   recorded_at_ms: uint64,
 }
@@ -1385,11 +1395,17 @@ lcn.ctl_command =
 
 lcn.ctl_info_command = { op: "daemon-info" }
 
+; [G967 on; plan §2.6] expected_manifest_root: the value_root of the manifest
+; commitment the owner approved (inspect_package's manifest_commitment). With
+; it, a create_module of this module whose verified handoff carries another
+; commitment is refused: logosd retires the instance it made and issues none of
+; its automatic grants.
 lcn.ctl_pin_command = {
   op: "set-package-pin",
   module: tstr .size (1..64),
   package: tstr .size (1..128),
   version: tstr .size (1..128),
+  ? expected_manifest_root: bstr .size 32,
 }
 
 lcn.ctl_clear_pin_command = {

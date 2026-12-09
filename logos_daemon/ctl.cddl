@@ -37,11 +37,17 @@ lcn.ctl_command =
 
 lcn.ctl_info_command = { op: "daemon-info" }
 
+; [G967 on; plan §2.6] expected_manifest_root: the value_root of the manifest
+; commitment the owner approved (inspect_package's manifest_commitment). With
+; it, a create_module of this module whose verified handoff carries another
+; commitment is refused: logosd retires the instance it made and issues none of
+; its automatic grants.
 lcn.ctl_pin_command = {
   op: "set-package-pin",
   module: tstr .size (1..64),
   package: tstr .size (1..128),
   version: tstr .size (1..128),
+  ? expected_manifest_root: bstr .size 32,
 }
 
 lcn.ctl_clear_pin_command = {

@@ -228,14 +228,20 @@ func infoMessage*(): LcnCtlMessage =
     )
   )
 
-func pinMessage*(module, package, version: string): LcnCtlMessage =
+func pinMessage*(
+    module, package, version: string, expectedRoot = Opt.none(seq[byte])
+): LcnCtlMessage =
   ## [5-8] `set-package-pin`: records a durable runtime package pin before a
-  ## subsequent `create_module`.
+  ## subsequent `create_module`; [G967 on] with the approved manifest root.
   LcnCtlMessage(
     command: LcnCtlCommand(
       kind: LcnCtlCommandKind.lcn_Ctl_pin_command,
-      arm_lcn_Ctl_pin_command:
-        LcnCtlPinCommand(module: module, package: package, version: version),
+      arm_lcn_Ctl_pin_command: LcnCtlPinCommand(
+        module: module,
+        package: package,
+        version: version,
+        expected_manifest_root: expectedRoot,
+      ),
     )
   )
 

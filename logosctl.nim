@@ -112,7 +112,7 @@ online (through logosd's socket):
   module status|readiness MODULE [--instance I | --provider P]
   module wait MODULE [--instance I | --provider P] [--state unloaded|loaded|ready|stopping]
   module summary INSTANCE
-  module create MODULE [--package NAME@VERSION] [--request-key K]
+  module create MODULE [--package NAME@VERSION [--expect-commitment HEX]] [--request-key K]
   module start|stop MODULE [--instance I | --provider P] [--if-revision N]
   module recover|retire INSTANCE [--revision N]
   route ls [--module M]
@@ -758,6 +758,8 @@ fields); --provider names an export of that listener."""
       let module = ?c.arg(2, "MODULE")
       let key = ?keyOf(c)
       let pkgFlag = c.opt("package")
+      if pkgFlag.isNone and c.opt("expect-commitment").isSome:
+        return err(usage("--expect-commitment needs --package"))
       if pkgFlag.isSome:
         let spec = pkgFlag.get
         let atPos = spec.rfind('@')
@@ -765,7 +767,17 @@ fields); --provider names an export of that listener."""
           return err(usage("--package expects NAME@VERSION (exact SemVer 2.0.0)"))
         let pkgName = spec[0 ..< atPos]
         let pkgVer = spec[atPos + 1 .. ^1]
-        let pr = cl.exchange(pinMessage(module, pkgName, pkgVer)).valueOr:
+        # [G967 on; plan §2.6] The approved manifest commitment's value root, 64
+        # hex digits: a package that changed after the approval creates nothing.
+        var expected = Opt.none(seq[byte])
+        let ec = c.opt("expect-commitment")
+        if ec.isSome:
+          let b = hex.fromHex(ec.get).valueOr:
+            return err(usage("--expect-commitment expects 64 hex digits"))
+          if b.len != 32:
+            return err(usage("--expect-commitment expects 64 hex digits"))
+          expected = Opt.some(b)
+        let pr = cl.exchange(pinMessage(module, pkgName, pkgVer, expected)).valueOr:
           return err(error[0])
         discard ?outcomeOf(pr)
       let req =

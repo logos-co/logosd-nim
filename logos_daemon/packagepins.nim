@@ -538,10 +538,16 @@ proc ensureReplayed*(mgr: PinManager) =
     mgr.replayed = true
 
 proc setRuntimePin*(
-    mgr: PinManager, module, package, version: string, uid: uint32, pid: int32
+    mgr: PinManager,
+    module, package, version: string,
+    uid: uint32,
+    pid: int32,
+    expectedRoot = Opt.none(seq[byte]),
 ): Result[void, (ErrorCode, string)] =
   ## Enforces all safety rules, atomically writes `state/package-pins.cbor`
   ## (incrementing revision) BEFORE registering the pin in the Runtime engine.
+  ## [G967 on] `expectedRoot`: the approved manifest commitment's value root,
+  ## kept with the pin and checked at each `create_module` (`checkCreated`).
   if mgr == nil:
     return err((ecNotReady, "runtime package pins are not available"))
   mgr.ensureReplayed()
@@ -561,10 +567,13 @@ proc setRuntimePin*(
       return err((ecModule, error))
     checkPinAllowed(ctx, doc.pins, module, package, version).isOkOr:
       return err((ecInvalidParams, error))
+    if expectedRoot.isSome and expectedRoot.get.len != 32:
+      return err((ecInvalidParams, "expected_manifest_root must be 32 bytes"))
     let entry = LcnPackagePinEntry(
       module: module,
       package: package,
       version: version,
+      expected_manifest_root: expectedRoot,
       requested_by: LcnPackagePinPeer(uid: uid, pid: pid),
       recorded_at_ms: nowMs(),
     )
@@ -592,6 +601,39 @@ proc setRuntimePin*(
     logInfo(
       "package pin: module " & module & " -> " & package & "@" & version & " (rev " &
         $doc.revision & ") from uid " & $uid & " pid " & $pid
+    )
+  ok()
+
+proc checkCreated*(mgr: PinManager, module, instance: string): Result[void, string] =
+  ## [G967 on; plan §2.6, F4] When `module`'s pin carries an expected manifest
+  ## root, the instance `create_module` just made must carry that commitment in
+  ## its verified handoff, under the pinned commitment model, hash profile and
+  ## suite. An error says why it does not; the caller retires the instance and
+  ## issues none of its automatic grants. No pin, or a pin with no expected
+  ## root: nothing to check.
+  if mgr == nil:
+    return ok()
+  var expected = Opt.none(seq[byte])
+  withLock mgr.lock:
+    let doc = readPackagePins(Session(dir: $mgr.sessionDir)).valueOr:
+      return err("the package pins cannot be read: " & error)
+    for p in doc.pins:
+      if p.module == module:
+        expected = p.expected_manifest_root
+  if expected.isNone:
+    return ok()
+  let h = runtimeInstanceHandoff(mgr.rt, instance).valueOr:
+    return err("its verified handoff cannot be read: " & error.message)
+  if not h.resolved:
+    return err("its handoff is not verified yet")
+  let c = h.manifestCommitment
+  if c.commitmentModel != CommitmentModelId or c.hashProfile != HashProfileId or
+      c.hashSuite != HashSuiteId:
+    return err("its manifest commitment uses another model, profile or suite")
+  if @(c.valueRoot) != expected.get:
+    return err(
+      "its manifest commitment differs from the approved one (the package " & h.package &
+        "@" & h.version & " changed after the approval)"
     )
   ok()
 

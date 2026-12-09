@@ -767,6 +767,73 @@ when defined(posix) or defined(windows):
       check c.ctl("grant", "revoke", "a", "b").code == 1
       check stopDaemonProc(d) == 0
 
+    test "[G967 on; plan §2.6, F4] an install whose manifest commitment differs from the approved one creates no instance":
+      let c = newCase()
+      check c.initWith(baseConfig(allowPins = true)).code == 0
+      c.stock()
+      c.addAnchor("org1", orgPub1, "logos.meter")
+      var d = c.readyWithCatalog()
+      c.installPackage(d, "logos.meter", "1.0.0")
+      c.installPackage(d, "logos.meter", "2.0.0")
+
+      proc valueRoot(ver: string): string =
+        let (code, j, raw) = c.ctlJson("package", "inspect", "logos.meter", ver)
+        checkpoint raw
+        check code == 0
+        j{"result"}{"inspection"}{"manifest_commitment"}{"value_root"}.getStr
+
+      let approved = valueRoot("1.0.0")
+      let other = valueRoot("2.0.0")
+      check approved.len == 64 and other.len == 64 and approved != other
+
+      # Usage: the flag needs --package and 64 hex digits.
+      check c.ctl("module", "create", "meter_module", "--expect-commitment", approved).code ==
+        1
+      check c.ctl(
+        "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+        "--expect-commitment", "abcd",
+      ).code == 1
+
+      # The approval named another commitment: refused, the instance it made is
+      # retired, and no automatic grant is issued.
+      let (bc, bj, braw) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+        "--expect-commitment", other, "--request-key", "commit-k1",
+      )
+      checkpoint braw
+      check bc != 0
+      check "differs from the approved one" in braw
+      check "was retired" in braw
+      check bj{"result"}{"instance"}.getStr.len == 0
+      let (lc, lj, lraw) = c.ctlJson("module", "ls", "--module", "meter_module")
+      checkpoint lraw
+      check lc == 0 and lj{"result"}{"modules"}.getElems.len == 0
+      check "package auto-grant: issued " notin d.errText
+
+      # The commitment the approval named: created, with its two grants.
+      let (gc, gj, graw) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+        "--expect-commitment", approved, "--request-key", "commit-k2",
+      )
+      checkpoint graw
+      check gc == 0
+      let inst = gj{"result"}{"instance"}.getStr
+      check inst.len > 0
+      check d.autoGrantsOf(inst).len == 2
+
+      # The expected root is kept with the pin: across a restart, a create with
+      # no --package is checked the same way.
+      check stopDaemonProc(d) == 0
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      check c.reaches(d, PmInstance, "ready")
+      let (rc2, rj2, rraw2) =
+        c.ctlJson("module", "create", "meter_module", "--request-key", "commit-k3")
+      checkpoint rraw2
+      check rc2 == 0
+      check d.autoGrantsOf(rj2{"result"}{"instance"}.getStr).len == 2
+      check stopDaemonProc(d) == 0
+
     test "all runtime pin safety refusals and offline logosctl pin list/remove":
       let c = newCase()
       # Start 1: allow_runtime_pins OFF (default).

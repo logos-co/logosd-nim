@@ -525,6 +525,39 @@ proc stopTarget(s: ptr Server, params: seq[byte]): Opt[(string, string)] =
     return Opt.none((string, string))
   Opt.some((q.module, r.modules[0].instance.get))
 
+proc retireCreated(s: ptr Server, instance: string): Result[void, string] =
+  ## [G967 on] Retires an instance this server's `create_module` just made and
+  ## nobody started: its execution revision from `list_modules`, its address
+  ## from `get_self`'s Runtime.
+  let selfReq = LogosNSRuntimeControlGetSelfRequest().encode.valueOr:
+    return err(error)
+  let me = rcCall(s, "get_self", selfReq, MaxDeadlineMs)
+  if me.code != ecOk:
+    return err("get_self: " & $me.code)
+  let self = LogosNSRuntimeControlGetSelfResponse.decode(me.response).valueOr:
+    return err("get_self does not decode: " & error)
+  let list = LogosNSRuntimeControlListModulesRequest(instance: Opt.some(instance)).encode.valueOr:
+    return err(error)
+  let lo = rcCall(s, "list_modules", list, MaxDeadlineMs)
+  if lo.code != ecOk:
+    return err("list_modules: " & $lo.code)
+  let r = LogosNSRuntimeControlListModulesResponse.decode(lo.response).valueOr:
+    return err("list_modules does not decode: " & error)
+  if r.modules.len != 1 or r.modules[0].execution.isNone:
+    return err("list_modules does not name " & instance & " with an execution revision")
+  let req = LogosNSRuntimeControlRetireModuleRequest(
+    target: LogosNSRuntimeModuleInstanceAddress(
+      module_instance_id: instance,
+      runtime_instance_id: self.consumer.runtime_instance_id,
+    ),
+    expected_execution_revision: r.modules[0].execution.get.revision,
+  ).encode.valueOr:
+    return err(error)
+  let ro = rcCall(s, "retire_module", req, MaxDeadlineMs)
+  if ro.code != ecOk:
+    return err("retire_module: " & $ro.code)
+  ok()
+
 proc stopAccepted(o: Outcome): bool =
   ## The Runtime took the stop: an answer carrying the module's state. An
   ## error, an error map or no answer is not (G564: an unknown outcome is
@@ -648,7 +681,10 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
     let pin = m.command.arm_lcn_Ctl_pin_command
     what = "set-package-pin"
     let mgr = currentPinManager()
-    let pr = setRuntimePin(mgr, pin.module, pin.package, pin.version, c.uid, c.pid)
+    let pr = setRuntimePin(
+      mgr, pin.module, pin.package, pin.version, c.uid, c.pid,
+      pin.expected_manifest_root,
+    )
     if pr.isOk:
       result = okReply(s.production, Opt.none(seq[byte]))
       outcome = "ok"
@@ -937,14 +973,32 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
       deadline,
       cancelAtClose = kind != LcnCtlMethodKind.Shutdown_runtime,
     )
+    var refusedCreate = Opt.none(string)
     if kind == LcnCtlMethodKind.Create_module and o.code == ecOk:
       let made = LogosNSRuntimeControlCreateModuleResponse.decode(o.response)
       if made.isOk and
           made.get.kind ==
           LogosNSRuntimeControlCreateModuleResponseKind.Map_instance_module:
-        onInstanceCreated(
-          currentPinManager(), made.get.arm_Map_instance_module.instance
-        )
+        let x = made.get.arm_Map_instance_module
+        # [G967 on; plan §2.6, F4] An approved commitment binds the create: on a
+        # mismatch the instance is retired before anyone can start it, and gets
+        # no automatic grant.
+        let checked = checkCreated(currentPinManager(), x.module, x.instance)
+        if checked.isErr:
+          let retired = retireCreated(s, x.instance)
+          let tail =
+            if retired.isOk:
+              "; " & x.instance & " was retired"
+            else:
+              "; retiring " & x.instance & " failed (" & retired.error & ")"
+          logWarn(
+            "logosctl: create_module of " & x.module & " refused: " & checked.error &
+              tail
+          )
+          refusedCreate =
+            Opt.some(clipped("create_module refused: " & checked.error & tail))
+        else:
+          onInstanceCreated(currentPinManager(), x.instance)
     if target.isSome and report.undoable and not stopAccepted(o):
       # [IMPL-DECISION G564] Refused or unanswered after a preparation.
       let (module, instance) = target.get
@@ -966,8 +1020,14 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
         "logosctl: shutdown_runtime was refused (" & $o.code &
           "): the preparation ends: " & e.summary
       )
-    result = replyOf(s, o)
-    outcome = $o.code
+    if refusedCreate.isSome:
+      result = rcErrorReply(
+        s.production, uint8(ord(ecInvalidParams)), refusedCreate, Opt.none(seq[byte])
+      )
+      outcome = $ecInvalidParams
+    else:
+      result = replyOf(s, o)
+      outcome = $o.code
   logInfo(
     "logosctl: " & what & " from uid " & $c.uid & " pid " & pidText(c.pid) & ": " &
       outcome

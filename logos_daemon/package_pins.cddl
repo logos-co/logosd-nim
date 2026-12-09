@@ -9,10 +9,12 @@ lcn.package_pins = {
   pins: [* lcn.package_pin_entry],
 }
 
+; expected_manifest_root [G967 on]: set-package-pin's, kept with the pin.
 lcn.package_pin_entry = {
   module: tstr .size (1..64),
   package: tstr .size (1..128),
   version: tstr .size (1..128),
+  ? expected_manifest_root: bstr .size 32,
   requested_by: lcn.package_pin_peer,
   recorded_at_ms: uint64,
 }
