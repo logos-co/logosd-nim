@@ -64,7 +64,7 @@ from logos_sdk_common/pins import CommitmentModelId, HashProfileId, HashSuiteId
 import logos_sdk_common/contracts/generated/lcn_storage_fetch_root
 import logos_core/orchestration/[settings, needs]
 import ./cli/callsettings
-import ./ui_views/[basecamp_view_configuration_types, viewsettings]
+import ./ui_views/viewsettings
 from logos_core/pm/contractset import pmContractSet
 import ./[config, remoteexposure, session, trustfile]
 
@@ -83,6 +83,7 @@ const
   AmbientConstraints* = [0xA0'u8] ## host-ambient's constraints: the empty map
   OrchestratorState* = "orchestrator"
   AuthorityState* = "authority"
+  ShellState* = "basecamp_shell" ## [G976] basecamp_shell's, for its protected input
   ModuleHostName* =
     when defined(windows): "logos-module-host.exe" else: "logos-module-host" ## [G264]
   LibexecHost* = ".." / "libexec" / "logos-core" / ModuleHostName
@@ -107,10 +108,11 @@ const
     "get_self", "list_modules", "describe_provider", "establish_route", "renew_route",
     "close_route",
   ] ## [G345] S6: what the lcn_call instance may call
-  ViewRcMethods* =
-    ["get_self", "describe_provider", "establish_route", "renew_route", "close_route"]
-    ## [G967 on] what a basecamp_view instance calls on Runtime Control: routes to
-    ## its targets by their roots, and their descriptions; no `list_modules`
+  ViewRcMethods* = ["get_self", "establish_route", "renew_route", "close_route"]
+    ## [G967 on, G975] what every basecamp_view instance calls on Runtime
+    ## Control: its own id and routes to its targets by their roots; no
+    ## `list_modules`. `describe_provider`: basecamp_shell by its own rule, a
+    ## view only on its backend, through its grant (Fable's §2)
   PmReadMethods* = [
     "inspect_package", "list_installed_packages", "list_packages",
     "watch_installed_packages",
@@ -726,6 +728,9 @@ proc systemRules*(
       subjectOf("modules", [ViewModule]),
       rcScope(ViewRcMethods, Opt.none(seq[string])),
     )
+    rules.add rule(
+      "allow", shellSubject, rcScope(["describe_provider"], Opt.none(seq[string]))
+    )
     rules.add denyRule(
       "consumer-denied", shellSubject, rcScope(newSeq[string](), Opt.none(seq[string]))
     )
@@ -989,12 +994,14 @@ func permissionsOf(dc: LcnDaemonConfig, cli: bool, shell = false): LcnAppPermiss
       )
     )
   if shell:
-    # [G967 on] basecamp_shell runs in `process`, as lcn_call.
+    # [G967 on] basecamp_shell runs in `process`, as lcn_call; [G975] so does
+    # each app's view instance, created at run time (module-wide).
     initial.add(
       LcnAppInitialSettings(
         module: ViewModule, instance: Opt.some(ShellInstance), permissions: @[ambient()]
       )
     )
+    initial.add(LcnAppInitialSettings(module: ViewModule, permissions: @[ambient()]))
   if dc.package_manager.isSome:
     let pmSandbox =
       dc.package_manager.get.placement.isSome and
@@ -1277,33 +1284,47 @@ proc shellTargets*(c: DaemonConfig): Result[seq[BasecampViewTarget], string] =
     )
   ok(targets)
 
-proc shellRecord(
-    s: Session, c: DaemonConfig, artifact: LcnAppArtifact
-): Result[LcnAppModule, string] =
-  ## [G967 on] basecamp_shell: hosted, its settings provisioned.
+proc shellSettings*(s: Session, c: DaemonConfig): Result[seq[byte], string] =
+  ## [G967 on, G976] basecamp_shell's settings: its protected input.
   let targets = ?shellTargets(c)
-  let settings = BasecampViewSettings(
-    socket: shellSocketPath(s, c),
-    shape:
-      BasecampViewSettingsShapeChoice(kind: BasecampViewSettingsShapeChoiceKind.Shell),
-    deployment: deploymentOf(c),
-    targets: targets,
-    idle_timeout_ms: uint32(c.uiViews.get.idleTimeoutMs),
-  )
-  let declaration = ?basecampViewDeclaration()
-  let provisioned = ?encodeSettings(settings)
-  ok(
-    LcnAppModule(
-      instance: ShellInstance,
-      module: ViewModule,
-      implementation: LcnAppImplementation(
-        kind: LcnAppImplementationKind.Process_hosted_dynamic,
-        arm_Process_hosted_dynamic:
-          LcnAppImplementationARProcessHostedDynamicMap(artifact: artifact),
-      ),
-      configuration: Opt.some(declaration),
-      provisioned_configuration: Opt.some(provisioned),
+  encodeSettings(
+    BasecampViewSettings(
+      socket: shellSocketPath(s, c),
+      shape:
+        BasecampViewSettingsShapeChoice(kind: BasecampViewSettingsShapeChoiceKind.Shell),
+      deployment: deploymentOf(c),
+      targets: targets,
+      idle_timeout_ms: uint32(c.uiViews.get.idleTimeoutMs),
     )
+  )
+
+func shellRecord(artifact: LcnAppArtifact): LcnAppModule =
+  ## [G967 on, G976] basecamp_shell: hosted, in `process`; its settings are its
+  ## protected input, so it has a state assignment and no configuration.
+  LcnAppModule(
+    instance: ShellInstance,
+    module: ViewModule,
+    implementation: LcnAppImplementation(
+      kind: LcnAppImplementationKind.Process_hosted_dynamic,
+      arm_Process_hosted_dynamic:
+        LcnAppImplementationARProcessHostedDynamicMap(artifact: artifact),
+    ),
+    state_assignment: Opt.some(ShellState),
+  )
+
+func viewDeclaration(artifact: LcnAppArtifact): LcnAppDeclaration =
+  ## [G975, G976] An app's view instance: what logosd's own `create_module` of
+  ## `basecamp_view` makes (the pairing, `ctlmodule.nim`). The artifact is
+  ## basecamp_shell's, whose digest logosd composes; `persistent_state` gives
+  ## each instance the state directory its protected input needs (G400).
+  LcnAppDeclaration(
+    module: ViewModule,
+    implementation: LcnAppImplementation(
+      kind: LcnAppImplementationKind.Process_hosted_dynamic,
+      arm_Process_hosted_dynamic:
+        LcnAppImplementationARProcessHostedDynamicMap(artifact: artifact),
+    ),
+    persistent_state: Opt.some(true),
   )
 
 proc cliRecord(
@@ -1394,14 +1415,23 @@ proc pmInputOf(
   ok(encodeCbor(cborMap(entries)))
 
 proc protectedInputsOf(
-    c: DaemonConfig, cliComposed, shellComposed: bool, modules: openArray[LcnAppModule]
+    c: DaemonConfig,
+    cliComposed, shellComposed: bool,
+    modules: openArray[LcnAppModule],
+    shellInput: Opt[seq[byte]],
 ): Result[Opt[seq[LcnAppProtectedInput]], string] =
   ## [IMPL-DECISION G399, G400] With `package_manager`, its instance's
-  ## `lcn.pm_input`, the one protected realization input logosd writes.
-  if c.pm.isNone:
+  ## `lcn.pm_input`; [G976] with `ui_views`, basecamp_shell's settings. An app's
+  ## view instance gets its own at run time (`runtimeReplaceProtectedInput`).
+  var inputs: seq[LcnAppProtectedInput]
+  if c.pm.isSome:
+    let input = ?pmInputOf(c, cliComposed, shellComposed, modules)
+    inputs.add(LcnAppProtectedInput(instance: c.pm.get.instance, input: input))
+  if shellInput.isSome:
+    inputs.add(LcnAppProtectedInput(instance: ShellInstance, input: shellInput.get))
+  if inputs.len == 0:
     return ok(Opt.none(seq[LcnAppProtectedInput]))
-  let input = ?pmInputOf(c, cliComposed, shellComposed, modules)
-  ok(Opt.some(@[LcnAppProtectedInput(instance: c.pm.get.instance, input: input)]))
+  ok(Opt.some(inputs))
 
 # Composition ------------------------------------------------------------------------
 
@@ -1477,6 +1507,8 @@ proc compose*(
   if cliArt.isSome:
     modules.add(?cliRecord(s, c, cliArt.get))
   var shellComposed = false
+  var shellInput = Opt.none(seq[byte])
+  var declarations = dc.declarations
   if c.uiViews.isSome:
     var art = viewArtifact(c, exe)
     if art.isNone and viewCompanion:
@@ -1485,7 +1517,11 @@ proc compose*(
       return err(
         "ui_views: this logosd has no basecamp_view library; give ui_views.artifact"
       )
-    modules.add(?shellRecord(s, c, art.get))
+    modules.add(shellRecord(art.get))
+    shellInput = Opt.some(?shellSettings(s, c))
+    var decls = declarations.get(@[])
+    decls.add(viewDeclaration(art.get))
+    declarations = Opt.some(decls)
     shellComposed = true
   var policy = LcnAppPolicy(kind: LcnAppPolicyKind.Allow_all)
   if dc.policy.kind == LcnDcPolicyKind.Capability_authority:
@@ -1541,7 +1577,8 @@ proc compose*(
   var remoteProgram = r.remote_program
   if c.remote.enabled and remoteProgram.isNone:
     remoteProgram = defaultRemoteProgram(exe)
-  let protectedInputs = ?protectedInputsOf(c, cliArt.isSome, shellComposed, modules)
+  let protectedInputs =
+    ?protectedInputsOf(c, cliArt.isSome, shellComposed, modules, shellInput)
   var app = LcnAppConfig(
     runtime: LcnAppRuntime(
       work_dir: s.workDir,
@@ -1567,7 +1604,7 @@ proc compose*(
     # [IMPL-DECISION G568] As the operator wrote them; the host checks them
     # (DECISIONS G561), and `checkDaemonConfig` refused system names.
     stop_deadlines: dc.stop_deadlines,
-    declarations: dc.declarations,
+    declarations: declarations,
     routing: dc.routing,
     transport: dc.transport,
     permissions: Opt.some(permissionsOf(dc, cliArt.isSome, shellComposed)),

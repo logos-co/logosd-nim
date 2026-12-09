@@ -189,8 +189,9 @@ lcn.dc_cli = {
 ; companion library installed with logosd, whose BLAKE3-256 is compiled in. Its
 ; targets are the composed Package Manager (its read methods) and, with intents,
 ; the intents module's instance (its presenter methods). Each UI app's view
-; instance (logos_view_<pair>) is created with the app's backend by logosctl
-; module create --package, never from this section.
+; instance (its id the Runtime's, named only by the pair record) is created
+; with the app's backend by logosctl module create --package, never from this
+; section.
 ; - socket_dir: where basecamp_shell binds basecamp-shell.sock; owner-only, as
 ;   ctl.socket_dir; absent: run/.
 ; - idle_timeout_ms: 100 to 600000 (default 30000), every instance's.

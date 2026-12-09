@@ -1,6 +1,7 @@
 ## The basecamp_view module (DECISIONS G967 on; tier5-plans/basecamp-per-app-plan.md
 ## §2.1-§2.4): Logos Basecamp's presentation relay. logosd runs it as each UI app's
-## view instance (`logos_view_<pair>`) and as the shell's instance (`basecamp_shell`).
+## view instance (its id the Runtime's, named by the pair record) and as the
+## shell's instance (`basecamp_shell`).
 ##
 ## A consumer-only `hosted_dynamic` module, placement `process`, compiled `--mm:orc`
 ## ([G277]). It binds its owner-only socket in initialization and serves it only once
@@ -51,7 +52,8 @@ import logos_core/runtime/bell
 import logos_core/transport/io/[peercred, sock]
 import ../logging
 from ../ctlwire import isSameOwner, userText, peerOf
-import ./[basecamp_view_configuration_types, basecamp_view_kit, files, wire]
+from logos_core/runtime/protinput import readProtectedInput
+import ./[basecamp_view_kit, files, viewsettings, wire]
 
 when defined(posix):
   import std/posix except Stat
@@ -1933,12 +1935,28 @@ proc sortedAccess(t: BasecampViewTarget): BasecampViewTarget =
     xs.sort(byBytes)
     result.subscribe_events = Opt.some(xs)
 
+proc settingsOf*(stateDir: Opt[string]): Result[BasecampViewSettings, string] =
+  ## [G976; Fable's basecamp-stage2-points §4 condition 2] The instance's
+  ## settings are its protected realization input, which only the embedding
+  ## host sets (G400): no state directory, no input or an input that does not
+  ## decode fails the initialization, and nothing is bound. A leftover file
+  ## cannot stand in: the Loader removes it before an attempt without input.
+  if stateDir.isNone:
+    return err("no state directory, so no protected input: logosd composes none")
+  let raw = readProtectedInput(stateDir.get, MaxViewSettingsBytes).valueOr:
+    return err("the protected input: " & error)
+  if raw.isNone:
+    return err("no protected input: logosd has not provisioned this instance")
+  let config = ?decodeSettings(raw.get)
+  ?checkSettings(config)
+  ok(config)
+
 proc initModule(
-    _: type ViewServer, init: ModuleInit, config: BasecampViewSettings
+    _: type ViewServer, init: ModuleInit
 ): Result[ViewServer, InvocationFailure] =
   checkBinding(init.services.runtimeControl).isOkOr:
     return fail("the Runtime Control binding: " & $error)
-  checkSettings(config).isOkOr:
+  let config = settingsOf(init.stateDir).valueOr:
     return fail(error)
   let view = config.shape.kind == BasecampViewSettingsShapeChoiceKind.View
   let bound = bindSocket(config.socket).valueOr:

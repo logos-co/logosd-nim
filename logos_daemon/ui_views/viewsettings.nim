@@ -1,42 +1,44 @@
-## basecamp_view's configuration, for the host that composes its instances
-## (DECISIONS G967 on; tier5-plans/basecamp-per-app-plan.md §2.1, §2.4).
+## basecamp_view's settings, for the host that composes its instances
+## (DECISIONS G967 on, G976; tier5-plans/basecamp-per-app-plan.md §2.1, §2.4).
 ##
-## The value is `basecamp_view.settings` (`settings.cddl`): logosd provisions it
-## at every start (`provisioned_configuration`), from daemon-config `ui_views`
-## for `basecamp_shell` and from the pair record for an app's view instance, and
-## the trust file; the instance reads it once, at initialization.
+## The value is `basecamp_view.settings` (`settings.cddl`), canonical CBOR. It is
+## each instance's protected realization input (G400), never a configuration:
+## logosd sets it at every start, for `basecamp_shell` from daemon-config
+## `ui_views` (`protected_inputs`) and for an app's view instance from the pair
+## record (`runtimeReplaceProtectedInput`), with the trust file's designation.
+## The instance reads it once, at initialization, and fails without it.
 
 {.push raises: [], gcsafe.}
 
 import results
-import logos_sdk_common/contracts/rc_types
-import ./basecamp_view_kit
+import ./view_settings_types
 
-export results, basecamp_view_configuration_types
+export results, view_settings_types
 
 const
   BasecampViewArtifactId* = "basecamp_view"
   ShellSocketName* = "basecamp-shell.sock"
     ## basecamp_shell's, in `run/` or `ui_views.socket_dir`
   ViewsDirName* = "views" ## `run/views/`: the view instances' sockets, `v<pair>.sock`
-  SettingsDocument* = staticRead("settings.cddl")
-  SettingsRoot* = "basecamp_view.settings"
+  MaxViewSettingsBytes* = 16 * 1024
+    ## [G976; Fable's basecamp-stage2-points §4] a few KiB: core never frees a
+    ## run-time instance's input before logosd restarts
 
 proc encodeSettings*(s: BasecampViewSettings): Result[seq[byte], string] =
-  encode(s)
+  ## Canonical: equal settings give equal bytes (their digest keys the
+  ## realization request, G400).
+  let bytes = s.encode.valueOr:
+    return err("the view settings do not encode: " & error)
+  if bytes.len > MaxViewSettingsBytes:
+    return err("the view settings exceed " & $MaxViewSettingsBytes & " bytes")
+  ok(bytes)
 
-proc basecampViewDeclaration*(): Result[seq[byte], string] =
-  encode(
-    LogosNSModuleConfigurationConfigurationDeclaration(
-      schema: LogosNSModuleConfigurationSchemaBinding(
-        document: SettingsDocument,
-        root: SettingsRoot,
-        schema_commitment: LogosNSModuleConfigurationSchemaCommitment(
-          schema_root: @(configurationRoots.schemaRoot),
-          schema_subtree_root: @(configurationRoots.subtreeRoot),
-        ),
-      )
-    )
+proc decodeSettings*(bytes: openArray[byte]): Result[BasecampViewSettings, string] =
+  if bytes.len > MaxViewSettingsBytes:
+    return err("the view settings exceed " & $MaxViewSettingsBytes & " bytes")
+  BasecampViewSettings.decode(bytes).mapErr(
+    proc(e: string): string =
+      "the protected input is not basecamp_view.settings: " & e
   )
 
 {.pop.}

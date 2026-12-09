@@ -36,9 +36,7 @@ suite "daemon.nim-types: the daemon's generated modules (D29)":
       )
     check generatedUiViewTypes().get == readFile(uiViewTypesPath)
     check generatedBasecampViewTypes().get == readFile(basecampViewTypesPath)
-    check generatedBasecampViewConfigTypes().get == readFile(
-      basecampViewConfigTypesPath
-    )
+    check generatedViewSettingsTypes().get == readFile(viewSettingsTypesPath)
     check generatedBasecampViewKit().get == readFile(basecampViewKitPath)
     for kind in ExportListKind:
       checkpoint basecampViewExportsPath(kind)
@@ -53,7 +51,7 @@ suite "daemon.nim-types: the daemon's generated modules (D29)":
       evstoreTypesPath, ctlTypesPath, logosctlTypesPath, logosctlKitPath, cliTypesPath,
       lcnCallTypesPath, lcnCallConfigTypesPath, lcnCallKitPath, localStoreTypesPath,
       localStoreConfigTypesPath, localStoreKitPath, uiViewTypesPath,
-      basecampViewTypesPath, basecampViewConfigTypesPath, basecampViewKitPath,
+      basecampViewTypesPath, viewSettingsTypesPath, basecampViewKitPath,
     ]:
       checkpoint path
       check stamp in readFile(path)

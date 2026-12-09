@@ -341,12 +341,10 @@ const
   uiViewTypesPath* = "logos_daemon/ui_views/ui_view_types.nim"
   uiViewPrimary* = "logos_daemon/ui_views/ui_view.cddl"
   basecampViewPrimary* = "logos_daemon/ui_views/basecamp_view.cddl"
-  basecampViewConfig* = "logos_daemon/ui_views/settings.cddl"
-  basecampViewConfigRoot* = "basecamp_view.settings"
+  viewSettingsPrimary* = "logos_daemon/ui_views/settings.cddl"
   basecampViewTypesPath* = "logos_daemon/ui_views/basecamp_view_types.nim"
   basecampViewKitPath* = "logos_daemon/ui_views/basecamp_view_kit.nim"
-  basecampViewConfigTypesPath* =
-    "logos_daemon/ui_views/basecamp_view_configuration_types.nim"
+  viewSettingsTypesPath* = "logos_daemon/ui_views/view_settings_types.nim"
   basecampViewExportsDir* = "logos_daemon/ui_views"
 
 proc generatedUiViewTypes*(): Result[string, string] =
@@ -366,20 +364,11 @@ proc generatedUiViewTypes*(): Result[string, string] =
     err(e.msg)
 
 proc basecampViewKitParts(): Result[(ContractSet, KitOptions), string] =
+  ## [G976] No configuration: each instance's settings are its protected
+  ## realization input (G400), for basecamp_shell and each view alike.
   try:
     let set = ?acceptContractSet(readFile(basecampViewPrimary), [], [], AcceptOptions())
-    let cfg = ?configurationSet(readFile(basecampViewConfig))
-    ok(
-      (
-        set,
-        KitOptions(
-          importPrefix: SdkImportRoot,
-          configuration: Opt.some(
-            KitConfiguration(set: cfg, root: basecampViewConfigRoot, live: false)
-          ),
-        ),
-      )
-    )
+    ok((set, KitOptions(importPrefix: SdkImportRoot)))
   except IOError as e:
     err(e.msg)
 
@@ -387,9 +376,18 @@ proc generatedBasecampViewTypes*(): Result[string, string] =
   let (set, _) = ?basecampViewKitParts()
   nimModule(set, NimOptions(importPrefix: CommonImportRoot), false)
 
-proc generatedBasecampViewConfigTypes*(): Result[string, string] =
-  let (set, opts) = ?basecampViewKitParts()
-  configurationTypesModule(set, opts.configuration.get, opts)
+proc generatedViewSettingsTypes*(): Result[string, string] =
+  ## [G976] basecamp_view's settings, its protected input's format, for
+  ## `logos_daemon/ui_views/viewsettings.nim`.
+  try:
+    let set = ?acceptContractSet(readFile(viewSettingsPrimary), [], [], AcceptOptions())
+    nimModule(
+      set,
+      NimOptions(importPrefix: CommonImportRoot, schemaAccessor: "viewSettingsSchema"),
+      false,
+    )
+  except IOError as e:
+    err(e.msg)
 
 proc generatedBasecampViewKit*(): Result[string, string] =
   let (set, opts) = ?basecampViewKitParts()

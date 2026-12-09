@@ -51,8 +51,8 @@ proc main() =
   echo uiViewTypesPath
   writeFile(basecampViewTypesPath, generatedBasecampViewTypes().get)
   echo basecampViewTypesPath
-  writeFile(basecampViewConfigTypesPath, generatedBasecampViewConfigTypes().get)
-  echo basecampViewConfigTypesPath
+  writeFile(viewSettingsTypesPath, generatedViewSettingsTypes().get)
+  echo viewSettingsTypesPath
   writeFile(basecampViewKitPath, generatedBasecampViewKit().get)
   echo basecampViewKitPath
   for kind in ExportListKind:

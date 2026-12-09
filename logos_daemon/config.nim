@@ -55,8 +55,6 @@ const
   ShellInstance* = "basecamp_shell"
     ## [G967 on] the shell's own consumer instance of basecamp_view (`ui_views`)
   ViewModule* = "basecamp_view" ## [G967 on] Basecamp's presentation relay
-  ViewInstancePrefix* = "logos_view_"
-    ## [G967 on] the view instances' ids, `logos_view_<pair>`: only pairing names one
   PmInstance* = "package_manager"
     ## [G491] the Package Manager's reserved instance id, which logosd composes
   PmModule* = PackageManagerModule ## [SPEC RUNTIME l.293; PM App A]
@@ -209,8 +207,9 @@ type
     remote*: RemoteSettings
 
 func isReservedInstance*(id: string): bool =
-  ## [G967 on] The `logos_view_` prefix too: a view instance's id names its pair.
-  id in ReservedInstances or id.startsWith(ViewInstancePrefix)
+  ## [G975] No prefix: a view instance's id is the Runtime's (RUNTIME l.3492),
+  ## and which app it serves comes from the pair record alone.
+  id in ReservedInstances
 
 func isReservedModule*(name: string): bool =
   name in ReservedModules

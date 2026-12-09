@@ -5,41 +5,23 @@
 ## for a `ref object` type `T` (each must be gcsafe and raise nothing; any of
 ## them may run on any thread, concurrently with the others, INTERFACE §2.8):
 ##
-##   proc initModule(_: type T, init: ModuleInit, config: BasecampViewSettings): Result[T, InvocationFailure]
+##   proc initModule(_: type T, init: ModuleInit): Result[T, InvocationFailure]
 ##   proc destroyModule(m: T) # optional
 
 #!fmt: off
 {.push raises: [], gcsafe.}
 
 import logos_sdk/kit
-import ./[basecamp_view_types, basecamp_view_configuration_types]
+import ./basecamp_view_types
 
-export kit, basecamp_view_types, basecamp_view_configuration_types
+export kit, basecamp_view_types
 
 const
   moduleName* = "basecamp_view"
-  primaryDocument = "; -- metadata --\x0A_module = \"basecamp_view\"\x0A\x0A; The Logos Basecamp presentation relay (DECISIONS G967 on;\x0A; tier5-plans/basecamp-per-app-plan.md section 2): a consumer-only\x0A; hosted_dynamic module with no method and no event. logosd runs it as each UI\x0A; app\'s view instance (logos_view_<pair>, whose one target is that app\'s backend)\x0A; and as the shell\'s instance basecamp_shell (whose targets are the Package\x0A; Manager and the intents module). Each instance runs in its own Module Host\x0A; (placement \"process\", compiled with --mm:orc for marked contracts [G277]),\x0A; serves one owner-only socket (ui_view.cddl), and makes calls and event\x0A; subscriptions on its targets through its own Runtime Control binding and\x0A; routes, under its own grants. Route handles and route tickets never cross the\x0A; socket. Its startup-only configuration is settings.cddl, provisioned by logosd\x0A; at every start.\x0A\x0Abasecamp_view.name = \"basecamp_view\"\x0A"
+  primaryDocument = "; -- metadata --\x0A_module = \"basecamp_view\"\x0A\x0A; The Logos Basecamp presentation relay (DECISIONS G967 on;\x0A; tier5-plans/basecamp-per-app-plan.md section 2): a consumer-only\x0A; hosted_dynamic module with no method and no event. logosd runs it as each UI\x0A; app\'s view instance (its id the Runtime\'s; one target, that app\'s backend)\x0A; and as the shell\'s instance basecamp_shell (whose targets are the Package\x0A; Manager and the intents module). Each instance runs in its own Module Host\x0A; (placement \"process\", compiled with --mm:orc for marked contracts [G277]),\x0A; serves one owner-only socket (ui_view.cddl), and makes calls and event\x0A; subscriptions on its targets through its own Runtime Control binding and\x0A; routes, under its own grants. Route handles and route tickets never cross the\x0A; socket. Its startup-only configuration is settings.cddl, provisioned by logosd\x0A; at every start.\x0A\x0Abasecamp_view.name = \"basecamp_view\"\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
   declaresEvents = false
-
-const
-  configurationDocument = "; basecamp_view configuration (DECISIONS G967 on): what logosd provisions for a\x0A; basecamp_view instance at every start, from the pair record\x0A; (state/view-pairs.cbor) for an app\'s view instance, or from daemon-config\x0A; ui_views for basecamp_shell, and from the trust file. Startup-only\x0A; configuration; never from a client.\x0A\x0Abasecamp_view.settings = {\x0A  ; The owner-only socket the instance binds (ui_view.cddl).\x0A  socket: tstr .size (1..1024),\x0A  ; \"view\": an app\'s view instance, with exactly one target; serves a \"view\" and\x0A  ; a \"shell\" connection. \"shell\": basecamp_shell; serves one \"shell\" connection.\x0A  shape: \"view\" / \"shell\",\x0A  ; The trust file\'s development switch (D27).\x0A  deployment: \"production\" / \"non-production\",\x0A  ; The instances this one calls, in the index order the wire uses: exactly one\x0A  ; for \"view\", one or more for \"shell\" (checked by the instance at init).\x0A  targets: [* basecamp_view.target],\x0A  ; Socket I/O idle timeout in milliseconds (100-600000).\x0A  idle_timeout_ms: uint32,\x0A}\x0A\x0A; contract_root: the target\'s primary contract root. The instance opens its route\x0A; to the target by this root alone, checks that the route reached instance, and\x0A; describes the provider the route names (so it needs no list_modules).\x0A; methods, subscribe_events: the route\'s access, as declaration roots in ascending\x0A; order: what the instance\'s grant on this target allows, since the Capability\x0A; Authority never narrows a request (an app\'s view instance: absent, the whole\x0A; contract; basecamp_shell: the Package Manager\'s read methods and the intents\x0A; module\'s presenter methods).\x0Abasecamp_view.target = {\x0A  name: tstr .size (1..64),\x0A  instance: tstr .size (1..128),\x0A  contract_root: bstr .size 32,\x0A  ? methods: [* bstr .size 32],\x0A  ? subscribe_events: [* bstr .size 32],\x0A}\x0A"
-  configurationRoot* = "basecamp_view.settings" ## [SPEC CONFIG §2] the configuration value's type
-  configurationRoots* = ConfigurationRoots(
-    schemaRoot: [0x9A'u8, 0x6F, 0xE8, 0x1E, 0xC4, 0x72, 0x91, 0x3C, 0xD8, 0xDC, 0x62, 0x8E, 0x1B, 0x81, 0xE4, 0x8F,
-  0x61, 0x55, 0x6A, 0x38, 0xF6, 0x08, 0xAE, 0x0C, 0x8C, 0x42, 0x73, 0x43, 0x3F, 0x2A, 0x9C, 0xAB],
-    subtreeRoot: [0x9F'u8, 0x48, 0x29, 0xD5, 0xF4, 0xC3, 0x15, 0xC2, 0xA7, 0x1C, 0x4E, 0x27, 0xEA, 0x73, 0xAC, 0xB8,
-  0x01, 0xD9, 0x8C, 0x31, 0x7E, 0x6E, 0xF1, 0xE2, 0x02, 0xCA, 0xCD, 0x24, 0x9D, 0x7E, 0x73, 0xDC],
-  ) ## recomputed by lcn-gen from the document
-  liveReconfiguration* = false
-  noDocuments: array[0, string] = []
-
-perThread(
-  kitConfigurationSchema,
-  GeneratedSchema,
-  loadSchema(configurationDocument, noDocuments, noDocuments),
-)
 
 perThread(
   kitValidator,
@@ -50,9 +32,8 @@ perThread(
 template exportBasecampView*(T: typedesc) =
   ## Defines `basecamp_view`'s exported symbols over the handlers of `T`.
   proc basecampViewKitCreate(init: ModuleInit): Result[pointer, InvocationFailure] {.nimcall, gcsafe, raises: [].} =
-    var init = init
-    let config = ?kitConfiguration(init, configurationRoots, kitConfigurationSchema(), configurationRoot)
-    let r = initModule(T, init, fromChecked(BasecampViewSettings, config))
+    ?kitNoConfiguration(init)
+    let r = initModule(T, init)
     if r.isErr:
       return err(r.error)
     let instance = r.get

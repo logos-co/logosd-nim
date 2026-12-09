@@ -21,8 +21,7 @@ import
     [compose, config, ctlwire, daemon_config_types, session, sessioninit, trustfile]
 import
   ../logos_daemon/ui_views/[
-    basecamp_view_configuration_types, files, pairs, server, ui_view_types,
-    uiresource, viewsettings, wire,
+    files, pairs, server, ui_view_types, uiresource, viewsettings, wire,
   ]
 
 when defined(posix):
@@ -586,9 +585,16 @@ suite "ui_views.unit: daemon-config ui_views and basecamp_shell's composition":
         shell = Opt.some(m)
     check shell.isSome
     check shell.get.module == ViewModule
-    let st = BasecampViewSettings.fromChecked(
-      decodeCbor(shell.get.provisioned_configuration.get).expect("settings decode")
-    )
+    # [G976] Its settings are its protected input: no configuration.
+    check shell.get.configuration.isNone
+    check shell.get.provisioned_configuration.isNone
+    check shell.get.state_assignment == Opt.some(ShellState)
+    var shellInput = Opt.none(seq[byte])
+    for pi in app.protected_inputs.get:
+      if pi.instance == ShellInstance:
+        shellInput = Opt.some(pi.input)
+    let st = decodeSettings(shellInput.get).expect("settings decode")
+    check st.encode.get == shellInput.get # canonical
     check st.shape.kind == BasecampViewSettingsShapeChoiceKind.Shell
     check checkSettings(st).isOk
     check st.targets.len == 2
@@ -621,25 +627,35 @@ suite "ui_views.unit: daemon-config ui_views and basecamp_shell's composition":
         "ui_views without intents"
       )
     var n = 0
-    for m in p.composition.appConfig.modules:
-      if m.instance == ShellInstance:
-        let st = BasecampViewSettings.fromChecked(
-          decodeCbor(m.provisioned_configuration.get).expect("settings decode")
-        )
+    for pi in p.composition.appConfig.protected_inputs.get:
+      if pi.instance == ShellInstance:
+        let st = decodeSettings(pi.input).expect("settings decode")
         check st.targets.len == 1
         check st.targets[0].name == "package_manager"
         inc n
     check n == 1
+    # [G975] The declaration logosd's own create of a view uses: the shell's
+    # artifact, process placement, a state directory, no configuration; and
+    # the module-wide setting that placement needs.
+    var declared = 0
+    for d in p.composition.appConfig.declarations.get:
+      if d.module == ViewModule:
+        inc declared
+        check d.persistent_state == Opt.some(true)
+        check d.configuration.isNone
+        check d.implementation.kind == LcnAppImplementationKind.Process_hosted_dynamic
+    check declared == 1
+    var moduleWide = false
+    for x in p.composition.appConfig.permissions.get.initial.get:
+      if x.module == ViewModule and x.instance.isNone:
+        moduleWide = true
+    check moduleWide
     let none = prepared(daemonDiag("""{"artifact": """ & viewArt & "}", withPm = false))
     check none.isErr
     check "no target" in none.error
 
-  test "reserved names: basecamp_shell, logos_view_*, the module basecamp_view":
-    for (inst, module) in [
-      ("basecamp_shell", "x_module"),
-      ("logos_view_7", "x_module"),
-      ("x-1", "basecamp_view"),
-    ]:
+  test "[G975] reserved names: basecamp_shell and the module basecamp_view":
+    for (inst, module) in [("basecamp_shell", "x_module"), ("x-1", "basecamp_view")]:
       checkpoint inst & " " & module
       let m =
         """, {"instance": """" & inst & """", "module": """" & module &
