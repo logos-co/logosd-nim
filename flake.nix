@@ -101,7 +101,7 @@
 
       # CI's groups (the SDK's nix/ci-layout.nix), split into shards across runners. [DECISIONS G951]
       # On Linux 2 for orc-spec, refc and tsan, 3 for asan and msan, and for orc-release 2 on
-      # x86_64 and 1 on aarch64; on macOS 2 for orc-spec and refc, 1 for orc-release. A check of
+      # x86_64 and 1 on aarch64; on macOS 2 for orc-spec, refc and orc-release. A check of
       # 25 minutes or more heads its shard on Linux, so it starts with the job, as in core's flake.
       # The weights (nix/ci-weights.json) are run 47365409037's (32a5d44), measured by the SDK's
       # tools/ci_weights.py. The counts match .github/workflows/ci.yml's.
@@ -112,6 +112,8 @@
       # [IMPL] macOS's refc took 92 minutes at d5d7f2b (run 47664561047), 112 at ca32ede
       # (47720759918), and was cut off at its 120-minute limit at 9382d47 and 56f666e (47917511137,
       # 48144135716), the remote suites twice as long after the relock to core v0.6.0. Two shards.
+      # [IMPL] macOS's orc-release took 88 minutes at ca32ede, 96 at 9382d47 and 113 at 56f666e
+      # (runs 47720759918, 47917511137, 48144135716), 7 short of its limit. Two shards as well.
       legacyPackages = sdk.lib.forAllSystems (
         system:
         let
@@ -133,7 +135,7 @@
                 msan = 3;
               }
               .${group} or 1
-            else if group == "orc-spec" || group == "refc" then
+            else if group == "orc-spec" || group == "refc" || group == "orc-release" then
               2
             else
               1;
