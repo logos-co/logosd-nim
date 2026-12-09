@@ -56,5 +56,16 @@ proc main() =
   for kind in ExportListKind:
     writeFile(basecampBridgeExportsPath(kind), generatedBasecampBridgeExports(kind).get)
     echo basecampBridgeExportsPath(kind)
+  writeFile(uiViewTypesPath, generatedUiViewTypes().get)
+  echo uiViewTypesPath
+  writeFile(basecampViewTypesPath, generatedBasecampViewTypes().get)
+  echo basecampViewTypesPath
+  writeFile(basecampViewConfigTypesPath, generatedBasecampViewConfigTypes().get)
+  echo basecampViewConfigTypesPath
+  writeFile(basecampViewKitPath, generatedBasecampViewKit().get)
+  echo basecampViewKitPath
+  for kind in ExportListKind:
+    writeFile(basecampViewExportsPath(kind), generatedBasecampViewExports(kind).get)
+    echo basecampViewExportsPath(kind)
 
 main()

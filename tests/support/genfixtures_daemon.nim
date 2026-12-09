@@ -395,3 +395,75 @@ proc generatedBasecampBridgeExports*(kind: ExportListKind): Result[string, strin
   if basecampBridgeExportsDir & "/" & name != basecampBridgeExportsPath(kind):
     return err("lcn-gen names it " & name)
   ok(exportList(name, ?kitSymbols(set, opts, false), kind))
+
+const
+  uiViewTypesPath* = "logos_daemon/ui_views/ui_view_types.nim"
+  uiViewPrimary* = "logos_daemon/ui_views/ui_view.cddl"
+  basecampViewPrimary* = "logos_daemon/ui_views/basecamp_view.cddl"
+  basecampViewConfig* = "logos_daemon/ui_views/settings.cddl"
+  basecampViewConfigRoot* = "basecamp_view.settings"
+  basecampViewTypesPath* = "logos_daemon/ui_views/basecamp_view_types.nim"
+  basecampViewKitPath* = "logos_daemon/ui_views/basecamp_view_kit.nim"
+  basecampViewConfigTypesPath* =
+    "logos_daemon/ui_views/basecamp_view_configuration_types.nim"
+  basecampViewExportsDir* = "logos_daemon/ui_views"
+
+proc generatedUiViewTypes*(): Result[string, string] =
+  ## The Logos Basecamp per-app presentation protocol (`logos-core-nim.ui-view.v1`).
+  try:
+    let set = ?acceptContractSet(readFile(uiViewPrimary), [], [], AcceptOptions())
+    nimModule(
+      set,
+      NimOptions(
+        importPrefix: CommonImportRoot,
+        schemaAccessor: "uiViewSchema",
+        documentsAccessor: "uiViewDocuments",
+      ),
+      false,
+    )
+  except IOError as e:
+    err(e.msg)
+
+proc basecampViewKitParts(): Result[(ContractSet, KitOptions), string] =
+  try:
+    let set = ?acceptContractSet(readFile(basecampViewPrimary), [], [], AcceptOptions())
+    let cfg = ?configurationSet(readFile(basecampViewConfig))
+    ok(
+      (
+        set,
+        KitOptions(
+          importPrefix: SdkImportRoot,
+          configuration: Opt.some(
+            KitConfiguration(set: cfg, root: basecampViewConfigRoot, live: false)
+          ),
+        ),
+      )
+    )
+  except IOError as e:
+    err(e.msg)
+
+proc generatedBasecampViewTypes*(): Result[string, string] =
+  let (set, _) = ?basecampViewKitParts()
+  nimModule(set, NimOptions(importPrefix: CommonImportRoot), false)
+
+proc generatedBasecampViewConfigTypes*(): Result[string, string] =
+  let (set, opts) = ?basecampViewKitParts()
+  configurationTypesModule(set, opts.configuration.get, opts)
+
+proc generatedBasecampViewKit*(): Result[string, string] =
+  let (set, opts) = ?basecampViewKitParts()
+  kitModule(set, opts, false)
+
+func basecampViewExportsPath*(kind: ExportListKind): string =
+  basecampViewExportsDir & "/basecamp_view_kit." & (
+    case kind
+    of elDarwin: "exports"
+    of elGnu: "map"
+  )
+
+proc generatedBasecampViewExports*(kind: ExportListKind): Result[string, string] =
+  let (set, opts) = ?basecampViewKitParts()
+  let name = exportListName(set, kind)
+  if basecampViewExportsDir & "/" & name != basecampViewExportsPath(kind):
+    return err("lcn-gen names it " & name)
+  ok(exportList(name, ?kitSymbols(set, opts, false), kind))

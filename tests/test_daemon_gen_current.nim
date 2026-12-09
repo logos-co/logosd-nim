@@ -42,6 +42,16 @@ suite "daemon.nim-types: the daemon's generated modules (D29)":
       checkpoint basecampBridgeExportsPath(kind)
       check generatedBasecampBridgeExports(kind).get ==
         readFile(basecampBridgeExportsPath(kind))
+    check generatedUiViewTypes().get == readFile(uiViewTypesPath)
+    check generatedBasecampViewTypes().get == readFile(basecampViewTypesPath)
+    check generatedBasecampViewConfigTypes().get == readFile(
+      basecampViewConfigTypesPath
+    )
+    check generatedBasecampViewKit().get == readFile(basecampViewKitPath)
+    for kind in ExportListKind:
+      checkpoint basecampViewExportsPath(kind)
+      check generatedBasecampViewExports(kind).get ==
+        readFile(basecampViewExportsPath(kind))
 
   test "every generated module carries the provisional stamp of the pinned spec":
     let stamp = "PROVISIONAL (spec " & SpecRevision[0 .. 7] & ")"
@@ -52,6 +62,8 @@ suite "daemon.nim-types: the daemon's generated modules (D29)":
       lcnCallConfigTypesPath, lcnCallKitPath, localStoreTypesPath,
       localStoreConfigTypesPath, localStoreKitPath, uiBridgeTypesPath,
       basecampBridgeTypesPath, basecampBridgeConfigTypesPath, basecampBridgeKitPath,
+      uiViewTypesPath, basecampViewTypesPath, basecampViewConfigTypesPath,
+      basecampViewKitPath,
     ]:
       checkpoint path
       check stamp in readFile(path)

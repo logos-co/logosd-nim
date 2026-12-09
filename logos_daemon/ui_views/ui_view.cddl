@@ -1,0 +1,207 @@
+; logos-core-nim.ui-view.v1: the presentation protocol between Logos Basecamp and
+; one basecamp_view instance: an app's view instance (logos_view_<pair>) or the
+; shell's instance (basecamp_shell), over the instance's owner-only socket
+; (DECISIONS G967 on; tier5-plans/basecamp-per-app-plan.md section 2.3).
+;
+; Frames are a 4-byte big-endian length (<= 16777216 bytes = 16 MiB) followed by
+; one Logos deterministic-CBOR value (lcn.uv_client_frame from the client,
+; lcn.uv_server_frame from the instance). (Names ending in _request, _response or
+; _event are callable or event rules in INTERFACE section 1.3, so wire rule names
+; avoid those suffixes.)
+;
+; The first client frame is hello, which fixes the connection's role:
+; - "view": the app's calls, subscriptions and file reads. A view instance hands
+;   it to the app's view host; only the view host writes it.
+; - "shell": the shell's frames. On a view instance: file and close_file, which
+;   give and take back the files the user picked for this app. On basecamp_shell:
+;   the shell's own calls and subscriptions, each naming one of its targets.
+; An instance serves at most one connection of each role at a time (basecamp_shell
+; only "shell"); a second is refused with an error frame, closed and logged.
+;
+; There is no app id, module, instance, contract root, schema or administration on
+; the wire: the instance's targets are fixed by its settings (settings.cddl),
+; provisioned by logosd from protected state. A view instance has exactly one
+; target, its app's backend, and its frames name none; basecamp_shell's name one
+; by its index in the ready frame's list.
+;
+; Route handles and one-time route tickets never cross the socket; only uint64
+; req_id, sub_id and file_id values do. When sensitive is true on a call or its
+; completion (or the method is marked _sensitive), both ends wipe the frame and
+; payload buffers after use.
+
+lcn.uv_client_frame = {
+  protocol: "logos-core-nim.ui-view.v1",
+  msg: lcn.uv_client_msg,
+}
+
+lcn.uv_client_msg =
+  lcn.uv_hello /
+  lcn.uv_call /
+  lcn.uv_cancel /
+  lcn.uv_subscribe /
+  lcn.uv_unsubscribe /
+  lcn.uv_read /
+  lcn.uv_file /
+  lcn.uv_close_file
+
+lcn.uv_hello = {
+  op: "hello",
+  role: "view" / "shell",
+}
+
+; target: on basecamp_shell, the index of one of its targets; on a view instance,
+; absent.
+lcn.uv_call = {
+  op: "call",
+  req_id: uint64,
+  ? target: uint8,
+  method: tstr .size (1..128),
+  params_cbor: bstr .size (0..16777216),
+  ? timeout_ms: uint64,
+  ? sensitive: bool,
+  ? scoped_events: [* tstr .size (1..128)],
+}
+
+lcn.uv_cancel = {
+  op: "cancel",
+  req_id: uint64,
+  target_req_id: uint64,
+}
+
+lcn.uv_subscribe = {
+  op: "subscribe",
+  req_id: uint64,
+  ? target: uint8,
+  event_name: tstr .size (1..128),
+}
+
+lcn.uv_unsubscribe = {
+  op: "unsubscribe",
+  req_id: uint64,
+  sub_id: uint64,
+}
+
+; On a view connection: length (1 to 1048576) bytes, at offset, of a file the
+; shell gave this instance, read from the descriptor the shell opened (never by
+; path). The answer is read_result; data shorter than length means the end of
+; the file.
+lcn.uv_read = {
+  op: "read",
+  req_id: uint64,
+  file_id: uint64,
+  offset: uint64,
+  length: uint32,
+}
+
+; On a view instance's shell connection (POSIX only): the frame carries one
+; descriptor of a regular file opened for reading, as SCM_RIGHTS ancillary data
+; on the same sendmsg. The answer is file_opened, whose file_id the shell passes
+; to the view host; it is valid on this instance only, until close_file or the end
+; of the current view connection.
+lcn.uv_file = {
+  op: "file",
+  req_id: uint64,
+}
+
+lcn.uv_close_file = {
+  op: "close_file",
+  req_id: uint64,
+  file_id: uint64,
+}
+
+lcn.uv_server_frame = {
+  protocol: "logos-core-nim.ui-view.v1",
+  msg: lcn.uv_server_msg,
+}
+
+lcn.uv_server_msg =
+  lcn.uv_ready /
+  lcn.uv_call_complete /
+  lcn.uv_scoped_event_msg /
+  lcn.uv_sub_opened /
+  lcn.uv_event_push /
+  lcn.uv_sub_ended /
+  lcn.uv_route_ended /
+  lcn.uv_read_result /
+  lcn.uv_file_opened /
+  lcn.uv_error
+
+; The answer to hello: the role, and the instance's targets in index order (a
+; view instance lists its one backend).
+lcn.uv_ready = {
+  ev: "ready",
+  role: "view" / "shell",
+  targets: [* lcn.uv_target_info],
+}
+
+lcn.uv_target_info = {
+  name: tstr .size (1..64),
+  contract_root: bstr .size 32,
+}
+
+lcn.uv_call_complete = {
+  ev: "call_complete",
+  req_id: uint64,
+  code: uint8,
+  ? payload_cbor: bstr .size (0..16777216),
+  ? message: tstr .size (0..512),
+  ? detail: bstr .size (0..4096),
+  ? sensitive: bool,
+}
+
+lcn.uv_scoped_event_msg = {
+  ev: "scoped_event",
+  req_id: uint64,
+  event_name: tstr .size (1..128),
+  payload_cbor: bstr .size (0..16777216),
+}
+
+lcn.uv_sub_opened = {
+  ev: "sub_opened",
+  req_id: uint64,
+  sub_id: uint64,
+}
+
+lcn.uv_event_push = {
+  ev: "event_push",
+  sub_id: uint64,
+  payload_cbor: bstr .size (0..16777216),
+}
+
+lcn.uv_sub_ended = {
+  ev: "sub_ended",
+  sub_id: uint64,
+  code: uint8,
+  ? message: tstr .size (0..512),
+}
+
+; A target's route ended; its calls and subscriptions ended with it. The next
+; call on that target opens a new route.
+lcn.uv_route_ended = {
+  ev: "route_ended",
+  ? target: uint8,
+  code: uint8,
+  ? message: tstr .size (0..512),
+}
+
+lcn.uv_read_result = {
+  ev: "read_result",
+  req_id: uint64,
+  code: uint8,
+  ? data: bstr .size (0..1048576),
+  ? message: tstr .size (0..512),
+}
+
+lcn.uv_file_opened = {
+  ev: "file_opened",
+  req_id: uint64,
+  file_id: uint64,
+  size: uint64,
+}
+
+lcn.uv_error = {
+  ev: "error",
+  req_id: uint64,
+  code: uint8,
+  message: tstr .size (0..512),
+}
