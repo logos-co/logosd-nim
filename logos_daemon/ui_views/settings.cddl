@@ -19,10 +19,18 @@ basecamp_view.settings = {
   idle_timeout_ms: uint32,
 }
 
-; contract_root: the target's primary contract root, which describe_provider must
-; report; absent: whatever the instance's primary contract is.
+; contract_root: the target's primary contract root. The instance opens its route
+; to the target by this root alone, checks that the route reached instance, and
+; describes the provider the route names (so it needs no list_modules).
+; methods, subscribe_events: the route's access, as declaration roots in ascending
+; order: what the instance's grant on this target allows, since the Capability
+; Authority never narrows a request (an app's view instance: absent, the whole
+; contract; basecamp_shell: the Package Manager's read methods and the intents
+; module's presenter methods).
 basecamp_view.target = {
   name: tstr .size (1..64),
   instance: tstr .size (1..128),
-  ? contract_root: bstr .size 32,
+  contract_root: bstr .size 32,
+  ? methods: [* bstr .size 32],
+  ? subscribe_events: [* bstr .size 32],
 }

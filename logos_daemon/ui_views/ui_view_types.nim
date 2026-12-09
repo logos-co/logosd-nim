@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; logos-core-nim.ui-view.v1: the presentation protocol between Logos Basecamp and\x0A; one basecamp_view instance: an app\'s view instance (logos_view_<pair>) or the\x0A; shell\'s instance (basecamp_shell), over the instance\'s owner-only socket\x0A; (DECISIONS G967 on; tier5-plans/basecamp-per-app-plan.md section 2.3).\x0A;\x0A; Frames are a 4-byte big-endian length (<= 16777216 bytes = 16 MiB) followed by\x0A; one Logos deterministic-CBOR value (lcn.uv_client_frame from the client,\x0A; lcn.uv_server_frame from the instance). (Names ending in _request, _response or\x0A; _event are callable or event rules in INTERFACE section 1.3, so wire rule names\x0A; avoid those suffixes.)\x0A;\x0A; The first client frame is hello, which fixes the connection\'s role:\x0A; - \"view\": the app\'s calls, subscriptions and file reads. A view instance hands\x0A;   it to the app\'s view host; only the view host writes it.\x0A; - \"shell\": the shell\'s frames. On a view instance: file and close_file, which\x0A;   give and take back the files the user picked for this app. On basecamp_shell:\x0A;   the shell\'s own calls and subscriptions, each naming one of its targets.\x0A; An instance serves at most one connection of each role at a time (basecamp_shell\x0A; only \"shell\"); a second is refused with an error frame, closed and logged.\x0A;\x0A; There is no app id, module, instance, contract root, schema or administration on\x0A; the wire: the instance\'s targets are fixed by its settings (settings.cddl),\x0A; provisioned by logosd from protected state. A view instance has exactly one\x0A; target, its app\'s backend, and its frames name none; basecamp_shell\'s name one\x0A; by its index in the ready frame\'s list.\x0A;\x0A; Route handles and one-time route tickets never cross the socket; only uint64\x0A; req_id, sub_id and file_id values do. When sensitive is true on a call or its\x0A; completion (or the method is marked _sensitive), both ends wipe the frame and\x0A; payload buffers after use.\x0A\x0Alcn.uv_client_frame = {\x0A  protocol: \"logos-core-nim.ui-view.v1\",\x0A  msg: lcn.uv_client_msg,\x0A}\x0A\x0Alcn.uv_client_msg =\x0A  lcn.uv_hello /\x0A  lcn.uv_call /\x0A  lcn.uv_cancel /\x0A  lcn.uv_subscribe /\x0A  lcn.uv_unsubscribe /\x0A  lcn.uv_read /\x0A  lcn.uv_file /\x0A  lcn.uv_close_file\x0A\x0Alcn.uv_hello = {\x0A  op: \"hello\",\x0A  role: \"view\" / \"shell\",\x0A}\x0A\x0A; target: on basecamp_shell, the index of one of its targets; on a view instance,\x0A; absent.\x0Alcn.uv_call = {\x0A  op: \"call\",\x0A  req_id: uint64,\x0A  ? target: uint8,\x0A  method: tstr .size (1..128),\x0A  params_cbor: bstr .size (0..16777216),\x0A  ? timeout_ms: uint64,\x0A  ? sensitive: bool,\x0A  ? scoped_events: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.uv_cancel = {\x0A  op: \"cancel\",\x0A  req_id: uint64,\x0A  target_req_id: uint64,\x0A}\x0A\x0Alcn.uv_subscribe = {\x0A  op: \"subscribe\",\x0A  req_id: uint64,\x0A  ? target: uint8,\x0A  event_name: tstr .size (1..128),\x0A}\x0A\x0Alcn.uv_unsubscribe = {\x0A  op: \"unsubscribe\",\x0A  req_id: uint64,\x0A  sub_id: uint64,\x0A}\x0A\x0A; On a view connection: length (1 to 1048576) bytes, at offset, of a file the\x0A; shell gave this instance, read from the descriptor the shell opened (never by\x0A; path). The answer is read_result; data shorter than length means the end of\x0A; the file.\x0Alcn.uv_read = {\x0A  op: \"read\",\x0A  req_id: uint64,\x0A  file_id: uint64,\x0A  offset: uint64,\x0A  length: uint32,\x0A}\x0A\x0A; On a view instance\'s shell connection (POSIX only): the frame carries one\x0A; descriptor of a regular file opened for reading, as SCM_RIGHTS ancillary data\x0A; on the same sendmsg. The answer is file_opened, whose file_id the shell passes\x0A; to the view host; it is valid on this instance only, until close_file or the end\x0A; of the current view connection.\x0Alcn.uv_file = {\x0A  op: \"file\",\x0A  req_id: uint64,\x0A}\x0A\x0Alcn.uv_close_file = {\x0A  op: \"close_file\",\x0A  req_id: uint64,\x0A  file_id: uint64,\x0A}\x0A\x0Alcn.uv_server_frame = {\x0A  protocol: \"logos-core-nim.ui-view.v1\",\x0A  msg: lcn.uv_server_msg,\x0A}\x0A\x0Alcn.uv_server_msg =\x0A  lcn.uv_ready /\x0A  lcn.uv_call_complete /\x0A  lcn.uv_scoped_event_msg /\x0A  lcn.uv_sub_opened /\x0A  lcn.uv_event_push /\x0A  lcn.uv_sub_ended /\x0A  lcn.uv_route_ended /\x0A  lcn.uv_read_result /\x0A  lcn.uv_file_opened /\x0A  lcn.uv_error\x0A\x0A; The answer to hello: the role, and the instance\'s targets in index order (a\x0A; view instance lists its one backend).\x0Alcn.uv_ready = {\x0A  ev: \"ready\",\x0A  role: \"view\" / \"shell\",\x0A  targets: [* lcn.uv_target_info],\x0A}\x0A\x0Alcn.uv_target_info = {\x0A  name: tstr .size (1..64),\x0A  contract_root: bstr .size 32,\x0A}\x0A\x0Alcn.uv_call_complete = {\x0A  ev: \"call_complete\",\x0A  req_id: uint64,\x0A  code: uint8,\x0A  ? payload_cbor: bstr .size (0..16777216),\x0A  ? message: tstr .size (0..512),\x0A  ? detail: bstr .size (0..4096),\x0A  ? sensitive: bool,\x0A}\x0A\x0Alcn.uv_scoped_event_msg = {\x0A  ev: \"scoped_event\",\x0A  req_id: uint64,\x0A  event_name: tstr .size (1..128),\x0A  payload_cbor: bstr .size (0..16777216),\x0A}\x0A\x0Alcn.uv_sub_opened = {\x0A  ev: \"sub_opened\",\x0A  req_id: uint64,\x0A  sub_id: uint64,\x0A}\x0A\x0Alcn.uv_event_push = {\x0A  ev: \"event_push\",\x0A  sub_id: uint64,\x0A  payload_cbor: bstr .size (0..16777216),\x0A}\x0A\x0Alcn.uv_sub_ended = {\x0A  ev: \"sub_ended\",\x0A  sub_id: uint64,\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A}\x0A\x0A; A target\'s route ended; its calls and subscriptions ended with it. The next\x0A; call on that target opens a new route.\x0Alcn.uv_route_ended = {\x0A  ev: \"route_ended\",\x0A  ? target: uint8,\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A}\x0A\x0Alcn.uv_read_result = {\x0A  ev: \"read_result\",\x0A  req_id: uint64,\x0A  code: uint8,\x0A  ? data: bstr .size (0..1048576),\x0A  ? message: tstr .size (0..512),\x0A}\x0A\x0Alcn.uv_file_opened = {\x0A  ev: \"file_opened\",\x0A  req_id: uint64,\x0A  file_id: uint64,\x0A  size: uint64,\x0A}\x0A\x0Alcn.uv_error = {\x0A  ev: \"error\",\x0A  req_id: uint64,\x0A  code: uint8,\x0A  message: tstr .size (0..512),\x0A}\x0A"
+  primaryDocument = "; logos-core-nim.ui-view.v1: the presentation protocol between Logos Basecamp and\x0A; one basecamp_view instance: an app\'s view instance (logos_view_<pair>) or the\x0A; shell\'s instance (basecamp_shell), over the instance\'s owner-only socket\x0A; (DECISIONS G967 on; tier5-plans/basecamp-per-app-plan.md section 2.3).\x0A;\x0A; Frames are a 4-byte big-endian length (<= 16777216 bytes = 16 MiB) followed by\x0A; one Logos deterministic-CBOR value (lcn.uv_client_frame from the client,\x0A; lcn.uv_server_frame from the instance). (Names ending in _request, _response or\x0A; _event are callable or event rules in INTERFACE section 1.3, so wire rule names\x0A; avoid those suffixes.)\x0A;\x0A; The first client frame is hello, which fixes the connection\'s role:\x0A; - \"view\": the app\'s calls, subscriptions and file reads. A view instance hands\x0A;   it to the app\'s view host; only the view host writes it.\x0A; - \"shell\": the shell\'s frames. On a view instance: file and close_file, which\x0A;   give and take back the files the user picked for this app. On basecamp_shell:\x0A;   the shell\'s own calls and subscriptions, each naming one of its targets.\x0A; An instance serves at most one connection of each role at a time (basecamp_shell\x0A; only \"shell\"); a second is refused with an error frame, closed and logged.\x0A;\x0A; There is no app id, module, instance, contract root, schema or administration on\x0A; the wire: the instance\'s targets are fixed by its settings (settings.cddl),\x0A; provisioned by logosd from protected state. A view instance has exactly one\x0A; target, its app\'s backend, and its frames name none; basecamp_shell\'s name one\x0A; by its index in the ready frame\'s list.\x0A;\x0A; Route handles and one-time route tickets never cross the socket; only uint64\x0A; req_id, sub_id and file_id values do. When sensitive is true on a call or its\x0A; completion (or the method is marked _sensitive), both ends wipe the frame and\x0A; payload buffers after use.\x0A\x0Alcn.uv_client_frame = {\x0A  protocol: \"logos-core-nim.ui-view.v1\",\x0A  msg: lcn.uv_client_msg,\x0A}\x0A\x0Alcn.uv_client_msg =\x0A  lcn.uv_hello /\x0A  lcn.uv_call /\x0A  lcn.uv_cancel /\x0A  lcn.uv_subscribe /\x0A  lcn.uv_unsubscribe /\x0A  lcn.uv_read /\x0A  lcn.uv_file /\x0A  lcn.uv_close_file\x0A\x0Alcn.uv_hello = {\x0A  op: \"hello\",\x0A  role: \"view\" / \"shell\",\x0A}\x0A\x0A; target: on basecamp_shell, the index of one of its targets; on a view instance,\x0A; absent.\x0Alcn.uv_call = {\x0A  op: \"call\",\x0A  req_id: uint64,\x0A  ? target: uint8,\x0A  method: tstr .size (1..128),\x0A  params_cbor: bstr .size (0..16777216),\x0A  ? timeout_ms: uint64,\x0A  ? sensitive: bool,\x0A  ? scoped_events: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.uv_cancel = {\x0A  op: \"cancel\",\x0A  req_id: uint64,\x0A  target_req_id: uint64,\x0A}\x0A\x0Alcn.uv_subscribe = {\x0A  op: \"subscribe\",\x0A  req_id: uint64,\x0A  ? target: uint8,\x0A  event_name: tstr .size (1..128),\x0A}\x0A\x0Alcn.uv_unsubscribe = {\x0A  op: \"unsubscribe\",\x0A  req_id: uint64,\x0A  sub_id: uint64,\x0A}\x0A\x0A; On a view connection: length (1 to 1048576) bytes, at offset, of a file the\x0A; shell gave this instance, read from the descriptor the shell opened (never by\x0A; path). The answer is read_result; data shorter than length means the end of\x0A; the file.\x0Alcn.uv_read = {\x0A  op: \"read\",\x0A  req_id: uint64,\x0A  file_id: uint64,\x0A  offset: uint64,\x0A  length: uint32,\x0A}\x0A\x0A; On a view instance\'s shell connection (POSIX only): the frame carries one\x0A; descriptor of a regular file opened for reading, as SCM_RIGHTS ancillary data\x0A; on the same sendmsg. The answer is file_opened, whose file_id the shell passes\x0A; to the view host; it is valid on this instance only, until close_file or the end\x0A; of the current view connection. A view instance holds at most 64 files.\x0Alcn.uv_file = {\x0A  op: \"file\",\x0A  req_id: uint64,\x0A}\x0A\x0A; Closes a file the shell gave; the answer is file_closed.\x0Alcn.uv_close_file = {\x0A  op: \"close_file\",\x0A  req_id: uint64,\x0A  file_id: uint64,\x0A}\x0A\x0Alcn.uv_server_frame = {\x0A  protocol: \"logos-core-nim.ui-view.v1\",\x0A  msg: lcn.uv_server_msg,\x0A}\x0A\x0Alcn.uv_server_msg =\x0A  lcn.uv_ready /\x0A  lcn.uv_call_complete /\x0A  lcn.uv_scoped_event_msg /\x0A  lcn.uv_sub_opened /\x0A  lcn.uv_event_push /\x0A  lcn.uv_sub_ended /\x0A  lcn.uv_route_ended /\x0A  lcn.uv_read_result /\x0A  lcn.uv_file_opened /\x0A  lcn.uv_file_closed /\x0A  lcn.uv_error\x0A\x0A; The answer to hello: the role, and the instance\'s targets in index order (a\x0A; view instance lists its one backend).\x0Alcn.uv_ready = {\x0A  ev: \"ready\",\x0A  role: \"view\" / \"shell\",\x0A  targets: [* lcn.uv_target_info],\x0A}\x0A\x0Alcn.uv_target_info = {\x0A  name: tstr .size (1..64),\x0A  contract_root: bstr .size 32,\x0A}\x0A\x0Alcn.uv_call_complete = {\x0A  ev: \"call_complete\",\x0A  req_id: uint64,\x0A  code: uint8,\x0A  ? payload_cbor: bstr .size (0..16777216),\x0A  ? message: tstr .size (0..512),\x0A  ? detail: bstr .size (0..4096),\x0A  ? sensitive: bool,\x0A}\x0A\x0Alcn.uv_scoped_event_msg = {\x0A  ev: \"scoped_event\",\x0A  req_id: uint64,\x0A  event_name: tstr .size (1..128),\x0A  payload_cbor: bstr .size (0..16777216),\x0A}\x0A\x0Alcn.uv_sub_opened = {\x0A  ev: \"sub_opened\",\x0A  req_id: uint64,\x0A  sub_id: uint64,\x0A}\x0A\x0Alcn.uv_event_push = {\x0A  ev: \"event_push\",\x0A  sub_id: uint64,\x0A  payload_cbor: bstr .size (0..16777216),\x0A}\x0A\x0Alcn.uv_sub_ended = {\x0A  ev: \"sub_ended\",\x0A  sub_id: uint64,\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A}\x0A\x0A; A target\'s route ended; its calls and subscriptions ended with it. The next\x0A; call on that target opens a new route.\x0Alcn.uv_route_ended = {\x0A  ev: \"route_ended\",\x0A  ? target: uint8,\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A}\x0A\x0Alcn.uv_read_result = {\x0A  ev: \"read_result\",\x0A  req_id: uint64,\x0A  code: uint8,\x0A  ? data: bstr .size (0..1048576),\x0A  ? message: tstr .size (0..512),\x0A}\x0A\x0Alcn.uv_file_opened = {\x0A  ev: \"file_opened\",\x0A  req_id: uint64,\x0A  file_id: uint64,\x0A  size: uint64,\x0A}\x0A\x0Alcn.uv_file_closed = {\x0A  ev: \"file_closed\",\x0A  req_id: uint64,\x0A  file_id: uint64,\x0A}\x0A\x0Alcn.uv_error = {\x0A  ev: \"error\",\x0A  req_id: uint64,\x0A  code: uint8,\x0A  message: tstr .size (0..512),\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -108,6 +108,11 @@ type
     op*: string = "file"
     req_id*: uint64
 
+  LcnUvFileClosed* = object
+    ev*: string = "file_closed"
+    file_id*: uint64
+    req_id*: uint64
+
   LcnUvFileOpened* = object
     ev*: string = "file_opened"
     file_id*: uint64
@@ -179,6 +184,7 @@ type
     lcn_Uv_call_complete
     lcn_Uv_error
     lcn_Uv_event_push
+    lcn_Uv_file_closed
     lcn_Uv_file_opened
     lcn_Uv_read_result
     lcn_Uv_ready
@@ -195,6 +201,8 @@ type
       arm_lcn_Uv_error*: LcnUvError
     of LcnUvServerMsgKind.lcn_Uv_event_push:
       arm_lcn_Uv_event_push*: LcnUvEventPush
+    of LcnUvServerMsgKind.lcn_Uv_file_closed:
+      arm_lcn_Uv_file_closed*: LcnUvFileClosed
     of LcnUvServerMsgKind.lcn_Uv_file_opened:
       arm_lcn_Uv_file_opened*: LcnUvFileOpened
     of LcnUvServerMsgKind.lcn_Uv_read_result:
@@ -272,6 +280,10 @@ proc toCbor*(x: LcnUvFile): CborValue
 proc fromChecked*(T: type LcnUvFile, v: CborValue): LcnUvFile
 proc stepEncLcnUvFile*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnUvFile*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnUvFileClosed): CborValue
+proc fromChecked*(T: type LcnUvFileClosed, v: CborValue): LcnUvFileClosed
+proc stepEncLcnUvFileClosed*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnUvFileClosed*(w: var DecWork, v: CborValue, dst: pointer)
 proc toCbor*(x: LcnUvFileOpened): CborValue
 proc fromChecked*(T: type LcnUvFileOpened, v: CborValue): LcnUvFileOpened
 proc stepEncLcnUvFileOpened*(w: var EncWork, src: pointer, dst: ptr CborValue)
@@ -708,6 +720,35 @@ proc fromChecked*(T: type LcnUvFile, v: CborValue): LcnUvFile =
   runDec(stepDecLcnUvFile, v, addr r)
   r
 
+proc stepEncLcnUvFileClosed*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnUvFileClosed](src)
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](3))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("ev")
+  node.entries[k].value = cbor("file_closed")
+  inc k
+  node.entries[k].key = cbor("file_id")
+  node.entries[k].value = cbor(uint64(x.file_id))
+  inc k
+  node.entries[k].key = cbor("req_id")
+  node.entries[k].value = cbor(uint64(x.req_id))
+  inc k
+
+proc stepDecLcnUvFileClosed*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnUvFileClosed](dst)
+  r[] = LcnUvFileClosed()
+  r.file_id = uint64(v.lookup("file_id").get.uint)
+  r.req_id = uint64(v.lookup("req_id").get.uint)
+
+proc toCbor*(x: LcnUvFileClosed): CborValue =
+  runEnc(stepEncLcnUvFileClosed, addr x)
+
+proc fromChecked*(T: type LcnUvFileClosed, v: CborValue): LcnUvFileClosed =
+  var r: LcnUvFileClosed
+  runDec(stepDecLcnUvFileClosed, v, addr r)
+  r
+
 proc stepEncLcnUvFileOpened*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnUvFileOpened](src)
   let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](4))
@@ -1052,6 +1093,8 @@ proc stepEncLcnUvServerMsg*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     w.later(stepEncLcnUvError, addr x.arm_lcn_Uv_error, addr dst[])
   of LcnUvServerMsgKind.lcn_Uv_event_push:
     w.later(stepEncLcnUvEventPush, addr x.arm_lcn_Uv_event_push, addr dst[])
+  of LcnUvServerMsgKind.lcn_Uv_file_closed:
+    w.later(stepEncLcnUvFileClosed, addr x.arm_lcn_Uv_file_closed, addr dst[])
   of LcnUvServerMsgKind.lcn_Uv_file_opened:
     w.later(stepEncLcnUvFileOpened, addr x.arm_lcn_Uv_file_opened, addr dst[])
   of LcnUvServerMsgKind.lcn_Uv_read_result:
@@ -1086,18 +1129,21 @@ proc stepDecLcnUvServerMsg*(w: var DecWork, v: CborValue, dst: pointer) =
     r[] = LcnUvServerMsg(kind: LcnUvServerMsgKind.lcn_Uv_sub_opened)
     w.later(stepDecLcnUvSubOpened, v, addr r.arm_lcn_Uv_sub_opened)
   of 5:
+    r[] = LcnUvServerMsg(kind: LcnUvServerMsgKind.lcn_Uv_file_closed)
+    w.later(stepDecLcnUvFileClosed, v, addr r.arm_lcn_Uv_file_closed)
+  of 6:
     r[] = LcnUvServerMsg(kind: LcnUvServerMsgKind.lcn_Uv_file_opened)
     w.later(stepDecLcnUvFileOpened, v, addr r.arm_lcn_Uv_file_opened)
-  of 6:
+  of 7:
     r[] = LcnUvServerMsg(kind: LcnUvServerMsgKind.lcn_Uv_read_result)
     w.later(stepDecLcnUvReadResult, v, addr r.arm_lcn_Uv_read_result)
-  of 7:
+  of 8:
     r[] = LcnUvServerMsg(kind: LcnUvServerMsgKind.lcn_Uv_route_ended)
     w.later(stepDecLcnUvRouteEnded, v, addr r.arm_lcn_Uv_route_ended)
-  of 8:
+  of 9:
     r[] = LcnUvServerMsg(kind: LcnUvServerMsgKind.lcn_Uv_call_complete)
     w.later(stepDecLcnUvCallComplete, v, addr r.arm_lcn_Uv_call_complete)
-  of 9:
+  of 10:
     r[] = LcnUvServerMsg(kind: LcnUvServerMsgKind.lcn_Uv_scoped_event_msg)
     w.later(stepDecLcnUvScopedEventMsg, v, addr r.arm_lcn_Uv_scoped_event_msg)
   else:
@@ -1397,6 +1443,20 @@ proc encode*(x: LcnUvFile): Result[seq[byte], string] =
 proc decode*(T: type LcnUvFile, data: openArray[byte]): Result[LcnUvFile, string] =
   ## One deterministic-CBOR `lcn.uv_file` value.
   let v = ?generatedSchema().decodeChecked("lcn.uv_file", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnUvFileClosed, v: CborValue): Result[LcnUvFileClosed, string] =
+  ## A value checked against `lcn.uv_file_closed`.
+  ?generatedSchema().check("lcn.uv_file_closed", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnUvFileClosed): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.uv_file_closed`.
+  generatedSchema().encodeChecked("lcn.uv_file_closed", toCbor(x))
+
+proc decode*(T: type LcnUvFileClosed, data: openArray[byte]): Result[LcnUvFileClosed, string] =
+  ## One deterministic-CBOR `lcn.uv_file_closed` value.
+  let v = ?generatedSchema().decodeChecked("lcn.uv_file_closed", data)
   ok(fromChecked(T, v))
 
 proc fromCbor*(T: type LcnUvFileOpened, v: CborValue): Result[LcnUvFileOpened, string] =

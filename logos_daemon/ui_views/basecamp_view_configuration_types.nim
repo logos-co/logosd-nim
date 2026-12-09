@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; basecamp_view configuration (DECISIONS G967 on): what logosd provisions for a\x0A; basecamp_view instance at every start, from the pair record\x0A; (state/view-pairs.cbor) for an app\'s view instance, or from daemon-config\x0A; ui_views for basecamp_shell, and from the trust file. Startup-only\x0A; configuration; never from a client.\x0A\x0Abasecamp_view.settings = {\x0A  ; The owner-only socket the instance binds (ui_view.cddl).\x0A  socket: tstr .size (1..1024),\x0A  ; \"view\": an app\'s view instance, with exactly one target; serves a \"view\" and\x0A  ; a \"shell\" connection. \"shell\": basecamp_shell; serves one \"shell\" connection.\x0A  shape: \"view\" / \"shell\",\x0A  ; The trust file\'s development switch (D27).\x0A  deployment: \"production\" / \"non-production\",\x0A  ; The instances this one calls, in the index order the wire uses: exactly one\x0A  ; for \"view\", one or more for \"shell\" (checked by the instance at init).\x0A  targets: [* basecamp_view.target],\x0A  ; Socket I/O idle timeout in milliseconds (100-600000).\x0A  idle_timeout_ms: uint32,\x0A}\x0A\x0A; contract_root: the target\'s primary contract root, which describe_provider must\x0A; report; absent: whatever the instance\'s primary contract is.\x0Abasecamp_view.target = {\x0A  name: tstr .size (1..64),\x0A  instance: tstr .size (1..128),\x0A  ? contract_root: bstr .size 32,\x0A}\x0A"
+  primaryDocument = "; basecamp_view configuration (DECISIONS G967 on): what logosd provisions for a\x0A; basecamp_view instance at every start, from the pair record\x0A; (state/view-pairs.cbor) for an app\'s view instance, or from daemon-config\x0A; ui_views for basecamp_shell, and from the trust file. Startup-only\x0A; configuration; never from a client.\x0A\x0Abasecamp_view.settings = {\x0A  ; The owner-only socket the instance binds (ui_view.cddl).\x0A  socket: tstr .size (1..1024),\x0A  ; \"view\": an app\'s view instance, with exactly one target; serves a \"view\" and\x0A  ; a \"shell\" connection. \"shell\": basecamp_shell; serves one \"shell\" connection.\x0A  shape: \"view\" / \"shell\",\x0A  ; The trust file\'s development switch (D27).\x0A  deployment: \"production\" / \"non-production\",\x0A  ; The instances this one calls, in the index order the wire uses: exactly one\x0A  ; for \"view\", one or more for \"shell\" (checked by the instance at init).\x0A  targets: [* basecamp_view.target],\x0A  ; Socket I/O idle timeout in milliseconds (100-600000).\x0A  idle_timeout_ms: uint32,\x0A}\x0A\x0A; contract_root: the target\'s primary contract root. The instance opens its route\x0A; to the target by this root alone, checks that the route reached instance, and\x0A; describes the provider the route names (so it needs no list_modules).\x0A; methods, subscribe_events: the route\'s access, as declaration roots in ascending\x0A; order: what the instance\'s grant on this target allows, since the Capability\x0A; Authority never narrows a request (an app\'s view instance: absent, the whole\x0A; contract; basecamp_shell: the Package Manager\'s read methods and the intents\x0A; module\'s presenter methods).\x0Abasecamp_view.target = {\x0A  name: tstr .size (1..64),\x0A  instance: tstr .size (1..128),\x0A  contract_root: bstr .size 32,\x0A  ? methods: [* bstr .size 32],\x0A  ? subscribe_events: [* bstr .size 32],\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -52,9 +52,11 @@ type
     targets*: seq[BasecampViewTarget]
 
   BasecampViewTarget* = object
-    contract_root*: Opt[seq[byte]]
+    contract_root*: seq[byte]
     instance*: string
+    methods*: Opt[seq[seq[byte]]]
     name*: string
+    subscribe_events*: Opt[seq[seq[byte]]]
 
 proc toCbor*(x: BasecampViewSettings): CborValue
 proc fromChecked*(T: type BasecampViewSettings, v: CborValue): BasecampViewSettings
@@ -173,31 +175,56 @@ proc fromChecked*(T: type BasecampViewSettings, v: CborValue): BasecampViewSetti
 
 proc stepEncBasecampViewTarget*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr BasecampViewTarget](src)
-  var n = 2
-  if x.contract_root.isSome:
+  var n = 3
+  if x.methods.isSome:
+    inc n
+  if x.subscribe_events.isSome:
     inc n
   let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
   dst[] = node
   var k = 0
-  if x.contract_root.isSome:
-    node.entries[k].key = cbor("contract_root")
-    node.entries[k].value = cbor(x.contract_root.get)
-    inc k
+  node.entries[k].key = cbor("contract_root")
+  node.entries[k].value = cbor(x.contract_root)
+  inc k
   node.entries[k].key = cbor("instance")
   node.entries[k].value = cbor(x.instance)
   inc k
+  if x.methods.isSome:
+    node.entries[k].key = cbor("methods")
+    let a7 = newCborArray(x.methods.get.len)
+    node.entries[k].value = a7
+    for i8 in 0 ..< x.methods.get.len:
+      a7.items[i8] = cbor(x.methods.get[i8])
+    inc k
   node.entries[k].key = cbor("name")
   node.entries[k].value = cbor(x.name)
   inc k
+  if x.subscribe_events.isSome:
+    node.entries[k].key = cbor("subscribe_events")
+    let a11 = newCborArray(x.subscribe_events.get.len)
+    node.entries[k].value = a11
+    for i12 in 0 ..< x.subscribe_events.get.len:
+      a11.items[i12] = cbor(x.subscribe_events.get[i12])
+    inc k
 
 proc stepDecBasecampViewTarget*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr BasecampViewTarget](dst)
   r[] = BasecampViewTarget()
-  let f7 = v.lookup("contract_root")
-  if f7.isSome:
-    r.contract_root = Opt.some(f7.get.bytes)
+  r.contract_root = v.lookup("contract_root").get.bytes
   r.instance = v.lookup("instance").get.text
+  let f9 = v.lookup("methods")
+  if f9.isSome:
+    r.methods = Opt.some(default(seq[seq[byte]]))
+    r.methods.get.setLen(f9.get.items.len)
+    for i10 in 0 ..< f9.get.items.len:
+      r.methods.get[i10] = f9.get.items[i10].bytes
   r.name = v.lookup("name").get.text
+  let f13 = v.lookup("subscribe_events")
+  if f13.isSome:
+    r.subscribe_events = Opt.some(default(seq[seq[byte]]))
+    r.subscribe_events.get.setLen(f13.get.items.len)
+    for i14 in 0 ..< f13.get.items.len:
+      r.subscribe_events.get[i14] = f13.get.items[i14].bytes
 
 proc toCbor*(x: BasecampViewTarget): CborValue =
   runEnc(stepEncBasecampViewTarget, addr x)

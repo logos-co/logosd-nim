@@ -97,12 +97,13 @@ lcn.uv_read = {
 ; descriptor of a regular file opened for reading, as SCM_RIGHTS ancillary data
 ; on the same sendmsg. The answer is file_opened, whose file_id the shell passes
 ; to the view host; it is valid on this instance only, until close_file or the end
-; of the current view connection.
+; of the current view connection. A view instance holds at most 64 files.
 lcn.uv_file = {
   op: "file",
   req_id: uint64,
 }
 
+; Closes a file the shell gave; the answer is file_closed.
 lcn.uv_close_file = {
   op: "close_file",
   req_id: uint64,
@@ -124,6 +125,7 @@ lcn.uv_server_msg =
   lcn.uv_route_ended /
   lcn.uv_read_result /
   lcn.uv_file_opened /
+  lcn.uv_file_closed /
   lcn.uv_error
 
 ; The answer to hello: the role, and the instance's targets in index order (a
@@ -197,6 +199,12 @@ lcn.uv_file_opened = {
   req_id: uint64,
   file_id: uint64,
   size: uint64,
+}
+
+lcn.uv_file_closed = {
+  ev: "file_closed",
+  req_id: uint64,
+  file_id: uint64,
 }
 
 lcn.uv_error = {

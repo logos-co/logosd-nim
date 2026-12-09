@@ -1,0 +1,821 @@
+## Unit and end-to-end tests for Logos Basecamp's per-app views (DECISIONS G967
+## on; tier5-plans/basecamp-per-app-plan.md §2): the relay module `basecamp_view`,
+## its wire `logos-core-nim.ui-view.v1` (`ui_view.cddl`), its settings, and
+## daemon-config `ui_views`, which composes `basecamp_shell`. The view-instance
+## shape (pairing, files) is driven end to end with pairing (S2-4).
+
+import std/[monotimes, os, random, strutils, times]
+import unittest2
+import results
+import logos_sdk_common/cbor
+import logos_sdk_common/crypto/blake3
+import logos_sdk_common/iface/[accept, outcome]
+import logos_sdk_common/contracts/rc_types
+import logos_sdk_common/testing/specdata
+from logos_core/authority/scopes import sortSet
+import logos_core/transport/io/sock
+import
+  ../logos_daemon/
+    [compose, config, ctlwire, daemon_config_types, session, sessioninit, trustfile]
+import
+  ../logos_daemon/ui_views/[
+    basecamp_view_configuration_types, files, server, ui_view_types, viewsettings, wire
+  ]
+
+when defined(posix):
+  import std/posix
+  import ../logos_daemon/cli/fdpass
+
+when defined(posix) or defined(windows):
+  import
+    logos_core/testing/
+      [childbuild, kittree, modulehostbuild, sanitizerenv, shortdir, slowdown]
+  import logos_sdk/testing/kitbuild
+  import ./support/[daemonbuild, daemonproc, viewbuild]
+
+func root32(b: byte): seq[byte] =
+  result = newSeq[byte](32)
+  result[0] = b
+
+proc clientBytes(m: LcnUvClientMsg): seq[byte] =
+  uiViewSchema()
+    .encodeChecked("lcn.uv_client_frame", toCbor(LcnUvClientFrame(msg: m)))
+    .expect("encode client frame")
+
+proc serverBytes(m: LcnUvServerMsg): seq[byte] =
+  uiViewSchema()
+    .encodeChecked("lcn.uv_server_frame", toCbor(LcnUvServerFrame(msg: m)))
+    .expect("encode server frame")
+
+func helloMsg(view: bool): LcnUvClientMsg =
+  LcnUvClientMsg(
+    kind: LcnUvClientMsgKind.lcn_Uv_hello,
+    arm_lcn_Uv_hello: LcnUvHello(
+      role: LcnUvHelloRoleChoice(
+        kind:
+          (if view: LcnUvHelloRoleChoiceKind.View else: LcnUvHelloRoleChoiceKind.Shell)
+      )
+    ),
+  )
+
+func callMsg(
+    reqId: uint64,
+    meth: string,
+    params: seq[byte],
+    target = Opt.none(uint8),
+    scoped = Opt.none(seq[string]),
+    sensitive = Opt.none(bool),
+): LcnUvClientMsg =
+  LcnUvClientMsg(
+    kind: LcnUvClientMsgKind.lcn_Uv_call,
+    arm_lcn_Uv_call: LcnUvCall(
+      req_id: reqId,
+      target: target,
+      `method`: meth,
+      params_cbor: params,
+      scoped_events: scoped,
+      sensitive: sensitive,
+    ),
+  )
+
+func subscribeMsg(
+    reqId: uint64, event: string, target = Opt.none(uint8)
+): LcnUvClientMsg =
+  LcnUvClientMsg(
+    kind: LcnUvClientMsgKind.lcn_Uv_subscribe,
+    arm_lcn_Uv_subscribe:
+      LcnUvSubscribe(req_id: reqId, target: target, event_name: event),
+  )
+
+func unsubscribeMsg(reqId, subId: uint64): LcnUvClientMsg =
+  LcnUvClientMsg(
+    kind: LcnUvClientMsgKind.lcn_Uv_unsubscribe,
+    arm_lcn_Uv_unsubscribe: LcnUvUnsubscribe(req_id: reqId, sub_id: subId),
+  )
+
+func cancelMsg(reqId, targetReqId: uint64): LcnUvClientMsg =
+  LcnUvClientMsg(
+    kind: LcnUvClientMsgKind.lcn_Uv_cancel,
+    arm_lcn_Uv_cancel: LcnUvCancel(req_id: reqId, target_req_id: targetReqId),
+  )
+
+func mkTarget(name, instance: string, root: seq[byte]): BasecampViewTarget =
+  BasecampViewTarget(name: name, instance: instance, contract_root: root)
+
+func settingsOf(
+    view: bool, targets: seq[BasecampViewTarget], idle = 30_000'u32
+): BasecampViewSettings =
+  BasecampViewSettings(
+    socket: "/tmp/x.sock",
+    shape: BasecampViewSettingsShapeChoice(
+      kind: (
+        if view: BasecampViewSettingsShapeChoiceKind.View
+        else: BasecampViewSettingsShapeChoiceKind.Shell
+      )
+    ),
+    deployment: BasecampViewSettingsDeploymentChoice(
+      kind: BasecampViewSettingsDeploymentChoiceKind.Non_production
+    ),
+    targets: targets,
+    idle_timeout_ms: idle,
+  )
+
+suite "ui_views.unit: the wire, the settings, the files":
+  test "ui_view.cddl: every client and server arm round-trips":
+    let clients = @[
+      helloMsg(true),
+      helloMsg(false),
+      callMsg(
+        1,
+        "read",
+        @[0xA0'u8],
+        Opt.some(2'u8),
+        Opt.some(@["meter.changed_event"]),
+        Opt.some(true),
+      ),
+      cancelMsg(2, 1),
+      subscribeMsg(3, "meter.changed_event", Opt.some(0'u8)),
+      unsubscribeMsg(4, 7),
+      LcnUvClientMsg(
+        kind: LcnUvClientMsgKind.lcn_Uv_read,
+        arm_lcn_Uv_read: LcnUvRead(req_id: 5, file_id: 1, offset: 10, length: 4096),
+      ),
+      LcnUvClientMsg(
+        kind: LcnUvClientMsgKind.lcn_Uv_file, arm_lcn_Uv_file: LcnUvFile(req_id: 6)
+      ),
+      LcnUvClientMsg(
+        kind: LcnUvClientMsgKind.lcn_Uv_close_file,
+        arm_lcn_Uv_close_file: LcnUvCloseFile(req_id: 7, file_id: 1),
+      ),
+    ]
+    for m in clients:
+      checkpoint $m.kind
+      let back = decodeClientFrame(clientBytes(m)).expect("decode client frame")
+      check back.kind == m.kind
+      check clientBytes(back) == clientBytes(m)
+    let servers = @[
+      uvReady(
+        false, @[LcnUvTargetInfo(name: "package_manager", contract_root: root32(1))]
+      ),
+      uvCallComplete(
+        1, 0, Opt.some(@[0xA0'u8]), Opt.some("m"), Opt.some(@[1'u8]), Opt.some(true)
+      ),
+      uvScopedEvent(1, "meter.changed_event", @[0xA0'u8]),
+      uvSubOpened(3, 9),
+      uvEventPush(9, @[0xA0'u8]),
+      uvSubEnded(9, 0, Opt.some("unsubscribed")),
+      uvRouteEnded(Opt.some(1'u8), uint8(ord(ecTransport)), Opt.some("gone")),
+      uvReadResult(5, 0, Opt.some(@[1'u8, 2, 3])),
+      uvFileOpened(6, 1, 1234),
+      LcnUvServerMsg(
+        kind: LcnUvServerMsgKind.lcn_Uv_file_closed,
+        arm_lcn_Uv_file_closed: LcnUvFileClosed(req_id: 7, file_id: 1),
+      ),
+      uvError(0, uint8(ord(ecInvalidParams)), "no"),
+    ]
+    for m in servers:
+      checkpoint $m.kind
+      let back = decodeServerFrame(serverBytes(m)).expect("decode server frame")
+      check back.kind == m.kind
+      check serverBytes(back) == serverBytes(m)
+
+  test "a frame of another protocol, or not a map, is refused":
+    var v = toCbor(LcnUvClientFrame(msg: helloMsg(true)))
+    for e in v.entries.mitems:
+      if e[0].text == "protocol":
+        e[1] = cbor("logos-core-nim.ui-bridge.v1")
+    check decodeClientFrame(encodeCbor(v)).isErr
+    check decodeClientFrame(encodeCbor(cbor(7'u64))).isErr
+    check decodeServerFrame(encodeCbor(cborArray(cbor("ready")))).isErr
+    check decodeClientFrame(newSeq[byte]()).isErr
+
+  test "wipeServerMsg and wipeClientMsg empty what a sensitive call carried":
+    var s = uvCallComplete(
+      1, 0, Opt.some(@[0xCA'u8, 0xFE]), Opt.some("secret"), Opt.some(@[0xBA'u8, 0xBE])
+    )
+    wipeServerMsg(s)
+    let cc = s.arm_lcn_Uv_call_complete
+    check cc.payload_cbor.isNone or cc.payload_cbor.get.len == 0
+    check cc.message.isNone or cc.message.get.len == 0
+    check cc.detail.isNone or cc.detail.get.len == 0
+    var r = uvReadResult(2, 0, Opt.some(@[1'u8, 2, 3]))
+    wipeServerMsg(r)
+    check r.arm_lcn_Uv_read_result.data.isNone or
+      r.arm_lcn_Uv_read_result.data.get.len == 0
+    var c = callMsg(1, "store", @[0xDE'u8, 0xAD, 0xBE, 0xEF])
+    wipeClientMsg(c)
+    check c.arm_lcn_Uv_call.params_cbor.len == 0
+
+  test "hostile bytes: random and mutated frames never break the decoders":
+    var rng = initRand(0x5EED_0967)
+    var seeds: seq[seq[byte]]
+    for m in [
+      helloMsg(false),
+      callMsg(1, "read", @[0xA1'u8, 0x61, 0x63, 0x05], Opt.some(0'u8)),
+      subscribeMsg(2, "meter.changed_event"),
+      unsubscribeMsg(3, 4),
+      cancelMsg(5, 1),
+    ]:
+      seeds.add(clientBytes(m))
+    var accepted = 0
+    for i in 0 ..< 4000:
+      var b: seq[byte]
+      if i mod 2 == 0:
+        b = newSeq[byte](rng.rand(0 .. 96))
+        for x in b.mitems:
+          x = byte(rng.rand(255))
+      else:
+        b = seeds[rng.rand(seeds.high)]
+        case rng.rand(2)
+        of 0:
+          for _ in 0 .. rng.rand(3):
+            b[rng.rand(b.high)] = byte(rng.rand(255))
+        of 1:
+          b.setLen(rng.rand(b.high))
+        else:
+          b.add(byte(rng.rand(255)))
+      let c = decodeClientFrame(b)
+      let s = decodeServerFrame(b)
+      if c.isOk:
+        inc accepted
+        # What decodes is a valid message, and encodes back.
+        check uiViewSchema()
+          .encodeChecked("lcn.uv_client_frame", toCbor(LcnUvClientFrame(msg: c.get))).isOk
+      check s.isErr or c.isErr
+    checkpoint "accepted " & $accepted & " of 4000"
+
+  test "checkSettings: one target for a view, 1 to 16 for the shell, roots of 32 bytes":
+    let a = mkTarget("a", "a-1", root32(1))
+    let b = mkTarget("b", "b-1", root32(2))
+    check checkSettings(settingsOf(true, @[a])).isOk
+    check checkSettings(settingsOf(true, @[])).isErr
+    check checkSettings(settingsOf(true, @[a, b])).isErr
+    check checkSettings(settingsOf(false, @[a, b])).isOk
+    check checkSettings(settingsOf(false, @[])).isErr
+    var many: seq[BasecampViewTarget]
+    for i in 0 .. 16:
+      many.add(mkTarget("t" & $i, "i" & $i, root32(byte(i))))
+    check checkSettings(settingsOf(false, many)).isErr
+    check checkSettings(settingsOf(false, many[0 .. 15])).isOk
+    check checkSettings(settingsOf(false, @[a, mkTarget("a", "c-1", root32(3))])).isErr
+    check checkSettings(settingsOf(true, @[mkTarget("a", "a-1", newSeq[byte](31))])).isErr
+    var bad = a
+    bad.methods = Opt.some(@[root32(4), newSeq[byte](33)])
+    check checkSettings(settingsOf(true, @[bad])).isErr
+    check checkSettings(settingsOf(true, @[a], idle = 99)).isErr
+    check checkSettings(settingsOf(true, @[a], idle = 600_001)).isErr
+
+  when defined(posix):
+    test "files: a regular file opened for reading, read at an offset":
+      let dir = getTempDir() / ("lcnuvf-" & $getCurrentProcessId())
+      createDir(dir)
+      defer:
+        removeDir(dir)
+      let p = dir / "f.bin"
+      writeFile(p, "0123456789")
+      let rfd = posix.open(cstring(p), O_RDONLY)
+      check rfd >= 0
+      defer:
+        discard posix.close(rfd)
+      check readableFileSize(rfd).get == 10'u64
+      check readAt(rfd, 2, 4).get == @[byte('2'), byte('3'), byte('4'), byte('5')]
+      check readAt(rfd, 8, 10).get == @[byte('8'), byte('9')]
+      check readAt(rfd, 50, 10).get.len == 0
+      check readAt(rfd, uint64(high(int64)) + 1, 1).isErr
+      let wfd = posix.open(cstring(p), O_WRONLY)
+      check wfd >= 0
+      check readableFileSize(wfd).isErr
+      discard posix.close(wfd)
+      let dfd = posix.open(cstring(dir), O_RDONLY)
+      check dfd >= 0
+      check readableFileSize(dfd).isErr
+      discard posix.close(dfd)
+
+    test "readViewFrame: oversize, partial, and a second descriptor are refused":
+      var sv: array[2, cint]
+      check socketPair(addr sv) == 0
+      defer:
+        discard posix.close(sv[0])
+        discard posix.close(sv[1])
+      # A header past the limit.
+      var big = [0xFF'u8, 0xFF, 0xFF, 0xFF]
+      check posix.write(sv[0], addr big[0], 4) == 4
+      let r1 = readViewFrame(sv[1], 2_000)
+      check r1.isErr and r1.error.kind == feTooLarge
+      # A frame with one descriptor arrives with it.
+      let hello = clientBytes(helloMsg(true))
+      var framed = @[byte(0), 0, byte(hello.len shr 8), byte(hello.len and 0xFF)]
+      framed.add(hello)
+      var one = [posix.open("/dev/null", O_RDONLY)]
+      check sendFds(sv[0], addr framed[0], csize_t(framed.len), addr one[0], 1) ==
+        clong(framed.len)
+      discard posix.close(one[0])
+      var got = readViewFrame(sv[1], 2_000).expect("a frame with one descriptor")
+      check got.fds.len == 1
+      check decodeClientFrame(got.bytes).get.kind == LcnUvClientMsgKind.lcn_Uv_hello
+      closeFds(got.fds)
+      # Two descriptors: refused, and both closed.
+      var two = [posix.open("/dev/null", O_RDONLY), posix.open("/dev/null", O_RDONLY)]
+      check sendFds(sv[0], addr framed[0], csize_t(framed.len), addr two[0], 2) ==
+        clong(framed.len)
+      discard posix.close(two[0])
+      discard posix.close(two[1])
+      check readViewFrame(sv[1], 2_000).isErr
+      # A partial frame and a closed peer.
+      var part = [0'u8, 0, 0, 10, 1, 2, 3]
+      check posix.write(sv[0], addr part[0], part.len) == part.len
+      discard posix.shutdown(SocketHandle(sv[0]), SHUT_WR)
+      check readViewFrame(sv[1], 2_000).isErr
+
+proc diagArtifact(id, path: string): string =
+  """{"id": """" & id & """", "local_path": """" & path & """", "hash": h'""" &
+    repeat("00", 32) & """', "hash_suite": "logos.hash-suite.blake3-256"}"""
+
+proc libPath(name: string): string =
+  when defined(windows):
+    "C:/opt/lib/" & name & ".dll"
+  else:
+    "/opt/lib/lib" & name & ".so"
+
+proc daemonDiag(uiViews: string, modules = "", withPm = true): string =
+  let host = getAppFilename().replace("\\", "/")
+  result =
+    """{"format": "logos-core-nim.daemon-config.v1",
+      "runtime": {"runtime_instance_id": "rt-uv", "module_host": """" &
+    host & """"},
+      "policy": {"kind": "capability-authority", "source": "uv-test", "rules": []},
+      "modules": [{"instance": "st", "module": "storesvc", "implementation": {
+        "strategy": "hosted_dynamic", "placement": "process", "artifact": """ &
+    diagArtifact("storesvc", libPath("store")) & "}}" & modules & "]"
+  if withPm:
+    result.add(
+      """, "package_manager": {"state": "pm", "artifact": """ &
+        diagArtifact("logos_package_manager", libPath("logos_package_manager")) &
+        """, "storage": [{"binding": "local", "instance": "st"}],
+        "catalog": {"storage": "local", "object": h'636174', "digest": h'""" &
+        repeat("00", 32) & "'}}"
+    )
+  if uiViews.len > 0:
+    result.add(""", "ui_views": """ & uiViews)
+  result.add("}")
+
+proc prepared(diag: string): Result[Prepared, string] =
+  let v = ?parseDiag(diag)
+  let s =
+    Session(dir: (when defined(windows): "C:/tmp/lcn-uv-test" else: "/tmp/lcn-uv-test"))
+  prepareDaemon(s, encodeCbor(v), TrustFileState(file: floorTrust()))
+
+func hexOf(b: openArray[byte]): string =
+  for x in b:
+    result.add(toHex(x, 2).toLowerAscii)
+
+suite "ui_views.unit: daemon-config ui_views and basecamp_shell's composition":
+  let viewArt = diagArtifact("basecamp_view", libPath("basecamp_view"))
+
+  test "basecamp_shell: its targets, its reader, its adoption, its start":
+    let intents =
+      """{"instance": "intents-1", "contract_root": h'""" & hexOf(root32(9)) &
+      """', "presenter_methods": [h'""" & hexOf(root32(8)) & """', h'""" &
+      hexOf(root32(7)) & """'], "presenter_events": [h'""" & hexOf(root32(6)) & "']}"
+    let p = prepared(
+        daemonDiag(
+          """{"artifact": """ & viewArt & """, "auto_start": true, "intents": """ &
+            intents & "}"
+        )
+      )
+      .expect("prepareDaemon with ui_views")
+    let app = p.composition.appConfig
+    var shell = Opt.none(LcnAppModule)
+    for m in app.modules:
+      if m.instance == ShellInstance:
+        shell = Opt.some(m)
+    check shell.isSome
+    check shell.get.module == ViewModule
+    let st = BasecampViewSettings.fromChecked(
+      decodeCbor(shell.get.provisioned_configuration.get).expect("settings decode")
+    )
+    check st.shape.kind == BasecampViewSettingsShapeChoiceKind.Shell
+    check checkSettings(st).isOk
+    check st.targets.len == 2
+    check st.targets[0].name == "package_manager"
+    check st.targets[0].instance == PmInstance
+    check st.targets[0].methods.get.len == PmReadMethods.len
+    check st.targets[0].subscribe_events.get.len == PmReadEvents.len
+    check st.targets[1].name == "intents"
+    check st.targets[1].instance == "intents-1"
+    check st.targets[1].contract_root == root32(9)
+    # The access roots go in ascending order.
+    check st.targets[1].methods.get == @[root32(7), root32(8)]
+    check st.targets[1].subscribe_events.get == @[root32(6)]
+    check st.socket.endsWith(ShellSocketName)
+    check ShellInstance in app.artifact_adoption.get
+    let pmIn = decodeCbor(app.protected_inputs.get[0].input).expect("pm_input")
+    var readers: seq[string]
+    for r in pmIn.lookup("readers").get.items:
+      readers.add(r.text)
+    check ShellInstance in readers
+    check p.composition.orchestrator.defaults.isSome
+    var started = false
+    for d in p.composition.orchestrator.defaults.get:
+      if d.instance == ShellInstance and d.module == ViewModule:
+        started = true
+    check started
+
+  test "basecamp_shell with the Package Manager alone, and refused with no target":
+    let p = prepared(daemonDiag("""{"artifact": """ & viewArt & "}")).expect(
+        "ui_views without intents"
+      )
+    var n = 0
+    for m in p.composition.appConfig.modules:
+      if m.instance == ShellInstance:
+        let st = BasecampViewSettings.fromChecked(
+          decodeCbor(m.provisioned_configuration.get).expect("settings decode")
+        )
+        check st.targets.len == 1
+        check st.targets[0].name == "package_manager"
+        inc n
+    check n == 1
+    let none = prepared(daemonDiag("""{"artifact": """ & viewArt & "}", withPm = false))
+    check none.isErr
+    check "no target" in none.error
+
+  test "reserved names: basecamp_shell, logos_view_*, the module basecamp_view":
+    for (inst, module) in [
+      ("basecamp_shell", "x_module"),
+      ("logos_view_7", "x_module"),
+      ("x-1", "basecamp_view"),
+    ]:
+      checkpoint inst & " " & module
+      let m =
+        """, {"instance": """" & inst & """", "module": """" & module &
+        """", "implementation": {"strategy": "hosted_dynamic", "placement": "process", "artifact": """ &
+        diagArtifact(module, libPath(module)) & "}}"
+      check prepared(daemonDiag("", modules = m)).isErr
+
+  test "ui_views refusals: the artifact id, intents, package lists, limits":
+    let wrongId = diagArtifact("basecamp_bridge", libPath("basecamp_view"))
+    check prepared(daemonDiag("""{"artifact": """ & wrongId & "}")).isErr
+    check prepared(
+      daemonDiag("""{"artifact": """ & viewArt & """, "idle_timeout_ms": 50}""")
+    ).isErr
+    check prepared(
+      daemonDiag("""{"artifact": """ & viewArt & """, "system_packages": ["a", "a"]}""")
+    ).isErr
+    check prepared(
+      daemonDiag("""{"artifact": """ & viewArt & """, "in_process": ["b", "b"]}""")
+    ).isErr
+    let noMethods =
+      """{"instance": "i-1", "contract_root": h'""" & hexOf(root32(9)) &
+      """', "presenter_methods": []}"""
+    check prepared(
+      daemonDiag("""{"artifact": """ & viewArt & """, "intents": """ & noMethods & "}")
+    ).isErr
+    let twice =
+      """{"instance": "i-1", "contract_root": h'""" & hexOf(root32(9)) &
+      """', "presenter_methods": [h'""" & hexOf(root32(1)) & """', h'""" &
+      hexOf(root32(1)) & "']}"
+    check prepared(
+      daemonDiag("""{"artifact": """ & viewArt & """, "intents": """ & twice & "}")
+    ).isErr
+    let reserved =
+      """{"instance": "basecamp_shell", "contract_root": h'""" & hexOf(root32(9)) &
+      """', "presenter_methods": [h'""" & hexOf(root32(1)) & "']}"
+    check prepared(
+      daemonDiag("""{"artifact": """ & viewArt & """, "intents": """ & reserved & "}")
+    ).isErr
+
+when defined(posix) or defined(windows):
+  const
+    ReadyMs = 120_000 * Slow
+    IoTimeoutMs = 30_000 * Slow
+    StopMs = 30_000 * Slow
+
+  proc digestOfFile(path: string): seq[byte] =
+    let s = readFile(path)
+    var b = newSeq[byte](s.len)
+    if s.len > 0:
+      copyMem(addr b[0], unsafeAddr s[0], s.len)
+    @(blake3(b))
+
+  proc send(fd: cint, msg: LcnUvClientMsg) =
+    writeViewClientMsg(fd, msg, IoTimeoutMs).expect("write client msg")
+
+  proc recv(fd: cint, timeoutMs = IoTimeoutMs): Result[LcnUvServerMsg, string] =
+    var f = readViewFrame(fd, timeoutMs).valueOr:
+      return err($error.kind & ": " & error.message)
+    closeFds(f.fds)
+    decodeServerFrame(f.bytes)
+
+  proc ctlCall(sockPath: string, msg: LcnCtlMessage): LcnCtlReply =
+    let fd = connectCtl(sockPath, IoTimeoutMs).expect("connect ctl")
+    defer:
+      discard fdClose(fd)
+    writeFrame(fd, msg.encode.expect("encode ctl"), IoTimeoutMs).expect("write ctl")
+    LcnCtlReply.decode(readFrame(fd, IoTimeoutMs).expect("read ctl")).expect(
+      "decode ctl"
+    )
+
+  proc waitSocket(path: string, timeoutMs: int): bool =
+    let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
+    while getMonoTime() < deadline:
+      if entryExists(path):
+        let fd = connectView(path, 500)
+        if fd.isOk:
+          discard fdClose(fd.get)
+          return true
+      sleep(25)
+    false
+
+  proc helloOn(path: string, view = false): (cint, LcnUvServerMsg) =
+    ## A new connection and its answer to hello.
+    let fd = connectView(path, IoTimeoutMs).expect("connect " & path)
+    send(fd, helloMsg(view))
+    (fd, recv(fd).expect("hello's answer"))
+
+  proc closedAfter(fd: cint): bool =
+    ## The connection ends: an error frame, at most, then EOF.
+    for _ in 0 ..< 3:
+      let r = recv(fd, 10_000 * Slow)
+      if r.isErr:
+        return true
+      if r.get.kind != LcnUvServerMsgKind.lcn_Uv_error:
+        return false
+    false
+
+  let
+    liveTree = coreKitTreeOf(currentSourcePath())
+    dExe = logosdProgram()
+    hostExe = moduleHostProgram()
+    viewArt = viewArtifact()
+    meterLib = buildKitLibraryIn(liveTree, "meter_impl.nim", "uvmeter")
+    meterSet = acceptContractSet(mirror("IFC/3.9.1.module.cddl")).expect("meter")
+    meterRoot = @(meterSet.primary.root)
+    (meterMethods, meterEvents) =
+      memberRoots(meterSet, ["read"], ["meter.changed_event"]).expect("meter roots")
+
+  proc hostedEntry(
+      instance, module: string, root: seq[byte], lib: string
+  ): LcnAppModule =
+    LcnAppModule(
+      instance: instance,
+      module: module,
+      primary_contract: Opt.some(SchemaCommitment(schema_root: root)),
+      state_assignment: Opt.some(instance),
+      implementation: LcnAppImplementation(
+        kind: LcnAppImplementationKind.Process_hosted_dynamic,
+        arm_Process_hosted_dynamic: LcnAppImplementationARProcessHostedDynamicMap(
+          artifact: LcnAppArtifact(id: module, local_path: lib, hash: digestOfFile(lib))
+        ),
+      ),
+    )
+
+  proc publishRule(subjects: seq[string], root: seq[byte]): LcnApRule =
+    LcnApRule(
+      kind: LcnApRuleKind.lcn_Ap_allow,
+      arm_lcn_Ap_allow: LcnApAllow(
+        subject: LcnApSubject(instances: Opt.some(subjects)),
+        scopes: @[
+          LcnApScope(
+            kind: LcnApScopeKind.lcn_Ap_provider_access,
+            arm_lcn_Ap_provider_access: LcnApProviderAccess(
+              contract: LcnApProviderAccessContractChoice(
+                kind: LcnApProviderAccessContractChoiceKind.logos_Schema_commitment,
+                arm_logos_Schema_commitment: SchemaCommitment(schema_root: root),
+              ),
+              actions: @[LcnApAction(kind: LcnApActionKind.Publish_event)],
+            ),
+          )
+        ],
+      ),
+    )
+
+  template must(cond: untyped) =
+    if not (cond):
+      checkpoint "FAILED must: " & astToStr(cond)
+      fail()
+      raise newException(ValueError, "must failed: " & astToStr(cond))
+
+  suite "ui_views.e2e: basecamp_shell in a live logosd":
+    test "hello and roles, routes by root to the granted instance, calls, events, cancel, hostile frames":
+      let root =
+        makeShortBase("lcnuv", deepest = "/s/run/basecamp-shell.sock", perCase = true)
+      defer:
+        try:
+          removeDir(root)
+        except CatchableError:
+          discard
+      let s = Session(dir: root / "s")
+      var dc = defaultDaemonConfig("assigned-by-init")
+      dc.runtime.module_host = Opt.some(hostExe)
+      dc.runtime.module_host_env = Opt.some(@SanitizerEnv)
+      dc.runtime.stop_deadline_ms = Opt.some(uint32(5_000 * Slow))
+      dc.runtime.shutdown_grace_ms = Opt.some(uint32(5_000 * Slow))
+      # Two providers of one contract: the shell's grant names meter-1 only, and a
+      # route by root alone reaches it (engine.establish's per-candidate check).
+      dc.modules = Opt.some(
+        @[
+          hostedEntry("meter-1", "meter_module", meterRoot, meterLib),
+          hostedEntry("meter-2", "meter_module", meterRoot, meterLib),
+        ]
+      )
+      var orch = dc.orchestration.get(LcnDcOrchestration())
+      orch.start = Opt.some(@["meter-1", "meter-2"])
+      dc.orchestration = Opt.some(orch)
+      var rules = @[publishRule(@["meter-1", "meter-2"], meterRoot)]
+      sortSet(rules)
+      dc.policy.arm_Capability_authority.rules = rules
+      dc.ui_views = Opt.some(
+        LcnDcUiViews(
+          artifact: Opt.some(viewArt),
+          auto_start: Opt.some(true),
+          intents: Opt.some(
+            LcnDcUiViewsIntents(
+              instance: "meter-1",
+              contract_root: meterRoot,
+              presenter_methods: meterMethods,
+              presenter_events: Opt.some(meterEvents),
+            )
+          ),
+        )
+      )
+      let initRes = initSession(s, InitOptions(config: Opt.some(dc), exe: dExe))
+      if initRes.isErr:
+        checkpoint "initSession failed: " & initRes.error
+      must initRes.isOk
+
+      let dChild = spawnChild(dExe, ["--session-dir", s.dir], root, "logosd-uv")
+      defer:
+        if dChild.alive:
+          discard ctlCall(
+            s.socketPath(),
+            rcMessage(
+              LcnCtlMethodKind.Shutdown_runtime,
+              LogosNSRuntimeControlShutdownRuntimeRequest().encode.expect("enc"),
+            ),
+          )
+          if waitExit(dChild, StopMs) < 0:
+            killChild(dChild)
+      let shellSock = s.runDir / ShellSocketName
+      if not waitSocket(s.socketPath(), ReadyMs) or not waitSocket(shellSock, ReadyMs):
+        checkpoint "logosd stderr:\n" & dChild.errText
+        fail()
+
+      # A view role on basecamp_shell is refused.
+      block:
+        let (fd, ans) = helloOn(shellSock, view = true)
+        defer:
+          discard fdClose(fd)
+        check ans.kind == LcnUvServerMsgKind.lcn_Uv_error
+        check ans.arm_lcn_Uv_error.code == uint8(ord(ecInvalidParams))
+      # A first frame other than hello is refused, and so is garbage.
+      block:
+        let fd = connectView(shellSock, IoTimeoutMs).expect("connect")
+        defer:
+          discard fdClose(fd)
+        send(
+          fd, callMsg(1, "read", encodeCbor(cborMap((cbor("channel"), cbor(5'u64)))))
+        )
+        check closedAfter(fd)
+      block:
+        let fd = connectView(shellSock, IoTimeoutMs).expect("connect")
+        defer:
+          discard fdClose(fd)
+        check writeViewFrame(fd, @[0xFF'u8, 0x00, 0x13], IoTimeoutMs).isOk
+        check closedAfter(fd)
+      block:
+        let fd = connectView(shellSock, IoTimeoutMs).expect("connect")
+        defer:
+          discard fdClose(fd)
+        var huge = [0x7F'u8, 0xFF, 0xFF, 0xFF]
+        check sockSend(fd, addr huge[0], csize_t(huge.len)) == clong(huge.len)
+        check closedAfter(fd)
+
+      # The shell's connection.
+      let (fd, ready) = helloOn(shellSock)
+      defer:
+        discard fdClose(fd)
+      must ready.kind == LcnUvServerMsgKind.lcn_Uv_ready
+      check ready.arm_lcn_Uv_ready.role.kind == LcnUvReadyRoleChoiceKind.Shell
+      must ready.arm_lcn_Uv_ready.targets.len == 1
+      check ready.arm_lcn_Uv_ready.targets[0].name == "intents"
+      check ready.arm_lcn_Uv_ready.targets[0].contract_root == meterRoot
+
+      # A second shell connection is refused while this one is open.
+      block:
+        let (fd2, ans) = helloOn(shellSock)
+        defer:
+          discard fdClose(fd2)
+        check ans.kind == LcnUvServerMsgKind.lcn_Uv_error
+        check ans.arm_lcn_Uv_error.code == uint8(ord(ecNotReady))
+
+      let t0 = Opt.some(0'u8)
+      # A call reaches meter-1, the granted provider: channel 20 reads the
+      # instance's own state directory.
+      send(
+        fd,
+        callMsg(10, "read", encodeCbor(cborMap((cbor("channel"), cbor(20'u64)))), t0),
+      )
+      let r10 = recv(fd).expect("r10")
+      must r10.kind == LcnUvServerMsgKind.lcn_Uv_call_complete
+      if r10.arm_lcn_Uv_call_complete.code != 0:
+        checkpoint "r10: " & $r10.arm_lcn_Uv_call_complete.code & " " &
+          r10.arm_lcn_Uv_call_complete.message.get("")
+      must r10.arm_lcn_Uv_call_complete.code == 0'u8
+      let v10 = decodeCbor(r10.arm_lcn_Uv_call_complete.payload_cbor.get).expect("v10")
+      check v10.lookup("label").get.text == "meter-1"
+      # The caller is basecamp_shell (channel 17).
+      send(
+        fd,
+        callMsg(
+          11,
+          "read",
+          encodeCbor(cborMap((cbor("channel"), cbor(17'u64)))),
+          t0,
+          Opt.some(@["meter.changed_event"]),
+        ),
+      )
+      var sawScoped, saw11 = false
+      for _ in 0 ..< 6:
+        let ev = recv(fd).expect("r11")
+        if ev.kind == LcnUvServerMsgKind.lcn_Uv_scoped_event_msg:
+          check ev.arm_lcn_Uv_scoped_event_msg.req_id == 11'u64
+          sawScoped = true
+        elif ev.kind == LcnUvServerMsgKind.lcn_Uv_call_complete:
+          check ev.arm_lcn_Uv_call_complete.req_id == 11'u64
+          check ev.arm_lcn_Uv_call_complete.code == 0'u8
+          let v = decodeCbor(ev.arm_lcn_Uv_call_complete.payload_cbor.get).expect("v11")
+          check v.lookup("label").get.text == ShellInstance
+          saw11 = true
+        if sawScoped and saw11:
+          break
+      check sawScoped
+      check saw11
+      # A method the surface does not have, and a target index past the list.
+      send(fd, callMsg(12, "write", @[0xA0'u8], t0))
+      let r12 = recv(fd).expect("r12")
+      check r12.kind in
+        {LcnUvServerMsgKind.lcn_Uv_call_complete, LcnUvServerMsgKind.lcn_Uv_error}
+      if r12.kind == LcnUvServerMsgKind.lcn_Uv_call_complete:
+        check r12.arm_lcn_Uv_call_complete.code != 0'u8
+      send(fd, callMsg(13, "read", @[0xA0'u8], Opt.some(3'u8)))
+      let r13 = recv(fd).expect("r13")
+      check r13.kind == LcnUvServerMsgKind.lcn_Uv_error or (
+        r13.kind == LcnUvServerMsgKind.lcn_Uv_call_complete and
+        r13.arm_lcn_Uv_call_complete.code != 0'u8
+      )
+
+      # Subscribe, a push, unsubscribe.
+      send(fd, subscribeMsg(20, "meter.changed_event", t0))
+      let so = recv(fd).expect("sub_opened")
+      if so.kind == LcnUvServerMsgKind.lcn_Uv_error:
+        checkpoint "subscribe: " & so.arm_lcn_Uv_error.message
+      must so.kind == LcnUvServerMsgKind.lcn_Uv_sub_opened
+      let subId = so.arm_lcn_Uv_sub_opened.sub_id
+      send(
+        fd,
+        callMsg(21, "read", encodeCbor(cborMap((cbor("channel"), cbor(15'u64)))), t0),
+      )
+      var sawPush, saw21 = false
+      for _ in 0 ..< 6:
+        let ev = recv(fd).expect("r21")
+        if ev.kind == LcnUvServerMsgKind.lcn_Uv_event_push and
+            ev.arm_lcn_Uv_event_push.sub_id == subId:
+          sawPush = true
+        elif ev.kind == LcnUvServerMsgKind.lcn_Uv_call_complete:
+          check ev.arm_lcn_Uv_call_complete.code == 0'u8
+          saw21 = true
+        if sawPush and saw21:
+          break
+      check sawPush
+      check saw21
+      send(fd, unsubscribeMsg(22, subId))
+      let se = recv(fd).expect("sub_ended")
+      check se.kind == LcnUvServerMsgKind.lcn_Uv_sub_ended
+      check se.arm_lcn_Uv_sub_ended.sub_id == subId
+
+      # Cancel a held call (channel 27 answers CANCELLED once it sees it).
+      let heldPath = s.modulesDir / "meter-1" / "held"
+      if fileExists(heldPath):
+        removeFile(heldPath)
+      send(
+        fd,
+        callMsg(30, "read", encodeCbor(cborMap((cbor("channel"), cbor(27'u64)))), t0),
+      )
+      let heldBy = getMonoTime() + initDuration(milliseconds = 15_000 * Slow)
+      while not fileExists(heldPath) and getMonoTime() < heldBy:
+        sleep(20)
+      must fileExists(heldPath)
+      send(fd, cancelMsg(31, 30))
+      let r30 = recv(fd).expect("r30")
+      must r30.kind == LcnUvServerMsgKind.lcn_Uv_call_complete
+      check r30.arm_lcn_Uv_call_complete.req_id == 30'u64
+      check r30.arm_lcn_Uv_call_complete.code == uint8(ord(ecCancelled))
+
+      # A frame other than hello after hello, with the connection kept: a second
+      # hello is refused and ends it; the role is free again afterwards.
+      send(fd, helloMsg(false))
+      check closedAfter(fd)
+      let (fd3, again) = helloOn(shellSock)
+      defer:
+        discard fdClose(fd3)
+      check again.kind == LcnUvServerMsgKind.lcn_Uv_ready

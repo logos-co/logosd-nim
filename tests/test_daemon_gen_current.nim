@@ -33,15 +33,6 @@ suite "daemon.nim-types: the daemon's generated modules (D29)":
       check generatedLocalStoreExports(kind).get == readFile(
         localStoreExportsPath(kind)
       )
-    check generatedUiBridgeTypes().get == readFile(uiBridgeTypesPath)
-    check generatedBasecampBridgeTypes().get == readFile(basecampBridgeTypesPath)
-    check generatedBasecampBridgeConfigTypes().get ==
-      readFile(basecampBridgeConfigTypesPath)
-    check generatedBasecampBridgeKit().get == readFile(basecampBridgeKitPath)
-    for kind in ExportListKind:
-      checkpoint basecampBridgeExportsPath(kind)
-      check generatedBasecampBridgeExports(kind).get ==
-        readFile(basecampBridgeExportsPath(kind))
     check generatedUiViewTypes().get == readFile(uiViewTypesPath)
     check generatedBasecampViewTypes().get == readFile(basecampViewTypesPath)
     check generatedBasecampViewConfigTypes().get == readFile(
@@ -60,10 +51,8 @@ suite "daemon.nim-types: the daemon's generated modules (D29)":
       remoteExposureTypesPath, packagePinsTypesPath, evstoreTypesPath, ctlTypesPath,
       logosctlTypesPath, logosctlKitPath, cliTypesPath, lcnCallTypesPath,
       lcnCallConfigTypesPath, lcnCallKitPath, localStoreTypesPath,
-      localStoreConfigTypesPath, localStoreKitPath, uiBridgeTypesPath,
-      basecampBridgeTypesPath, basecampBridgeConfigTypesPath, basecampBridgeKitPath,
-      uiViewTypesPath, basecampViewTypesPath, basecampViewConfigTypesPath,
-      basecampViewKitPath,
+      localStoreConfigTypesPath, localStoreKitPath, uiViewTypesPath,
+      basecampViewTypesPath, basecampViewConfigTypesPath, basecampViewKitPath,
     ]:
       checkpoint path
       check stamp in readFile(path)
