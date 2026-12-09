@@ -1157,8 +1157,9 @@ The socket is external application activation, documented by the five items BCP 
    own uid, and refuses otherwise ("nothing was sent").
 3. **Selection.** The socket reaches exactly one instance, `logosctl`, accepted and realized by the
    Loader. No command chooses an instance id or bypasses a realization constraint (BCP l.391-392): the
-   commands are the eighteen methods below, with the Runtime's own checks, and two of logosd's own,
-   `daemon-info` and `set-package-pin`. `set-package-pin` selects the package of a module name, within
+   commands are the eighteen methods below, with the Runtime's own checks, and seven of logosd's own:
+   `daemon-info` and `set-package-pin`, and the five of §7b (`clear-package-pin`, `revoke-auto-grants`,
+   `host-stats`, `reload-package-trust`, `reload-package-catalog`). `set-package-pin` selects the package of a module name, within
    the checks under "Runtime package pins" and only with `package_manager.allow_runtime_pins`. Two
    commands change what a module may do: `update_permission_settings`, only under an operator rule (§5),
    and `create_module`, after which logosd issues the instance's automatic grants ("Option 2 protected
@@ -2174,9 +2175,13 @@ for `_sensitive` marked contracts), and optionally a second dedicated instance `
 
 ## 8. Administration
 
-There is no approval path and no client command that changes the policy. The policy and the trust input
-change only through the owner-only files, offline: `logosctl init`, `logosctl daemon config
-set`, `logosctl trust …`, or the owner's own edits, each applying at the next start (BCP l.385-387).
+No client command changes the policy. The policy and the trust input change through the owner-only
+files, offline: `logosctl init`, `logosctl daemon config set`, `logosctl trust …`, or the owner's own
+edits, each applying at the next start (BCP l.385-387). Two exceptions run online, on the owner-only
+`logosctl` socket, and replace only the Package Manager's protected input: `reload-package-trust`, which
+may only add to the trust file, and `reload-package-catalog` (§7b). With `ui_bridge`, `admin_op` on
+`basecamp.sock` issues and revokes grants within an offline `issue` or `revoke` rule (§7b;
+[DEPLOYMENT.md](DEPLOYMENT.md) §17).
 
 - **Authentication** of that path is the operating system's: the files are the session owner's, mode
   0600 in 0700 directories, and logosd refuses a session others can access.
