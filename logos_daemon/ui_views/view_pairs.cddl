@@ -1,0 +1,32 @@
+; logos-core-nim.view-pairs.v1: logosd's pairs of a UI app's backend and its
+; view instance (DECISIONS G967 on; tier5-plans/basecamp-per-app-plan.md §2.2).
+; One Logos deterministic-CBOR lcn.view_pairs value in
+; <session>/state/view-pairs.cbor (mode 0600), beside package-auto-grants.cbor.
+; docs/DAEMON.md documents each field.
+
+lcn.view_pairs = {
+  format: "logos-core-nim.view-pairs.v1",
+  revision: uint64,
+  pairs: [* lcn.view_pair],
+}
+
+; pair: 8 lowercase hex digits, random, unique in the session. app: the
+; package's name as the Package Manager records it, byte for byte; one pair per
+; app. backend: the instance `module create --package` made from it; view: its
+; view instance; each absent until it is created. socket: "v" and the pair; the
+; view instance serves <session>/run/views/<socket>.sock. commitment: the value
+; root of the manifest commitment the owner approved, which the backend's pin
+; carries. state: "creating" until both instances and the view's grant exist,
+; then "ready"; "removing" from the start of an uninstall until the pair is
+; gone.
+lcn.view_pair = {
+  pair: tstr .size 8,
+  app: tstr .size (1..128),
+  ? backend: tstr .size (1..128),
+  ? view: tstr .size (1..128),
+  socket: tstr .size 9,
+  commitment: bstr .size 32,
+  state: lcn.view_pair_state,
+}
+
+lcn.view_pair_state = "creating" / "ready" / "removing"

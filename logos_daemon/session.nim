@@ -54,6 +54,8 @@ const
   PackagePinsName* = "package-pins.cbor"
     ## [5-8] durable runtime package pins under `state/`
   PackageAutoGrantsName* = "package-auto-grants.cbor"
+  ViewPairsName* = "view-pairs.cbor"
+    ## [G967 on] the per-app view pairs
     ## [5-8] durable auto-grant index for package-backed instances under `state/`
   LogsName* = "logs" ## [G560] `logosctl daemon start`'s logs
   LogName* = "logosd.log" ## [G560] under `logs/`, the current start's
@@ -113,6 +115,10 @@ func remoteTrustMarkPath*(s: Session): string =
 func packagePinsPath*(s: Session): string =
   ## [5-8] `state/package-pins.cbor`, durable runtime package pins (0600).
   s.dir / StateName / PackagePinsName
+
+func viewPairsPath*(s: Session): string =
+  ## [G967 on] `state/view-pairs.cbor`, the per-app view pairs (0600).
+  s.dir / StateName / ViewPairsName
 
 func packageAutoGrantsPath*(s: Session): string =
   ## [5-8] `state/package-auto-grants.cbor`, durable Option 2 auto-grant index (0600).

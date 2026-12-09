@@ -4,22 +4,25 @@
 ## daemon-config `ui_views`, which composes `basecamp_shell`. The view-instance
 ## shape (pairing, files) is driven end to end with pairing (S2-4).
 
-import std/[monotimes, os, random, strutils, times]
+import std/[algorithm, monotimes, os, random, strutils, times]
 import unittest2
 import results
+import logos_sdk_common/base/hex
 import logos_sdk_common/cbor
 import logos_sdk_common/crypto/blake3
 import logos_sdk_common/iface/[accept, outcome]
 import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/testing/specdata
 from logos_core/authority/scopes import sortSet
+import logos_core/durable
 import logos_core/transport/io/sock
 import
   ../logos_daemon/
     [compose, config, ctlwire, daemon_config_types, session, sessioninit, trustfile]
 import
   ../logos_daemon/ui_views/[
-    basecamp_view_configuration_types, files, server, ui_view_types, viewsettings, wire
+    basecamp_view_configuration_types, files, pairs, server, ui_view_types,
+    viewsettings, wire,
   ]
 
 when defined(posix):
@@ -368,6 +371,124 @@ proc prepared(diag: string): Result[Prepared, string] =
 func hexOf(b: openArray[byte]): string =
   for x in b:
     result.add(toHex(x, 2).toLowerAscii)
+
+suite "ui_views.unit: the pair record, view-pairs.cbor":
+  proc pairOf(
+      id, app: string,
+      backend = Opt.none(string),
+      view = Opt.none(string),
+      state = LcnViewPairStateKind.Creating,
+  ): LcnViewPair =
+    LcnViewPair(
+      pair: id,
+      app: app,
+      backend: backend,
+      view: view,
+      socket: socketOf(id),
+      commitment: newSeq[byte](32),
+      state: stateOf(state),
+    )
+
+  proc docOf(ps: varargs[LcnViewPair]): LcnViewPairs =
+    LcnViewPairs(format: ViewPairsFormat, pairs: @ps)
+
+  test "absent is empty; written, read back sorted, the revision counts":
+    let base = getTempDir() / "lcn-pairs-" & $getCurrentProcessId()
+    removeDir(base)
+    createDir(base)
+    defer:
+      removeDir(base)
+    let s = Session(dir: base)
+    let empty = readViewPairs(s).get
+    check empty.revision == 0 and empty.pairs.len == 0
+    var d = empty
+    d.pairs.add pairOf("0000000b", "logos.b")
+    d.pairs.add pairOf(
+      "0000000a",
+      "logos.a",
+      Opt.some("m-x-1"),
+      Opt.some("m-x-2"),
+      LcnViewPairStateKind.Ready,
+    )
+    check writeViewPairs(s, d).isOk
+    let back = readViewPairs(s).get
+    check back.revision == 1
+    check back.pairs.len == 2 and back.pairs[0].pair == "0000000a"
+    check back.pairOfApp("logos.b").get.pair == "0000000b"
+    check back.pairOfInstance("m-x-2").get.app == "logos.a"
+    check back.pairOfInstance("m-x-3").isNone
+    check back.find("0000000b") == 1 and back.find("00000000") == -1
+    check viewSocketPath(s, "0000000a") == base / "run" / "views" / "v0000000a.sock"
+    when defined(posix):
+      var st: Stat
+      check stat(cstring(s.viewPairsPath), st) == 0
+      check (st.st_mode and 0o777) == 0o600
+    # A file that breaks a rule is refused at the read: fails closed.
+    var bad = back
+    bad.pairs[1].app = "logos.a"
+    check writeAtomic(s.stateDir, ViewPairsName, bad.encode.get).isOk
+    check readViewPairs(s).isErr
+    check writeViewPairs(s, bad).isErr
+
+  test "every rule the schema cannot say":
+    check checkPairsDoc(docOf()).isOk
+    var wrongFormat = docOf()
+    wrongFormat.format = "logos-core-nim.view-pairs.v0"
+    check checkPairsDoc(wrongFormat).isErr
+    for id in ["0000000", "0000000A", "0000000g", "000000000"]:
+      check checkPairsDoc(docOf(pairOf(id, "logos.a"))).isErr
+    check checkPairsDoc(docOf(pairOf("00000002", "a"), pairOf("00000001", "b"))).isErr
+    check checkPairsDoc(docOf(pairOf("00000001", "a"), pairOf("00000001", "b"))).isErr
+    var sock = pairOf("00000001", "a")
+    sock.socket = "v00000002"
+    check checkPairsDoc(docOf(sock)).isErr
+    check checkPairsDoc(docOf(pairOf("00000001", ""))).isErr
+    check checkPairsDoc(docOf(pairOf("00000001", 'x'.repeat(129)))).isErr
+    # One pair per app; an instance in one pair and one role.
+    check checkPairsDoc(docOf(pairOf("00000001", "a"), pairOf("00000002", "a"))).isErr
+    check checkPairsDoc(
+      docOf(
+        pairOf("00000001", "a", Opt.some("i1")), pairOf("00000002", "b", Opt.some("i1"))
+      )
+    ).isErr
+    check checkPairsDoc(
+      docOf(
+        pairOf("00000001", "a", Opt.some("i1")),
+        pairOf("00000002", "b", view = Opt.some("i1")),
+      )
+    ).isErr
+    check checkPairsDoc(docOf(pairOf("00000001", "a", Opt.some("i1"), Opt.some("i1")))).isErr
+    var short = pairOf("00000001", "a")
+    short.commitment = newSeq[byte](31)
+    check checkPairsDoc(docOf(short)).isErr
+    # Ready only with both instances; creating and removing with either.
+    check checkPairsDoc(
+      docOf(pairOf("00000001", "a", Opt.some("i1"), state = LcnViewPairStateKind.Ready))
+    ).isErr
+    check checkPairsDoc(
+      docOf(
+        pairOf("00000001", "a", Opt.some("i1"), state = LcnViewPairStateKind.Removing)
+      )
+    ).isOk
+    var many = docOf()
+    for i in 0 .. MaxViewPairs:
+      many.pairs.add pairOf(toHex([0'u8, 0, byte(i shr 8), byte(i and 0xff)]), "a" & $i)
+    check checkPairsDoc(many).isErr
+    many.pairs.setLen(MaxViewPairs)
+    check checkPairsDoc(many).isOk
+
+  test "a new pair id is 8 lowercase hex digits no pair has":
+    var d = docOf()
+    for i in 0 ..< 64:
+      let id = newPairId(d).get
+      check id.isPairId
+      check d.find(id) == -1
+      d.pairs.add pairOf(id, "app" & $i)
+      d.pairs.sort(
+        proc(a, b: LcnViewPair): int =
+          cmp(a.pair, b.pair)
+      )
+    check checkPairsDoc(d).isOk
 
 suite "ui_views.unit: daemon-config ui_views and basecamp_shell's composition":
   let viewArt = diagArtifact("basecamp_view", libPath("basecamp_view"))

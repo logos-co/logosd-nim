@@ -105,6 +105,8 @@ const
   remoteExposurePrimary* = "logos_daemon/remote_exposure.cddl"
   packagePinsTypesPath* = "logos_daemon/package_pins_types.nim"
   packagePinsPrimary* = "logos_daemon/package_pins.cddl"
+  viewPairsTypesPath* = "logos_daemon/ui_views/view_pairs_types.nim"
+  viewPairsPrimary* = "logos_daemon/ui_views/view_pairs.cddl"
 
 proc generatedRemoteExposureTypes*(): Result[string, string] =
   ## The durable remote disables (G412, Q4), for `logos_daemon/remoteexposure.nim`.
@@ -114,6 +116,18 @@ proc generatedRemoteExposureTypes*(): Result[string, string] =
     nimModule(
       set,
       NimOptions(importPrefix: CommonImportRoot, schemaAccessor: "remoteExposureSchema"),
+      false,
+    )
+  except IOError as e:
+    err(e.msg)
+
+proc generatedViewPairsTypes*(): Result[string, string] =
+  ## [G967 on] The per-app view pairs, for `logos_daemon/ui_views/pairs.nim`.
+  try:
+    let set = ?acceptContractSet(readFile(viewPairsPrimary), [], [], AcceptOptions())
+    nimModule(
+      set,
+      NimOptions(importPrefix: CommonImportRoot, schemaAccessor: "viewPairsSchema"),
       false,
     )
   except IOError as e:

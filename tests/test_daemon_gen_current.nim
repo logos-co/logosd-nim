@@ -14,6 +14,7 @@ suite "daemon.nim-types: the daemon's generated modules (D29)":
     check generatedRemoteTrustTypes().get == readFile(remoteTrustTypesPath)
     check generatedRemoteExposureTypes().get == readFile(remoteExposureTypesPath)
     check generatedPackagePinsTypes().get == readFile(packagePinsTypesPath)
+    check generatedViewPairsTypes().get == readFile(viewPairsTypesPath)
     check generatedEvstoreTypes().get == readFile(evstoreTypesPath)
     check generatedCtlTypes().get == readFile(ctlTypesPath)
     check generatedLogosctlTypes().get == readFile(logosctlTypesPath)
@@ -48,9 +49,9 @@ suite "daemon.nim-types: the daemon's generated modules (D29)":
     let stamp = "PROVISIONAL (spec " & SpecRevision[0 .. 7] & ")"
     for path in [
       daemonConfigTypesPath, trustTypesPath, remoteTrustTypesPath,
-      remoteExposureTypesPath, packagePinsTypesPath, evstoreTypesPath, ctlTypesPath,
-      logosctlTypesPath, logosctlKitPath, cliTypesPath, lcnCallTypesPath,
-      lcnCallConfigTypesPath, lcnCallKitPath, localStoreTypesPath,
+      remoteExposureTypesPath, packagePinsTypesPath, viewPairsTypesPath,
+      evstoreTypesPath, ctlTypesPath, logosctlTypesPath, logosctlKitPath, cliTypesPath,
+      lcnCallTypesPath, lcnCallConfigTypesPath, lcnCallKitPath, localStoreTypesPath,
       localStoreConfigTypesPath, localStoreKitPath, uiViewTypesPath,
       basecampViewTypesPath, basecampViewConfigTypesPath, basecampViewKitPath,
     ]:
