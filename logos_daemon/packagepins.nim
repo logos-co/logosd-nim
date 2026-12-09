@@ -25,6 +25,7 @@ import logos_core/runtime/[host, records]
 from logos_core/permissions import HostAmbient, HostAmbientConstraints
 import logos_sdk_common/contracts/rc_types
 import ./[config, logging, package_pins_types, session]
+import ./ui_views/uiresource
 
 export results, package_pins_types
 
@@ -56,6 +57,17 @@ type
     authorityEnabled: bool
     cliComposed: bool
     replayed: bool
+    pairsLock: Lock
+      ## [G975] One pairing, start sweep or pair removal at a time; taken
+      ## before `issueLock` and `lock`, never under them
+    statusLock: Lock ## `status` alone; never held across a call
+    viewsOn: bool ## daemon-config `ui_views` and a composed Package Manager
+    pmStateDir: cstring ## the Package Manager's state directory (G977)
+    viewIdleMs: int
+    inProcess: SharedBuf ## `ui_views.in_process`, a CBOR array of names
+    status: SharedBuf
+      ## [G975] this run's view of each pair: a CBOR map, pair -> [usable,
+      ## reason]; usable once its view's input is set this run
 
   PinManager* = ptr PinManagerObj
 
@@ -468,6 +480,8 @@ proc newPinManager*(
   let mgr = cast[PinManager](allocShared0(sizeof(PinManagerObj)))
   initLock(mgr.lock)
   initLock(mgr.issueLock)
+  initLock(mgr.pairsLock)
+  initLock(mgr.statusLock)
   mgr.rt = rt
   mgr.sessionDir = allocText(s.dir)
   mgr.runtimeId = allocText(dc.runtime.runtime_instance_id)
@@ -480,8 +494,13 @@ proc freePinManager*(mgr: PinManager) =
   if mgr == nil:
     return
   freeBuf(mgr.ctxCbor)
+  freeBuf(mgr.inProcess)
+  freeBuf(mgr.status)
   freeText(mgr.sessionDir)
   freeText(mgr.runtimeId)
+  freeText(mgr.pmStateDir)
+  deinitLock(mgr.statusLock)
+  deinitLock(mgr.pairsLock)
   deinitLock(mgr.issueLock)
   deinitLock(mgr.lock)
   deallocShared(mgr)
@@ -900,5 +919,221 @@ proc revokeAutoGrants*(
         $affectedInstances.len & " instance(s) from uid " & $uid & " pid " & $pid
     )
   ok((revokedCount, affectedInstances))
+
+# UI apps' view pairs (G975, G977) ------------------------------------------------
+
+proc setViews*(
+    mgr: PinManager, pmStateDir: string, idleMs: int, inProcess: openArray[string]
+) =
+  ## [G975] With `ui_views` and a composed Package Manager, before
+  ## `runtimeStart`: what the pairing needs.
+  if mgr == nil:
+    return
+  var items: seq[CborValue]
+  for x in inProcess:
+    items.add(cbor(x))
+  withLock mgr.lock:
+    freeText(mgr.pmStateDir)
+    mgr.pmStateDir = allocText(pmStateDir)
+    mgr.viewIdleMs = idleMs
+    freeBuf(mgr.inProcess)
+    mgr.inProcess = allocBuf(encodeCbor(CborValue(kind: ckArray, items: items)))
+    mgr.viewsOn = true
+
+proc viewsOn*(mgr: PinManager): bool =
+  if mgr == nil:
+    return false
+  withLock mgr.lock:
+    result = mgr.viewsOn
+
+proc viewIdleMsOf*(mgr: PinManager): int =
+  withLock mgr.lock:
+    result = mgr.viewIdleMs
+
+proc inProcessOf*(mgr: PinManager): seq[string] =
+  withLock mgr.lock:
+    let v = decodeCbor(bytesOf(mgr.inProcess))
+    if v.isOk and v.get.kind == ckArray:
+      for x in v.get.items:
+        if x.kind == ckText:
+          result.add(x.text)
+
+proc sessionOf*(mgr: PinManager): Session =
+  ## Set once, at `newPinManager`.
+  Session(dir: $mgr.sessionDir)
+
+proc runtimeIdOf*(mgr: PinManager): string =
+  $mgr.runtimeId
+
+proc lockPairs*(mgr: PinManager) =
+  ## [G975] One pairing, start sweep or pair removal at a time: taken before
+  ## any other lock of the manager, released with `unlockPairs`.
+  acquire(mgr.pairsLock)
+
+proc unlockPairs*(mgr: PinManager) =
+  release(mgr.pairsLock)
+
+proc pinOf*(mgr: PinManager, module: string): Result[Opt[LcnPackagePinEntry], string] =
+  withLock mgr.lock:
+    let doc = ?readPackagePins(Session(dir: $mgr.sessionDir))
+    for p in doc.pins:
+      if p.module == module:
+        return ok(Opt.some(p))
+  ok(Opt.none(LcnPackagePinEntry))
+
+proc uiAppOf*(
+    mgr: PinManager, module: string, pin: LcnPackagePinEntry
+): Result[Opt[UiApp], string] =
+  ## [G977] The pinned package's UI resource, read verified from the Package
+  ## Manager's installed store (`uiresource.nim`); none for a package without
+  ## one.
+  var dir: string
+  withLock mgr.lock:
+    dir = $mgr.pmStateDir
+  readUiApp(dir, pin.package, pin.version, module, pin.expected_manifest_root)
+
+proc handoffOf*(mgr: PinManager, instance: string): Result[InstanceHandoffInfo, string] =
+  let h = runtimeInstanceHandoff(mgr.rt, instance)
+  if h.isErr:
+    return err(h.error.message)
+  ok(h.get)
+
+proc setViewInput*(
+    mgr: PinManager, view: string, bytes: openArray[byte]
+): Result[void, string] =
+  ## [G975, G976; Fable's §4 question 2] The view's settings, as its protected
+  ## input: only while it is `unloaded` with nothing in flight. Core adds an
+  ## entry for an instance created at run time and frees none before logosd
+  ## restarts.
+  runtimeReplaceProtectedInput(mgr.rt, view, bytes).isOkOr:
+    return err(error.message)
+  ok()
+
+proc viewGrantScopes(runtimeId: string, h: InstanceHandoffInfo): Result[seq[Scope], string] =
+  ## [G975; Fable's §2] `discover` on every contract of the backend's surface,
+  ## with no providers; `call`, `establish-route`, `renew-route` and
+  ## `subscribe-event` on its primary contract, on that provider alone; and
+  ## Runtime Control's `describe_provider`, on that provider alone.
+  if h.primaryContract.isNone or h.providerId.len == 0:
+    return err(h.instance & " has no primary contract and provider to present")
+  let provider =
+    ProviderAddress(runtime_instance_id: Opt.some(runtimeId), provider: h.providerId)
+  var scopes: seq[Scope]
+  for d in uniqueContracts(h):
+    scopes.add(
+      toScope(
+        ProviderAccessScope(
+          contract: commitmentOf(d), actions: @[PaAction(kind: PaActionKind.Discover)]
+        )
+      )
+    )
+  scopes.add(
+    toScope(
+      ProviderAccessScope(
+        contract: commitmentOf(h.primaryContract.get),
+        actions: @[
+          PaAction(kind: PaActionKind.Call),
+          PaAction(kind: PaActionKind.Establish_route),
+          PaAction(kind: PaActionKind.Renew_route),
+          PaAction(kind: PaActionKind.Subscribe_event),
+        ],
+        providers: Opt.some(@[provider]),
+      )
+    )
+  )
+  scopes.add(
+    toScope(
+      RuntimeControlScope(
+        runtime: runtimeId,
+        contract: rcContract(),
+        methods: Opt.some(@[rcMethodRoot("describe_provider")]),
+        providers: Opt.some(@[provider]),
+      )
+    )
+  )
+  canonicalOrder(scopes)
+  ok(scopes)
+
+proc grantsOn*(mgr: PinManager): bool =
+  ## Under `allow-all` no grant is issued, and none is checked.
+  mgr.authorityEnabled
+
+proc issueViewGrant*(
+    mgr: PinManager, view: string, backend: InstanceHandoffInfo
+): Result[void, string] =
+  ## [G975; plan §2.2 step 5] The view's automatic grant on its backend,
+  ## recorded in `package-auto-grants.cbor` with the view as grantee and the
+  ## backend's package, so the package's uninstall revokes it too.
+  if not mgr.authorityEnabled:
+    return ok()
+  let scopes = ?viewGrantScopes($mgr.runtimeId, backend)
+  let target = Address(runtime_instance_id: $mgr.runtimeId, module_instance_id: view)
+  withLock mgr.issueLock:
+    let g = runtimeIssueProtectedGrant(mgr.rt, AutoGrantSource, target, scopes)
+    if g.isErr:
+      return err("the view's grant: " & $g.error.code & " " & g.error.detail)
+    var recorded: Result[void, string]
+    withLock mgr.lock:
+      recorded = recordAutoGrants(
+        Session(dir: $mgr.sessionDir), view, @[g.get.grant_id], backend.package
+      )
+    if recorded.isErr:
+      discard runtimeRevokeProtectedGrant(mgr.rt, AutoGrantSource, g.get.grant_id)
+      return err("the view's grant was not recorded: " & recorded.error)
+    logInfo(
+      "view pair: issued view grant " & g.get.grant_id & " to " & view & " on " &
+        backend.instance
+    )
+  ok()
+
+proc viewGrantsOf*(mgr: PinManager, view: string): Result[seq[string], string] =
+  withLock mgr.lock:
+    let cur = ?readAutoGrants(Session(dir: $mgr.sessionDir))
+    return ok(cur.getOrDefault(view))
+
+proc revokeGrantsOf*(mgr: PinManager, instance: string): Result[void, string] =
+  ## Every recorded automatic grant to `instance`, revoked and dropped.
+  let r = revokeAutoGrants(mgr, instance, "", 0, -1)
+  if r.isErr:
+    return err(r.error[1])
+  ok()
+
+proc statusDoc(mgr: PinManager): seq[(string, bool, string)] =
+  ## Under `statusLock`.
+  let v = decodeCbor(bytesOf(mgr.status))
+  if v.isErr or v.get.kind != ckMap:
+    return
+  for (k, x) in v.get.entries:
+    if k.kind == ckText and x.kind == ckArray and x.items.len == 2 and
+        x.items[0].isBool and x.items[1].kind == ckText:
+      result.add((k.text, x.items[0].asBool, x.items[1].text))
+
+proc setPairStatus*(mgr: PinManager, pair: string, usable: bool, reason = "") =
+  ## [G975] This run's view of `pair`; usable once its view's input is set.
+  withLock mgr.statusLock:
+    var entries: seq[(CborValue, CborValue)]
+    for (p, u, r) in mgr.statusDoc:
+      if p != pair:
+        entries.add((cbor(p), CborValue(kind: ckArray, items: @[cbor(u), cbor(r)])))
+    entries.add((cbor(pair), CborValue(kind: ckArray, items: @[cbor(usable), cbor(reason)])))
+    freeBuf(mgr.status)
+    mgr.status = allocBuf(encodeCbor(CborValue(kind: ckMap, entries: entries)))
+
+proc dropPairStatus*(mgr: PinManager, pair: string) =
+  withLock mgr.statusLock:
+    var entries: seq[(CborValue, CborValue)]
+    for (p, u, r) in mgr.statusDoc:
+      if p != pair:
+        entries.add((cbor(p), CborValue(kind: ckArray, items: @[cbor(u), cbor(r)])))
+    freeBuf(mgr.status)
+    mgr.status = allocBuf(encodeCbor(CborValue(kind: ckMap, entries: entries)))
+
+proc pairStatusOf*(mgr: PinManager, pair: string): (bool, string) =
+  ## Not usable until this run set its view's input.
+  withLock mgr.statusLock:
+    for (p, u, r) in mgr.statusDoc:
+      if p == pair:
+        return (u, r)
+  (false, "not checked yet in this run")
 
 {.pop.}

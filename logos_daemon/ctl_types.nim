@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; logos-core-nim.ctl.v1: the protocol between the logosctl shell and the\x0A; logosctl instance\'s socket (Tier 4b step 4b-6; DECISIONS G296; BOOTSTRAP\x0A; l.389-395). BOOTSTRAP assigns no interoperable encoding, so this one is the\x0A; implementation\'s own; docs/DAEMON.md \xC2\xA77 documents it.\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; value of at most 33554432 bytes. One connection carries any number of\x0A; request and response pairs, in sequence: an lcn.ctl_message from the shell,\x0A; then an lcn.ctl_reply from the module. (Names ending in _request or\x0A; _response are callable rules, INTERFACE \xC2\xA71.3, so these are not.)\x0A\x0Alcn.ctl_message = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  command: lcn.ctl_command,\x0A}\x0A\x0A; daemon-info: the presentation logosd handed to the module, and the Runtime\'s\x0A; id. rc: one Runtime Control call by the logosctl instance, with these\x0A; request bytes; the response bytes come back verbatim. set-package-pin:\x0A; records a durable runtime package pin before a subsequent create_module\x0A; (Step 5-8; RUNTIME l.3483-3490). clear-package-pin / revoke-auto-grants:\x0A; uninstall cleanup for runtime package pins and Option 2 protected grants\x0A; (BC-C5; CAP-0155). host-stats: OS PID, RSS and CPU time of live supervised\x0A; logos-module-host children. reload-package-trust / reload-package-catalog:\x0A; owner-only online refresh of package_manager\'s protected input via\x0A; SideTable.replaceProtected while leaving sibling modules running (O-BC1;\x0A; BC-C7; BC-C9).\x0Alcn.ctl_command =\x0A  lcn.ctl_info_command /\x0A  lcn.ctl_rc_command /\x0A  lcn.ctl_pin_command /\x0A  lcn.ctl_clear_pin_command /\x0A  lcn.ctl_revoke_auto_grants_command /\x0A  lcn.ctl_host_stats_command /\x0A  lcn.ctl_reload_trust_command /\x0A  lcn.ctl_reload_catalog_command\x0A\x0Alcn.ctl_info_command = { op: \"daemon-info\" }\x0A\x0A; [G967 on; plan \xC2\xA72.6] expected_manifest_root: the value_root of the manifest\x0A; commitment the owner approved (inspect_package\'s manifest_commitment). With\x0A; it, a create_module of this module whose verified handoff carries another\x0A; commitment is refused: logosd retires the instance it made and issues none of\x0A; its automatic grants.\x0Alcn.ctl_pin_command = {\x0A  op: \"set-package-pin\",\x0A  module: tstr .size (1..64),\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A  ? expected_manifest_root: bstr .size 32,\x0A}\x0A\x0Alcn.ctl_clear_pin_command = {\x0A  op: \"clear-package-pin\",\x0A  module: tstr .size (1..64),\x0A}\x0A\x0Alcn.ctl_revoke_auto_grants_command = {\x0A  op: \"revoke-auto-grants\",\x0A  ? instance: tstr .size (1..128),\x0A  ? package: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_host_stats_command = { op: \"host-stats\" }\x0A\x0Alcn.ctl_reload_trust_command = {\x0A  op: \"reload-package-trust\",\x0A  trust_cbor: bstr .size (1..1048576),\x0A}\x0A\x0Alcn.ctl_reload_catalog_command = {\x0A  op: \"reload-package-catalog\",\x0A  storage: tstr .size (1..128),\x0A  object: bstr .size (1..4096),\x0A  digest: bstr .size 32,\x0A}\x0A\x0Alcn.ctl_rc_command = {\x0A  op: \"rc\",\x0A  method: lcn.ctl_method,\x0A  params: bstr .size (0..33554432),\x0A  ? deadline_ms: uint32,\x0A}\x0A\x0Alcn.ctl_method = \"get_self\" / \"list_modules\" / \"list_routes\" / \"get_readiness\" /\x0A  \"get_execution_summary\" / \"get_permission_settings\" /\x0A  \"update_permission_settings\" / \"get_configuration_schema\" /\x0A  \"get_configuration_summary\" / \"get_configuration\" / \"update_configuration\" /\x0A  \"apply_configuration\" / \"create_module\" / \"start_module\" / \"stop_module\" /\x0A  \"recover_module\" / \"retire_module\" / \"shutdown_runtime\"\x0A\x0Alcn.ctl_reply = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  deployment: lcn.ctl_deployment,\x0A  outcome: lcn.ctl_outcome,\x0A}\x0A\x0Alcn.ctl_deployment = \"production\" / \"non-production\"\x0A\x0Alcn.ctl_outcome = lcn.ctl_ok / lcn.ctl_rc_error / lcn.ctl_refused\x0A\x0A; result: the Runtime Control response, or for daemon-info an\x0A; lcn.ctl_daemon_info value.\x0Alcn.ctl_ok = { status: \"ok\", ? result: bstr }\x0A\x0A; The shared error channel\'s values (INTERFACE \xC2\xA75.1, \xC2\xA75.2): the code, and\x0A; the message and detail the Runtime forwarded.\x0Alcn.ctl_rc_error = {\x0A  status: \"rc-error\",\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A  ? detail: bstr .size (0..4096),\x0A}\x0A\x0A; A frame or a command the module refuses; the connection is closed after it.\x0Alcn.ctl_refused = {\x0A  status: \"refused\",\x0A  reason: \"protocol\" / \"command\" / \"too-large\" / \"busy\" / \"closing\",\x0A  ? message: tstr,\x0A}\x0A\x0Alcn.ctl_daemon_info = {\x0A  version: tstr,\x0A  runtime_instance_id: tstr,\x0A  trust_revision: uint64,\x0A  started_at_ms: uint64,\x0A  socket: tstr,\x0A}\x0A\x0Alcn.ctl_clear_pin_result = {\x0A  module: tstr .size (1..64),\x0A  cleared: bool,\x0A}\x0A\x0Alcn.ctl_revoke_auto_grants_result = {\x0A  revoked_grants: uint32,\x0A  instances: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ctl_host_stat_entry = {\x0A  pid: uint32,\x0A  ? instance: tstr .size (1..128),\x0A  ? module: tstr .size (1..64),\x0A  rss_bytes: uint64,\x0A  cpu_time_ms: uint64,\x0A}\x0A\x0Alcn.ctl_host_stats_result = {\x0A  daemon_pid: uint32,\x0A  hosts: [* lcn.ctl_host_stat_entry],\x0A}\x0A\x0Alcn.ctl_reload_trust_result = {\x0A  previous_revision: uint64,\x0A  revision: uint64,\x0A  anchors: uint32,\x0A}\x0A\x0Alcn.ctl_reload_catalog_result = {\x0A  storage: tstr .size (1..128),\x0A  object: bstr .size (1..4096),\x0A  digest: bstr .size 32,\x0A}\x0A"
+  primaryDocument = "; logos-core-nim.ctl.v1: the protocol between the logosctl shell and the\x0A; logosctl instance\'s socket (Tier 4b step 4b-6; DECISIONS G296; BOOTSTRAP\x0A; l.389-395). BOOTSTRAP assigns no interoperable encoding, so this one is the\x0A; implementation\'s own; docs/DAEMON.md \xC2\xA77 documents it.\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; value of at most 33554432 bytes. One connection carries any number of\x0A; request and response pairs, in sequence: an lcn.ctl_message from the shell,\x0A; then an lcn.ctl_reply from the module. (Names ending in _request or\x0A; _response are callable rules, INTERFACE \xC2\xA71.3, so these are not.)\x0A\x0Alcn.ctl_message = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  command: lcn.ctl_command,\x0A}\x0A\x0A; daemon-info: the presentation logosd handed to the module, and the Runtime\'s\x0A; id. rc: one Runtime Control call by the logosctl instance, with these\x0A; request bytes; the response bytes come back verbatim. set-package-pin:\x0A; records a durable runtime package pin before a subsequent create_module\x0A; (Step 5-8; RUNTIME l.3483-3490). clear-package-pin / revoke-auto-grants:\x0A; uninstall cleanup for runtime package pins and Option 2 protected grants\x0A; (BC-C5; CAP-0155). host-stats: OS PID, RSS and CPU time of live supervised\x0A; logos-module-host children. reload-package-trust / reload-package-catalog:\x0A; owner-only online refresh of package_manager\'s protected input via\x0A; SideTable.replaceProtected while leaving sibling modules running (O-BC1;\x0A; BC-C7; BC-C9).\x0Alcn.ctl_command =\x0A  lcn.ctl_info_command /\x0A  lcn.ctl_rc_command /\x0A  lcn.ctl_pin_command /\x0A  lcn.ctl_clear_pin_command /\x0A  lcn.ctl_revoke_auto_grants_command /\x0A  lcn.ctl_host_stats_command /\x0A  lcn.ctl_view_pairs_command /\x0A  lcn.ctl_reload_trust_command /\x0A  lcn.ctl_reload_catalog_command\x0A\x0Alcn.ctl_info_command = { op: \"daemon-info\" }\x0A\x0A; [G967 on; plan \xC2\xA72.6] expected_manifest_root: the value_root of the manifest\x0A; commitment the owner approved (inspect_package\'s manifest_commitment). With\x0A; it, a create_module of this module whose verified handoff carries another\x0A; commitment is refused: logosd retires the instance it made and issues none of\x0A; its automatic grants.\x0Alcn.ctl_pin_command = {\x0A  op: \"set-package-pin\",\x0A  module: tstr .size (1..64),\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A  ? expected_manifest_root: bstr .size 32,\x0A}\x0A\x0Alcn.ctl_clear_pin_command = {\x0A  op: \"clear-package-pin\",\x0A  module: tstr .size (1..64),\x0A}\x0A\x0Alcn.ctl_revoke_auto_grants_command = {\x0A  op: \"revoke-auto-grants\",\x0A  ? instance: tstr .size (1..128),\x0A  ? package: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_host_stats_command = { op: \"host-stats\" }\x0A\x0A; [G975] The UI apps\' view pairs (state/view-pairs.cbor) as this run sees them:\x0A; what the shell needs to open an app\'s view, and nothing a client chooses.\x0Alcn.ctl_view_pairs_command = { op: \"view-pairs\" }\x0A\x0Alcn.ctl_reload_trust_command = {\x0A  op: \"reload-package-trust\",\x0A  trust_cbor: bstr .size (1..1048576),\x0A}\x0A\x0Alcn.ctl_reload_catalog_command = {\x0A  op: \"reload-package-catalog\",\x0A  storage: tstr .size (1..128),\x0A  object: bstr .size (1..4096),\x0A  digest: bstr .size 32,\x0A}\x0A\x0Alcn.ctl_rc_command = {\x0A  op: \"rc\",\x0A  method: lcn.ctl_method,\x0A  params: bstr .size (0..33554432),\x0A  ? deadline_ms: uint32,\x0A}\x0A\x0Alcn.ctl_method = \"get_self\" / \"list_modules\" / \"list_routes\" / \"get_readiness\" /\x0A  \"get_execution_summary\" / \"get_permission_settings\" /\x0A  \"update_permission_settings\" / \"get_configuration_schema\" /\x0A  \"get_configuration_summary\" / \"get_configuration\" / \"update_configuration\" /\x0A  \"apply_configuration\" / \"create_module\" / \"start_module\" / \"stop_module\" /\x0A  \"recover_module\" / \"retire_module\" / \"shutdown_runtime\"\x0A\x0Alcn.ctl_reply = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  deployment: lcn.ctl_deployment,\x0A  outcome: lcn.ctl_outcome,\x0A}\x0A\x0Alcn.ctl_deployment = \"production\" / \"non-production\"\x0A\x0Alcn.ctl_outcome = lcn.ctl_ok / lcn.ctl_rc_error / lcn.ctl_refused\x0A\x0A; result: the Runtime Control response, or for daemon-info an\x0A; lcn.ctl_daemon_info value.\x0Alcn.ctl_ok = { status: \"ok\", ? result: bstr }\x0A\x0A; The shared error channel\'s values (INTERFACE \xC2\xA75.1, \xC2\xA75.2): the code, and\x0A; the message and detail the Runtime forwarded.\x0Alcn.ctl_rc_error = {\x0A  status: \"rc-error\",\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A  ? detail: bstr .size (0..4096),\x0A}\x0A\x0A; A frame or a command the module refuses; the connection is closed after it.\x0Alcn.ctl_refused = {\x0A  status: \"refused\",\x0A  reason: \"protocol\" / \"command\" / \"too-large\" / \"busy\" / \"closing\",\x0A  ? message: tstr,\x0A}\x0A\x0Alcn.ctl_daemon_info = {\x0A  version: tstr,\x0A  runtime_instance_id: tstr,\x0A  trust_revision: uint64,\x0A  started_at_ms: uint64,\x0A  socket: tstr,\x0A}\x0A\x0A; [G975] revision: view-pairs.cbor\'s. in_process: ui_views.in_process (G972).\x0A; Each pair: socket, the absolute path its view binds; usable, whether its view\x0A; may start in this run (its input set), and reason when it may not.\x0Alcn.ctl_view_pairs_result = {\x0A  revision: uint64,\x0A  in_process: [* tstr .size (1..128)],\x0A  pairs: [* lcn.ctl_view_pair],\x0A}\x0A\x0Alcn.ctl_view_pair = {\x0A  pair: tstr .size (8),\x0A  app: tstr .size (1..128),\x0A  ? backend: tstr .size (1..128),\x0A  ? view: tstr .size (1..128),\x0A  socket: tstr .size (1..1024),\x0A  state: \"creating\" / \"ready\" / \"removing\",\x0A  usable: bool,\x0A  ? reason: tstr .size (1..512),\x0A}\x0A\x0Alcn.ctl_clear_pin_result = {\x0A  module: tstr .size (1..64),\x0A  cleared: bool,\x0A}\x0A\x0Alcn.ctl_revoke_auto_grants_result = {\x0A  revoked_grants: uint32,\x0A  instances: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ctl_host_stat_entry = {\x0A  pid: uint32,\x0A  ? instance: tstr .size (1..128),\x0A  ? module: tstr .size (1..64),\x0A  rss_bytes: uint64,\x0A  cpu_time_ms: uint64,\x0A}\x0A\x0Alcn.ctl_host_stats_result = {\x0A  daemon_pid: uint32,\x0A  hosts: [* lcn.ctl_host_stat_entry],\x0A}\x0A\x0Alcn.ctl_reload_trust_result = {\x0A  previous_revision: uint64,\x0A  revision: uint64,\x0A  anchors: uint32,\x0A}\x0A\x0Alcn.ctl_reload_catalog_result = {\x0A  storage: tstr .size (1..128),\x0A  object: bstr .size (1..4096),\x0A  digest: bstr .size 32,\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -48,6 +48,7 @@ type
     lcn_Ctl_reload_catalog_command
     lcn_Ctl_reload_trust_command
     lcn_Ctl_revoke_auto_grants_command
+    lcn_Ctl_view_pairs_command
 
   LcnCtlCommand* = object
     case kind*: LcnCtlCommandKind
@@ -67,6 +68,8 @@ type
       arm_lcn_Ctl_reload_trust_command*: LcnCtlReloadTrustCommand
     of LcnCtlCommandKind.lcn_Ctl_revoke_auto_grants_command:
       arm_lcn_Ctl_revoke_auto_grants_command*: LcnCtlRevokeAutoGrantsCommand
+    of LcnCtlCommandKind.lcn_Ctl_view_pairs_command:
+      arm_lcn_Ctl_view_pairs_command*: LcnCtlViewPairsCommand
 
   LcnCtlDaemonInfo* = object
     runtime_instance_id*: string
@@ -262,6 +265,38 @@ type
     instances*: seq[string]
     revoked_grants*: uint32
 
+  LcnCtlViewPairStateChoiceKind* {.pure.} = enum
+    Creating
+    Ready
+    Removing
+
+  LcnCtlViewPairStateChoice* = object
+    case kind*: LcnCtlViewPairStateChoiceKind
+    of LcnCtlViewPairStateChoiceKind.Creating:
+      discard
+    of LcnCtlViewPairStateChoiceKind.Ready:
+      discard
+    of LcnCtlViewPairStateChoiceKind.Removing:
+      discard
+
+  LcnCtlViewPair* = object
+    app*: string
+    backend*: Opt[string]
+    pair*: string
+    reason*: Opt[string]
+    socket*: string
+    state*: LcnCtlViewPairStateChoice
+    usable*: bool
+    view*: Opt[string]
+
+  LcnCtlViewPairsCommand* = object
+    op*: string = "view-pairs"
+
+  LcnCtlViewPairsResult* = object
+    in_process*: seq[string]
+    pairs*: seq[LcnCtlViewPair]
+    revision*: uint64
+
 proc toCbor*(x: LcnCtlClearPinCommand): CborValue
 proc fromChecked*(T: type LcnCtlClearPinCommand, v: CborValue): LcnCtlClearPinCommand
 proc stepEncLcnCtlClearPinCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
@@ -362,6 +397,22 @@ proc toCbor*(x: LcnCtlRevokeAutoGrantsResult): CborValue
 proc fromChecked*(T: type LcnCtlRevokeAutoGrantsResult, v: CborValue): LcnCtlRevokeAutoGrantsResult
 proc stepEncLcnCtlRevokeAutoGrantsResult*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnCtlRevokeAutoGrantsResult*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnCtlViewPair): CborValue
+proc fromChecked*(T: type LcnCtlViewPair, v: CborValue): LcnCtlViewPair
+proc toCbor*(x: LcnCtlViewPairStateChoice): CborValue
+proc fromChecked*(T: type LcnCtlViewPairStateChoice, v: CborValue): LcnCtlViewPairStateChoice
+proc stepEncLcnCtlViewPairStateChoice*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCtlViewPairStateChoice*(w: var DecWork, v: CborValue, dst: pointer)
+proc stepEncLcnCtlViewPair*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCtlViewPair*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnCtlViewPairsCommand): CborValue
+proc fromChecked*(T: type LcnCtlViewPairsCommand, v: CborValue): LcnCtlViewPairsCommand
+proc stepEncLcnCtlViewPairsCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCtlViewPairsCommand*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnCtlViewPairsResult): CborValue
+proc fromChecked*(T: type LcnCtlViewPairsResult, v: CborValue): LcnCtlViewPairsResult
+proc stepEncLcnCtlViewPairsResult*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCtlViewPairsResult*(w: var DecWork, v: CborValue, dst: pointer)
 
 proc stepEncLcnCtlClearPinCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnCtlClearPinCommand](src)
@@ -433,6 +484,8 @@ proc stepEncLcnCtlCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     w.later(stepEncLcnCtlReloadTrustCommand, addr x.arm_lcn_Ctl_reload_trust_command, addr dst[])
   of LcnCtlCommandKind.lcn_Ctl_revoke_auto_grants_command:
     w.later(stepEncLcnCtlRevokeAutoGrantsCommand, addr x.arm_lcn_Ctl_revoke_auto_grants_command, addr dst[])
+  of LcnCtlCommandKind.lcn_Ctl_view_pairs_command:
+    w.later(stepEncLcnCtlViewPairsCommand, addr x.arm_lcn_Ctl_view_pairs_command, addr dst[])
 
 proc stepDecLcnCtlCommand*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlCommand](dst)
@@ -453,12 +506,15 @@ proc stepDecLcnCtlCommand*(w: var DecWork, v: CborValue, dst: pointer) =
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_host_stats_command)
     w.later(stepDecLcnCtlHostStatsCommand, v, addr r.arm_lcn_Ctl_host_stats_command)
   of 5:
+    r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_view_pairs_command)
+    w.later(stepDecLcnCtlViewPairsCommand, v, addr r.arm_lcn_Ctl_view_pairs_command)
+  of 6:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_reload_trust_command)
     w.later(stepDecLcnCtlReloadTrustCommand, v, addr r.arm_lcn_Ctl_reload_trust_command)
-  of 6:
+  of 7:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_reload_catalog_command)
     w.later(stepDecLcnCtlReloadCatalogCommand, v, addr r.arm_lcn_Ctl_reload_catalog_command)
-  of 7:
+  of 8:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_revoke_auto_grants_command)
     w.later(stepDecLcnCtlRevokeAutoGrantsCommand, v, addr r.arm_lcn_Ctl_revoke_auto_grants_command)
   else:
@@ -1261,6 +1317,166 @@ proc fromChecked*(T: type LcnCtlRevokeAutoGrantsResult, v: CborValue): LcnCtlRev
   runDec(stepDecLcnCtlRevokeAutoGrantsResult, v, addr r)
   r
 
+proc stepEncLcnCtlViewPairStateChoice*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCtlViewPairStateChoice](src)
+  case x.kind
+  of LcnCtlViewPairStateChoiceKind.Creating:
+    dst[] = cbor("creating")
+  of LcnCtlViewPairStateChoiceKind.Ready:
+    dst[] = cbor("ready")
+  of LcnCtlViewPairStateChoiceKind.Removing:
+    dst[] = cbor("removing")
+
+proc stepDecLcnCtlViewPairStateChoice*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCtlViewPairStateChoice](dst)
+  case generatedSchema().arm("lcn.ctl_view_pair#state", v)
+  of 0:
+    r[] = LcnCtlViewPairStateChoice(kind: LcnCtlViewPairStateChoiceKind.Ready)
+  of 1:
+    r[] = LcnCtlViewPairStateChoice(kind: LcnCtlViewPairStateChoiceKind.Creating)
+  of 2:
+    r[] = LcnCtlViewPairStateChoice(kind: LcnCtlViewPairStateChoiceKind.Removing)
+  else:
+    raiseAssert "a checked value selects a known arm"
+
+proc toCbor*(x: LcnCtlViewPairStateChoice): CborValue =
+  runEnc(stepEncLcnCtlViewPairStateChoice, addr x)
+
+proc fromChecked*(T: type LcnCtlViewPairStateChoice, v: CborValue): LcnCtlViewPairStateChoice =
+  var r: LcnCtlViewPairStateChoice
+  runDec(stepDecLcnCtlViewPairStateChoice, v, addr r)
+  r
+
+proc stepEncLcnCtlViewPair*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCtlViewPair](src)
+  var n = 5
+  if x.backend.isSome:
+    inc n
+  if x.reason.isSome:
+    inc n
+  if x.view.isSome:
+    inc n
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("app")
+  node.entries[k].value = cbor(x.app)
+  inc k
+  if x.backend.isSome:
+    node.entries[k].key = cbor("backend")
+    node.entries[k].value = cbor(x.backend.get)
+    inc k
+  node.entries[k].key = cbor("pair")
+  node.entries[k].value = cbor(x.pair)
+  inc k
+  if x.reason.isSome:
+    node.entries[k].key = cbor("reason")
+    node.entries[k].value = cbor(x.reason.get)
+    inc k
+  node.entries[k].key = cbor("socket")
+  node.entries[k].value = cbor(x.socket)
+  inc k
+  node.entries[k].key = cbor("state")
+  w.later(stepEncLcnCtlViewPairStateChoice, addr x.state, addr node.entries[k].value)
+  inc k
+  node.entries[k].key = cbor("usable")
+  node.entries[k].value = cbor(x.usable)
+  inc k
+  if x.view.isSome:
+    node.entries[k].key = cbor("view")
+    node.entries[k].value = cbor(x.view.get)
+    inc k
+
+proc stepDecLcnCtlViewPair*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCtlViewPair](dst)
+  r[] = LcnCtlViewPair()
+  r.app = v.lookup("app").get.text
+  let f24 = v.lookup("backend")
+  if f24.isSome:
+    r.backend = Opt.some(f24.get.text)
+  r.pair = v.lookup("pair").get.text
+  let f25 = v.lookup("reason")
+  if f25.isSome:
+    r.reason = Opt.some(f25.get.text)
+  r.socket = v.lookup("socket").get.text
+  let f26 = v.lookup("state").get
+  w.later(stepDecLcnCtlViewPairStateChoice, f26, addr r.state)
+  r.usable = asBool(v.lookup("usable").get)
+  let f27 = v.lookup("view")
+  if f27.isSome:
+    r.view = Opt.some(f27.get.text)
+
+proc toCbor*(x: LcnCtlViewPair): CborValue =
+  runEnc(stepEncLcnCtlViewPair, addr x)
+
+proc fromChecked*(T: type LcnCtlViewPair, v: CborValue): LcnCtlViewPair =
+  var r: LcnCtlViewPair
+  runDec(stepDecLcnCtlViewPair, v, addr r)
+  r
+
+proc stepEncLcnCtlViewPairsCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCtlViewPairsCommand](src)
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](1))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("op")
+  node.entries[k].value = cbor("view-pairs")
+  inc k
+
+proc stepDecLcnCtlViewPairsCommand*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCtlViewPairsCommand](dst)
+  r[] = LcnCtlViewPairsCommand()
+
+proc toCbor*(x: LcnCtlViewPairsCommand): CborValue =
+  runEnc(stepEncLcnCtlViewPairsCommand, addr x)
+
+proc fromChecked*(T: type LcnCtlViewPairsCommand, v: CborValue): LcnCtlViewPairsCommand =
+  var r: LcnCtlViewPairsCommand
+  runDec(stepDecLcnCtlViewPairsCommand, v, addr r)
+  r
+
+proc stepEncLcnCtlViewPairsResult*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCtlViewPairsResult](src)
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](3))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("in_process")
+  let a28 = newCborArray(x.in_process.len)
+  node.entries[k].value = a28
+  for i29 in 0 ..< x.in_process.len:
+    a28.items[i29] = cbor(x.in_process[i29])
+  inc k
+  node.entries[k].key = cbor("pairs")
+  let a32 = newCborArray(x.pairs.len)
+  node.entries[k].value = a32
+  for i33 in 0 ..< x.pairs.len:
+    w.later(stepEncLcnCtlViewPair, addr x.pairs[i33], addr a32.items[i33])
+  inc k
+  node.entries[k].key = cbor("revision")
+  node.entries[k].value = cbor(uint64(x.revision))
+  inc k
+
+proc stepDecLcnCtlViewPairsResult*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCtlViewPairsResult](dst)
+  r[] = LcnCtlViewPairsResult()
+  let f30 = v.lookup("in_process").get
+  r.in_process.setLen(f30.items.len)
+  for i31 in 0 ..< f30.items.len:
+    r.in_process[i31] = f30.items[i31].text
+  let f34 = v.lookup("pairs").get
+  r.pairs.setLen(f34.items.len)
+  for i35 in 0 ..< f34.items.len:
+    w.later(stepDecLcnCtlViewPair, f34.items[i35], addr r.pairs[i35])
+  r.revision = uint64(v.lookup("revision").get.uint)
+
+proc toCbor*(x: LcnCtlViewPairsResult): CborValue =
+  runEnc(stepEncLcnCtlViewPairsResult, addr x)
+
+proc fromChecked*(T: type LcnCtlViewPairsResult, v: CborValue): LcnCtlViewPairsResult =
+  var r: LcnCtlViewPairsResult
+  runDec(stepDecLcnCtlViewPairsResult, v, addr r)
+  r
+
 proc fromCbor*(T: type LcnCtlClearPinCommand, v: CborValue): Result[LcnCtlClearPinCommand, string] =
   ## A value checked against `lcn.ctl_clear_pin_command`.
   ?generatedSchema().check("lcn.ctl_clear_pin_command", v)
@@ -1595,4 +1811,46 @@ proc encode*(x: LcnCtlRevokeAutoGrantsResult): Result[seq[byte], string] =
 proc decode*(T: type LcnCtlRevokeAutoGrantsResult, data: openArray[byte]): Result[LcnCtlRevokeAutoGrantsResult, string] =
   ## One deterministic-CBOR `lcn.ctl_revoke_auto_grants_result` value.
   let v = ?generatedSchema().decodeChecked("lcn.ctl_revoke_auto_grants_result", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnCtlViewPair, v: CborValue): Result[LcnCtlViewPair, string] =
+  ## A value checked against `lcn.ctl_view_pair`.
+  ?generatedSchema().check("lcn.ctl_view_pair", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnCtlViewPair): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.ctl_view_pair`.
+  generatedSchema().encodeChecked("lcn.ctl_view_pair", toCbor(x))
+
+proc decode*(T: type LcnCtlViewPair, data: openArray[byte]): Result[LcnCtlViewPair, string] =
+  ## One deterministic-CBOR `lcn.ctl_view_pair` value.
+  let v = ?generatedSchema().decodeChecked("lcn.ctl_view_pair", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnCtlViewPairsCommand, v: CborValue): Result[LcnCtlViewPairsCommand, string] =
+  ## A value checked against `lcn.ctl_view_pairs_command`.
+  ?generatedSchema().check("lcn.ctl_view_pairs_command", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnCtlViewPairsCommand): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.ctl_view_pairs_command`.
+  generatedSchema().encodeChecked("lcn.ctl_view_pairs_command", toCbor(x))
+
+proc decode*(T: type LcnCtlViewPairsCommand, data: openArray[byte]): Result[LcnCtlViewPairsCommand, string] =
+  ## One deterministic-CBOR `lcn.ctl_view_pairs_command` value.
+  let v = ?generatedSchema().decodeChecked("lcn.ctl_view_pairs_command", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnCtlViewPairsResult, v: CborValue): Result[LcnCtlViewPairsResult, string] =
+  ## A value checked against `lcn.ctl_view_pairs_result`.
+  ?generatedSchema().check("lcn.ctl_view_pairs_result", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnCtlViewPairsResult): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.ctl_view_pairs_result`.
+  generatedSchema().encodeChecked("lcn.ctl_view_pairs_result", toCbor(x))
+
+proc decode*(T: type LcnCtlViewPairsResult, data: openArray[byte]): Result[LcnCtlViewPairsResult, string] =
+  ## One deterministic-CBOR `lcn.ctl_view_pairs_result` value.
+  let v = ?generatedSchema().decodeChecked("lcn.ctl_view_pairs_result", data)
   ok(fromChecked(T, v))

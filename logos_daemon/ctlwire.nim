@@ -278,6 +278,15 @@ func hostStatsMessage*(): LcnCtlMessage =
     )
   )
 
+func viewPairsMessage*(): LcnCtlMessage =
+  ## [G975] `view-pairs`: the UI apps' view pairs as this run sees them.
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_view_pairs_command,
+      arm_lcn_Ctl_view_pairs_command: LcnCtlViewPairsCommand(),
+    )
+  )
+
 func reloadTrustMessage*(trustCbor: seq[byte]): LcnCtlMessage =
   ## [IMPL-DECISION G966] `reload-package-trust`: monotonically additive online trust
   ## reload across `package_manager` stop -> replaceProtected -> start.

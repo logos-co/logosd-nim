@@ -32,6 +32,7 @@ lcn.ctl_command =
   lcn.ctl_clear_pin_command /
   lcn.ctl_revoke_auto_grants_command /
   lcn.ctl_host_stats_command /
+  lcn.ctl_view_pairs_command /
   lcn.ctl_reload_trust_command /
   lcn.ctl_reload_catalog_command
 
@@ -62,6 +63,10 @@ lcn.ctl_revoke_auto_grants_command = {
 }
 
 lcn.ctl_host_stats_command = { op: "host-stats" }
+
+; [G975] The UI apps' view pairs (state/view-pairs.cbor) as this run sees them:
+; what the shell needs to open an app's view, and nothing a client chooses.
+lcn.ctl_view_pairs_command = { op: "view-pairs" }
 
 lcn.ctl_reload_trust_command = {
   op: "reload-package-trust",
@@ -125,6 +130,26 @@ lcn.ctl_daemon_info = {
   trust_revision: uint64,
   started_at_ms: uint64,
   socket: tstr,
+}
+
+; [G975] revision: view-pairs.cbor's. in_process: ui_views.in_process (G972).
+; Each pair: socket, the absolute path its view binds; usable, whether its view
+; may start in this run (its input set), and reason when it may not.
+lcn.ctl_view_pairs_result = {
+  revision: uint64,
+  in_process: [* tstr .size (1..128)],
+  pairs: [* lcn.ctl_view_pair],
+}
+
+lcn.ctl_view_pair = {
+  pair: tstr .size (8),
+  app: tstr .size (1..128),
+  ? backend: tstr .size (1..128),
+  ? view: tstr .size (1..128),
+  socket: tstr .size (1..1024),
+  state: "creating" / "ready" / "removing",
+  usable: bool,
+  ? reason: tstr .size (1..512),
 }
 
 lcn.ctl_clear_pin_result = {

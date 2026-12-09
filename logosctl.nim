@@ -125,6 +125,7 @@ online (through logosd's socket):
   revoke-auto-grants [--instance I] [--package P]
   clear-package-pin MODULE
   host-stats
+  view-pairs
   reload-package-trust FILE
   reload-package-catalog --storage BINDING --object LOCATOR --digest HEX
   daemon stop [--wait]
@@ -1316,6 +1317,32 @@ fields); --provider names an export of that listener."""
           table(["PID", "INSTANCE", "MODULE", "RSS_BYTES", "CPU_MS"], rows)
     ok(cl.done("host-stats", jsonOf(res.toCbor), text))
 
+  proc cmdViewPairs(cl: var Client): Result[Done, Fail] =
+    ## [G975] The UI apps' view pairs as the running logosd sees them.
+    let r = cl.exchange(viewPairsMessage()).valueOr:
+      return err(error[0])
+    let bytes = ?outcomeOf(r)
+    let res = LcnCtlViewPairsResult.decode(bytes).valueOr:
+      return err(fail(ExitRc, "view-pairs does not decode: " & error, $ecModule))
+    var rows: seq[seq[string]]
+    for p in res.pairs:
+      rows.add(
+        @[
+          p.pair,
+          p.app,
+          p.backend.get("-"),
+          p.view.get("-"),
+          ($p.state.kind).toLowerAscii,
+          (if p.usable: "yes" else: "no: " & p.reason.get("")),
+        ]
+      )
+    let text =
+      if rows.len == 0:
+        "no view pairs (revision " & $res.revision & ")"
+      else:
+        table(["PAIR", "APP", "BACKEND", "VIEW", "STATE", "USABLE"], rows)
+    ok(cl.done("view-pairs", jsonOf(res.toCbor), text))
+
   proc cmdReloadPackageTrust(cl: var Client, c: Cli): Result[Done, Fail] =
     ## [IMPL-DECISION G966] Monotonically additive online trust reload.
     var path = ?c.arg(1, "FILE")
@@ -1402,6 +1429,8 @@ fields); --provider names an export of that listener."""
       cl.cmdClearPackagePin(c)
     of "host-stats":
       cl.cmdHostStats()
+    of "view-pairs":
+      cl.cmdViewPairs()
     of "reload-package-trust":
       cl.cmdReloadPackageTrust(c)
     of "reload-package-catalog":

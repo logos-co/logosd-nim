@@ -30,6 +30,14 @@ func viewSocketPath*(s: Session, pair: string): string =
   ## `<session>/run/views/v<pair>.sock` (plan §2.2 [F2]).
   s.runDir / ViewsDirName / socketOf(pair) & ".sock"
 
+proc ensureViewsDir*(s: Session): Result[void, string] =
+  ## `<session>/run/views/`, owner-only, where each view instance binds.
+  ensurePrivateDir(s.runDir).isOkOr:
+    return err("run directory: " & error)
+  ensurePrivateDir(s.runDir / ViewsDirName).isOkOr:
+    return err("views directory: " & error)
+  ok()
+
 func isPairId*(x: string): bool =
   if x.len != PairIdLen:
     return false

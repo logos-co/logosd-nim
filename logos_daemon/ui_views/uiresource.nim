@@ -132,12 +132,13 @@ func hasPluginLine*(qmldir: openArray[byte]): bool =
 
 when defined(posix) or defined(windows):
   proc readUiApp*(
-      pmStateDir, package, version, module: string, approved: openArray[byte]
+      pmStateDir, package, version, module: string, approved: Opt[seq[byte]]
   ): Result[Opt[UiApp], string] =
     ## [G977] `package@version` as installed under the Package Manager's state
     ## directory, checked against the approved manifest root `approved`. None
-    ## when it carries no UI resource. Any failure refuses (the caller creates
-    ## nothing).
+    ## when it carries no UI resource. A UI app needs an approved root (Fable's
+    ## §5.1 condition 5): without one, a package that carries the resource is
+    ## refused. Any failure refuses (the caller creates nothing).
     let root = pmStateDir / InstallDir
     let indexBytes = block:
       let d = openDir(root).valueOr:
@@ -161,17 +162,22 @@ when defined(posix) or defined(windows):
     if c.commitmentModel != CommitmentModel or c.hashProfile != HashProfile or
         c.hashSuite != HashSuite:
       return err(package & "@" & version & "'s manifest commitment uses another model, profile or suite")
-    if approved.len != c.valueRoot.len or @(c.valueRoot) != @approved:
-      return err(
-        package & "@" & version &
-          "'s installed manifest commitment differs from the approved one"
-      )
     var meta = Opt.none(InstalledArtifact)
     for a in f.record.artifacts:
       if a.id == UiAppMetaId:
         meta = Opt.some(a)
     if meta.isNone:
       return ok(Opt.none(UiApp))
+    if approved.isNone:
+      return err(
+        package & "@" & version & " is a UI app, which needs an approved manifest " &
+          "root: give set-package-pin its expected_manifest_root"
+      )
+    if @(c.valueRoot) != approved.get:
+      return err(
+        package & "@" & version &
+          "'s installed manifest commitment differs from the approved one"
+      )
     if meta.get.kind == akModuleBinary:
       return err("the UI resource " & UiAppMetaId & " is a module binary")
     let base = root / RecordsDir / entry.get.rid / ArtifactsDir

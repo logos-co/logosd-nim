@@ -504,6 +504,11 @@ proc assembleDaemon*(
     if signer != nil:
       signer.close()
     return err(startError(ExitRefused, "the package pins store: " & error))
+  if c.uiViews.isSome and c.pm.isSome:
+    # [G975, G977] the pairing reads the Package Manager's installed store
+    pinMgr.setViews(
+      s.modulesDir / c.pm.get.state, c.uiViews.get.idleTimeoutMs, c.uiViews.get.inProcess
+    )
   setPinManager(pinMgr)
   var pmRel: PmReloader = nil
   if c.pm.isSome and comp.appConfig.protected_inputs.isSome:
