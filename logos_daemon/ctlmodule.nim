@@ -622,8 +622,11 @@ proc failedReload(s: ptr Server, cause: string): string =
   ## Start the Package Manager again with it, best effort, and say first in
   ## the reply which state it was left in.
   let started = startPmToReady(s)
+  # A start by someone else between the stop and the swap is what makes the
+  # swap refused: then this start fails, and the instance runs anyway.
+  let now = pmState(s)
   let state =
-    if started.isOk:
+    if started.isOk or (now.isOk and now.get == LogosNSRuntimeControlStateKind.Ready):
       "package_manager is running again with its previous input"
     else:
       "package_manager is left stopped (" & started.error[1] &
