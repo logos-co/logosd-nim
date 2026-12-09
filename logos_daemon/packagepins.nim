@@ -22,6 +22,7 @@ from logos_sdk_common/pins import CommitmentModelId, HashProfileId, HashSuiteId
 import logos_core/durable
 import logos_core/authority/scopes
 import logos_core/runtime/[host, records]
+from logos_core/permissions import HostAmbient, HostAmbientConstraints
 import logos_sdk_common/contracts/rc_types
 import ./[config, logging, package_pins_types, session]
 
@@ -605,15 +606,11 @@ proc setRuntimePin*(
     )
   ok()
 
-proc checkCreated*(mgr: PinManager, module, instance: string): Result[void, string] =
-  ## [G967 on; plan §2.6, F4] When `module`'s pin carries an expected manifest
-  ## root, the instance `create_module` just made must carry that commitment in
-  ## its verified handoff, under the pinned commitment model, hash profile and
-  ## suite. An error says why it does not; the caller retires the instance and
-  ## issues none of its automatic grants. No pin, or a pin with no expected
-  ## root: nothing to check.
-  if mgr == nil:
-    return ok()
+const NotPackageBacked = ["unknown module instance", "instance is not package-backed"]
+  ## The two handoff errors that leave a request to the Runtime (G969, G970).
+
+proc expectedRootOf(mgr: PinManager, module: string): Result[Opt[seq[byte]], string] =
+  ## The approved manifest root `module`'s pin carries, if any.
   var expected = Opt.none(seq[byte])
   withLock mgr.lock:
     let doc = readPackagePins(Session(dir: $mgr.sessionDir)).valueOr:
@@ -621,31 +618,92 @@ proc checkCreated*(mgr: PinManager, module, instance: string): Result[void, stri
     for p in doc.pins:
       if p.module == module:
         expected = p.expected_manifest_root
-  if expected.isNone:
-    return ok()
-  let h = runtimeInstanceHandoff(mgr.rt, instance).valueOr:
-    return err("its verified handoff cannot be read: " & error.message)
+  ok(expected)
+
+proc rootedModules*(mgr: PinManager): Result[seq[string], string] =
+  ## [G969] The modules whose pins carry an approved manifest root.
+  if mgr == nil:
+    return ok(newSeq[string]())
+  var modules: seq[string]
+  withLock mgr.lock:
+    let doc = readPackagePins(Session(dir: $mgr.sessionDir)).valueOr:
+      return err("the package pins cannot be read: " & error)
+    for p in doc.pins:
+      if p.expected_manifest_root.isSome:
+        modules.add(p.module)
+  ok(modules)
+
+func checkRoot(h: InstanceHandoffInfo, expected: seq[byte]): Result[void, string] =
   if not h.resolved:
     return err("its handoff is not verified yet")
   let c = h.manifestCommitment
   if c.commitmentModel != CommitmentModelId or c.hashProfile != HashProfileId or
       c.hashSuite != HashSuiteId:
     return err("its manifest commitment uses another model, profile or suite")
-  if @(c.valueRoot) != expected.get:
+  if @(c.valueRoot) != expected:
     return err(
-      "its manifest commitment differs from the approved one (the package " & h.package &
-        "@" & h.version & " changed after the approval)"
+      h.package & "@" & h.version &
+        "'s manifest commitment differs from the approved one"
     )
   ok()
 
+proc checkCommitment(
+    mgr: PinManager, module, instance: string, unknownOk: bool
+): Result[void, string] =
+  if mgr == nil:
+    return ok()
+  let expected = ?mgr.expectedRootOf(module)
+  if expected.isNone:
+    return ok()
+  let h = runtimeInstanceHandoff(mgr.rt, instance).valueOr:
+    if unknownOk and error.message in NotPackageBacked:
+      return ok()
+    return err("its verified handoff cannot be read: " & error.message)
+  checkRoot(h, expected.get)
+
+proc checkCreated*(mgr: PinManager, module, instance: string): Result[void, string] =
+  ## [G969; plan §2.6, F4] When `module`'s pin carries an expected manifest
+  ## root, the instance `create_module` just made must carry that commitment in
+  ## its verified handoff, under the pinned commitment model, hash profile and
+  ## suite. An error says why it does not; the caller retires the instance and
+  ## issues none of its automatic grants, before logosd answers the create. No
+  ## pin, or a pin with no expected root: nothing to check.
+  checkCommitment(mgr, module, instance, unknownOk = false)
+
+proc checkStartable*(mgr: PinManager, module, instance: string): Result[void, string] =
+  ## [G969] The same check before `logosctl` passes a start or a recovery of
+  ## `instance` on, and at each logosd start for every instance of a module
+  ## with a root: an instance nobody approved is never started through
+  ## `logosctl` (a failed retirement, or a crash between a create and its
+  ## check, leaves one). An instance the Runtime does not know, or that is not
+  ## package-backed, is the Runtime's to answer.
+  checkCommitment(mgr, module, instance, unknownOk = true)
+
+proc instanceKnown*(mgr: PinManager, instance: string): bool =
+  ## Whether the Runtime still holds `instance` (a replayed create's answer may
+  ## name one an earlier refusal retired).
+  if mgr == nil:
+    return true
+  let h = runtimeInstanceHandoff(mgr.rt, instance)
+  h.isOk or h.error.message != NotPackageBacked[0]
+
+
 proc checkPermissionUpdate*(mgr: PinManager, params: seq[byte]): Result[void, string] =
-  ## [G967 on; plan §2.5] An `update_permission_settings` request for a
-  ## package-backed instance of this Runtime may set only permissions its
-  ## verified handoff requests, each with the requested constraints byte for
-  ## byte (PKG-0335: the request is kept as declared). The owner approves a
-  ## subset of the requests; the installer applies exactly that. Any other
-  ## request (another Runtime, a configured instance, an unknown instance, bytes
-  ## that do not decode) is the Runtime's to answer.
+  ## [G970] An `update_permission_settings` request that reaches the Runtime
+  ## through `logosctl` for a package-backed instance of this Runtime may set
+  ## only permissions its verified handoff requests, each with the requested
+  ## constraints byte for byte (PKG-0335: the request is kept as declared), and
+  ## the profile's minimum `host-ambient` (G110, G253: every `process`
+  ## realization holds it, and a `sandbox` placement refuses it, so allowing it
+  ## here adds nothing). Byte for byte means the owner approves or drops each
+  ## request whole: the installer applies exactly the approved subset, and
+  ## narrowing one is not possible (do not loosen the comparison to allow it).
+  ## Another Runtime, bytes that do not decode (the Runtime's own generated
+  ## type, so the Runtime refuses them too), an unknown instance and a
+  ## configured one are the Runtime's to answer; any other failure to read the
+  ## handoff refuses (fail closed). Other subjects and remote Runtime Control
+  ## reach the Runtime directly: this is a property of `logosctl`, not of the
+  ## Runtime (DEPLOYMENT.md §17).
   if mgr == nil:
     return ok()
   let q = LogosNSRuntimeControlUpdatePermissionSettingsRequest.decode(params).valueOr:
@@ -654,10 +712,14 @@ proc checkPermissionUpdate*(mgr: PinManager, params: seq[byte]): Result[void, st
     return ok()
   let instance = q.target.module_instance_id
   let h = runtimeInstanceHandoff(mgr.rt, instance).valueOr:
-    return ok()
+    if error.message in NotPackageBacked:
+      return ok()
+    return err("the verified handoff of " & instance & " cannot be read: " & error.message)
   if not h.resolved:
     return err(instance & "'s package handoff is not verified yet")
   for p in q.permissions:
+    if p.permission == HostAmbient and p.constraints == HostAmbientConstraints:
+      continue
     var requested = false
     for r in h.requestedPermissions:
       if r.permission == p.permission and r.constraints == p.constraints:

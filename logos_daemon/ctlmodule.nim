@@ -272,6 +272,8 @@ type
     workerThreads: ptr UncheckedArray[Thread[(ptr Server, int)]]
     started: int ## worker threads started
     acceptStarted: bool
+    checksThread: Thread[ptr Server] ## [G969] the start's checks
+    checksStarted: bool
     lastRefusal: MonoTime
     quiet: int ## refusals not logged since the last line
 
@@ -568,11 +570,150 @@ proc stopAccepted(o: Outcome): bool =
     return false
   r.kind == LogosNSRuntimeControlStopModuleResponseKind.Map_module_state
 
+proc instancesOf(
+    s: ptr Server, module: string
+): Result[seq[(string, LogosNSRuntimeControlStateKind)], string] =
+  ## Every instance of `module` with its state, through `list_modules`' pages.
+  var cursor = Opt.none(LogosNSRuntimeControlCursor)
+  var found: seq[(string, LogosNSRuntimeControlStateKind)]
+  while true:
+    let req = LogosNSRuntimeControlListModulesRequest(
+      module: Opt.some(module), cursor: cursor
+    ).encode.valueOr:
+      return err(error)
+    let o = rcCall(s, "list_modules", req, MaxDeadlineMs)
+    if o.code != ecOk:
+      return err("list_modules: " & o.message.get($o.code))
+    let r = LogosNSRuntimeControlListModulesResponse.decode(o.response).valueOr:
+      return err("list_modules does not decode: " & error)
+    for m in r.modules:
+      if m.module == module and m.instance.isSome:
+        found.add((m.instance.get, m.state.kind))
+    if r.next_cursor.isNone:
+      return ok(found)
+    cursor = r.next_cursor
+
+proc stateOf(
+    s: ptr Server, module, instance: string
+): Result[LogosNSRuntimeControlStateKind, string] =
+  for (i, st) in ?instancesOf(s, module):
+    if i == instance:
+      return ok(st)
+  err(instance & " is not an instance of " & module)
+
+proc stopToUnloaded(
+    s: ptr Server, module, instance: string, timeoutMs: int
+): Result[void, string] =
+  ## Stops `instance` unless it is `unloaded`, and waits for `unloaded` at most
+  ## `timeoutMs` (a stop completes once its Module Host lets go).
+  let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
+  var asked = false
+  while true:
+    let st = ?stateOf(s, module, instance)
+    if st == LogosNSRuntimeControlStateKind.Unloaded:
+      return ok()
+    if not asked and st != LogosNSRuntimeControlStateKind.Stopping:
+      let req = LogosNSRuntimeControlStopModuleRequest(
+        module: module, instance: Opt.some(instance)
+      ).encode.valueOr:
+        return err(error)
+      let o = rcCall(s, "stop_module", req, MaxDeadlineMs)
+      if not stopAccepted(o):
+        return err("stop_module: " & o.message.get($o.code))
+      asked = true
+    if s.isClosing:
+      return err("logosd is shutting down")
+    if getMonoTime() >= deadline:
+      return err(instance & " did not reach unloaded in " & $timeoutMs & " ms")
+    sleep(50)
+
 func shutdownRefused(o: Outcome): bool =
   ## The Runtime answered and did not take the shutdown; a timeout, a cancel or
   ## a transport error leaves it unknown, and the orchestrator's own limit ends
   ## the phase then (G563).
   o.code notin {ecOk, ecTimeout, ecCancelled, ecTransport}
+
+proc checkStartTarget(
+    s: ptr Server, kind: LcnCtlMethodKind, params: seq[byte]
+): Result[void, string] =
+  ## [G969] A start or a recovery through `logosctl` of an instance whose
+  ## module's pin carries an approved root: its verified handoff must carry
+  ## that commitment. Bytes that do not decode are the Runtime's to refuse.
+  let mgr = currentPinManager()
+  if mgr == nil:
+    return ok()
+  var module: string
+  var instance = Opt.none(string)
+  if kind == LcnCtlMethodKind.Start_module:
+    let q = LogosNSRuntimeControlStartModuleRequest.decode(params).valueOr:
+      return ok()
+    module = q.module
+    instance = q.instance
+  else:
+    let q = LogosNSRuntimeControlRecoverModuleRequest.decode(params).valueOr:
+      return ok()
+    module = q.module
+    instance = Opt.some(q.instance)
+  if module notin ?mgr.rootedModules():
+    return ok()
+  var targets: seq[string]
+  if instance.isSome:
+    targets.add(instance.get)
+  else:
+    for (i, _) in ?instancesOf(s, module):
+      targets.add(i)
+  for i in targets:
+    checkStartable(mgr, module, i).isOkOr:
+      return err(i & ": " & error)
+  ok()
+
+proc retireUnapproved(s: ptr Server, module, instance: string): Result[void, string] =
+  ## [G969] Stops (at most 30 s) and retires an instance nobody approved.
+  ?stopToUnloaded(s, module, instance, 30_000)
+  retireCreated(s, instance)
+
+proc startChecksMain(s: ptr Server) {.thread.} =
+  ## [G969; Fable's basecamp-stage2-points §5.4 finding 1] At each logosd
+  ## start, every instance of a module whose pin carries an approved root and
+  ## whose verified handoff carries another commitment is stopped and retired:
+  ## a refused create whose retirement failed, or a crash between a create and
+  ## its check, leaves one. Off the start's path: a stuck host delays only this.
+  {.cast(gcsafe).}:
+    let mgr = currentPinManager()
+    if mgr == nil:
+      return
+    let modules = mgr.rootedModules().valueOr:
+      logWarn("logosctl: start check: " & error)
+      return
+    for module in modules:
+      if s.isClosing:
+        return
+      var found = instancesOf(s, module)
+      var tries = 0
+      while found.isErr and tries < 600 and not s.isClosing:
+        # the Runtime may still be starting
+        sleep(100)
+        inc tries
+        found = instancesOf(s, module)
+      if found.isErr:
+        logWarn("logosctl: start check of " & module & ": " & found.error)
+        continue
+      for (instance, _) in found.get:
+        let checked = checkStartable(mgr, module, instance)
+        if checked.isOk:
+          continue
+        let gone = retireUnapproved(s, module, instance)
+        if gone.isOk:
+          logWarn(
+            "logosctl: start check: " & instance & " of " & module & " retired: " &
+              checked.error
+          )
+        else:
+          logWarn(
+            "logosctl: start check: " & instance & " of " & module & ": " &
+              checked.error & "; retiring it failed (" & gone.error &
+              "); logosctl refuses to start it"
+          )
 
 proc pmState(
     s: ptr Server
@@ -951,6 +1092,12 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
         checkPermissionUpdate(currentPinManager(), rc.params)
       else:
         Result[void, string].ok()
+    # [G969] An instance nobody approved is never started through logosctl.
+    let startChecked =
+      if kind in {LcnCtlMethodKind.Start_module, LcnCtlMethodKind.Recover_module}:
+        checkStartTarget(s, kind, rc.params)
+      else:
+        Result[void, string].ok()
     if permChecked.isErr:
       let msg = clipped("update_permission_settings refused: " & permChecked.error)
       logWarn("logosctl: " & msg)
@@ -958,6 +1105,13 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
         s.production, uint8(ord(ecNotAuthorised)), Opt.some(msg), Opt.none(seq[byte])
       )
       outcome = $ecNotAuthorised
+    elif startChecked.isErr:
+      let msg = clipped(what & " refused: " & startChecked.error)
+      logWarn("logosctl: " & msg)
+      result = rcErrorReply(
+        s.production, uint8(ord(ecInvalidParams)), Opt.some(msg), Opt.none(seq[byte])
+      )
+      outcome = $ecInvalidParams
     else:
       let deadline =
         clamp(int(rc.deadline_ms.get(uint32(MaxDeadlineMs))), 1, MaxDeadlineMs)
@@ -996,11 +1150,21 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
             made.get.kind ==
             LogosNSRuntimeControlCreateModuleResponseKind.Map_instance_module:
           let x = made.get.arm_Map_instance_module
-          # [G967 on; plan §2.6, F4] An approved commitment binds the create: on a
-          # mismatch the instance is retired before anyone can start it, and gets
-          # no automatic grant.
+          # [G969; plan §2.6, F4] An approved commitment binds the create: on a
+          # mismatch the instance is retired before logosd answers the create,
+          # and gets no automatic grant.
           let checked = checkCreated(currentPinManager(), x.module, x.instance)
-          if checked.isErr:
+          if checked.isErr and not instanceKnown(currentPinManager(), x.instance):
+            # A create replayed with its request key names the instance an
+            # earlier refusal retired.
+            refusedCreate = Opt.some(
+              clipped(
+                "create_module refused: an earlier create with this request key " &
+                  "made " & x.instance & ", which was refused and retired; use a " &
+                  "new request key"
+              )
+            )
+          elif checked.isErr:
             let retired = retireCreated(s, x.instance)
             let tail =
               if retired.isOk:
@@ -1326,6 +1490,8 @@ proc stop(s: ptr Server) =
     joinThread(s.acceptThread)
   for i in 0 ..< s.started:
     joinThread(s.workerThreads[i])
+  if s.checksStarted:
+    joinThread(s.checksThread)
   withLock s.lock:
     while s.qLen > 0:
       discard fdClose(s.queue[s.qHead].fd)
@@ -1415,6 +1581,11 @@ proc initModule(
       initWaiting.store(true)
       sleep(5)
     initWaiting.store(false)
+  try:
+    createThread(s.checksThread, startChecksMain, s)
+    s.checksStarted = true
+  except ResourceExhaustedError as e:
+    logWarn("logosctl: the start's checks did not run: " & e.msg)
   withLock s.lock:
     s.serving = true # [BCP l.393] init's last step
     broadcast(s.cond)

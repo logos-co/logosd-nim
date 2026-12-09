@@ -809,6 +809,15 @@ when defined(posix) or defined(windows):
       checkpoint lraw
       check lc == 0 and lj{"result"}{"modules"}.getElems.len == 0
       check "package auto-grant: issued " notin d.errText
+      # The same create again, with its request key: it names the retired
+      # instance, and the answer says so (Fable's §5.4 finding 5).
+      let (rpc, _, rpraw) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+        "--expect-commitment", other, "--request-key", "commit-k1",
+      )
+      checkpoint rpraw
+      check rpc != 0
+      check "an earlier create with this request key" in rpraw
 
       # The commitment the approval named: created, with its two grants.
       let (gc, gj, graw) = c.ctlJson(
@@ -832,6 +841,53 @@ when defined(posix) or defined(windows):
       checkpoint rraw2
       check rc2 == 0
       check d.autoGrantsOf(rj2{"result"}{"instance"}.getStr).len == 2
+      check stopDaemonProc(d) == 0
+
+    test "[G969] an instance nobody approved is not started through logosctl, and the next start retires it":
+      let c = newCase()
+      check c.initWith(baseConfig(allowPins = true)).code == 0
+      c.stock()
+      c.addAnchor("org1", orgPub1, "logos.meter")
+      var d = c.readyWithCatalog()
+      c.installPackage(d, "logos.meter", "1.0.0")
+      c.installPackage(d, "logos.meter", "2.0.0")
+      let (_, oj, _) = c.ctlJson("package", "inspect", "logos.meter", "2.0.0")
+      let other = oj{"result"}{"inspection"}{"manifest_commitment"}{"value_root"}.getStr
+      check other.len == 64
+      # Made with no approved root...
+      let (ac, aj, araw) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+        "--request-key", "unapproved-k1",
+      )
+      checkpoint araw
+      check ac == 0
+      let first = aj{"result"}{"instance"}.getStr
+      check first.len > 0
+      # ...then the pin's root names another commitment (Fable's §5.4 finding
+      # 4: a later approval replaces the root), and its own create is refused.
+      check c.ctl(
+        "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+        "--expect-commitment", other, "--request-key", "unapproved-k2",
+      ).code != 0
+      # logosctl does not start the first instance.
+      let (sc, _, sraw) =
+        c.ctlJson("module", "start", "meter_module", "--instance", first)
+      checkpoint sraw
+      check sc != 0
+      check "start_module refused" in sraw and "differs from the approved one" in sraw
+      check c.stateOf(first) == "unloaded"
+      # The next logosd start retires it.
+      check stopDaemonProc(d) == 0
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      check eventually(
+        "the start check",
+        d,
+        proc(): bool =
+          let (lc, lj, _) = c.ctlJson("module", "ls", "--module", "meter_module")
+          lc == 0 and lj{"result"}{"modules"}.getElems.len == 0,
+      )
+      check ("start check: " & first & " of meter_module retired") in d.errText
       check stopDaemonProc(d) == 0
 
     test "[G967 on; plan §2.5] permissions set on a package instance: only what its verified manifest requests":
