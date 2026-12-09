@@ -429,7 +429,7 @@ Items 6a and 6b. The Loader is built in, `direct_static`, bound first, never con
 | `direct_static` | in logosd | logosd's own two bindings, `lcn_orchestrator` and `logosctl`, and the library's `logos_capability_authority`; an operator `direct_static` module is refused |
 | `direct_dynamic` | in logosd: a verified copy of the artifact under `work/`, mapped | a `modules` or `declarations` entry |
 | `hosted_dynamic`, placement `process` | in a `logos-module-host` process of its own, under logosd's user | the same, with `runtime.module_host` set (logosd's default sets it); the CLI module `lcn_call`, from the library installed with logosd or `cli.artifact` ([DAEMON.md](DAEMON.md) §7a); `package_manager` by default |
-| `hosted_dynamic`, placement `sandbox` | in a `logos-module-host` process confined at the OS kernel boundary before `dlopen()` | a `modules` or `declarations` entry (including `strategy: "package"`), or opt-in `package_manager.placement: "sandbox"`, when the startup OS sandbox probe succeeds |
+| `hosted_dynamic`, placement `sandbox` | on Linux and macOS, in a `logos-module-host` process that confines itself at the OS kernel boundary before it loads the module's library (§8; none on Windows) | a `modules` or `declarations` entry (including `strategy: "package"`), or opt-in `package_manager.placement: "sandbox"`, when the startup OS sandbox probe succeeds |
 
 - `sandbox` is advertised only when the startup platform probe succeeds (Linux Landlock+seccomp,
   macOS Seatbelt outside an outer Seatbelt sandbox; no `sandbox` is claimed on Windows, §8); when
