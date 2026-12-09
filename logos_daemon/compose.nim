@@ -115,7 +115,7 @@ const
     "inspect_package", "list_installed_packages", "list_packages",
     "watch_installed_packages",
   ] ## [G967 on; plan §2.4, §2.6] the Package Manager methods basecamp_shell reads
-  PmReadEvents* = ["installed_packages_changed"]
+  PmReadEvents* = ["installed_packages_changed_event"]
     ## [G967 on] the Package Manager event basecamp_shell follows
   CliEvents* = ["module_state_changed", "execution_state_changed", "inventory_changed"]
     ## [G346] the events rule: the events `logosctl events` follows by default
