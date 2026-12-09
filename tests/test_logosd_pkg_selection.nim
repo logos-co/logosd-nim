@@ -105,7 +105,7 @@ when defined(posix) or defined(windows):
         cbor("requested_permissions"),
         cborArray(
           cborMap(
-            (cbor("permission"), cbor("host-ambient")),
+            (cbor("permission"), cbor("logos-core-nim.host-ambient")),
             (cbor("constraints"), cbor(encodeCbor(cborMap()))),
             (cbor("reason"), cbor("package selection test")),
           )
@@ -832,6 +832,82 @@ when defined(posix) or defined(windows):
       checkpoint rraw2
       check rc2 == 0
       check d.autoGrantsOf(rj2{"result"}{"instance"}.getStr).len == 2
+      check stopDaemonProc(d) == 0
+
+    test "[G967 on; plan §2.5] permissions set on a package instance: only what its verified manifest requests":
+      let c = newCase()
+      let permRule = LcnApRule(
+        kind: LcnApRuleKind.lcn_Ap_allow,
+        arm_lcn_Ap_allow: LcnApAllow(
+          subject: LcnApSubject(instances: Opt.some(@[CtlInstance])),
+          scopes: @[
+            LcnApScope(
+              kind: LcnApScopeKind.lcn_Ap_runtime_control,
+              arm_lcn_Ap_runtime_control: LcnApRuntimeControl(
+                methods: Opt.some(
+                  @[
+                    LcnApDecl(
+                      kind: LcnApDeclKind.Tstr, arm_Tstr: "update_permission_settings"
+                    )
+                  ]
+                )
+              ),
+            )
+          ],
+        ),
+      )
+      check c.initWith(baseConfig(allowPins = true, extraRules = @[permRule])).code == 0
+      c.stock()
+      c.addAnchor("org1", orgPub1, "logos.meter")
+      let d = c.readyWithCatalog()
+      c.installPackage(d, "logos.meter", "1.0.0")
+      let (cc, cj, craw) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+        "--request-key", "perm-k1",
+      )
+      checkpoint craw
+      check cc == 0
+      let inst = cj{"result"}{"instance"}.getStr
+      check inst.len > 0
+
+      # A permission the manifest does not request: refused by logosd, and the
+      # settings stay as they were.
+      let (g0c, g0, _) = c.ctlJson("permissions", "get", inst)
+      check g0c == 0
+      let rev0 = g0{"result", "state", "revision"}.getBiggestInt
+      let (nc, nj, nraw) = c.ctlJson(
+        "permissions", "set", inst, "--permission", "logos.example.not-requested"
+      )
+      checkpoint nraw
+      check nc == 4 and nj{"code"}.getStr == "NOT_AUTHORISED"
+      check "does not request logos.example.not-requested" in nraw
+      # The requested permission with other constraints: refused too.
+      let other = c.dir / "other-constraints.cbor"
+      writeFile(other, textOf(encodeCbor(cborMap((cbor("x"), cbor(1'u64))))))
+      let (oc, oj, oraw) = c.ctlJson(
+        "permissions",
+        "set",
+        inst,
+        "--permission",
+        "logos-core-nim.host-ambient=@" & other,
+      )
+      checkpoint oraw
+      check oc == 4 and oj{"code"}.getStr == "NOT_AUTHORISED"
+      check "does not request logos-core-nim.host-ambient" in oraw
+      let (g1c, g1, _) = c.ctlJson("permissions", "get", inst)
+      check g1c == 0 and g1{"result", "state", "revision"}.getBiggestInt == rev0
+
+      # What it requests, as requested, and none: the Runtime applies them.
+      let (ac, aj, araw) = c.ctlJson(
+        "permissions", "set", inst, "--permission", "logos-core-nim.host-ambient"
+      )
+      checkpoint araw
+      check ac == 0
+      check aj{"result", "state", "revision"}.getBiggestInt == rev0 + 1
+      let (zc, _, zraw) = c.ctlJson("permissions", "set", inst, "--clear")
+      checkpoint zraw
+      check zc == 0
+      check "update_permission_settings refused" in d.errText
       check stopDaemonProc(d) == 0
 
     test "all runtime pin safety refusals and offline logosctl pin list/remove":

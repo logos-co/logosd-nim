@@ -22,6 +22,7 @@ from logos_sdk_common/pins import CommitmentModelId, HashProfileId, HashSuiteId
 import logos_core/durable
 import logos_core/authority/scopes
 import logos_core/runtime/[host, records]
+import logos_sdk_common/contracts/rc_types
 import ./[config, logging, package_pins_types, session]
 
 export results, package_pins_types
@@ -635,6 +636,38 @@ proc checkCreated*(mgr: PinManager, module, instance: string): Result[void, stri
       "its manifest commitment differs from the approved one (the package " & h.package &
         "@" & h.version & " changed after the approval)"
     )
+  ok()
+
+proc checkPermissionUpdate*(mgr: PinManager, params: seq[byte]): Result[void, string] =
+  ## [G967 on; plan §2.5] An `update_permission_settings` request for a
+  ## package-backed instance of this Runtime may set only permissions its
+  ## verified handoff requests, each with the requested constraints byte for
+  ## byte (PKG-0335: the request is kept as declared). The owner approves a
+  ## subset of the requests; the installer applies exactly that. Any other
+  ## request (another Runtime, a configured instance, an unknown instance, bytes
+  ## that do not decode) is the Runtime's to answer.
+  if mgr == nil:
+    return ok()
+  let q = LogosNSRuntimeControlUpdatePermissionSettingsRequest.decode(params).valueOr:
+    return ok()
+  if q.target.runtime_instance_id != $mgr.runtimeId:
+    return ok()
+  let instance = q.target.module_instance_id
+  let h = runtimeInstanceHandoff(mgr.rt, instance).valueOr:
+    return ok()
+  if not h.resolved:
+    return err(instance & "'s package handoff is not verified yet")
+  for p in q.permissions:
+    var requested = false
+    for r in h.requestedPermissions:
+      if r.permission == p.permission and r.constraints == p.constraints:
+        requested = true
+        break
+    if not requested:
+      return err(
+        h.package & "@" & h.version & " does not request " & p.permission &
+          " with these constraints, so " & instance & " may not hold it"
+      )
   ok()
 
 proc onInstanceCreated*(mgr: PinManager, instance: string) =

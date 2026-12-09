@@ -944,90 +944,106 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
     let rc = m.command.arm_lcn_Ctl_rc_command
     let kind = rc.`method`.kind
     what = methodName(kind)
-    let deadline =
-      clamp(int(rc.deadline_ms.get(uint32(MaxDeadlineMs))), 1, MaxDeadlineMs)
-    if kind == LcnCtlMethodKind.Create_module:
-      ensureReplayed(currentPinManager())
-    let prep = preparing()
-    var target = Opt.none((string, string))
-    var report = PreparationReport()
-    if prep.isSome and kind == LcnCtlMethodKind.Stop_module:
-      target = stopTarget(s, rc.params)
-      if target.isSome:
-        let (module, instance) = target.get
-        report = prepareForStop(prep.get.runtimeId, module, instance, prep.get.entries)
-        logInfo(
-          "logosctl: stop_module of " & instance & ": preparation: " & report.summary
-        )
-    elif prep.isSome and kind == LcnCtlMethodKind.Shutdown_runtime:
-      report =
-        prepareForShutdown(prep.get.runtimeId, prep.get.entries, prep.get.graceMs)
-      logInfo("logosctl: shutdown_runtime: preparation: " & report.summary)
-    # [IMPL; I97] The Runtime answers `shutdown_runtime` and then begins the
-    # shutdown that closes this instance: that closing must not overtake the
-    # answer on its way here (DAEMON.md §7).
-    let o = rcCall(
-      s,
-      what,
-      rc.params,
-      deadline,
-      cancelAtClose = kind != LcnCtlMethodKind.Shutdown_runtime,
-    )
-    var refusedCreate = Opt.none(string)
-    if kind == LcnCtlMethodKind.Create_module and o.code == ecOk:
-      let made = LogosNSRuntimeControlCreateModuleResponse.decode(o.response)
-      if made.isOk and
-          made.get.kind ==
-          LogosNSRuntimeControlCreateModuleResponseKind.Map_instance_module:
-        let x = made.get.arm_Map_instance_module
-        # [G967 on; plan §2.6, F4] An approved commitment binds the create: on a
-        # mismatch the instance is retired before anyone can start it, and gets
-        # no automatic grant.
-        let checked = checkCreated(currentPinManager(), x.module, x.instance)
-        if checked.isErr:
-          let retired = retireCreated(s, x.instance)
-          let tail =
-            if retired.isOk:
-              "; " & x.instance & " was retired"
-            else:
-              "; retiring " & x.instance & " failed (" & retired.error & ")"
-          logWarn(
-            "logosctl: create_module of " & x.module & " refused: " & checked.error &
-              tail
-          )
-          refusedCreate =
-            Opt.some(clipped("create_module refused: " & checked.error & tail))
-        else:
-          onInstanceCreated(currentPinManager(), x.instance)
-    if target.isSome and report.undoable and not stopAccepted(o):
-      # [IMPL-DECISION G564] Refused or unanswered after a preparation.
-      let (module, instance) = target.get
-      let u = undoPreparation(prep.get.runtimeId, module, instance)
-      let why =
-        if o.code == ecOk:
-          "refused"
-        else:
-          $o.code
-      logInfo(
-        "logosctl: stop_module of " & instance & " was not accepted (" & why &
-          "): undo: " & u.summary
-      )
-    elif prep.isSome and kind == LcnCtlMethodKind.Shutdown_runtime and report.available and
-        shutdownRefused(o):
-      # [IMPL-DECISION G563] No shutdown follows this phase.
-      let e = endPreparation(prep.get.runtimeId, prep.get.graceMs)
-      logInfo(
-        "logosctl: shutdown_runtime was refused (" & $o.code &
-          "): the preparation ends: " & e.summary
-      )
-    if refusedCreate.isSome:
+    # [G967 on; plan §2.5] A package instance's permission settings are limited
+    # to what its verified manifest requests.
+    let permChecked =
+      if kind == LcnCtlMethodKind.Update_permission_settings:
+        checkPermissionUpdate(currentPinManager(), rc.params)
+      else:
+        Result[void, string].ok()
+    if permChecked.isErr:
+      let msg = clipped("update_permission_settings refused: " & permChecked.error)
+      logWarn("logosctl: " & msg)
       result = rcErrorReply(
-        s.production, uint8(ord(ecInvalidParams)), refusedCreate, Opt.none(seq[byte])
+        s.production, uint8(ord(ecNotAuthorised)), Opt.some(msg), Opt.none(seq[byte])
       )
-      outcome = $ecInvalidParams
+      outcome = $ecNotAuthorised
     else:
-      result = replyOf(s, o)
-      outcome = $o.code
+      let deadline =
+        clamp(int(rc.deadline_ms.get(uint32(MaxDeadlineMs))), 1, MaxDeadlineMs)
+      if kind == LcnCtlMethodKind.Create_module:
+        ensureReplayed(currentPinManager())
+      let prep = preparing()
+      var target = Opt.none((string, string))
+      var report = PreparationReport()
+      if prep.isSome and kind == LcnCtlMethodKind.Stop_module:
+        target = stopTarget(s, rc.params)
+        if target.isSome:
+          let (module, instance) = target.get
+          report =
+            prepareForStop(prep.get.runtimeId, module, instance, prep.get.entries)
+          logInfo(
+            "logosctl: stop_module of " & instance & ": preparation: " & report.summary
+          )
+      elif prep.isSome and kind == LcnCtlMethodKind.Shutdown_runtime:
+        report =
+          prepareForShutdown(prep.get.runtimeId, prep.get.entries, prep.get.graceMs)
+        logInfo("logosctl: shutdown_runtime: preparation: " & report.summary)
+      # [IMPL; I97] The Runtime answers `shutdown_runtime` and then begins the
+      # shutdown that closes this instance: that closing must not overtake the
+      # answer on its way here (DAEMON.md §7).
+      let o = rcCall(
+        s,
+        what,
+        rc.params,
+        deadline,
+        cancelAtClose = kind != LcnCtlMethodKind.Shutdown_runtime,
+      )
+      var refusedCreate = Opt.none(string)
+      if kind == LcnCtlMethodKind.Create_module and o.code == ecOk:
+        let made = LogosNSRuntimeControlCreateModuleResponse.decode(o.response)
+        if made.isOk and
+            made.get.kind ==
+            LogosNSRuntimeControlCreateModuleResponseKind.Map_instance_module:
+          let x = made.get.arm_Map_instance_module
+          # [G967 on; plan §2.6, F4] An approved commitment binds the create: on a
+          # mismatch the instance is retired before anyone can start it, and gets
+          # no automatic grant.
+          let checked = checkCreated(currentPinManager(), x.module, x.instance)
+          if checked.isErr:
+            let retired = retireCreated(s, x.instance)
+            let tail =
+              if retired.isOk:
+                "; " & x.instance & " was retired"
+              else:
+                "; retiring " & x.instance & " failed (" & retired.error & ")"
+            logWarn(
+              "logosctl: create_module of " & x.module & " refused: " & checked.error &
+                tail
+            )
+            refusedCreate =
+              Opt.some(clipped("create_module refused: " & checked.error & tail))
+          else:
+            onInstanceCreated(currentPinManager(), x.instance)
+      if target.isSome and report.undoable and not stopAccepted(o):
+        # [IMPL-DECISION G564] Refused or unanswered after a preparation.
+        let (module, instance) = target.get
+        let u = undoPreparation(prep.get.runtimeId, module, instance)
+        let why =
+          if o.code == ecOk:
+            "refused"
+          else:
+            $o.code
+        logInfo(
+          "logosctl: stop_module of " & instance & " was not accepted (" & why &
+            "): undo: " & u.summary
+        )
+      elif prep.isSome and kind == LcnCtlMethodKind.Shutdown_runtime and report.available and
+          shutdownRefused(o):
+        # [IMPL-DECISION G563] No shutdown follows this phase.
+        let e = endPreparation(prep.get.runtimeId, prep.get.graceMs)
+        logInfo(
+          "logosctl: shutdown_runtime was refused (" & $o.code &
+            "): the preparation ends: " & e.summary
+        )
+      if refusedCreate.isSome:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecInvalidParams)), refusedCreate, Opt.none(seq[byte])
+        )
+        outcome = $ecInvalidParams
+      else:
+        result = replyOf(s, o)
+        outcome = $o.code
   logInfo(
     "logosctl: " & what & " from uid " & $c.uid & " pid " & pidText(c.pid) & ": " &
       outcome
