@@ -638,17 +638,21 @@ when defined(posix) or defined(windows):
 
       # Publish/subscribe event via Option 2 auto-grants (Grant 1 publish-event +
       # Grant 2 subscribe-event)!
+      # [IMPL] The subscriber's `--for` is scaled like the test's other waits: an
+      # unscaled 20 s ended it, empty and with exit 0, before its subscription was
+      # active under TSan (daemon CI 47664561047, 117 publications reached no one).
+      let subFor = $(20 * Slow) & "s"
       let subProc = spawnChild(
         ctlExe,
         [
           "--session-dir", c.s.dir, "--json", "subscribe", "meter_module", "changed",
-          "--instance", instId, "--count", "1", "--for", "20s",
+          "--instance", instId, "--count", "1", "--for", subFor,
         ],
         c.dir,
         "sub-meter",
       )
       # A publication before the subscription is active reaches no one, so one
-      # follows another until the subscriber has its event.
+      # follows another until the subscriber has its event, or has ended without it.
       let subUntil = getMonoTime() + initDuration(milliseconds = ReadyMs)
       while true:
         let (pubRc, pubJ, pubRaw) =
@@ -656,7 +660,8 @@ when defined(posix) or defined(windows):
         checkpoint pubRaw
         check pubRc == 0
         check pubJ{"result"}{"label"}.getStr == "published"
-        if pubRc != 0 or "150" in subProc.outText or getMonoTime() >= subUntil:
+        if pubRc != 0 or "150" in subProc.outText or not subProc.alive or
+            getMonoTime() >= subUntil:
           break
       let subExit = waitExit(subProc, 20_000 * Slow)
       checkpoint "sub stdout:\n" & subProc.outText & "\nsub stderr:\n" & subProc.errText
