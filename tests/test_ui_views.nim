@@ -22,7 +22,7 @@ import
 import
   ../logos_daemon/ui_views/[
     basecamp_view_configuration_types, files, pairs, server, ui_view_types,
-    viewsettings, wire,
+    uiresource, viewsettings, wire,
   ]
 
 when defined(posix):
@@ -513,6 +513,56 @@ suite "ui_views.unit: the pair record, view-pairs.cbor":
           cmp(a.pair, b.pair)
       )
     check checkPairsDoc(d).isOk
+
+suite "ui_views.unit: the UI resource, read verified":
+  proc meta(fields: varargs[(string, string)]): seq[byte] =
+    var entries: seq[(CborValue, CborValue)]
+    for (k, v) in fields:
+      entries.add((cbor(k), cbor(v)))
+    encodeCbor(CborValue(kind: ckMap, entries: entries))
+
+  test "[G977] the resource names the module the create makes, and app_id is the package's name":
+    let good = meta(
+      ("schema", UiAppMetaSchema), ("backend_module", "wallet_backend"),
+      ("display_name", "Wallet"), ("main_qml", "Main.qml"),
+    )
+    let app = checkUiAppMeta(good, "logos.wallet", "wallet_backend").get
+    check app.backendModule == "wallet_backend"
+    check app.displayName == "Wallet" and app.mainQml == "Main.qml"
+    # another module, a missing one, another schema
+    check checkUiAppMeta(good, "logos.wallet", "other_backend").isErr
+    check checkUiAppMeta(meta(("schema", UiAppMetaSchema)), "p", "m").isErr
+    check checkUiAppMeta(
+      meta(("schema", "lcn.basecamp_app_meta.v2"), ("backend_module", "m")), "p", "m"
+    ).isErr
+    # app_id: equal to the package's name byte for byte, or absent
+    check checkUiAppMeta(
+      meta(("schema", UiAppMetaSchema), ("backend_module", "m"), ("app_id", "p")),
+      "p",
+      "m",
+    ).isOk
+    check checkUiAppMeta(
+      meta(("schema", UiAppMetaSchema), ("backend_module", "m"), ("app_id", "P")),
+      "p",
+      "m",
+    ).isErr
+    check checkUiAppMeta(@[0xFF'u8], "p", "m").isErr
+
+  test "[G977; plan §2.5] native code in a UI resource is refused":
+    check isNativeCode("qml/x.bin", [0x7F'u8, 0x45, 0x4C, 0x46]) # ELF
+    check isNativeCode("qml/x.bin", [0xCF'u8, 0xFA, 0xED, 0xFE]) # Mach-O 64
+    check isNativeCode("qml/x.bin", [0xCA'u8, 0xFE, 0xBA, 0xBE]) # fat
+    check isNativeCode("qml/x.bin", [byte('M'), byte('Z'), 0, 0]) # PE
+    check isNativeCode("qml/libfoo.so.1", [byte('x')])
+    check isNativeCode("qml/Foo.dylib", newSeq[byte]())
+    check not isNativeCode("qml/Main.qml", [byte('i'), byte('m'), byte('p'), byte('o')])
+    check not isNativeCode("icons/a.png", [0x89'u8, byte('P'), byte('N'), byte('G')])
+    proc bytesOf(t: string): seq[byte] =
+      for ch in t:
+        result.add(byte(ch))
+    check hasPluginLine(bytesOf("module Foo\nplugin foo\n"))
+    check hasPluginLine(bytesOf("module Foo\n  optional plugin foo\n"))
+    check not hasPluginLine(bytesOf("module Foo\ntypeinfo foo.qmltypes\nMain 1.0 Main.qml\n"))
 
 suite "ui_views.unit: daemon-config ui_views and basecamp_shell's composition":
   let viewArt = diagArtifact("basecamp_view", libPath("basecamp_view"))
