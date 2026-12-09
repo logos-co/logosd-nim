@@ -2159,29 +2159,36 @@ for `_sensitive` marked contracts), and optionally a second dedicated instance `
   decoding, `params_cbor` is wiped after `prepare_call`, and when `sensitive: true` is set or the
   contract method is marked `_sensitive`, outbound payload and wire frame buffers are zero-wiped
   immediately after transmission.
-- **Online `logosctl.sock` extensions (`BC-C5`, `BC-C7`, `BC-C9`, `O-BC1`):**
+- **Online `logosctl.sock` extensions (`BC-C5`; DECISIONS G966, the owner's O-BC1):**
   - `revoke-auto-grants`: revokes persisted Option 2 protected grants (`state/package-auto-grants.cbor`)
     via `runtimeRevokeProtectedGrant` (`CAP-0155`) on package uninstall.
   - `clear-package-pin`: clears a live runtime package pin (`runtimeClearPackagePin`) and removes it
     from `state/package-pins.cbor`.
   - `host-stats`: reports OS PID, RSS bytes, and CPU time (ms) of live supervised `logos-module-host`
     children.
-  - `reload-package-trust`: owner-only **monotonically additive** trust update (`revision > cur`, zero
-    anchor/key/package withdrawals — withdrawals require a full `logosd` restart per `[I179]`),
-    refreshing `package_manager`'s protected input via `stop_module` -> `SideTable.replaceProtected` ->
-    `start_module` without interrupting other running modules (`O-BC1`).
+  - `reload-package-trust`: owner-only **monotonically additive** trust update (`revision > cur`, the
+    development switch and the catalog and provenance selections unchanged, zero anchor/key/package
+    withdrawals — withdrawals require a full `logosd` restart per `[I179]`), refreshing
+    `package_manager`'s protected input via `stop_module` -> write `trust.cbor` ->
+    `SideTable.replaceProtected` -> advance `trust-mark.cbor` -> `start_module`, without interrupting
+    other running modules (G965, G966). Refused while `trust.cbor` on disk is not the trust in force (an
+    offline edit waiting for a restart).
   - `reload-package-catalog`: owner-only refresh of `pm_input.catalog` (`{ storage, object, digest }`)
     across the same `package_manager` stop/replace/start cycle without interrupting sibling modules.
+  - When either write fails or the swap is refused, the previous input stays in force: logosd starts
+    `package_manager` again with it, and the error reply says whether it is running again or left
+    stopped.
 
 ## 8. Administration
 
-No client command changes the policy. The policy and the trust input change through the owner-only
-files, offline: `logosctl init`, `logosctl daemon config set`, `logosctl trust …`, or the owner's own
-edits, each applying at the next start (BCP l.385-387). Two exceptions run online, on the owner-only
-`logosctl` socket, and replace only the Package Manager's protected input: `reload-package-trust`, which
-may only add to the trust file, and `reload-package-catalog` (§7b). With `ui_bridge`, `admin_op` on
-`basecamp.sock` issues and revokes grants within an offline `issue` or `revoke` rule (§7b;
-[DEPLOYMENT.md](DEPLOYMENT.md) §17).
+No client command changes the policy. Two changes to the trust input may be applied while logosd runs,
+by the session owner over the owner-only `logosctl` socket, and each replaces only the Package Manager's
+protected input (§7b): an addition to the package-signing trust (`reload-package-trust`: a higher
+revision, with nothing withdrawn or changed) and a new catalog pin (`reload-package-catalog`). Everything
+else, and every withdrawal, changes offline through the owner-only files: `logosctl init`, `logosctl
+daemon config set`, `logosctl trust …`, or the owner's own edits, each applying at the next start (BCP
+l.385-387). With `ui_bridge`, `admin_op` on `basecamp.sock` issues and revokes grants within an offline
+`issue` or `revoke` rule (§7b; [DEPLOYMENT.md](DEPLOYMENT.md) §17).
 
 - **Authentication** of that path is the operating system's: the files are the session owner's, mode
   0600 in 0700 directories, and logosd refuses a session others can access.

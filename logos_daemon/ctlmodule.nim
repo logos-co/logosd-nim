@@ -155,7 +155,7 @@ proc currentPinManager(): PinManager =
   cast[PinManager](pinManagerRef.load)
 
 proc setPmReloader*(rel: PmReloader) =
-  ## [O-BC1; BC-C7/BC-C9] logosd's online PM reloader handoff, before `runtimeStart`.
+  ## [IMPL-DECISION G966] logosd's online PM reloader handoff, before `runtimeStart`.
   pmReloaderRef.store(cast[pointer](rel))
 
 proc clearPmReloader*() =
@@ -576,7 +576,7 @@ proc waitPmState(
     sleep(25)
 
 proc stopPmToUnloaded(s: ptr Server): Result[void, (ErrorCode, string)] =
-  ## [O-BC1; BC-C7; BC-C9] Stops `package_manager` (if not already unloaded) and
+  ## [IMPL-DECISION G966] Stops `package_manager` (if not already unloaded) and
   ## waits for it to reach `unloaded` while leaving sibling modules untouched.
   let curSt = ?pmState(s)
   if curSt != LogosNSRuntimeControlStateKind.Unloaded:
@@ -593,7 +593,7 @@ proc stopPmToUnloaded(s: ptr Server): Result[void, (ErrorCode, string)] =
   ok()
 
 proc startPmToReady(s: ptr Server): Result[void, (ErrorCode, string)] =
-  ## [O-BC1; BC-C7; BC-C9] Starts `package_manager` and waits for `ready`.
+  ## [IMPL-DECISION G966] Starts `package_manager` and waits for `ready`.
   let startReq = LogosNSRuntimeControlStartModuleRequest(
     module: PmModule, instance: Opt.some(PmInstance)
   ).encode.valueOr:
@@ -604,6 +604,32 @@ proc startPmToReady(s: ptr Server): Result[void, (ErrorCode, string)] =
       err((startOut.code, startOut.message.get("start_module package_manager failed")))
   ?waitPmState(s, LogosNSRuntimeControlStateKind.Ready)
   ok()
+
+func clipped(m: string): string =
+  ## A reply's message holds at most 512 bytes (`ctl.cddl`): a longer one would
+  ## not encode, and the reply would never be sent. Cut on a UTF-8 boundary.
+  const Max = 512
+  if m.len <= Max:
+    return m
+  var n = Max - 3
+  while n > 0 and (uint8(m[n]) and 0xC0'u8) == 0x80'u8:
+    dec n
+  m[0 ..< n] & "..."
+
+proc failedReload(s: ptr Server, cause: string): string =
+  ## [IMPL-DECISION G966] Fable's replaceProtected review, finding 3: after a
+  ## failed write or a refused swap the previous input is still in force.
+  ## Start the Package Manager again with it, best effort, and say first in
+  ## the reply which state it was left in.
+  let started = startPmToReady(s)
+  let state =
+    if started.isOk:
+      "package_manager is running again with its previous input"
+    else:
+      "package_manager is left stopped (" & started.error[1] &
+        "); `logosctl module start " & PmModule & " --instance " & PmInstance &
+        "` starts it with its previous input"
+  clipped(state & ". The reload failed: " & cause)
 
 proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
   ## [G296; BCP l.397] One command, one call; the request bytes are the
@@ -716,22 +742,34 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
           )
           outcome = $code
         else:
-          # 2. Persist trust.cbor + trust-mark.cbor only after unloaded.
+          # 2. Persist trust.cbor only after unloaded; the mark comes after the
+          #    swap (Fable's replaceProtected review, finding 4).
           let persisted = persistTrustPlan(rel, p)
           if persisted.isErr:
             let (code, msg) = persisted.error
             result = rcErrorReply(
-              s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+              s.production,
+              uint8(ord(code)),
+              Opt.some(failedReload(s, msg)),
+              Opt.none(seq[byte]),
             )
             outcome = $code
           else:
-            # 3. Swap protected input; roll back persisted trust state if swap fails.
+            # 3. Swap protected input; put the previous trust.cbor back if the swap fails.
             let applied = applyProtectedInput(rel, p.pmInputBytes)
             if applied.isErr:
-              rollbackTrustPlan(rel, p)
+              var note = ""
+              rollbackTrustPlan(rel, p).isOkOr:
+                note =
+                  "; trust.cbor could not be put back (" & error &
+                  "): the file on disk is revision " & $p.revision &
+                  ", which the next start applies, and online reloads are refused until then"
               let (code, msg) = applied.error
               result = rcErrorReply(
-                s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+                s.production,
+                uint8(ord(code)),
+                Opt.some(failedReload(s, msg & note)),
+                Opt.none(seq[byte]),
               )
               outcome = $code
             else:
@@ -740,6 +778,14 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
               commitTrustReload(rel, p.trustBytes, p.pmInputBytes)
               withLock s.lock:
                 s.trustRevision = p.revision
+              # 5. Advance the mark. A failure leaves a newer file with an older
+              #    mark, which the next start accepts as an advance.
+              markTrustPlan(rel, p).isOkOr:
+                logInfo(
+                  "logosctl: reload-package-trust: revision " & $p.revision &
+                    " is in force, but trust-mark.cbor was not advanced (" & error &
+                    "); the next start advances it"
+                )
               let started = startPmToReady(s)
               if started.isErr:
                 let (code, msg) = started.error
@@ -804,17 +850,27 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
           if persisted.isErr:
             let (code, msg) = persisted.error
             result = rcErrorReply(
-              s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+              s.production,
+              uint8(ord(code)),
+              Opt.some(failedReload(s, msg)),
+              Opt.none(seq[byte]),
             )
             outcome = $code
           else:
             # 3. Swap protected input; roll back daemon-config.cbor if swap fails.
             let applied = applyProtectedInput(rel, p.pmInputBytes)
             if applied.isErr:
-              rollbackCatalogPlan(rel, p)
+              var note = ""
+              rollbackCatalogPlan(rel, p).isOkOr:
+                note =
+                  "; daemon-config.cbor could not be put back (" & error &
+                  "): it names the new catalog pin, which the next start applies"
               let (code, msg) = applied.error
               result = rcErrorReply(
-                s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+                s.production,
+                uint8(ord(code)),
+                Opt.some(failedReload(s, msg & note)),
+                Opt.none(seq[byte]),
               )
               outcome = $code
             else:

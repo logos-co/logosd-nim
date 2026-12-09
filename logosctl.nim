@@ -1305,7 +1305,7 @@ fields); --provider names an export of that listener."""
     ok(cl.done("host-stats", jsonOf(res.toCbor), text))
 
   proc cmdReloadPackageTrust(cl: var Client, c: Cli): Result[Done, Fail] =
-    ## [O-BC1; BC-C7] Monotonically additive online trust reload.
+    ## [IMPL-DECISION G966] Monotonically additive online trust reload.
     var path = ?c.arg(1, "FILE")
     if path.startsWith("@"):
       path = path[1 .. ^1]
@@ -1339,7 +1339,7 @@ fields); --provider names an export of that listener."""
     ok(cl.done("reload-package-trust", jsonOf(res.toCbor), text))
 
   proc cmdReloadPackageCatalog(cl: var Client, c: Cli): Result[Done, Fail] =
-    ## [O-BC1; BC-C9] Online refresh of pinned pm_input.catalog digest.
+    ## [IMPL-DECISION G966] Online refresh of pinned pm_input.catalog digest.
     let storage = c.opt("storage").valueOr:
       return err(usage("reload-package-catalog requires --storage BINDING"))
     let objArg = c.opt("object").valueOr:

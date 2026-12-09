@@ -96,7 +96,7 @@ type
     pinManager*: PinManager
       ## [5-8] durable runtime package pins and Option 2 auto-grants
     pmReloader*: PmReloader
-      ## [O-BC1; BC-C7/BC-C9] online package_manager trust & catalog reloader
+      ## [IMPL-DECISION G966] online package_manager trust & catalog reloader
 
 func startError(exit: int, message: string): StartError =
   StartError(exit: exit, message: message)

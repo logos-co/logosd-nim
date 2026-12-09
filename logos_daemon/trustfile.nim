@@ -399,11 +399,12 @@ proc reestablish*(
   ok(t)
 
 func checkAdditiveTrust*(cur, next: LcnPackageTrust): Result[void, string] =
-  ## [O-BC1; BC-C7; I179] Online `reload-package-trust` accepts strictly
+  ## [IMPL-DECISION G966; I179] Online `reload-package-trust` accepts strictly
   ## monotonically additive updates only:
   ## - `next.revision > cur.revision`
   ## - `development` switch unchanged (changing or turning it off requires a
   ##   full logosd restart)
+  ## - `catalog.selected` and `provenance.selected` unchanged
   ## - Every anchor in `cur.signing.anchors` MUST still be present in
   ##   `next.signing.anchors` with identical `kid`, `public_key`, and
   ##   `development` marker, and every package name authorized by that anchor
@@ -418,6 +419,16 @@ func checkAdditiveTrust*(cur, next: LcnPackageTrust): Result[void, string] =
   if cur.development != next.development:
     return err(
       "changing the development switch is not permitted online and requires a full logosd restart (I179)"
+    )
+  # Fable's replaceProtected review, finding 5: dropping or changing a selected
+  # catalog or provenance profile is no addition.
+  if cur.catalog.selected != next.catalog.selected:
+    return err(
+      "changing the catalog profile selection is not permitted online and requires a full logosd restart (I179)"
+    )
+  if cur.provenance.selected != next.provenance.selected:
+    return err(
+      "changing the provenance profile selection is not permitted online and requires a full logosd restart (I179)"
     )
   for oldAnchor in cur.signing.anchors:
     let idx = next.indexOfKid(oldAnchor.kid)

@@ -45,7 +45,8 @@ CONFORMANCE and `conformance/`.
   other Windows 11 releases included, the local transport is refused (T l.1152) and logosd does not start. On the qualified
   builds, hosted modules (`logos-module-host.exe`), the hosted CLI module (`lcn_call.dll`), the hosted
   Package Manager (`logos_package_manager.dll`), remote processes (`logos_remote.exe`), and the key holder
-  (`logos_keyholder.exe`) run under the same OS user with kill-on-close Job Objects, protected self-only
+  (`logos_keyholder.exe`) run under the same OS user with kill-on-close Job Objects (no `sandbox` placement
+  is claimed on Windows, §8), protected self-only
   DACLs on session files and AF_UNIX sockets, SID-based peer authentication, and framed `cli.v1` I/O over
   `lcn_call.sock` (wiping marked payload buffers immediately on both ends). What these builds rest on: this
   repository's suites, debug orc builds, run by CI on Windows Server 2025 and by hand on Windows 11 25H2. On
@@ -97,8 +98,8 @@ CONFORMANCE and `conformance/`.
 | 6a | l.368 | Module Loader mappings; the `process` and `sandbox` mechanisms | Supported | — | `direct_static`, `direct_dynamic`, `hosted_dynamic` with placement `process` or `sandbox` (advertised when the startup OS sandbox probe succeeds; omitted and refused `unsupported-strategy` when unavailable); the CLI module `lcn_call` hosted (`process`) | [§6](#6-module-loader-mappings) | BCP-0043 |
 | 6b | l.368 | `container` mechanism | Not supported | — | not advertised; a request for `container` is `unsupported-strategy`; outside Tier 5 (D16) | [§6](#6-module-loader-mappings) | BCP-0043 |
 | 7 | l.369 | permission definitions, constraint mappings, enforcers | Supported | — | default `logos-core-nim.permission-profile.v1` (`host-ambient`, Runtime admission); opt-in `logos-core-nim.permission-profile.v2` adds six OS-enforced sandbox permissions (`fs-read`, `fs-write`, `net-outbound`, `net-listen`, `process-spawn`, `resources`) for `placement: "sandbox"` (`CAP-0084`) | [§7](#7-permission-definitions) | BCP-0044 |
-| 8a | l.370 | isolation and process behaviour | Supported | — | separate address spaces for hosted modules, the CLI module included; one OS user, a process group per host; `placement: "sandbox"` confines the Module Host at the OS kernel boundary before `dlopen()` | [§8](#8-isolation-and-the-data-path) | BCP-0045 |
-| 8b | l.370 | filesystem, network, process and resource controls under `placement: "sandbox"` | Supported | — | under `placement: "sandbox"` with `permission-profile.v2`, OS confinement (Linux Landlock+seccomp+rlimits, macOS Seatbelt+rlimits, Windows AppContainer+Job Object) enforces `fs-read`, `fs-write`, `net-outbound`, `net-listen`, `process-spawn` and `resources` fail-closed | [§8](#8-isolation-and-the-data-path) | BCP-0045 |
+| 8a | l.370 | isolation and process behaviour | Supported | — | separate address spaces for hosted modules, the CLI module included; one OS user, a process group per host; under `placement: "sandbox"` the Module Host confines itself before it loads the module's library (core's tests show the order; logosd's do not) | [§8](#8-isolation-and-the-data-path) | BCP-0045 |
+| 8b | l.370 | filesystem, network, process and resource controls under `placement: "sandbox"` | Supported | — | on Linux and macOS, under `placement: "sandbox"` with `permission-profile.v2`, the Module Host's OS confinement (Landlock, seccomp and rlimits; Seatbelt and rlimits) denies by default; logosd's suite tests default deny for reading, writing and a Unix connect, and one `fs-read` grant; a v2 grant also needs an authority rule the operator writes; not confined on Linux at this revision: signals below Landlock ABI 6, metadata changes by path, terminal input injection; no `sandbox` on Windows | [§8](#8-isolation-and-the-data-path) | BCP-0045 |
 | 8c | l.370 | device and credential controls; OS controls under `placement: "process"` | Not supported | — | no per-module device or credential controls, and `placement: "process"` has its OS user's access; outside Tier 5 (D16) | [§8](#8-isolation-and-the-data-path) | BCP-0045 |
 | 9 | l.371 | directories, state, retention, cleanup, recovery, migration | Supported | — | the session tree (`run/lcn_call.sock` included); state kept after retirement; restart lock; `state_transfers` | [§9](#9-directories-and-state) | BCP-0046 |
 | 10a | l.372 | accepted-declaration selection | Supported | — | daemon-config `modules` and `declarations`, one declaration per module name | [§10](#10-declaration-selection) | BCP-0076 |
@@ -305,16 +306,20 @@ Item 2. Each is a file of the session, owned by its user, mode 0600 in 0700 dire
 | the remote trust input and its mark (with `remote.enabled`) | `lcn.remote_trust`, its records RUNTIME's `logos.runtime_enrollment` unchanged; `lcn.remote_trust_mark` (§6a there) | `remote trust init`, `reestablish`, `anchor …`, `enroll …`, `import` | at every start, and by every writer before it writes: the schema and its 16 MiB bound, the rules, the loader report; at start, revision continuity (rollback and changed contents refused) and the enrollment rules per key (a stale or omitted record refused) | at the next start |
 | the TLS credential (with `remote.enabled`) | `key.p8` (PKCS#8 P-256), `cert.der`, `peer.cbor` (§6b there) | `remote credential new`, `rotate` | at every start: present, the key the certificate's, the peer file naming both; a pending rotation taken up | at the next start (a rotation is a cutover) |
 
-**Online replacement** (O-BC1, approved by the owner on 2026-12-06). Two commands of the owner-only
+**Online replacement** (DECISIONS G966; the owner's O-BC1 of 2026-12-06). Two commands of the owner-only
 `logosctl` socket ([DAEMON.md](DAEMON.md) §7b) replace a protected input while logosd runs, and only the
 Package Manager's copy of it: `reload-package-trust <file>` and `reload-package-catalog --storage --object
 --digest`. Each validates the new value as a start would, stops the `package_manager` instance, writes the
-file (`trust.cbor` with its mark, or `daemon-config.cbor`), swaps the instance's protected input and starts
-it again; other instances keep running. A trust reload must raise the revision and only add: an anchor,
-its key or development marker, a package name, or the development switch that it would withdraw or change
-is refused, naming the restart that applies it (DECISIONS I179). The Package Manager's own check of a
-package's signer uses the new file at once; everything else that reads the trust file reads it at the next
-start.
+file (`trust.cbor` or `daemon-config.cbor`), swaps the instance's protected input, and starts it again;
+other instances keep running. A trust reload then advances the trust mark: file, swap, mark, so a failed
+swap never lowers the mark. A trust reload must raise the revision and only add: an anchor, its key or
+development marker, a package name, the development switch, or a catalog or provenance profile selection
+that it would withdraw or change is refused, naming the restart that applies it (DECISIONS I179). It is
+also refused while `trust.cbor` on disk is not the trust in force, an offline edit waiting for a restart.
+When the write fails or the swap is refused, the previous input stays in force, logosd starts the Package
+Manager again with it, and the reply says which state it was left in. The Package Manager's own check of
+a package's signer uses the new file at once; everything else that reads the trust file reads it at the
+next start.
 
 **Revocation.** A grant's end, its expiry and a policy decision that no longer allows an execution or
 route take effect at once, while logosd runs (CA §8; [HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "Under
@@ -427,7 +432,7 @@ Items 6a and 6b. The Loader is built in, `direct_static`, bound first, never con
 | `hosted_dynamic`, placement `sandbox` | in a `logos-module-host` process confined at the OS kernel boundary before `dlopen()` | a `modules` or `declarations` entry (including `strategy: "package"`), or opt-in `package_manager.placement: "sandbox"`, when the startup OS sandbox probe succeeds |
 
 - `sandbox` is advertised only when the startup platform probe succeeds (Linux Landlock+seccomp,
-  macOS Seatbelt outside an outer Seatbelt sandbox, Windows AppContainer+Job Object); when
+  macOS Seatbelt outside an outer Seatbelt sandbox; no `sandbox` is claimed on Windows, §8); when
   unavailable (for example, Linux kernels without Landlock, or macOS inside an outer Seatbelt
   sandbox such as Nix builds), the Loader omits `sandbox` and fails closed with
   `unsupported-strategy` (`LDR-0067`) without loading module code.
@@ -473,15 +478,30 @@ The Package Manager and its Storage providers are such modules too: logosd compo
 and refuses a `package_manager` section whose Storage instances are not `hosted_dynamic` (DECISIONS
 G399, G491), so no archive enters logosd's process.
 
-**Sandbox controls (8b).** Under `placement: "sandbox"` (with `permission-profile.v2`), the Module Host
-installs OS kernel confinement on its single-threaded main thread before spawning worker threads or
-calling `dlopen()`: Landlock LSM + `NO_NEW_PRIVS` + seccomp-bpf + `setrlimit` on Linux, Seatbelt
-(`sandbox_init`) + `setrlimit` on macOS, and AppContainer + extended Job Object + child-process
-mitigation + scoped DACLs on Windows. Sandboxed hosts default to deny-all outside their own
-`state_dir` (RW/noexec) and Runtime-brokered local-transport route connections (no `AF_UNIX` socket
-access to `endpoint_dir`), and enforce the six `v2` permissions fail-closed (unforceable constraints
-refuse start without loading module code; see
-[PERMISSIONS.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PERMISSIONS.md)).
+**Sandbox controls (8b).** On Linux and macOS, under `placement: "sandbox"` with
+`permission-profile.v2`, the Module Host confines itself on its main thread before it starts worker
+threads or loads the module's library: Landlock, `NO_NEW_PRIVS`, a seccomp filter and `setrlimit` on
+Linux; Seatbelt (`sandbox_init`) and `setrlimit` on macOS
+([PERMISSIONS.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PERMISSIONS.md)). Core's
+tests show that order; logosd's do not.
+
+- **Default.** A sandboxed host is denied everything outside its own `state_dir` (read and write, no
+  execute) and the route connections the Runtime brokers; it has no `AF_UNIX` access to
+  `endpoint_dir`. A constraint the platform cannot enforce refuses the start before module code loads.
+- **Grants.** A `v2` permission on a sandboxed instance needs two things: the instance's permission
+  settings, and an authority rule the operator writes that lets the start carry it. logosd's bootstrap
+  rules carry only the ambient scope (`logos_daemon/compose.nim`, the orchestrator's start rule).
+- **What logosd's suite tests** (`tests/test_daemon_sandbox.nim`): default deny for reading, for writing
+  and for a Unix connect, and one `fs-read` grant that reads its directory and nothing else. The other
+  permissions (`fs-write`, `net-outbound`, `net-listen`, `process-spawn`, `resources`) rest on core's
+  suite.
+- **Not confined on Linux at this revision** (Fable's Track B review, 2026-12-09, findings 2, 4 and 6):
+  signals, below Landlock ABI 6 (kernels before 6.12), so a sandboxed module can signal any process of
+  logosd's user; changes of file metadata by path (`chmod`, `chown`, extended attributes, times) and
+  `stat` of any path; and input injected into a terminal logosd was started on (`TIOCSTI`).
+- **Windows.** No `sandbox` placement is claimed there. Its confinement (AppContainer and a Job Object)
+  has no passing live test (logosd's `test_daemon_sandbox` has been red on Windows since `ca32ede`), and
+  the Track B fixes stop offering it until one passes.
 
 **Not supported (8c).** Placement `process` is a separate address space, **not a sandbox** (DECISIONS
 G265): a `process`-placed hosted module has the filesystem, network, device, process and credential

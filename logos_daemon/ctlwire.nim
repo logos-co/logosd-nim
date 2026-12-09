@@ -273,7 +273,7 @@ func hostStatsMessage*(): LcnCtlMessage =
   )
 
 func reloadTrustMessage*(trustCbor: seq[byte]): LcnCtlMessage =
-  ## [O-BC1; BC-C7] `reload-package-trust`: monotonically additive online trust
+  ## [IMPL-DECISION G966] `reload-package-trust`: monotonically additive online trust
   ## reload across `package_manager` stop -> replaceProtected -> start.
   LcnCtlMessage(
     command: LcnCtlCommand(
@@ -283,7 +283,7 @@ func reloadTrustMessage*(trustCbor: seq[byte]): LcnCtlMessage =
   )
 
 func reloadCatalogMessage*(storage: string, obj, digest: seq[byte]): LcnCtlMessage =
-  ## [O-BC1; BC-C9] `reload-package-catalog`: online refresh of `pm_input.catalog`
+  ## [IMPL-DECISION G966] `reload-package-catalog`: online refresh of `pm_input.catalog`
   ## across `package_manager` stop -> replaceProtected -> start.
   LcnCtlMessage(
     command: LcnCtlCommand(
