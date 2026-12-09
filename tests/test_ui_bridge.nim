@@ -338,7 +338,12 @@ when defined(posix) or defined(windows):
     let encoded = msg.encode.expect("encode ctl")
     writeFrame(fd, encoded, IoTimeoutMs).expect("write ctl")
     let raw = readFrame(fd, IoTimeoutMs).expect("read ctl")
-    LcnCtlReply.decode(raw).expect("decode ctl")
+    # [IMPL] An assignment, not the proc's last expression: with the `defer` above, Nim
+    # 2.2.14 (ORC) destroyed the Result that `decode` returned before copying the reply
+    # out of `expect`'s `lent` view, and the copy read freed memory (ASan
+    # heap-use-after-free, daemon CI 47917511137 and 48144135716;
+    # upstream-drafts/ISSUES.md).
+    result = LcnCtlReply.decode(raw).expect("decode ctl")
 
   proc waitSocket(path: string, timeoutMs: int): bool =
     let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
