@@ -868,6 +868,130 @@ when defined(posix) or defined(windows):
       check c.ctl("grant", "revoke", "a", "b").code == 1
       check stopDaemonProc(d) == 0
 
+    test "[G1038; Fable's basecamp-ui review, F4] set-package-pin is refused while a live instance of its module runs another version, and while a create of it is in flight":
+      let c = newCase()
+      check c.initWith(baseConfig(allowPins = true)).code == 0
+      c.stock()
+      c.addAnchor("org1", orgPub1, "logos.meter")
+      var d = c.readyWithCatalog()
+      c.installPackage(d, "logos.meter", "1.0.0")
+      c.installPackage(d, "logos.meter", "2.0.0")
+      proc pinned(): string =
+        let pins = readPackagePins(c.s).get.pins.filterIt(it.module == "meter_module")
+        if pins.len == 0:
+          ""
+        else:
+          pins[0].package & "@" & pins[0].version
+
+      proc instances(): int =
+        let (lc, lj, lraw) = c.ctlJson("module", "ls", "--module", "meter_module")
+        checkpoint lraw
+        check lc == 0
+        lj{"result"}{"modules"}.getElems.len
+
+      proc create(version, key: string): (int, JsonNode, string) =
+        result = c.ctlJson(
+          "module",
+          "create",
+          "meter_module",
+          "--package",
+          "logos.meter@" & version,
+          "--request-key",
+          key,
+        )
+        checkpoint key & ": " & result[2]
+
+      proc retire(instance: string) =
+        discard c.ctl("module", "stop", "meter_module", "--instance", instance)
+        let r = c.ctl("module", "retire", instance)
+        checkpoint r.stdout & r.stderr
+        check r.code == 0
+
+      let (c1, j1, _) = create("1.0.0", "g1038-k1")
+      require c1 == 0
+      let first = j1{"result"}{"instance"}.getStr
+      check pinned() == "logos.meter@1.0.0"
+
+      # The planted case: another version while `first` runs 1.0.0, unloaded
+      # and then ready. The pin stays, nothing is created.
+      for started in [false, true]:
+        if started:
+          check c.ctl("module", "start", "meter_module", "--instance", first).code == 0
+        let (r, _, raw) = create("2.0.0", "g1038-k2-" & $started)
+        check r != 0
+        check ("instance " & first & " runs logos.meter@1.0.0") in raw
+        check "retire it first" in raw
+        check pinned() == "logos.meter@1.0.0"
+        check instances() == 1
+
+      # The control: the version every instance runs passes, and makes a
+      # second instance.
+      let (c2, j2, _) = create("1.0.0", "g1038-k3")
+      check c2 == 0
+      let second = j2{"result"}{"instance"}.getStr
+      check instances() == 2
+
+      # Cleared, the pin is set again only to the version the instances run.
+      check c.ctl("clear-package-pin", "meter_module").code == 0
+      check pinned() == ""
+      let (r3, _, raw3) = create("2.0.0", "g1038-k4")
+      check r3 != 0 and "runs logos.meter@1.0.0" in raw3
+      check pinned() == ""
+      let (c4, j4, _) = create("1.0.0", "g1038-k5")
+      check c4 == 0
+      let third = j4{"result"}{"instance"}.getStr
+      check pinned() == "logos.meter@1.0.0"
+
+      # The control: with every instance retired, the other version passes
+      # (another version of the same package, checkPinAllowed).
+      for i in [first, second, third]:
+        retire(i)
+      check instances() == 0
+      let (c5, j5, _) = create("2.0.0", "g1038-k6")
+      check c5 == 0
+      check j5{"result"}{"verified_selection"}{"version"}.getStr == "2.0.0"
+      check pinned() == "logos.meter@2.0.0"
+      check stopDaemonProc(d) == 0
+
+      # In flight: a test build holds each create_module 3 s once it is in
+      # flight. A pin of the version every instance runs is refused while a
+      # create of the module is held, and passes once it answered.
+      d = spawnChild(
+        dExe,
+        ["--session-dir", c.s.dir],
+        c.dir,
+        "logosd-hold",
+        env = [("LCN_TEST_CTL_CREATE_HOLD_MS", "3000")],
+      )
+      children.add(d)
+      c.expectReady(d)
+      check c.reaches(d, PmInstance, "ready")
+      let held = spawnChild(
+        ctlExe,
+        [
+          "--session-dir", c.s.dir, "--json", "--timeout", CtlTimeout, "module",
+          "create", "meter_module", "--package", "logos.meter@2.0.0", "--request-key",
+          "g1038-k7",
+        ],
+        c.dir,
+        "ctl-held",
+      )
+      check eventually(
+        "the held create",
+        d,
+        proc(): bool =
+          "a create_module is held" in d.errText,
+      )
+      let (r6, _, raw6) = create("2.0.0", "g1038-k8")
+      check r6 != 0
+      check "a create_module of meter_module is in flight" in raw6
+      check waitExit(held, CtlRunMs) == 0
+      checkpoint held.outText & held.errText
+      let (c7, _, _) = create("2.0.0", "g1038-k9")
+      check c7 == 0
+      check instances() == 3
+      check stopDaemonProc(d) == 0
+
     test "[G967 on; plan §2.6, F4] an install whose manifest commitment differs from the approved one creates no instance":
       let c = newCase()
       check c.initWith(baseConfig(allowPins = true)).code == 0
@@ -1924,7 +2048,8 @@ when defined(posix) or defined(windows):
       )
       checkpoint nraw
       must nc == 0
-      check nj{"result"}{"instance"}.getStr.len > 0
+      let backend3 = nj{"result"}{"instance"}.getStr
+      check backend3.len > 0
       must pairsNow().len == 1
       let view3 = pairsNow()[0]{"view"}.getStr
       let (pc, pj, praw) = c.ctlJson("clear-package-pin", "meter_module")
@@ -1932,6 +2057,29 @@ when defined(posix) or defined(windows):
       check pc == 0 and pj{"result"}{"cleared"}.getBool
       check pairsNow().len == 0
       check not viewListed(view3)
+
+      # [G1038] The backend instances outlive the pin (this one, and the one
+      # kept above): no pin may name another package for their module until
+      # they are retired (the uninstall order's next step).
+      let (gc2, _, graw2) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+        "--request-key", "s2-k4a",
+      )
+      checkpoint graw2
+      check gc2 != 0
+      check " runs logos.uimeter@1.0.0" in graw2
+      let (lc3, lj3, lraw3) = c.ctlJson("module", "ls", "--module", "meter_module")
+      checkpoint lraw3
+      check lc3 == 0
+      var backends: seq[string]
+      for m in lj3{"result"}{"modules"}.getElems:
+        backends.add(m{"instance"}.getStr)
+      check backend3 in backends
+      for i in backends:
+        discard c.ctl("module", "stop", "meter_module", "--instance", i)
+        let rb = c.ctl("module", "retire", i)
+        checkpoint rb.stdout & rb.stderr
+        check rb.code == 0
 
       # [fix 9; G984 item 5] A pin set before its package's name became a
       # built-in app's: the next create through it is refused.
@@ -2261,12 +2409,13 @@ when defined(posix) or defined(windows):
       check "already pinned to package logos.meter" in
         (rConfPkg.stdout & rConfPkg.stderr)
 
-      # Allowed: another version of the SAME package (logos.meter@2.0.0)!
-      let (ok2c, ok2j, ok2raw) =
-        c.ctlJson("module", "create", "meter_module", "--package", "logos.meter@2.0.0")
-      checkpoint ok2raw
-      check ok2c == 0
-      check ok2j{"result"}{"verified_selection"}{"version"}.getStr == "2.0.0"
+      # [G1038] Another version of the same package passes checkPinAllowed, but
+      # not while inst1 runs 1.0.0 (the G1038 test has the control).
+      let r2 =
+        c.ctl("module", "create", "meter_module", "--package", "logos.meter@2.0.0")
+      checkpoint r2.stdout & "\n" & r2.stderr
+      check r2.code != 0
+      check ("instance " & inst1 & " runs logos.meter@1.0.0") in (r2.stdout & r2.stderr)
 
       # Offline pin commands refuse while logosd holds the session lock!
       let busyList = c.ctl("pin", "list")
@@ -2282,7 +2431,7 @@ when defined(posix) or defined(windows):
       check lj{"result"}{"pins"}.len == 1
       check lj{"result"}{"pins"}[0]{"module"}.getStr == "meter_module"
       check lj{"result"}{"pins"}[0]{"package"}.getStr == "logos.meter"
-      check lj{"result"}{"pins"}[0]{"version"}.getStr == "2.0.0"
+      check lj{"result"}{"pins"}[0]{"version"}.getStr == "1.0.0"
 
       let (rmc, rmj, rmraw) = c.ctlJson("pin", "remove", "meter_module")
       checkpoint rmraw

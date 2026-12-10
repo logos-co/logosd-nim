@@ -563,6 +563,43 @@ proc ensureReplayed*(mgr: PinManager) =
         )
     mgr.replayed = true
 
+proc pinRulesLocked(
+    mgr: PinManager, module, package, version: string, expectedRoot: Opt[seq[byte]]
+): Result[LcnPackagePins, (ErrorCode, string)] =
+  ## The safety rules, under `mgr.lock`: the pins as read when they hold.
+  let s = Session(dir: $mgr.sessionDir)
+  let ctx = decodeContext(bytesOf(mgr.ctxCbor)).valueOr:
+    return err((ecModule, error))
+  if not ctx.allowRuntimePins:
+    return err(
+      (
+        ecNotAuthorised,
+        "runtime package pins are disabled; set package_manager.allow_runtime_pins " &
+          "to true offline in daemon-config",
+      )
+    )
+  let doc = readPackagePins(s).valueOr:
+    return err((ecModule, error))
+  checkPinAllowed(ctx, doc.pins, module, package, version).isOkOr:
+    return err((ecInvalidParams, error))
+  if expectedRoot.isSome and expectedRoot.get.len != 32:
+    return err((ecInvalidParams, "expected_manifest_root must be 32 bytes"))
+  ok(doc)
+
+proc checkRuntimePin*(
+    mgr: PinManager,
+    module, package, version: string,
+    expectedRoot = Opt.none(seq[byte]),
+): Result[void, (ErrorCode, string)] =
+  ## [G1038] `setRuntimePin`'s safety rules without the write, so that a
+  ## caller's own refusal comes after them (`setRuntimePin` checks them again).
+  if mgr == nil:
+    return err((ecNotReady, "runtime package pins are not available"))
+  mgr.ensureReplayed()
+  withLock mgr.lock:
+    discard ?pinRulesLocked(mgr, module, package, version, expectedRoot)
+  ok()
+
 proc setRuntimePin*(
     mgr: PinManager,
     module, package, version: string,
@@ -579,22 +616,7 @@ proc setRuntimePin*(
   mgr.ensureReplayed()
   withLock mgr.lock:
     let s = Session(dir: $mgr.sessionDir)
-    let ctx = decodeContext(bytesOf(mgr.ctxCbor)).valueOr:
-      return err((ecModule, error))
-    if not ctx.allowRuntimePins:
-      return err(
-        (
-          ecNotAuthorised,
-          "runtime package pins are disabled; set package_manager.allow_runtime_pins " &
-            "to true offline in daemon-config",
-        )
-      )
-    var doc = readPackagePins(s).valueOr:
-      return err((ecModule, error))
-    checkPinAllowed(ctx, doc.pins, module, package, version).isOkOr:
-      return err((ecInvalidParams, error))
-    if expectedRoot.isSome and expectedRoot.get.len != 32:
-      return err((ecInvalidParams, "expected_manifest_root must be 32 bytes"))
+    var doc = ?pinRulesLocked(mgr, module, package, version, expectedRoot)
     let entry = LcnPackagePinEntry(
       module: module,
       package: package,
@@ -702,6 +724,26 @@ proc checkStartable*(mgr: PinManager, module, instance: string): Result[void, st
   ## check, leaves one). An instance the Runtime does not know, or that is not
   ## package-backed, is the Runtime's to answer.
   checkCommitment(mgr, module, instance, unknownOk = true)
+
+proc pinFitsInstance*(
+    mgr: PinManager, instance, package, version: string
+): Result[void, string] =
+  ## [G1038; Fable's basecamp-ui review, F4] Whether a pin naming
+  ## `package@version` agrees with what the live `instance` runs: its verified
+  ## handoff names that package version. A handoff that cannot be read, or is
+  ## not verified yet, does not agree (fail closed). The commitment is not
+  ## compared: a later approval replaces a pin's root (Fable's §5.4 finding 4),
+  ## and an instance that does not carry it is not started through logosctl
+  ## and is retired at the next start (G969).
+  let h = runtimeInstanceHandoff(mgr.rt, instance).valueOr:
+    return err(
+      "instance " & instance & "'s verified handoff cannot be read: " & error.message
+    )
+  if not h.resolved:
+    return err("instance " & instance & "'s handoff is not verified yet")
+  if h.package != package or h.version != version:
+    return err("instance " & instance & " runs " & h.package & "@" & h.version)
+  ok()
 
 proc instanceKnown*(mgr: PinManager, instance: string): bool =
   ## Whether the Runtime still holds `instance` (a replayed create's answer may

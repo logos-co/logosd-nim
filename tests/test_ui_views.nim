@@ -1141,6 +1141,11 @@ suite "ui_views.unit: daemon-config ui_views and basecamp_shell's composition":
       @[moduleEntry("w-be", "wallet_ui", root32(0x42))],
       "not its backend's primary contract",
     )
+    # [G1038; Fable's basecamp-ui review, question 4] absent, not only
+    # different: an entry that states no primary contract is refused.
+    var noPrimary = moduleEntry("w-be", "wallet_ui", r)
+    noPrimary.primary_contract = Opt.none(SchemaCommitment)
+    check refused(one, @[noPrimary], "states no primary_contract")
     let both = @[moduleEntry("w-be", "wallet_ui", r), moduleEntry("x-be", "x_ui", r)]
     check refused(
       one & @[

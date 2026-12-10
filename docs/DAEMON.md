@@ -1351,6 +1351,18 @@ package-backed entries or `package_manager.allow_runtime_pins = true` are config
   keys (RUN-1028), so the same create replayed with its request key makes a fresh instance, refused and
   retired in the same way. A create with no `--package` after a restart is checked the same way, since
   the pin keeps the root; a new `set-package-pin` replaces it.
+- **No pin under another version's instance (G1038; Fable's basecamp-ui review, F4).** Online,
+  `set-package-pin` is refused (`invalid-params`) while a live instance of `module`, in any state, runs another
+  package version than the pin names, as its verified handoff says; a handoff that cannot be read refuses too.
+  It is refused (`not-ready`) while a `create_module` of `module` through `logosctl.sock` is in flight: one lock
+  is held from that check to the pin's write, and a create takes it to enter and to leave. A pin every instance
+  agrees with passes: a second instance of the same version, or the pin set again after `clear-package-pin`.
+  The commitment is not compared: a new root replaces the old (G967 on), and an instance without it is not
+  started (G969). Moving a module to another version means retiring its instances first, until the online
+  upgrade (G1037). Not covered: a `create_module` by a subject an operator rule allows, outside
+  `logosctl.sock`, is not tracked as in flight (its instance counts once the Runtime lists it).
+  `clear-package-pin` is not guarded: the uninstall order clears the pin before it retires, and G1034 keeps
+  the version an instance holds installed.
 - **Offline pin administration (`logosctl pin list`, `logosctl pin remove MODULE`).** Runs under the
   session lock against `state/package-pins.cbor` and never alters existing Runtime instances (R l.3490).
 - **Option 2 protected auto-grants.** Under `capability-authority`, when `create_module` succeeds for a
@@ -2429,7 +2441,8 @@ the view and revoke its grant before the backend's own steps, then remove the pa
 application that is part of the deployment, not a package, is stated by `ui_views.builtin_apps` (§3), each
 `{app, backend, contract_root}`, offline only. The checks at load: `backend` is a `modules` entry of
 strategy `hosted_dynamic` (`process` or `sandbox`), not package-backed and not a reserved instance;
-`contract_root`, 32 bytes, equals its primary contract's root when the entry gives one; each app and
+`contract_root`, 32 bytes, is the root of the entry's `primary_contract`, which the entry must state (G1038:
+absent is refused as different is); each app and
 each backend appears once; at most 16 apps; no `modules` entry takes a view's id. For each, logosd
 composes, as it composes `basecamp_shell`:
 

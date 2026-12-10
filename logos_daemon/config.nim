@@ -869,8 +869,16 @@ proc checkBuiltinApps(
       )
     else:
       return err(what & ": its backend " & b.backend & " is not hosted_dynamic")
-    if entry.get.primary_contract.isSome and
-        entry.get.primary_contract.get.schema_root != b.contract_root:
+    # [G1038; Fable's basecamp-ui review, question 4] Absent or different: the
+    # Runtime's record of the backend expects only what its entry states, so
+    # with no primary_contract there S20's route by contract_root has no
+    # candidate.
+    if entry.get.primary_contract.isNone:
+      return err(
+        what & ": its backend's modules entry states no primary_contract; " &
+          "contract_root is not its backend's primary contract"
+      )
+    if entry.get.primary_contract.get.schema_root != b.contract_root:
       return err(what & ": contract_root is not its backend's primary contract")
     let pair = builtinPairOf(b.app)
     if pairs.containsOrIncl(pair):

@@ -224,6 +224,19 @@ when defined(lcnTestHooks):
     ## before its call.
     commandDelayMs.store(ms)
 
+  proc holdCreateForTests() =
+    ## [G1038] A test build's `create_module` through this socket waits
+    ## `LCN_TEST_CTL_CREATE_HOLD_MS` once it is in flight, before its call,
+    ## so that a test can send a pin meanwhile.
+    let ms =
+      try:
+        parseInt(getEnv("LCN_TEST_CTL_CREATE_HOLD_MS", "0"))
+      except ValueError:
+        0
+    if ms > 0:
+      logInfo("test hook: a create_module is held " & $ms & " ms in flight")
+      sleep(ms)
+
   proc holdInitForTests*(held: bool) =
     ## Holds `_MODULE_init` after its threads started and before `serving`.
     initHeld.store(held)
@@ -278,6 +291,15 @@ type
     checksStarted: bool
     lastRefusal: MonoTime
     quiet: int ## refusals not logged since the last line
+    pinGate: Lock
+      ## [G1038] held by `set-package-pin` from its instance check to its
+      ## write, and briefly by a create entering or leaving `creating`
+    creating: ptr UncheckedArray[SharedBuf]
+      ## [G1038] per slot: the module of a `create_module` in flight through
+      ## this socket, or empty; `workers` slots, as a create holds a worker
+    creatingLost: int
+      ## [G1038] creates in flight with no slot (none expected): while any
+      ## is, every pin is refused
 
   CtlServer* = ref object ## The module instance.
     s: ptr Server
@@ -1462,6 +1484,98 @@ proc failedReload(s: ptr Server, cause: string): string =
         "` starts it with its previous input"
   clipped(state & ". The reload failed: " & cause)
 
+proc enterCreate(s: ptr Server, params: seq[byte]): int =
+  ## [G1038] Records a `create_module` through this socket as in flight, by
+  ## its module, before it reaches the Runtime; `leaveCreate` takes the slot
+  ## back once the Runtime answered. A request that does not decode is not
+  ## recorded: the Runtime refuses it too (its own generated type).
+  let q = LogosNSRuntimeControlCreateModuleRequest.decode(params).valueOr:
+    return -1
+  withLock s.pinGate:
+    for i in 0 ..< s.workers:
+      if s.creating[i].data == nil:
+        s.creating[i] = share(q.module)
+        return i
+    inc s.creatingLost
+    return s.workers
+
+proc leaveCreate(s: ptr Server, slot: int) =
+  if slot < 0:
+    return
+  withLock s.pinGate:
+    if slot < s.workers:
+      free(s.creating[slot])
+    else:
+      dec s.creatingLost
+
+proc pinRefusal(
+    s: ptr Server, mgr: PinManager, pin: LcnCtlPinCommand
+): Opt[(ErrorCode, string)] =
+  ## [G1038; Fable's basecamp-ui review, F4; basecamp-fixes' Stage 2
+  ## proposal] Called under `pinGate`, which a create takes to enter or leave
+  ## `creating`: no pin comes to name another package version than a live
+  ## instance of its module runs. Refused while a
+  ## create of the module through this socket is in flight (what it makes is
+  ## not known yet), and while any instance of the module, in any state, does
+  ## not agree with the new pin (`pinFitsInstance`): retire it first. A pin
+  ## every instance agrees with passes: a second instance of the same
+  ## version, or the same pin set again after it was cleared. A create by a
+  ## subject an operator rule allows, not through this socket, is not
+  ## tracked here (DAEMON.md §7).
+  if s.creatingLost > 0:
+    return Opt.some(
+      (
+        ecNotReady,
+        "a create_module through logosctl is in flight; retry when it answers",
+      )
+    )
+  for i in 0 ..< s.workers:
+    if s.creating[i].data != nil and textOf(s.creating[i]) == pin.module:
+      return Opt.some(
+        (
+          ecNotReady,
+          "a create_module of " & pin.module & " is in flight; retry when it answers",
+        )
+      )
+  let instances = instancesOf(s, pin.module).valueOr:
+    return Opt.some(
+      (ecModule, "the instances of " & pin.module & " cannot be listed: " & error)
+    )
+  for (instance, _) in instances:
+    pinFitsInstance(mgr, instance, pin.package, pin.version).isOkOr:
+      return Opt.some(
+        (
+          ecInvalidParams,
+          "the pin would name another package version than a live instance of " &
+            pin.module & " runs (" & error & "); retire it first",
+        )
+      )
+  Opt.none((ErrorCode, string))
+
+proc setPinGuarded(
+    s: ptr Server, mgr: PinManager, pin: LcnCtlPinCommand, uid: uint32, pid: int32
+): Result[void, (ErrorCode, string)] =
+  ## [G1038] `setRuntimePin` behind `pinRefusal`, both under `pinGate`, after
+  ## the pin's own safety rules, so that theirs is the refusal a client reads
+  ## for a configured module or another package.
+  if mgr == nil:
+    return setRuntimePin(
+      mgr, pin.module, pin.package, pin.version, uid, pid, pin.expected_manifest_root
+    )
+  ?checkRuntimePin(
+    mgr, pin.module, pin.package, pin.version, pin.expected_manifest_root
+  )
+  withLock s.pinGate:
+    let refused = pinRefusal(s, mgr, pin)
+    if refused.isSome:
+      logWarn(
+        "logosctl: set-package-pin of " & pin.module & " refused: " & refused.get[1]
+      )
+      return err((refused.get[0], clipped(refused.get[1])))
+    return setRuntimePin(
+      mgr, pin.module, pin.package, pin.version, uid, pid, pin.expected_manifest_root
+    )
+
 proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
   ## [G296; BCP l.397] One command, one call; the request bytes are the
   ## shell's, the call the module's own. [G568] A stop or a shutdown is
@@ -1484,10 +1598,7 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
           (ecNotAuthorised, builtinNameRefusal(pin.package))
         )
       else:
-        setRuntimePin(
-          mgr, pin.module, pin.package, pin.version, c.uid, c.pid,
-          pin.expected_manifest_root,
-        )
+        setPinGuarded(s, mgr, pin, c.uid, c.pid)
     if pr.isOk:
       result = okReply(s.production, Opt.none(seq[byte]))
       outcome = "ok"
@@ -1932,13 +2043,27 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
       # [IMPL; I97] The Runtime answers `shutdown_runtime` and then begins the
       # shutdown that closes this instance: that closing must not overtake the
       # answer on its way here (DAEMON.md §7).
-      let o = rcCall(
-        s,
-        what,
-        rc.params,
-        deadline,
-        cancelAtClose = kind != LcnCtlMethodKind.Shutdown_runtime,
-      )
+      # [G1038] A create is in flight, for `set-package-pin`'s guard, until
+      # the Runtime answers: its instance is listed from then on.
+      let inFlight =
+        if kind == LcnCtlMethodKind.Create_module:
+          enterCreate(s, rc.params)
+        else:
+          -1
+      when defined(lcnTestHooks):
+        if inFlight >= 0:
+          holdCreateForTests()
+      let o =
+        try:
+          rcCall(
+            s,
+            what,
+            rc.params,
+            deadline,
+            cancelAtClose = kind != LcnCtlMethodKind.Shutdown_runtime,
+          )
+        finally:
+          leaveCreate(s, inFlight)
       var refusedCreate = Opt.none(string)
       var pairFailed = Opt.none(string)
       if kind == LcnCtlMethodKind.Create_module and o.code == ecOk:
@@ -2339,6 +2464,11 @@ proc freeServer(s: ptr Server) =
     deallocShared(s.reading)
   if s.workerThreads != nil:
     deallocShared(s.workerThreads)
+  if s.creating != nil:
+    for i in 0 ..< s.workers:
+      free(s.creating[i])
+    deallocShared(s.creating)
+  deinitLock(s.pinGate)
   deinitCond(s.cond)
   deinitLock(s.lock)
   deallocShared(s)
@@ -2413,6 +2543,7 @@ proc initModule(
   let s = cast[ptr Server](allocShared0(sizeof(Server)))
   initLock(s.lock)
   initCond(s.cond)
+  initLock(s.pinGate)
   s.rc = init.services.runtimeControl
   s.listenFd = fd
   when defined(posix):
@@ -2437,6 +2568,8 @@ proc initModule(
   s.reading = cast[ptr UncheckedArray[cint]](allocShared0(sizeof(cint) * p.workers))
   for i in 0 ..< p.workers:
     s.reading[i] = -1
+  s.creating =
+    cast[ptr UncheckedArray[SharedBuf]](allocShared0(sizeof(SharedBuf) * p.workers))
   s.workerThreads = cast[ptr UncheckedArray[Thread[(ptr Server, int)]]](allocShared0(
     sizeof(Thread[(ptr Server, int)]) * p.workers
   ))
