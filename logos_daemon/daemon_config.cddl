@@ -215,8 +215,9 @@ lcn.dc_cli = {
 ;   written here. No package twice, none with a built-in app's name. Changed
 ;   offline only.
 ;   A marked view has the shell's whole authority in its process, and the
-;   person's in an unconfined view host (G972): its screens can write any file
-;   you can.
+;   person's in an unconfined view host (G972). Its screens are not confined:
+;   they can do what you can, such as read and write your files, start
+;   programs and reach the network.
 ; - Basecamp opens no other package's view until a view host is confined.
 ; - intents: the intents module's instance (a modules entry, whose configuration
 ;   binds its presenter and requesters), its contract root (which that entry

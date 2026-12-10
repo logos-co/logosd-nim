@@ -826,10 +826,11 @@ proc checkPackageNames(
 
 proc checkInProcess(x: LcnDcUiViews, c: var UiViewsSettings): Result[void, string] =
   ## [G1050; Fable's ruling on the QML write hole, point 5] A view in the
-  ## shell's process can write any file the person can. A built-in app is
-  ## marked by its name, which no package may take (G984). A package is marked
-  ## with its signer's key, so another publisher's package of the same name is
-  ## never marked.
+  ## shell's process is not confined: it can do what the person can, such as
+  ## read and write their files, start programs and reach the network. A
+  ## built-in app is marked by its name, which no package may take (G984). A
+  ## package is marked with its signer's key, so another publisher's package of
+  ## the same name is never marked.
   var builtin = initHashSet[string]()
   for b in c.builtinApps:
     builtin.incl(b.app)

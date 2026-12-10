@@ -963,8 +963,9 @@ Item 15.
 
   `logosctl view-pairs` reports the applications marked now. In Basecamp's process such an application
   holds the shell's whole authority, the owner's `logosctl.sock` included; in an unconfined view host it
-  holds the person's. Either way, **its screens can write any file you can.** Its view instance gives
-  attribution, not isolation. (The field keeps its name, `in_process`, on Linux too.)
+  holds the person's. Either way, **its screens are not confined: they can do what you can, such as read
+  and write your files, start programs and reach the network.** Its view instance gives attribution, not
+  isolation. (The field keeps its name, `in_process`, on Linux too.)
 - **Placement of package instances** (G973, owner's choice: "screens only"). In a `ui_views` session every
   package instance that is not a system package (`ui_views.system_packages`) is to run in `sandbox`.
   The policy part is built: under `permission-profile.v2` the system rule S19 ([DAEMON.md](DAEMON.md) §5)
