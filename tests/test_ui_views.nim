@@ -744,6 +744,24 @@ suite "ui_views.unit: the UI resource, read verified":
       bytesOf("module Foo\ntypeinfo foo.qmltypes\nMain 1.0 Main.qml\n")
     )
 
+  test "[Fable's basecamp-apps recheck] a qmldir is found without case":
+    # Planted: each of these names was missed by the exact comparison, and a
+    # case-insensitive file system opens it as `qmldir`.
+    for name in [
+      "ui/qml/qmldir", "ui/qml/QMLDIR", "ui/qml/Qmldir", "ui/qml/QmlDir", "qmldir",
+      "ui/qml/qmldir.", "ui/qml/qmldir ", "ui/qml/QMLDIR. ",
+    ]:
+      checkpoint name
+      check name.isQmldir
+    check "ui/qml/QMLDIR".extractFilename != "qmldir" # the old comparison's miss
+    # Controls: other names are not a qmldir.
+    for name in [
+      "ui/qml/qmldir.txt", "ui/qml/myqmldir", "ui/qml/qmldir2", "ui/qml/qml_dir",
+      "ui/qmldir/Main.qml", "",
+    ]:
+      checkpoint name
+      check not name.isQmldir
+
 suite "ui_views.unit: daemon-config ui_views and basecamp_shell's composition":
   let viewArt = diagArtifact("basecamp_view", libPath("basecamp_view"))
 

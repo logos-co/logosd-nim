@@ -130,6 +130,16 @@ func isNativeCode*(path: string, head: openArray[byte]): bool =
         return true
   head.len >= 2 and head[0] == byte('M') and head[1] == byte('Z')
 
+func isQmldir*(path: string): bool =
+  ## [Fable's basecamp-apps recheck] A file Qt reads as a `qmldir`: its last
+  ## element compared without ASCII case (case-insensitive file systems, the
+  ## default on macOS and Windows, open `QMLDIR` for `qmldir`), and without
+  ## trailing dots and spaces, which Windows drops from a name.
+  var name = path.extractFilename
+  while name.len > 0 and name[^1] in {'.', ' '}:
+    name.setLen(name.len - 1)
+  name.toLowerAscii == "qmldir"
+
 func hasPluginLine*(qmldir: openArray[byte]): bool =
   ## A `qmldir` that loads a native plugin (`plugin`, `optional plugin`).
   var text = newString(qmldir.len)
@@ -231,7 +241,7 @@ when defined(posix) or defined(windows):
         return err(
           "the UI resource " & r.id & " is native code, which a UI app may not carry"
         )
-      if r.path.extractFilename == "qmldir" and hasPluginLine(data):
+      if r.path.isQmldir and hasPluginLine(data):
         return err("the UI resource " & r.id & " loads a native plugin")
     ok(Opt.some(app))
 
