@@ -1080,15 +1080,20 @@ when defined(posix) or defined(windows):
       check "logosctl init" in again.errText
       check not fileExists(c.s.storeDir / "runtime-state.cbor")
 
-    test "[IMPL] logosctl's own output escapes DEL and the C1 controls, in JSON and in text, results and failures, as lcn_call's does; the JSON still reads back to the same text":
-      # DEL, CSI "2J" (U+009B, erase the screen), U+0080 and U+009F, planted in a policy source
-      # that `daemon config get` prints through `emit`, as every command's result is. `init`
-      # refuses such a source, so it is written into the stored daemon-config.
-      const Planted = "src\x7F\xC2\x9B2J\xC2\x80\xC2\x9Fend"
-      const Escaped = "src\\u007f\\u009b2J\\u0080\\u009fend"
+    test "[IMPL] logosctl's own output escapes DEL, the C1 controls and, in text, the C0 controls, results and failures, as lcn_call's does; the JSON still reads back to the same text":
+      # DEL, CSI "2J" (U+009B, erase the screen), U+0080, U+009F, ESC "[2J" and a newline,
+      # planted in a policy source that `daemon config get` prints through `emit`, as every
+      # command's result is. `init` refuses such a source, so it is written into the stored
+      # daemon-config.
+      const Planted = "src\x7F\xC2\x9B2J\xC2\x80\xC2\x9F\x1B[2J\nend"
+      const Head = "src\\u007f\\u009b2J\\u0080\\u009f"
+        # DEL and C1 as every line writes them
+      const InDiag = "src\x7F\xC2\x9B2J\xC2\x80\xC2\x9F\\u001b[2J\\nend"
+        # the diag notation's text, which escapes C0 itself, read back from the JSON
       func rawControls(s: string): bool =
+        ## DEL, a C1 control, or a C0 control other than the newline.
         for i, ch in s:
-          if ch == '\x7F' or
+          if ch == '\x7F' or (ch < ' ' and ch != '\n') or
               (ch == '\xC2' and i < s.high and s[i + 1] in {'\x80' .. '\x9F'}):
             return true
       let c = newCase()
@@ -1112,11 +1117,11 @@ when defined(posix) or defined(windows):
           parseJson(j.stdout){"result", "config", "diag"}.getStr
         except CatchableError:
           ""
-      check Planted in diag
+      check InDiag in diag
       let t = c.ctl("daemon", "config", "get")
       check t.code == 0
       check not rawControls(t.stdout)
-      check Escaped in t.stdout
+      check Head & "\\u001b[2J\\nend" in t.stdout
       # A failure line goes through `emitFail`: a session directory named with the same
       # characters, which does not exist, is named in the message.
       let missing = c.dir / Planted
@@ -1128,7 +1133,7 @@ when defined(posix) or defined(windows):
       )
       check fj.code != 0
       check not rawControls(fj.stdout)
-      check Escaped in fj.stdout
+      check Head in fj.stdout
       let message =
         try:
           parseJson(fj.stdout){"message"}.getStr
@@ -1142,8 +1147,9 @@ when defined(posix) or defined(windows):
         timeoutMs = 120_000 * Slow,
       )
       check ft.code != 0
+      # logosctl's own message (the path is the person's argument) keeps its newline.
       check not rawControls(ft.stderr)
-      check Escaped in ft.stderr
+      check Head & "\\u001b[2J\nend" in ft.stderr
 
     test "offline writers are refused while logosd runs (exit 1); read-only offline commands work":
       let c = newCase()

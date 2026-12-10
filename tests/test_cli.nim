@@ -1050,6 +1050,21 @@ cliargs.multi_response = {}
         check ("\xC2" & char(b)) notin line
       check parseJson(line) == env
 
+    test "a text line escapes the C0 controls but the newline, and a message logosctl did not write its newlines too":
+      check textSafe("a\x1B[2J\tb\r\nc\x7F\xC2\x9B") ==
+        "a\\u001b[2J\\u0009b\\u000d\nc\\u007f\\u009b"
+      check textSafe("a\nb", newlines = false) == "a\\u000ab"
+      check textSafe("é\xC2\xA0 x") == "é\xC2\xA0 x"
+      check textSafe(textSafe("\x1B\n\x7F")) == textSafe("\x1B\n\x7F")
+      const Planted = "bad\x1B[2J\nlogosctl: forged\xC2\x9B"
+      let external = ctlFailureLine("MODULE_ERROR", Planted, external = true)
+      check external ==
+        "logosctl: MODULE_ERROR: bad\\u001b[2J\\u000alogosctl: forged\\u009b"
+      for c in external:
+        check c >= ' ' and c != '\x7F'
+      let own = ctlFailureLine("", "usage: x\n" & Planted, external = false)
+      check own == "logosctl: usage: x\nbad\\u001b[2J\nlogosctl: forged\\u009b"
+
     when defined(posix):
       test "a pipe receives everything":
         let p = mkpipe()

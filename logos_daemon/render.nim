@@ -13,11 +13,14 @@
 ## `reason`) is quoted and labelled "(declared)", never shown as an
 ## identifier (BOOTSTRAP l.386).
 ##
-## Every line logosctl and lcn_call print goes through `terminalSafe`: JSON and
-## diagnostic notation escape the C0 controls but leave DEL and the C1 controls
-## raw, and a terminal acts on C1 (U+009B is CSI), so text a provider, the
-## daemon or a file supplied could otherwise move the cursor or rewrite the
-## screen.
+## Every result and failure line logosctl and lcn_call print goes through
+## `terminalSafe`: JSON and diagnostic notation escape the C0 controls but leave
+## DEL and the C1 controls raw, and a terminal acts on C1 (U+009B is CSI), so
+## text a provider, the daemon or a file supplied could otherwise move the
+## cursor or rewrite the screen. A text line of logosctl's also goes through
+## `textSafe`, since text is not always JSON or diagnostic notation, and a
+## message from the Runtime or logosd has its newlines escaped too
+## (`ctlFailureLine`).
 
 {.push raises: [].}
 
@@ -131,7 +134,9 @@ proc withResult*(env: JsonNode, r: JsonNode): JsonNode =
 func terminalSafe*(s: string): string =
   ## [IMPL] DEL and the C1 controls (U+0080 to U+009F) as `\u` escapes. They
   ## occur in JSON and diagnostic notation only inside strings, where the escape
-  ## means the same character.
+  ## means the same character. A C1 control is its UTF-8 form, C2 80 to C2 9F; a
+  ## lone byte 0x80 to 0x9F is not UTF-8, so it is left as it is: a UTF-8
+  ## terminal does not act on it.
   result = newStringOfCap(s.len)
   var i = 0
   while i < s.len:
@@ -145,6 +150,29 @@ func terminalSafe*(s: string): string =
     else:
       result.add(c)
       inc i
+
+func textSafe*(s: string, newlines = true): string =
+  ## [IMPL] `terminalSafe`, and every C0 control as a `\u` escape too, the
+  ## newline only when `newlines` is false. For a text line, which is not always
+  ## JSON or diagnostic notation: ESC (0x1B) begins a control sequence as CSI does.
+  let t = terminalSafe(s)
+  result = newStringOfCap(t.len)
+  for c in t:
+    if c < ' ' and (c != '\n' or not newlines):
+      result.add("\\u" & toHex(ord(c), 4).toLowerAscii)
+    else:
+      result.add(c)
+
+func ctlFailureLine*(code, message: string, external: bool): string =
+  ## [IMPL] logosctl's text failure line, `logosctl: CODE: message`, through
+  ## `textSafe`. A message logosctl did not write (`external`: a Runtime Control
+  ## error's, or logosd's refusal) has its newlines escaped too, so it cannot
+  ## begin a line of its own; logosctl's own messages keep theirs (the usage text,
+  ## a start's log tail).
+  textSafe(
+    "logosctl: " & (if code.len > 0: code & ": " else: "") &
+      (if external: textSafe(message, newlines = false) else: message)
+  )
 
 # Text ---------------------------------------------------------------------------------
 

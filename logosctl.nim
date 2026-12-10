@@ -236,6 +236,9 @@ fields); --provider names an export of that listener."""
       message: string
       requestKey: string
       result: JsonNode ## the response, for a typed refusal (`--json`)
+      external: bool
+        ## [IMPL] The message is the Runtime's or logosd's, not logosctl's: in
+        ## text its newlines are escaped too (`render.ctlFailureLine`).
 
     Done = object
       deployment: string
@@ -512,18 +515,21 @@ fields); --provider names an export of that listener."""
     of LcnCtlOutcomeKind.lcn_Ctl_rc_error:
       let e = r.outcome.arm_lcn_Ctl_rc_error
       let code = errorCode(int64(e.code)).get(ecModule)
-      err(fail(ExitRc, e.message.get(""), $code))
+      var f = fail(ExitRc, e.message.get(""), $code)
+      f.external = true
+      err(f)
     of LcnCtlOutcomeKind.lcn_Ctl_refused:
       let e = r.outcome.arm_lcn_Ctl_refused
       let reason = reasonOf(e.reason.kind)
       let exit = if reason in ["busy", "closing"]: ExitUnreachable else: ExitUsage
-      err(
-        fail(
-          exit,
-          "refused (" & reason & ")" &
-            (if e.message.isSome: ": " & e.message.get else: ""),
-        )
+      var f = fail(
+        exit,
+        "refused (" & reason & ")" & (
+          if e.message.isSome: ": " & e.message.get else: ""
+        ),
       )
+      f.external = e.message.isSome
+      err(f)
 
   proc call(
       cl: var Client, m: LcnCtlMethodKind, params: seq[byte]
@@ -3660,7 +3666,10 @@ fields); --provider names an export of that listener."""
     ok(c)
 
   # [IMPL] Every result and failure line through `terminalSafe`, as lcn_call's
-  # (`cli/present.nim`): JSON and diagnostic notation leave DEL and C1 raw.
+  # (`cli/present.nim`): JSON and diagnostic notation leave DEL and C1 raw. A
+  # text line also through `textSafe`, for the C0 controls (ESC) a renderer or a
+  # message left raw; a failure's message from the Runtime or logosd has its
+  # newlines escaped too (`ctlFailureLine`).
   proc emit(c: Cli, d: Done) =
     if d.raw:
       return
@@ -3676,7 +3685,7 @@ fields); --provider names an export of that listener."""
       if d.deployment == "non-production":
         show("NON-PRODUCTION deployment: the development switch is on")
       if d.text.len > 0:
-        show(terminalSafe(d.text))
+        show(textSafe(d.text))
 
   proc emitFail(c: Cli, command, deployment: string, f: Fail) =
     if c.json:
@@ -3689,11 +3698,7 @@ fields); --provider names an export of that listener."""
     else:
       if deployment == "non-production":
         say("NON-PRODUCTION deployment: the development switch is on")
-      say(
-        terminalSafe(
-          "logosctl: " & (if f.code.len > 0: f.code & ": " else: "") & f.message
-        )
-      )
+      say(ctlFailureLine(f.code, f.message, f.external))
 
   proc main(): int =
     # [G795] Off before anything else. Only `daemon start` keeps the hard limit,
