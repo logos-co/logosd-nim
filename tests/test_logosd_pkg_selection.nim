@@ -5,13 +5,17 @@
 ## through `lcn_call` (S15).
 
 when defined(posix) or defined(windows):
-  import std/[algorithm, json, monotimes, os, sequtils, strutils, times]
+  import std/[algorithm, json, monotimes, os, sequtils, strutils, tables, times]
   import unittest2
   import logos_sdk_common/cbor
   import logos_sdk_common/crypto/blake3
   import logos_sdk_common/iface/[accept, surface]
   import logos_sdk_common/pins
   import logos_sdk_common/contracts/generated/lcn_storage_fetch_root
+  import logos_sdk_common/contracts/rc_types
+  import logos_sdk_common/base/hex
+  import logos_sdk/contracts/generated/lcn_NS_storage_fetch_types
+  from logos_core/pm/contractset import pmContractSet
   import logos_sdk_common/testing/[specdata, testdirs]
   import logos_sdk/testing/kitbuild
   import logos_core/crypto/slhdsa
@@ -176,6 +180,7 @@ when defined(posix) or defined(windows):
     fakeLib = buildKitLibrary("fetch_fake_impl.nim", "lpsfake")
     meterLib = buildKitLibrary("meter_impl.nim", "lpsmeter")
     watchLib = buildKitLibrary("watch_impl.nim", "lpswatch")
+    probeLib = buildKitLibrary("daemon_sandbox_probe_impl.nim", "lpsprobe")
     pmLib = pmLibrary()
     fakeRoot = @(
       acceptContractSet(
@@ -192,6 +197,10 @@ when defined(posix) or defined(windows):
     watchRoot = @(
       acceptContractSet(readFile(fixtureDir / "watch_module.cddl"))
       .expect("watch contract").primary.root
+    )
+    beaconRoot = @(
+      acceptContractSet(readFile(fixtureDir / "beacon_module.cddl"))
+      .expect("the beacon_module contract set").primary.root
     )
     meterBytes = fileBytes(meterLib)
     watchBytes = fileBytes(watchLib)
@@ -1406,6 +1415,164 @@ when defined(posix) or defined(windows):
       check gc == 0
       let (_, l1, _) = c.ctlJson("module", "ls", "--module", "meter_module")
       check l1{"result"}{"modules"}.getElems.len == 1
+      check stopDaemonProc(d) == 0
+
+    test "[G988; Fable's S22 addendum, condition 5] S22 live: a built-in backend that readers lists lists packages and reads the catalog; the writes, fetch_readiness, and a backend or reader with one key only are refused":
+      ## Three `beacon_module` probes (`tests/kit/daemon_sandbox_probe_impl.nim`),
+      ## each running its `route` commands from its own binding in its init:
+      ## bi-probe, a built-in app's backend that readers lists (both keys);
+      ## bi-probe2, a built-in backend readers leaves out; rp-other, a reader no
+      ## built-in app names. No operator rule names any of them. They are started
+      ## once the catalog is acquired. bi-probe's two reads are the planted
+      ## control for every refusal: the same commands, from an instance with one
+      ## key, are refused.
+      let c = newCase()
+      let probes = ["bi-probe", "bi-probe2", "rp-other"]
+      var mods: seq[LcnAppModule]
+      for p in probes:
+        mods.add(hostedEntry(p, "beacon_module", probeLib, beaconRoot, p))
+      var dc = baseConfig(allowPins = true, catalogDoc = uiCatalog, extraModules = mods)
+      dc.ui_views = Opt.some(
+        LcnDcUiViews(
+          artifact: Opt.some(viewArt),
+          builtin_apps: Opt.some(
+            @[
+              LcnDcBuiltinApp(
+                app: "logos.builtin_probe",
+                backend: "bi-probe",
+                contract_root: beaconRoot,
+              ),
+              LcnDcBuiltinApp(
+                app: "logos.builtin_probe2",
+                backend: "bi-probe2",
+                contract_root: beaconRoot,
+              ),
+            ]
+          ),
+        )
+      )
+      var pmc = dc.package_manager.get
+      pmc.readers = Opt.some(@[CliInstance, ShellInstance, "bi-probe", "rp-other"])
+      dc.package_manager = Opt.some(pmc)
+      check c.initWith(dc).code == 0
+      c.stock(catalogDoc = uiCatalog, objs = uiObjects)
+      c.addAnchor("org1", orgPub1, "logos.meter", "logos.uimeter", "logos.uiplug")
+      let d = c.readyWithCatalog(pkgCheck = "logos.uimeter")
+
+      func byteSorted(xs: seq[seq[byte]]): seq[seq[byte]] =
+        result = xs
+        result.sort(
+          proc(a, b: seq[byte]): int =
+            for i in 0 ..< min(a.len, b.len):
+              if a[i] != b[i]:
+                return cmp(a[i], b[i])
+            cmp(a.len, b.len)
+        )
+
+      let cs = pmContractSet().expect("the pinned Package Manager contract")
+      let pmRoot = @(cs.primary.root)
+      let pmSchema =
+        encodeCbor(schemaResponse(cs, cs.primary.root).expect("the PM schema"))
+      let (reads, readEvents) = pmReadAccess().expect("the read roots")
+      let pmAccess =
+        LogosNSRuntimeControlRouteAccess(
+          methods: Opt.some(reads), subscribe_events: Opt.some(readEvents)
+        ).encode.get
+      proc pmWithWrite(m: string): seq[byte] =
+        let (ws, _) = memberRoots(cs, [m], newSeq[string]()).expect(m)
+        LogosNSRuntimeControlRouteAccess(methods: Opt.some(byteSorted(reads & ws))).encode.get
+
+      let sfRoot = @LcnStorageFetchRoot
+      let sfSchema = @LcnStorageFetchSchema
+      let sfAccess =
+        LogosNSRuntimeControlRouteAccess(
+          methods: Opt.some(
+            byteSorted(
+              @[@LcnStorageFetchStatObjectRoot, @LcnStorageFetchReadObjectRoot]
+            )
+          )
+        ).encode.get
+      let sfReadiness =
+        LogosNSRuntimeControlRouteAccess(
+          methods: Opt.some(@[@LcnStorageFetchFetchReadinessRoot])
+        ).encode.get
+      let readReq =
+        LcnNSStorageFetchReadObjectRequest(
+          `object`: bytesOf("fetch-fake/state/" & CatalogName), offset: 0, length: 16
+        ).encode.get
+      let empty = @[0xA0'u8]
+
+      proc line(
+          label: string,
+          root, schema, access: seq[byte],
+          meth: string,
+          params: seq[byte],
+      ): string =
+        "route " & label & " " & hexOf(root) & " " & hexOf(schema) & " " & hexOf(access) &
+          " " & meth & " " & hexOf(params)
+
+      let reading = @[
+        line("pm-list", pmRoot, pmSchema, pmAccess, "list_packages", empty),
+        line("sf-read", sfRoot, sfSchema, sfAccess, "read_object", readReq),
+      ]
+      var writing: seq[string]
+      for m in ["install_package", "update_package", "remove_package"]:
+        # The write asked in the route's access, then called on a read route.
+        writing.add line(m & "-open", pmRoot, pmSchema, pmWithWrite(m), m, empty)
+        writing.add line(m & "-call", pmRoot, pmSchema, pmAccess, m, empty)
+      writing.add line(
+        "sf-readiness", sfRoot, sfSchema, sfReadiness, "fetch_readiness", empty
+      )
+
+      proc run(p: string, cmds: seq[string]): Table[string, string] =
+        let dir = c.s.modulesDir / p
+        createDir(dir)
+        writeFile(dir / "sandbox.cmd", cmds.join("\n") & "\n")
+        let (sc, _, sraw) =
+          c.ctlJson("module", "start", "beacon_module", "--instance", p)
+        checkpoint sraw
+        check sc == 0
+        check eventually(
+          p & " wrote its results",
+          d,
+          proc(): bool =
+            fileExists(dir / "sandbox.out"),
+        )
+        for l in readFile(dir / "sandbox.out").splitLines:
+          let parts = l.split(' ', 1)
+          if parts.len == 2:
+            result[parts[0]] = parts[1]
+        checkpoint p & ": " & $result
+
+      # Both keys: the reads answer.
+      let got = run("bi-probe", reading & writing)
+      let list = got.getOrDefault("pm-list")
+      check list.startsWith("call ok ")
+      if list.startsWith("call ok "):
+        let v =
+          decodeCbor(hex.fromHex(list["call ok ".len .. ^1]).get).expect("list cbor")
+        var names: seq[string]
+        for e in v.lookup("packages").get.items:
+          names.add(e.lookup("identity").get.lookup("package").get.getText.get)
+        checkpoint $names
+        check "logos.uimeter" in names
+      let read = got.getOrDefault("sf-read")
+      check read.startsWith("call ok ")
+      if read.startsWith("call ok "):
+        let v =
+          decodeCbor(hex.fromHex(read["call ok ".len .. ^1]).get).expect("read cbor")
+        check v.lookup("data").get.getBytes.get == uiCatalog[0 ..< 16]
+      # The writes, asked in a route or called on a read route, and fetch_readiness.
+      for m in ["install_package", "update_package", "remove_package"]:
+        check got.getOrDefault(m & "-open").startsWith("open err ")
+        check got.getOrDefault(m & "-call").startsWith("call err ")
+        check "ecInvalidParams" notin got.getOrDefault(m & "-call")
+      check got.getOrDefault("sf-readiness").startsWith("open err ")
+      # One key only: nothing on either contract.
+      for p in ["bi-probe2", "rp-other"]:
+        let r = run(p, reading)
+        check r.getOrDefault("pm-list").startsWith("open err ")
+        check r.getOrDefault("sf-read").startsWith("open err ")
       check stopDaemonProc(d) == 0
 
     test "[G967 on; plan §2.5] permissions set on a package instance: only what its verified manifest requests":

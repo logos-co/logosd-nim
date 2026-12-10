@@ -677,7 +677,10 @@ When logosd composes the CLI module `lcn_call` (§7a), it adds five more:
   - Runtime Control's `establish_route`, `renew_route` and `close_route`, which a route needs. No
     `list_modules` and no `describe_provider`: a `single` route request enumerates no candidates and needs
     no `discover` decision (RUNTIME l.1423), the Runtime takes the first candidate the authority allows
-    (core's choice), and the next two rules name one provider each.
+    (core's choice), and the next two rules name one provider each. When no provider offers the
+    contract, core asks `discover` only to choose between "not found" and "not authorised"; with no
+    `discover` the backend reads "not authorised" there, as RUNTIME l.3060 asks for a caller without
+    discovery authority. A backend asking `all-runtime-visible` is refused.
   - `call`, `establish-route` and `renew-route` on the Package Manager's contract, `package_manager`
     alone as provider, with its read methods `inspect_package`, `list_installed_packages`,
     `list_packages` and `watch_installed_packages`; and `subscribe-event` on

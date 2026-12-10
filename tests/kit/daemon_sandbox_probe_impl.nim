@@ -5,10 +5,21 @@
 ##   read <path>           -> opens and reads up to 256 bytes from `<path>`
 ##   write <path> <text>   -> creates/truncates `<path>` and writes `<text>`
 ##   unix-connect <path>   -> attempts `connect(AF_UNIX)` to `<path>`
+##   route <label> <root> <schema> <access> <method> <params>
+##                         -> opens a `single` route to the contract `root`, with
+##                            the materialize schema response `schema` and the
+##                            encoded route access `access`, and calls `method`
+##                            with the request `params` (all hex): `<label> open
+##                            err <code>`, `<label> call err <code>` or `<label>
+##                            call ok <response hex>` (G988's live case)
 
 {.used.}
 import std/[os, strutils]
-import logos_sdk_common/abi/types
+import results
+import logos_sdk_common/abi/[checks, types]
+import logos_sdk_common/base/hex
+import logos_sdk_common/contracts/rc_types
+import logos_sdk/kit/routes
 import logos_sdk/testing/generated/beacon_module_kit
 
 when defined(posix):
@@ -64,6 +75,59 @@ when defined(posix):
     if posix.connect(sock, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) != 0:
       return "unix-connect err errno=" & $errno
     "unix-connect ok"
+
+proc routeLine(services: ModuleServices, parts: seq[string]): string =
+  ## [G988] The `route` command: what an instance's own binding gets from the
+  ## Runtime and the provider, with no grant of the probe's own.
+  if parts.len != 7:
+    return "route bad-args"
+  let label = parts[1]
+  let rootB = hex.fromHex(parts[2]).valueOr:
+    return label & " bad-root"
+  let schema = hex.fromHex(parts[3]).valueOr:
+    return label & " bad-schema"
+  let accessB = hex.fromHex(parts[4]).valueOr:
+    return label & " bad-access"
+  let params = hex.fromHex(parts[6]).valueOr:
+    return label & " bad-params"
+  var root: ContractRoot
+  if rootB.len != root.len or params.len == 0:
+    return label & " bad-args"
+  for i in 0 ..< root.len:
+    root[i] = rootB[i]
+  let access = LogosNSRuntimeControlRouteAccess.decode(accessB).valueOr:
+    return label & " bad-access"
+  let set = newRouteSet(services).valueOr:
+    return label & " set err " & $error.code
+  defer:
+    discard set.close()
+  let opened = set.openRoute(root, schema, access = access).valueOr:
+    return label & " open err " & $error.code
+  if opened.routes.len != 1:
+    return label & " open routes " & $opened.routes.len
+  let h = opened.routes[0].handle.valueOr:
+    return label & " open err " & $error.code
+  let raw = h.raw
+  var buf: ptr UncheckedArray[uint8] = nil
+  var blen: csize_t = 0
+  let r = raw.vtable.call(
+    raw,
+    cstring(parts[5]),
+    cast[ptr UncheckedArray[uint8]](unsafeAddr params[0]),
+    csize_t(params.len),
+    addr buf,
+    addr blen,
+  )
+  let checked = checkOutcome(r, bufferShape(buf, blen))
+  if checked.isErr:
+    if transfersBuffer(r, buf):
+      raw.vtable.releaseResponse(raw, buf, blen)
+    return label & " call err " & $checked.error.code
+  var bytes = newSeq[byte](int(blen))
+  if blen > 0:
+    copyMem(addr bytes[0], buf, int(blen))
+  raw.vtable.releaseResponse(raw, buf, blen)
+  label & " call ok " & hex.toHex(bytes)
 
 type DaemonSandboxProbe* = ref object
 
@@ -138,6 +202,8 @@ proc initModule(
             lines.add("write ok")
           except IOError, OSError:
             lines.add("write err")
+      of "route":
+        lines.add(routeLine(init.services, parts))
       of "unix-connect":
         let path =
           if parts.len > 1:

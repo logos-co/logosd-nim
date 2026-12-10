@@ -929,9 +929,11 @@ Item 15.
   `logos-core-nim.builtin-view-pair.v1`, a zero byte and the application's name, so it is the same at
   every start, and neither the id nor the socket's name holds the name. The system rule S20
   ([DAEMON.md](DAEMON.md) §5) gives the view what an installed application's view grant gives. A
-  built-in application's authority beyond its view comes from protected input too:
-  `package_manager.readers` and operator rules name its backend, and `intents_module`'s settings name it
-  among the confirmation requesters (G985). Nothing installs under its name: `set-package-pin` and
+  built-in application's authority beyond its view comes from protected input too: for the Package
+  Manager's reads and the catalog's storage provider, S22 ([DAEMON.md](DAEMON.md) §5; DECISIONS G988)
+  composes the rules for a backend that `package_manager.readers` lists; for any other provider, operator
+  rules name its backend; and `intents_module`'s settings name it among the confirmation requesters
+  (G985). Nothing installs under its name: `set-package-pin` and
   `module create --package` of a package with that name are refused. It changes offline only:
   `revoke-auto-grants`, `clear-package-pin` and a client's `retire_module` are refused for it.
   `logosctl view-pairs` reports it with `configured: true`. **A limit:** a storage-fetch object is "URL
@@ -940,7 +942,9 @@ Item 15.
   with a source, can make the node fetch a public address it chooses, with no network permission of
   its own. The UI catalog's locator is to come from protected configuration, and S22 (DAEMON.md §5;
   DECISIONS G988) gives a built-in backend `stat_object` and `read_object` at the catalog binding's
-  provider alone.
+  provider alone. The limit holds where an operator binds the catalog to the HTTPS fetch module; Logos
+  Basecamp's managed mode binds it to the local store (binding `local`, instance `local_store`), where a
+  locator names an object the store already holds and nothing is fetched.
 - **In-process applications** (G972, owner's choice). On macOS and Windows Basecamp runs an application's
   QML inside its own process only when the operator lists the package (or the built-in application) in
   `ui_views.in_process` (protected, offline); `logosctl view-pairs` reports the list. Such an application

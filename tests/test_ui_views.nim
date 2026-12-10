@@ -2172,6 +2172,19 @@ when defined(posix):
                 module: modOf(t),
               )
             )
+      # [Fable's S22 addendum, condition 5] basecamp_shell, a reader that is no
+      # built-in backend: the Package Manager's reads (its own rule) and nothing
+      # on the storage contract. The read is the planted control.
+      check e.facts.putInstance(ShellInstance, InstanceFacts(module: ViewModule)).isOk
+      check e.allows(pReq(aaCall, "m", ShellInstance, "p-pm", pmc, reads[0]))
+      for m in [
+        @LcnStorageFetchStatObjectRoot,
+        @LcnStorageFetchReadObjectRoot,
+        @LcnStorageFetchFetchReadinessRoot,
+      ]:
+        check not e.allows(pReq(aaCall, "m", ShellInstance, "p-st", sfc, m))
+      for op in ["establish_route", "renew_route"]:
+        check not e.allows(routeReq(op, ShellInstance, "p-st", sfc, sfAccess))
       e.closeCa()
       dflt.closeCa()
 
