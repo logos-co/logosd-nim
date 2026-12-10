@@ -12,8 +12,8 @@
 import std/[algorithm, strutils]
 import ./ctl_types
 
-when defined(linux):
-  import std/os
+when defined(linux) or defined(windows):
+  import std/os # windows: getCurrentProcessId, which winlean lacks
 
 when defined(posix):
   import std/posix
