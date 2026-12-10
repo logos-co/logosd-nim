@@ -1572,14 +1572,20 @@ proc cliRecord(
   )
 
 proc pmInputOf(
-    c: DaemonConfig, cliComposed, shellComposed: bool, modules: openArray[LcnAppModule]
+    c: DaemonConfig,
+    cliComposed, shellComposed: bool,
+    modules: openArray[LcnAppModule],
+    cliCompanion = false,
 ): Result[seq[byte], string] =
   ## [IMPL-DECISION G399, G498; G967] The composed `lcn.pm_input`: the checked
   ## section's, with its readers (C4) and the Runtime their calls come from.
   ## Without `package_manager.readers` the default readers are every composed
   ## daemon consumer (`lcn_call`, `basecamp_shell` [G967 on]), and
   ## none when none is composed; a listed reader is an instance this start runs,
-  ## never the Package Manager itself.
+  ## never the Package Manager itself. [G491] `cliCompanion`: logosctl's check,
+  ## which cannot know whether the logosd that starts composes `lcn_call`; a
+  ## listed `lcn_call` is then the start's to decide, as the companion
+  ## libraries are (G491).
   let dc = c.value
   let given = dc.package_manager.get.readers
   var readers: seq[string]
@@ -1593,7 +1599,7 @@ proc pmInputOf(
         return err("package_manager.readers names " & r & " twice")
       if r == PmInstance:
         return err("package_manager.readers names the Package Manager's own instance")
-      if r notin running:
+      if r notin running and not (r == CliInstance and cliCompanion):
         return err(
           "package_manager.readers names " & r &
             ", which is not an instance this start runs"
@@ -1621,13 +1627,14 @@ proc protectedInputsOf(
     modules: openArray[LcnAppModule],
     shellInput: Opt[seq[byte]],
     builtinInputs: openArray[(string, seq[byte])] = [],
+    cliCompanion = false,
 ): Result[Opt[seq[LcnAppProtectedInput]], string] =
   ## [IMPL-DECISION G399, G400] With `package_manager`, its instance's
   ## `lcn.pm_input`; [G976] with `ui_views`, basecamp_shell's settings. An app's
   ## view instance gets its own at run time (`runtimeReplaceProtectedInput`).
   var inputs: seq[LcnAppProtectedInput]
   if c.pm.isSome:
-    let input = ?pmInputOf(c, cliComposed, shellComposed, modules)
+    let input = ?pmInputOf(c, cliComposed, shellComposed, modules, cliCompanion)
     inputs.add(LcnAppProtectedInput(instance: c.pm.get.instance, input: input))
   if shellInput.isSome:
     inputs.add(LcnAppProtectedInput(instance: ShellInstance, input: shellInput.get))
@@ -1694,12 +1701,15 @@ proc compose*(
     remote = Opt.none(RemoteSeen),
     pmCompanion = PmCompanion,
     viewCompanion = ViewCompanion,
+    cliCompanion = false,
 ): Result[Composition, string] =
   ## [G294] The derived host configuration. `exe` is logosd's executable, for
   ## the default `module_host` and `remote_program`; empty: none. `remote` is
   ## what this start read of the remote inputs (G408), with `remote.enabled`.
   ## `pmCompanion` (G491): the logosd that will start has the companion Package
   ## Manager library; true from logosctl, which composes a stand-in for it.
+  ## `cliCompanion` [G491]: true from logosctl's check, where a `lcn_call` the
+  ## start may compose is not refused as a reader (`pmInputOf`).
   let dc = c.value
   let orch = ?orchestratorValue(dc)
   var orchRecord =
@@ -1798,7 +1808,13 @@ proc compose*(
   if c.remote.enabled and remoteProgram.isNone:
     remoteProgram = defaultRemoteProgram(exe)
   let protectedInputs = ?protectedInputsOf(
-    c, cliArt.isSome, shellComposed, modules, shellInput, builtinInputs
+    c,
+    cliArt.isSome,
+    shellComposed,
+    modules,
+    shellInput,
+    builtinInputs,
+    cliCompanion = cliCompanion and cliArt.isNone,
   )
   var app = LcnAppConfig(
     runtime: LcnAppRuntime(
@@ -1866,7 +1882,17 @@ proc prepareDaemon*(
   let dc = ?decodeDaemonConfig(bytes)
   let c = ?checkDaemonConfig(dc, trust, hooksBuild, checkKey)
   let viewComp = if pmCompanion and not PmCompanion: true else: ViewCompanion
-  let comp = ?compose(s, c, exe, remote, pmCompanion, viewCompanion = viewComp)
+  # [G491] logosctl's check (`pmCompanion` without the compiled hash) leaves a
+  # `lcn_call` reader to the start, as it does the companion libraries.
+  let comp = ?compose(
+    s,
+    c,
+    exe,
+    remote,
+    pmCompanion,
+    viewCompanion = viewComp,
+    cliCompanion = pmCompanion and not PmCompanion,
+  )
   let hc = parseHostConfig(AppConfigFormat, comp.bytes).valueOr:
     return err("the derived host configuration is refused: " & error.message)
   ok(Prepared(config: c, composition: comp, policyReport: hc.policyReport))

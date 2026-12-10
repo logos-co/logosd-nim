@@ -1858,6 +1858,30 @@ suite "dc.package_manager: the Package Manager's section, its input and S9 to S1
       if r.isErr:
         checkpoint r.error
         check r.error.endsWith(refusal)
+    # [G491] logosctl's check cannot know whether the logosd that starts has
+    # lcn_call (its companion library), so it leaves a listed lcn_call to the
+    # start, as it does the companion libraries; the input names it. The other
+    # refusals stand there, and the start above refuses it (the control).
+    let atCheck = prepareDaemon(
+      Session(dir: freshDir()),
+      dcBytes(readersOf("[\"st\", \"" & CliInstance & "\"]")),
+      prod,
+      pmCompanion = true,
+    )
+    check atCheck.isOk
+    if atCheck.isOk:
+      let ins = atCheck.get.composition.appConfig.protected_inputs
+      check ins.isSome and ins.get.len == 1
+      if ins.isSome and ins.get.len == 1:
+        check decodeCbor(ins.get[0].input).get(cborMap()).lookup("readers") ==
+          names("st", CliInstance)
+    else:
+      checkpoint atCheck.error
+    for given in ["[\"zz\"]", "[\"" & PmInstance & "\"]", "[\"st\", \"st\"]"]:
+      checkpoint "at the check: " & given
+      check prepareDaemon(
+        Session(dir: freshDir()), dcBytes(readersOf(given)), prod, pmCompanion = true
+      ).isErr
 
   posixTest "[IMPL-DECISION G491] [PKG-0513] the composed Package Manager: from package_manager.artifact, host-ambient, started by the orchestrator after the operator's list; this logosd, with no compiled hash, refuses a section without the artifact, naming the field; logosctl's checks compose a stand-in":
     # A test logosd is built without the companion library's hash (`pmArtifactHash`):
