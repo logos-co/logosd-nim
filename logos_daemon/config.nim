@@ -124,6 +124,8 @@ type
     instance*: string
     root*: seq[byte]
     methods*, events*: seq[seq[byte]] ## the presenter's declaration roots
+    requester*: seq[seq[byte]]
+      ## the requester methods basecamp_shell may call too (`requester_methods`)
     module*: Opt[string]
       ## [G985] its `modules` entry's module, when it is one: S21 names it
 
@@ -921,6 +923,17 @@ proc checkUiViews(dc: LcnDaemonConfig): Result[Opt[UiViewsSettings], string] =
       return err("ui_views.intents.presenter_methods names no method")
     ?checkRoots(i.presenter_methods, "ui_views.intents.presenter_methods")
     ?checkRoots(i.presenter_events.get(@[]), "ui_views.intents.presenter_events")
+    # [Fable's ruling on the shell's own intents, (D)] Present, it names at least
+    # one method, and none the presenter list already holds.
+    if i.requester_methods.isSome:
+      if i.requester_methods.get.len == 0:
+        return err("ui_views.intents.requester_methods names no method")
+      ?checkRoots(i.requester_methods.get, "ui_views.intents.requester_methods")
+      for r in i.requester_methods.get:
+        if r in i.presenter_methods:
+          return err(
+            "ui_views.intents.requester_methods names a root presenter_methods holds"
+          )
     var module = Opt.none(string)
     for m in dc.modules.get(@[]):
       if m.instance == i.instance:
@@ -931,6 +944,7 @@ proc checkUiViews(dc: LcnDaemonConfig): Result[Opt[UiViewsSettings], string] =
         root: i.contract_root,
         methods: i.presenter_methods,
         events: i.presenter_events.get(@[]),
+        requester: i.requester_methods.get(@[]),
         module: module,
       )
     )

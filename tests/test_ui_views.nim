@@ -873,6 +873,21 @@ suite "ui_views.unit: daemon-config ui_views and basecamp_shell's composition":
     check prepared(
       daemonDiag("""{"artifact": """ & viewArt & """, "intents": """ & reserved & "}")
     ).isErr
+    # [Fable's ruling on the shell's own intents, (D)] requester_methods: empty,
+    # a root twice, or a root presenter_methods holds.
+    for req in [
+      "[]",
+      "[h'" & hexOf(root32(2)) & "', h'" & hexOf(root32(2)) & "']",
+      "[h'" & hexOf(root32(1)) & "']",
+    ]:
+      let withReq =
+        """{"instance": "i-1", "contract_root": h'""" & hexOf(root32(9)) &
+        """', "presenter_methods": [h'""" & hexOf(root32(1)) &
+        """'], "requester_methods": """ & req & "}"
+      checkpoint req
+      check prepared(
+        daemonDiag("""{"artifact": """ & viewArt & """, "intents": """ & withReq & "}")
+      ).isErr
 
   test "[G984; Fable's ruling, items 2, 4, 6, 7] built-in apps: each a configured pair, its view composed like basecamp_shell, its backend a reader":
     let pmRoot = root32(0x31)
@@ -2210,6 +2225,95 @@ when defined(posix):
       for op in ["stop_module", "recover_module"]:
         checkpoint op
         check on.allows(req(op, "intents-1", "intents_module"))
+      on.closeCa()
+      off.closeCa()
+
+    test "[Fable's ruling on the shell's own intents, (D)] S17 with ui_views.intents.requester_methods: basecamp_shell may call invoke_intent, get_intent_result and cancel_intent; without the list it may not":
+      let entry =
+        """, {"instance": "intents-1", "module": "intents_module", "implementation": {
+          "strategy": "hosted_dynamic", "placement": "process", "artifact": """ &
+        diagArtifact("intents_module", libPath("intents_module")) & "}}"
+      # root32(8): a presenter method; 5, 4, 3: the three requester methods.
+      let requesters = @[root32(5), root32(4), root32(3)]
+      proc intentsOf(withReq: bool): string =
+        result =
+          """{"instance": "intents-1", "contract_root": h'""" & hexOf(root32(9)) &
+          """', "presenter_methods": [h'""" & hexOf(root32(8)) & "']"
+        if withReq:
+          result.add(""", "requester_methods": [""")
+          for i, r in requesters:
+            if i > 0:
+              result.add(", ")
+            result.add("h'" & hexOf(r) & "'")
+          result.add("]")
+        result.add("}")
+
+      proc diagOf(withReq: bool): string =
+        daemonDiag(
+          """{"artifact": """ & viewArt & """, "intents": """ & intentsOf(withReq) & "}",
+          modules = entry,
+        )
+
+      # The shell's settings: its intents target's access holds both lists.
+      let p = prepared(diagOf(true)).expect("ui_views with requester_methods")
+      for pi in p.composition.appConfig.protected_inputs.get:
+        if pi.instance == ShellInstance:
+          let st = decodeSettings(pi.input).expect("settings decode")
+          check st.targets[^1].name == "intents"
+          check st.targets[^1].methods.get ==
+            @[root32(3), root32(4), root32(5), root32(8)]
+      var on = openCa(diag = diagOf(true))
+      # The planted control: the same deployment without the list.
+      var off = openCa(diag = diagOf(false))
+      for e in [on, off]:
+        check e.facts.putInstance(ShellInstance, InstanceFacts(module: ViewModule)).isOk
+        check e.facts.putInstance("intents-1", InstanceFacts(module: "intents_module")).isOk
+        check e.facts.putProvider("p-int", "intents-1").isOk
+      proc callReq(m: seq[byte]): AuthzRequest =
+        AuthzRequest(
+          action: aaCall,
+          operation: "m",
+          consumer: ShellInstance,
+          target: "p-int",
+          provider: "p-int",
+          route: "route-1",
+          module: "intents_module",
+          contract: root32(9),
+          declaration: m,
+        )
+
+      proc routeReq(ms: seq[seq[byte]]): AuthzRequest =
+        var sorted = ms
+        sorted.sort(
+          proc(a, b: seq[byte]): int =
+            for i in 0 ..< min(a.len, b.len):
+              if a[i] != b[i]:
+                return cmp(a[i], b[i])
+            cmp(a.len, b.len)
+        )
+        AuthzRequest(
+          action: aaRoute,
+          operation: "establish_route",
+          consumer: ShellInstance,
+          target: "p-int",
+          provider: "p-int",
+          route: "route-1",
+          module: "intents_module",
+          contract: root32(9),
+          access: LogosNSRuntimeControlRouteAccess(methods: Opt.some(sorted)).encode.get,
+        )
+
+      for m in requesters:
+        check on.allows(callReq(m))
+        check not off.allows(callReq(m))
+      # The presenter's method, either way; a method in neither list, never.
+      check on.allows(callReq(root32(8)))
+      check off.allows(callReq(root32(8)))
+      check not on.allows(callReq(root32(2)))
+      # A route asking both lists: with the list only.
+      check on.allows(routeReq(requesters & @[root32(8)]))
+      check not off.allows(routeReq(requesters & @[root32(8)]))
+      check off.allows(routeReq(@[root32(8)]))
       on.closeCa()
       off.closeCa()
 

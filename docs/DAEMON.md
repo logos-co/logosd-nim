@@ -334,7 +334,10 @@ lcn.dc_cli = {
 ;   is refused there. Changed offline only.
 ; - intents: the intents module's instance, its primary contract root, and the
 ;   declaration roots of its presenter methods and events, which only
-;   basecamp_shell is granted.
+;   basecamp_shell is granted; requester_methods, the roots of the requester
+;   methods basecamp_shell may call as well (invoke_intent, get_intent_result,
+;   cancel_intent: the shell's own intents), none in presenter_methods; absent,
+;   the shell asks no intent of its own.
 ; - builtin_apps [G984]: the built-in apps, each a configured pair: `backend`
 ;   is a hosted_dynamic `modules` entry, not package-backed; logosd composes
 ;   its view instance, with that one target by `contract_root`. Each app and
@@ -361,6 +364,7 @@ lcn.dc_ui_views_intents = {
   contract_root: bstr .size 32,
   presenter_methods: [* bstr .size 32],
   ? presenter_events: [* bstr .size 32],
+  ? requester_methods: [* bstr .size 32],
 }
 
 ; The Package Manager (DECISIONS G399, G491; DAEMON.md §3;
@@ -635,8 +639,9 @@ When logosd composes the CLI module `lcn_call` (§7a), it adds five more:
   (G975). `basecamp_shell` is denied every Runtime Control event and every execution decision
   (`consumer-denied`) (**S16**); it may discover,
   route to and call its targets, the Package Manager's read methods and `installed_packages_changed_event`
-  and, with `ui_views.intents`, that instance's presenter methods and events, each scope naming the
-  provider (**S17**); `logosctl` may not reconfigure, apply the configuration of or change the
+  and, with `ui_views.intents`, that instance's presenter methods and events, and the requester methods
+  `ui_views.intents.requester_methods` names (the shell's own intents; Fable's ruling (D)), each scope
+  naming the provider (**S17**); `logosctl` may not reconfigure, apply the configuration of or change the
   permission settings of any instance of module `basecamp_view` (**S18**). A `basecamp_view`
   instance's retirement is logosd's own and goes out as the same instance, so the `logosctl` socket
   refuses a client's `retire_module` of one, `basecamp_shell` included (`not-authorised`; G975), as it

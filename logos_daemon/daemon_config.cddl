@@ -205,7 +205,10 @@ lcn.dc_cli = {
 ;   is refused there. Changed offline only.
 ; - intents: the intents module's instance, its primary contract root, and the
 ;   declaration roots of its presenter methods and events, which only
-;   basecamp_shell is granted.
+;   basecamp_shell is granted; requester_methods, the roots of the requester
+;   methods basecamp_shell may call as well (invoke_intent, get_intent_result,
+;   cancel_intent: the shell's own intents), none in presenter_methods; absent,
+;   the shell asks no intent of its own.
 ; - builtin_apps [G984]: the built-in apps, each a configured pair: `backend`
 ;   is a hosted_dynamic `modules` entry, not package-backed; logosd composes
 ;   its view instance, with that one target by `contract_root`. Each app and
@@ -232,6 +235,7 @@ lcn.dc_ui_views_intents = {
   contract_root: bstr .size 32,
   presenter_methods: [* bstr .size 32],
   ? presenter_events: [* bstr .size 32],
+  ? requester_methods: [* bstr .size 32],
 }
 
 ; The Package Manager (DECISIONS G399, G491; DAEMON.md §3;

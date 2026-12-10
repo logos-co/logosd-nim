@@ -769,7 +769,9 @@ proc systemRules*(
     )
     # S17 [G967 on; plan §2.4]: its targets. The composed Package Manager's read
     # methods and its installed_packages_changed event; the intents module's
-    # presenter methods and events, which no other consumer is granted. A
+    # presenter methods and events, which no other consumer is granted, and the
+    # requester methods `requester_methods` names (the shell's own intents;
+    # Fable's ruling (D)). A
     # pattern listing subscribe_events never covers a call (`listCovers`), so the
     # calls and the subscriptions are two patterns, as S9 and S10.
     if pm.isSome:
@@ -817,7 +819,7 @@ proc systemRules*(
           (t("contract"), contract),
           (t("actions"), texts(["call", "establish-route", "renew-route"])),
           (t("providers"), providers),
-          (t("access"), cborMap((t("methods"), byteRoots(i.methods)))),
+          (t("access"), cborMap((t("methods"), byteRoots(i.methods & i.requester)))),
         ),
       ]
       if i.events.len > 0:
@@ -1429,7 +1431,7 @@ proc shellTargets*(c: DaemonConfig): Result[seq[BasecampViewTarget], string] =
     )
   if c.uiViews.get.intents.isSome:
     let i = c.uiViews.get.intents.get
-    var ms = i.methods
+    var ms = i.methods & i.requester
     ms.sort(byteOrder)
     var es = i.events
     es.sort(byteOrder)
