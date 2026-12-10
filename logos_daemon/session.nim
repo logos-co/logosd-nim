@@ -54,9 +54,8 @@ const
   PackagePinsName* = "package-pins.cbor"
     ## [5-8] durable runtime package pins under `state/`
   PackageAutoGrantsName* = "package-auto-grants.cbor"
-  ViewPairsName* = "view-pairs.cbor"
-    ## [G967 on] the per-app view pairs
     ## [5-8] durable auto-grant index for package-backed instances under `state/`
+  ViewPairsName* = "view-pairs.cbor" ## [G967 on] the per-app view pairs
   LogsName* = "logs" ## [G560] `logosctl daemon start`'s logs
   LogName* = "logosd.log" ## [G560] under `logs/`, the current start's
   OldLogs* = 3 ## [G560] earlier starts' logs kept: logosd.log.1 (the last) to .3

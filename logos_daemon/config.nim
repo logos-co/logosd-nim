@@ -843,6 +843,12 @@ proc checkBuiltinApps(
       return err("ui_views.builtin_apps names the backend " & b.backend & " twice")
     if b.backend.isReservedInstance:
       return err(what & ": its backend " & b.backend & " is a reserved instance id")
+    # [Fable's Stage 2 review] S20 gives a built-in app's view its backend's
+    # whole contract: never the intents module's, whose presenter methods are
+    # basecamp_shell's alone.
+    if c.intents.isSome and b.backend == c.intents.get.instance:
+      return
+        err(what & ": its backend " & b.backend & " is ui_views.intents's instance")
     if b.contract_root.len != 32:
       return err(what & ": contract_root must be 32 bytes")
     var entry = Opt.none(LcnAppModule)
@@ -935,9 +941,33 @@ proc checkUiViews(dc: LcnDaemonConfig): Result[Opt[UiViewsSettings], string] =
             "ui_views.intents.requester_methods names a root presenter_methods holds"
           )
     var module = Opt.none(string)
+    var states = false
     for m in dc.modules.get(@[]):
       if m.instance == i.instance:
         module = Opt.some(m.module)
+        if m.primary_contract.isSome and
+            m.primary_contract.get.schema_root == i.contract_root:
+          states = true
+        for c in m.implements.get(@[]):
+          if c.schema_root == i.contract_root:
+            states = true
+    # [Fable's Stage 2 review, fix 8] The instance is a `modules` entry: S21,
+    # which keeps its configuration the deployment's, exists only then (G985,
+    # condition 1). Managed mode writes the entry.
+    if module.isNone:
+      return err(
+        "ui_views.intents.instance " & i.instance & " is not a modules entry; " &
+          "its presenter and requesters are configured there"
+      )
+    # [IMPL; basecamp-ui's finding] The entry states contract_root, as its
+    # primary contract or one it implements: the Runtime's record of the
+    # instance expects only what the entry states, so a route by that root
+    # would have no candidate and the shell's first call would fail.
+    if not states:
+      return err(
+        "ui_views.intents.contract_root is not a contract the modules entry " &
+          i.instance & " states (its primary_contract or implements)"
+      )
     c.intents = Opt.some(
       IntentsTarget(
         instance: i.instance,

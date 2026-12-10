@@ -332,7 +332,9 @@ lcn.dc_cli = {
 ; - in_process: the package names whose views may run inside the shell's own
 ;   process (macOS and Windows have no confined view host); any other app's view
 ;   is refused there. Changed offline only.
-; - intents: the intents module's instance, its primary contract root, and the
+; - intents: the intents module's instance (a modules entry, whose configuration
+;   binds its presenter and requesters), its contract root (which that entry
+;   states, as primary_contract or in implements), and the
 ;   declaration roots of its presenter methods and events, which only
 ;   basecamp_shell is granted; requester_methods, the roots of the requester
 ;   methods basecamp_shell may call as well (invoke_intent, get_intent_result,
@@ -669,7 +671,10 @@ When logosd composes the CLI module `lcn_call` (§7a), it adds five more:
   module's configuration binds its presenter and the instances that may ask its confirmations
   (`intents_module`'s `intents_config.config`), so it changes offline only. A runtime-control deny names
   modules, so S21 covers every instance of that module. An `intents` instance that is not a `modules`
-  entry gets no S21: logosd provisions no configuration for it.
+  entry is refused at load (Fable's Stage 2 review, fix 8): it would get no S21, and its configuration
+  could then change online. So is an entry that does not state `contract_root`, as its `primary_contract`
+  or in `implements`: the Runtime's record of the instance would not offer that contract, and the
+  shell's first call by that root would find no provider.
 - **S22** (with `ui_views.builtin_apps` and a `package_manager` section; DECISIONS G988; Fable's
   built-in-backends ruling (b), its rule table): for each built-in app's backend that
   `package_manager.readers` lists (an absent list's defaults never name one), three allow rules, its
@@ -1251,7 +1256,7 @@ The socket is external application activation, documented by the five items BCP 
    own uid, and refuses otherwise ("nothing was sent").
 3. **Selection.** The socket reaches exactly one instance, `logosctl`, accepted and realized by the
    Loader. No command chooses an instance id or bypasses a realization constraint (BCP l.391-392): the
-   commands are the eighteen methods below, with the Runtime's own checks, and eight of logosd's own:
+   commands are the eighteen methods below, with the Runtime's own checks, and nine of logosd's own:
    `daemon-info` and `set-package-pin`, the five of §7b (`clear-package-pin`, `revoke-auto-grants`,
    `host-stats`, `reload-package-trust`, `reload-package-catalog`), and `view-pairs` (§7c). `set-package-pin` selects the package of a module name, within
    the checks under "Runtime package pins" and only with `package_manager.allow_runtime_pins`. Two

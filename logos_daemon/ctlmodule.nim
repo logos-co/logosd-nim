@@ -869,9 +869,17 @@ proc completePairing(
   if i < 0:
     return err("the pair " & plan.pair & " is gone from view-pairs.cbor")
   var pair = doc.pairs[i]
+  let h = ?mgr.handoffOf(backend)
+  # [Fable's Stage 2 review, fix 6] The backend carries the commitment whose UI
+  # resource the plan read: a pin set in between (`set-package-pin` does not
+  # take the pairs lock) gives another, and no view is made for it.
+  if @(h.manifestCommitment.valueRoot) != pair.commitment:
+    return err(
+      "its backend " & backend & " carries another manifest commitment than the " &
+        "one whose UI resource was read; the pin changed during the create"
+    )
   pair.backend = Opt.some(backend)
   ?mgr.writePair(pair)
-  let h = ?mgr.handoffOf(backend)
   let settings = ?viewSettings(s, mgr, pair.pair, h)
   ?ensureViewsDir(sess)
   view = Opt.some(?createView(s, pair.pair))
@@ -1076,14 +1084,23 @@ proc beginAppRemoval(
     return err("the view pair of " & app.get & " could not be removed: " & error)
   ok(Removal(held: true, pair: pair))
 
-proc endAppRemoval(mgr: PinManager, r: Result[Removal, string]) =
-  ## After the backend's steps: the pair goes, last (plan §2.2).
+proc endAppRemoval(mgr: PinManager, r: Result[Removal, string], backendOk: bool) =
+  ## After the backend's steps: the pair goes, last (plan §2.2). [Fable's
+  ## Stage 2 review, fix 5] Only when those steps succeeded (G975): after a
+  ## failure the pair stays `removing`, `view-pairs` shows it, and a retry of
+  ## the command or the next start finishes it.
   if r.isErr or not r.get.held:
     return
   if r.get.pair.isSome:
-    endRemoval(mgr, r.get.pair.get).isOkOr:
+    if backendOk:
+      endRemoval(mgr, r.get.pair.get).isOkOr:
+        logWarn(
+          "view pair " & r.get.pair.get & ": " & error & "; the next start removes it"
+        )
+    else:
       logWarn(
-        "view pair " & r.get.pair.get & ": " & error & "; the next start removes it"
+        "view pair " & r.get.pair.get & ": left removing, as the backend's step " &
+          "failed; a retry or the next start finishes it"
       )
   mgr.unlockPairs()
 
@@ -1141,13 +1158,26 @@ proc viewPairsOf(mgr: PinManager): Result[LcnCtlViewPairsResult, (ErrorCode, str
   ok(res)
 
 proc appOfModule(mgr: PinManager, module: string): Opt[string] =
-  ## The package a pinned module comes from.
+  ## The app whose backend's module `module` is, by its pin's package.
+  ## [Fable's Stage 2 review] Only the backend's: another module pinned to the
+  ## same package leaves the pair alone. The module is the Runtime's record of
+  ## the pair's backend; a backend the Runtime no longer has is no app's, and
+  ## its pair goes with the package's.
   if not mgr.viewsOn:
     return Opt.none(string)
   let pin = mgr.pinOf(module)
-  if pin.isOk and pin.get.isSome:
-    return Opt.some(pin.get.get.package)
-  Opt.none(string)
+  if pin.isErr or pin.get.isNone:
+    return Opt.none(string)
+  let app = pin.get.get.package
+  let doc = readViewPairs(mgr.sessionOf).valueOr:
+    return Opt.some(app)
+  let pair = doc.pairOfApp(app)
+  if pair.isNone or pair.get.backend.isNone:
+    return Opt.some(app)
+  let h = mgr.handoffOf(pair.get.backend.get)
+  if h.isOk and h.get.module != module:
+    return Opt.none(string)
+  Opt.some(app)
 
 proc appOfInstance(mgr: PinManager, instance: string): Opt[string] =
   ## The app whose pair names `instance`, as its backend or its view.
@@ -1166,6 +1196,13 @@ proc checkStartTarget(
   ## [G969] A start or a recovery through `logosctl` of an instance whose
   ## module's pin carries an approved root: its verified handoff must carry
   ## that commitment. Bytes that do not decode are the Runtime's to refuse.
+  ##
+  ## The gate reads the module the request names, not the Runtime's record of
+  ## the instance (Fable's Stage 2 review). That is enough: the Runtime refuses
+  ## a start or a recovery whose module is not the instance's (core
+  ## `engine.nim`, `lookup`: "the module name does not match"), and the schema
+  ## allows no empty module name, the one case `lookup` does not compare. So a request that names another
+  ## module to pass the gate never reaches the instance (test_ui_views).
   let mgr = currentPinManager()
   if mgr == nil:
     return ok()
@@ -1392,7 +1429,7 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
           Result[bool, (ErrorCode, string)].err((ecModule, removal.error))
         else:
           clearRuntimePin(mgr, cp.module, c.uid, c.pid)
-      endAppRemoval(mgr, removal)
+      endAppRemoval(mgr, removal, cr.isOk)
     if cr.isOk:
       let res = LcnCtlClearPinResult(module: cp.module, cleared: cr.get).encode
       if res.isOk:
@@ -1435,7 +1472,7 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
           )
         else:
           revokeAutoGrants(mgr, rg.instance.get(""), rg.package.get(""), c.uid, c.pid)
-      endAppRemoval(mgr, removal)
+      endAppRemoval(mgr, removal, rr.isOk)
     if rr.isOk:
       let (count, insts) = rr.get
       let res =
@@ -1705,7 +1742,9 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
     let clientRetire =
       if builtinRetire.isSome:
         builtinRetire
-      elif kind == LcnCtlMethodKind.Retire_module and currentPinManager().viewsOn:
+      elif kind == LcnCtlMethodKind.Retire_module and currentPinManager().uiViewsOn:
+        # [Fable's Stage 2 review] Keyed on `ui_views`, not on a composed
+        # Package Manager: basecamp_shell is there without one.
         let v = retiresView(s, rc.params)
         if v.isErr:
           Opt.some("its target could not be looked up: " & v.error)
@@ -1838,12 +1877,13 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
             refusedCreate =
               Opt.some(clipped("create_module refused: " & checked.error & tail))
           else:
-            onInstanceCreated(currentPinManager(), x.instance)
             let plan = planned.get
             if plan.existing.isSome and plan.existing.get.backend != Opt.some(
               x.instance
             ):
-              # [plan §2.2] One package, one app, one pair.
+              # [plan §2.2] One package, one app, one pair. [Fable's Stage 2
+              # review, fix 4] Checked before any automatic grant is issued:
+              # the instance is retired with none recorded for it.
               let retired = retireCreated(s, x.instance)
               let tail =
                 if retired.isOk:
@@ -1857,7 +1897,26 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
                     "; remove it first" & tail
                 )
               )
-            elif plan.pair.len > 0:
+            else:
+              onInstanceCreated(currentPinManager(), x.instance)
+              if plan.existing.isSome and
+                  plan.existing.get.state.kind != LcnViewPairStateKind.Ready:
+                # [Fable's Stage 2 review] A replay whose pair a failed pairing
+                # (its undo failed too) or an unfinished removal left: the
+                # answer says the view is not there.
+                pairFailed = Opt.some(
+                  clipped(
+                    "create_module: " & x.instance & " was created and kept, but " &
+                      "its view was not made: its app's pair " & plan.existing.get.pair &
+                      " is " & (
+                      if plan.existing.get.state.kind == LcnViewPairStateKind.Creating:
+                        "left from a failed pairing; the next start removes it"
+                      else:
+                        "being removed; remove the app again, or the next start does"
+                    )
+                  )
+                )
+            if refusedCreate.isNone and plan.pair.len > 0:
               var view = Opt.none(string)
               let paired = completePairing(s, pinMgr, plan, x.instance, view)
               if paired.isErr:

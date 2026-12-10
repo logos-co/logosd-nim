@@ -32,6 +32,8 @@ when defined(posix) or defined(windows):
   import ../logos_daemon/ui_views/[pairs, ui_view_types, uiresource, wire]
   import logos_core/transport/io/sock
   import ./support/[clibuild, daemonbuild, daemonproc, viewbuild]
+  when defined(posix):
+    from std/posix import nil
 
   const
     ReadyMs = 120_000 * Slow
@@ -1573,6 +1575,402 @@ when defined(posix) or defined(windows):
         let r = run(p, reading)
         check r.getOrDefault("pm-list").startsWith("open err ")
         check r.getOrDefault("sf-read").startsWith("open err ")
+      check stopDaemonProc(d) == 0
+
+    template must(cond: untyped) =
+      if not (cond):
+        checkpoint "FAILED must: " & astToStr(cond)
+        fail()
+        raise newException(ValueError, "must failed: " & astToStr(cond))
+
+    test "[Fable's Stage 2 review, fixes 4, 5, 9 and the smaller points] a UI app's view: files by id and its two roles through the running relay; a second create gets no grant; the start gate; uninstall paths; a pin set before its app was configured":
+      let c = newCase()
+      var dc = baseConfig(allowPins = true, catalogDoc = uiCatalog)
+      dc.ui_views = Opt.some(LcnDcUiViews(artifact: Opt.some(viewArt)))
+      check c.initWith(dc).code == 0
+      c.stock(catalogDoc = uiCatalog, objs = uiObjects)
+      c.addAnchor("org1", orgPub1, "logos.meter", "logos.uimeter", "logos.uiplug")
+      var d = c.readyWithCatalog(pkgCheck = "logos.uimeter")
+      for p in ["logos.meter", "logos.uimeter"]:
+        c.installPackage(d, p, "1.0.0")
+      let uiRoot = c.rootOf("logos.uimeter")
+      proc pairsNow(): seq[JsonNode] =
+        let (_, j, _) = c.ctlJson("view-pairs")
+        j{"result"}{"pairs"}.getElems
+
+      proc viewListed(view: string): bool =
+        let (_, j, _) = c.ctlJson("module", "ls", "--module", "basecamp_view")
+        for m in j{"result"}{"modules"}.getElems:
+          if m{"instance"}.getStr == view:
+            return true
+        false
+
+      proc grantLines(d: Child): int =
+        d.errText.splitLines.countIt("package auto-grant: issued " in it)
+
+      let (gc, gj, graw) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.uimeter@1.0.0",
+        "--expect-commitment", uiRoot, "--request-key", "s2-k1",
+      )
+      checkpoint graw
+      must gc == 0
+      let backend = gj{"result"}{"instance"}.getStr
+      must pairsNow().len == 1
+      let view = pairsNow()[0]{"view"}.getStr
+      let socket = pairsNow()[0]{"socket"}.getStr
+
+      # [fix 4] A second create of the paired app is retired before any
+      # automatic grant is issued (control: the backend's own grants).
+      check eventually(
+        "the backend's automatic grants",
+        d,
+        proc(): bool =
+          autoGrantsOf(d, backend).len > 0,
+      )
+      let grantsBefore = grantLines(d)
+      let (sc, _, sraw) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.uimeter@1.0.0",
+        "--expect-commitment", uiRoot, "--request-key", "s2-k2",
+      )
+      checkpoint sraw
+      check sc != 0 and "already has its app's pair" in sraw
+      let retiredAt = sraw.find(" was retired")
+      must retiredAt > 0
+      let second = sraw[sraw.rfind("; ", last = retiredAt) + 2 ..< retiredAt]
+      checkpoint "the second create's instance: " & second
+      check second.startsWith("m-") and second != backend
+      sleep(500) # what logosd logged before it answered has been read
+      check autoGrantsOf(d, second).len == 0
+      check grantLines(d) == grantsBefore
+
+      # [smaller point] The start gate reads the request's module: one naming
+      # another module passes it, and the Runtime refuses the start (control:
+      # the backend's own module starts it).
+      let (wc, _, wraw) =
+        c.ctlJson("module", "start", "watch_module", "--instance", backend)
+      checkpoint wraw
+      check wc != 0 and "does not match" in wraw
+      let (mc, _, mraw) =
+        c.ctlJson("module", "start", "meter_module", "--instance", backend)
+      checkpoint mraw
+      check mc == 0
+
+      # [fix 9] Files by id and the view instance's two roles, through the
+      # running relay (G974's rules).
+      must c.viewReady(d, view, socket)
+      when defined(posix):
+        proc sendUv(fd: cint, msg: LcnUvClientMsg, fds: openArray[cint] = []): bool =
+          writeViewClientMsg(fd, msg, 30_000 * Slow, fds = fds).isOk
+
+        proc recvUv(fd: cint, ms = 30_000 * Slow): Result[LcnUvServerMsg, string] =
+          var f = readViewFrame(fd, ms).valueOr:
+            return err($error.kind & ": " & error.message)
+          closeFds(f.fds)
+          decodeServerFrame(f.bytes)
+
+        proc hello(shell: bool): (cint, Result[LcnUvServerMsg, string]) =
+          let fd = connectView(socket, 30_000 * Slow).expect("connect " & socket)
+          let role =
+            if shell: LcnUvHelloRoleChoiceKind.Shell else: LcnUvHelloRoleChoiceKind.View
+          discard sendUv(
+            fd,
+            LcnUvClientMsg(
+              kind: LcnUvClientMsgKind.lcn_Uv_hello,
+              arm_lcn_Uv_hello: LcnUvHello(role: LcnUvHelloRoleChoice(kind: role)),
+            ),
+          )
+          (fd, recvUv(fd))
+
+        proc helloReady(shell: bool): cint =
+          ## A connection of the role once the last one's end freed it.
+          let until = getMonoTime() + initDuration(milliseconds = 30_000 * Slow)
+          while true:
+            let (fd, a) = hello(shell)
+            if a.isOk and a.get.kind == LcnUvServerMsgKind.lcn_Uv_ready:
+              return fd
+            discard fdClose(fd)
+            if getMonoTime() >= until:
+              checkpoint "no " & (if shell: "shell" else: "view") & " connection"
+              return -1
+            sleep(50)
+
+        func fileMsg(req: uint64): LcnUvClientMsg =
+          LcnUvClientMsg(
+            kind: LcnUvClientMsgKind.lcn_Uv_file,
+            arm_lcn_Uv_file: LcnUvFile(req_id: req),
+          )
+
+        func readMsg(req, id, offset: uint64, length: uint32): LcnUvClientMsg =
+          LcnUvClientMsg(
+            kind: LcnUvClientMsgKind.lcn_Uv_read,
+            arm_lcn_Uv_read:
+              LcnUvRead(req_id: req, file_id: id, offset: offset, length: length),
+          )
+
+        func closeFileMsg(req, id: uint64): LcnUvClientMsg =
+          LcnUvClientMsg(
+            kind: LcnUvClientMsgKind.lcn_Uv_close_file,
+            arm_lcn_Uv_close_file: LcnUvCloseFile(req_id: req, file_id: id),
+          )
+
+        proc giveFile(
+            sh: cint, req: uint64, path: string, flags: cint
+        ): Result[LcnUvServerMsg, string] =
+          let f = posix.open(cstring(path), flags)
+          if f < 0:
+            return err("open " & path)
+          defer:
+            discard posix.close(f)
+          if not sendUv(sh, fileMsg(req), [f]):
+            return err("send file")
+          recvUv(sh)
+
+        proc readOn(
+            vw: cint, req, id, offset: uint64, length: uint32
+        ): LcnUvReadResult =
+          if not sendUv(vw, readMsg(req, id, offset, length)):
+            return LcnUvReadResult(code: 255)
+          let r = recvUv(vw)
+          if r.isErr or r.get.kind != LcnUvServerMsgKind.lcn_Uv_read_result:
+            checkpoint "read " & $req & ": " & (if r.isErr: r.error
+            else: $r.get.kind)
+            return LcnUvReadResult(code: 255)
+          r.get.arm_lcn_Uv_read_result
+
+        proc refusedWith(r: Result[LcnUvServerMsg, string], why: string): bool =
+          if r.isErr or r.get.kind != LcnUvServerMsgKind.lcn_Uv_error:
+            checkpoint "not an error frame: " & (if r.isErr: r.error
+            else: $r.get.kind)
+            return false
+          checkpoint r.get.arm_lcn_Uv_error.message
+          why in r.get.arm_lcn_Uv_error.message
+
+        # Both roles on the view instance; a second connection of either is
+        # refused while the first is open.
+        let (sh, shAnswer) = hello(shell = true)
+        must shAnswer.isOk and shAnswer.get.kind == LcnUvServerMsgKind.lcn_Uv_ready
+        check shAnswer.get.arm_lcn_Uv_ready.role.kind == LcnUvReadyRoleChoiceKind.Shell
+        check shAnswer.get.arm_lcn_Uv_ready.instance == view
+        # (viewReady's view connection may still be ending.)
+        let vw = helloReady(shell = false)
+        must vw >= 0
+        proc secondRefused(shell: bool): bool =
+          ## A second connection of a role, once the spare slot is free: a
+          ## view instance admits three connections at once (the two roles,
+          ## and one to refuse a second), and the last refusal's ends
+          ## asynchronously, answered "busy" meanwhile.
+          let until = getMonoTime() + initDuration(milliseconds = 30_000 * Slow)
+          while true:
+            let (fd2, a2) = hello(shell)
+            discard fdClose(fd2)
+            if a2.isOk and a2.get.kind == LcnUvServerMsgKind.lcn_Uv_error and
+                "is busy or closing" in a2.get.arm_lcn_Uv_error.message and
+                getMonoTime() < until:
+              sleep(50)
+              continue
+            return refusedWith(a2, "connection is already open")
+
+        check secondRefused(shell = true)
+        check secondRefused(shell = false)
+
+        # A file the shell opened read-only, read by id on the view connection,
+        # at an offset; past its end, shorter.
+        let picked = c.dir / "picked.txt"
+        writeFile(picked, "0123456789abcdef")
+        let fo = giveFile(sh, 1, picked, posix.O_RDONLY)
+        must fo.isOk and fo.get.kind == LcnUvServerMsgKind.lcn_Uv_file_opened
+        let fid = fo.get.arm_lcn_Uv_file_opened.file_id
+        check fo.get.arm_lcn_Uv_file_opened.size == 16'u64
+        let r1 = readOn(vw, 2, fid, 4, 6)
+        check r1.code == 0'u8 and r1.data.get(@[]) == bytesOf("456789")
+        let r2 = readOn(vw, 3, fid, 10, 100)
+        check r2.code == 0'u8 and r2.data.get(@[]) == bytesOf("abcdef")
+        let r3 = readOn(vw, 9, fid, 16, 4) # at the end: nothing
+        check r3.code == 0'u8 and r3.data.get(@[]).len == 0
+        # The roles: read is the view connection's, file and close_file the
+        # shell connection's; each refusal keeps the connection.
+        check sendUv(sh, readMsg(4, fid, 0, 4))
+        check refusedWith(recvUv(sh), "read is a view connection's")
+        check sendUv(vw, fileMsg(5))
+        check refusedWith(recvUv(vw), "file is a view instance's shell connection's")
+        check sendUv(vw, closeFileMsg(6, fid))
+        check refusedWith(
+          recvUv(vw), "close_file is a view instance's shell connection's"
+        )
+        check readOn(vw, 7, fid, 0, 2).code == 0'u8 # still there
+        # Not opened read-only, or not a regular file: refused, nothing held.
+        check giveFile(sh, 10, picked, posix.O_WRONLY).refusedWith(
+          "not opened read-only"
+        )
+        check giveFile(sh, 11, c.dir, posix.O_RDONLY).refusedWith("not a regular file")
+        # close_file: the id reads no more.
+        check sendUv(sh, closeFileMsg(12, fid))
+        let fc = recvUv(sh)
+        check fc.isOk and fc.get.kind == LcnUvServerMsgKind.lcn_Uv_file_closed
+        check readOn(vw, 13, fid, 0, 4).code != 0'u8
+        # The limit: 64 files held; the 65th refused.
+        var ids: seq[uint64]
+        for i in 0 ..< 64:
+          let x = giveFile(sh, uint64(100 + i), picked, posix.O_RDONLY)
+          if x.isOk and x.get.kind == LcnUvServerMsgKind.lcn_Uv_file_opened:
+            ids.add(x.get.arm_lcn_Uv_file_opened.file_id)
+        check ids.len == 64
+        check giveFile(sh, 200, picked, posix.O_RDONLY).refusedWith("files already")
+        must ids.len > 0
+        check readOn(vw, 201, ids[^1], 0, 1).code == 0'u8 # the control
+        # The end of the shell connection closes every file it gave.
+        discard fdClose(sh)
+        let closedBy = getMonoTime() + initDuration(milliseconds = 30_000 * Slow)
+        var gone = false
+        var req = 300'u64
+        while not gone and getMonoTime() < closedBy:
+          inc req
+          gone = readOn(vw, req, ids[0], 0, 1).code != 0'u8
+          if not gone:
+            sleep(50)
+        check gone
+        # The end of the view connection closes them too, so the next view
+        # connection reads none of the last one's ids (the files close before
+        # the role is free again).
+        let sh2 = helloReady(shell = true)
+        must sh2 >= 0
+        let fo2 = giveFile(sh2, 400, picked, posix.O_RDONLY)
+        must fo2.isOk and fo2.get.kind == LcnUvServerMsgKind.lcn_Uv_file_opened
+        let fid2 = fo2.get.arm_lcn_Uv_file_opened.file_id
+        check readOn(vw, 401, fid2, 0, 3).code == 0'u8 # the control
+        discard fdClose(vw)
+        let vw2 = helloReady(shell = false)
+        must vw2 >= 0
+        check readOn(vw2, 402, fid2, 0, 3).code != 0'u8
+        discard fdClose(vw2)
+        discard fdClose(sh2)
+
+      # [smaller point] clear-package-pin of another module pinned to the same
+      # package leaves the app's pair: only the backend's module removes it.
+      # (The create is refused, the UI resource naming meter_module; its pin
+      # stays.)
+      let (oc, _, oraw) = c.ctlJson(
+        "module", "create", "watch_module", "--package", "logos.uimeter@1.0.0",
+        "--expect-commitment", uiRoot, "--request-key", "s2-w1",
+      )
+      checkpoint oraw
+      check oc != 0
+      let (cc, cj, craw) = c.ctlJson("clear-package-pin", "watch_module")
+      checkpoint craw
+      check cc == 0 and cj{"result"}{"cleared"}.getBool
+      check pairsNow().len == 1
+      check pairsNow()[0]{"state"}.getStr == "ready"
+      check viewListed(view)
+
+      # [fix 5] An uninstall whose backend step fails leaves the pair
+      # `removing`: with run-time pins turned off offline, clear-package-pin of
+      # the backend's module is refused, after the view went.
+      check stopDaemonProc(d) == 0
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          var pm = dc.package_manager.get
+          pm.allow_runtime_pins = Opt.none(bool)
+          dc.package_manager = Opt.some(pm)
+      )
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      check eventually(
+        "the pair listed",
+        d,
+        proc(): bool =
+          pairsNow().len == 1,
+      )
+      check viewListed(view) # the planted control for the removal below
+      let (fc5, _, fraw5) = c.ctlJson("clear-package-pin", "meter_module")
+      checkpoint fraw5
+      check fc5 != 0 and "runtime package pins are disabled" in fraw5
+      let left = pairsNow()
+      must left.len == 1
+      check left[0]{"state"}.getStr == "removing"
+      check not left[0]{"usable"}.getBool
+      check not viewListed(view) # the view went first
+      check readPackagePins(c.s).get.pins.filterIt(it.module == "meter_module").len == 1
+      # [smaller point] A replay of the backend's create (its key is kept
+      # across the restart) answers that its view is not there, the pair being
+      # removed, not a bare success. Without --package: no pin is set.
+      let (rc5, _, rraw5) =
+        c.ctlJson("module", "create", "meter_module", "--request-key", "s2-k1")
+      checkpoint rraw5
+      check rc5 != 0 and backend in rraw5 and "its view was not made" in rraw5 and
+        "being removed" in rraw5
+
+      # [fix 9] A `removing` pair the record kept: the next start finishes it.
+      check stopDaemonProc(d) == 0
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          var pm = dc.package_manager.get
+          pm.allow_runtime_pins = Opt.some(true)
+          dc.package_manager = Opt.some(pm)
+      )
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      check eventually(
+        "the removing pair finished",
+        d,
+        proc(): bool =
+          pairsNow().len == 0,
+      )
+
+      # [fix 9] clear-package-pin with a pair: the backend's module's pin goes,
+      # and the pair with it.
+      let (nc, nj, nraw) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.uimeter@1.0.0",
+        "--expect-commitment", uiRoot, "--request-key", "s2-k3",
+      )
+      checkpoint nraw
+      must nc == 0
+      check nj{"result"}{"instance"}.getStr.len > 0
+      must pairsNow().len == 1
+      let view3 = pairsNow()[0]{"view"}.getStr
+      let (pc, pj, praw) = c.ctlJson("clear-package-pin", "meter_module")
+      checkpoint praw
+      check pc == 0 and pj{"result"}{"cleared"}.getBool
+      check pairsNow().len == 0
+      check not viewListed(view3)
+
+      # [fix 9; G984 item 5] A pin set before its package's name became a
+      # built-in app's: the next create through it is refused.
+      let (kc, _, kraw) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+        "--request-key", "s2-k4",
+      )
+      checkpoint kraw
+      check kc == 0 # the control: accepted before the configuration names it
+      check pairsNow().len == 0 # logos.meter has no UI resource
+      check stopDaemonProc(d) == 0
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          var ms = dc.modules.get(@[])
+          ms.add(
+            hostedEntry("bi-watch", "watch_module", watchLib, watchRoot, "bi-watch")
+          )
+          dc.modules = Opt.some(ms)
+          var o = dc.orchestration.get(LcnDcOrchestration())
+          var starts = o.start.get(@[])
+          starts.add("bi-watch")
+          o.start = Opt.some(starts)
+          dc.orchestration = Opt.some(o)
+          var uv = dc.ui_views.get
+          uv.builtin_apps = Opt.some(
+            @[
+              LcnDcBuiltinApp(
+                app: "logos.meter", backend: "bi-watch", contract_root: watchRoot
+              )
+            ]
+          )
+          dc.ui_views = Opt.some(uv)
+      )
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      let (bc, _, braw) =
+        c.ctlJson("module", "create", "meter_module", "--request-key", "s2-k5")
+      checkpoint braw
+      check bc != 0 and "has the name of a built-in app" in braw
       check stopDaemonProc(d) == 0
 
     test "[G967 on; plan §2.5] permissions set on a package instance: only what its verified manifest requests":

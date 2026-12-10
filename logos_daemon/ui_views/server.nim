@@ -41,7 +41,7 @@
 import std/[algorithm, atomics, locks, monotimes, strutils, sysrand, tables, times]
 import results
 import logos_sdk_common/abi/[checks, types]
-import logos_sdk_common/base/[entry, hex, perthread, testhooks, wipe]
+import logos_sdk_common/base/[entry, hex, perthread, testhooks, utf8clip, wipe]
 import logos_sdk_common/cbor
 import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/hash/hashinput
@@ -70,8 +70,17 @@ const
   RefusalLogEveryMs = 1_000
   MaxOutQueue = 2048
   MaxOutQueueBytes = 32 * 1024 * 1024
+  MaxOutQueueHardBytes = 2 * MaxOutQueueBytes
+    ## [IMPL; Fable's Stage 2 review] what ends and completions may add past it
   MaxSubQueued = 1024 ## [G339] what one subscription may have queued
-  MaxSubs = 256 ## [IMPL] subscriptions on one connection
+  MaxSubs = 256
+    ## [IMPL] subscriptions on one connection, a call's scoped events counted
+    ## with them (Fable's Stage 2 review, fix 2)
+  MaxScopedEvents = 16
+    ## [IMPL; Fable's Stage 2 review, fix 2] the scoped events one call names,
+    ## none twice (`ui_view.cddl`; the CDDL profile has no count bounds)
+  MaxWireMessage = 512 ## `ui_view.cddl`: a frame's message, in bytes
+  MaxWireDetail = 4096 ## `ui_view.cddl`: a completion's detail, in bytes
   MaxCalls = 1024 ## [IMPL] calls in flight on one connection
   MaxTargets* = 16 ## [IMPL] a shell instance's targets
   MaxFiles* = 64 ## [IMPL] files a view instance holds (`ui_view.cddl`)
@@ -305,6 +314,9 @@ type
     message: SharedBuf
     detail: SharedBuf
     hasPayload, hasMessage, hasDetail: bool
+    sub: pointer
+      ## a scoped event's `SubCbCtx`, compared with the call's live ones and
+      ## never read through (it may be freed by the time the node is sent)
     next: ptr OutNode
 
   OutHubObj = object
@@ -358,9 +370,23 @@ proc pokeHub(h: OutHub) =
 
 proc pushOut(h: OutHub, node: ptr OutNode): bool =
   ## Ends and completions are always queued; events only within the bounds.
-  let sz = node.payload.len + node.message.len + node.detail.len + node.eventName.len
+  ## [IMPL; Fable's Stage 2 review] A completion that would take the queue
+  ## past `MaxOutQueueHardBytes` is queued without its payload, as a
+  ## `transport` failure: a view that stops reading holds at most that much.
+  var sz = node.payload.len + node.message.len + node.detail.len + node.eventName.len
   var accepted = false
   withLock h.lock:
+    if not h.closed and node.kind == okCallComplete and node.hasPayload and
+        h.bytes + sz > MaxOutQueueHardBytes:
+      free(node.payload)
+      node.hasPayload = false
+      free(node.message)
+      free(node.detail)
+      node.hasDetail = false
+      node.code = code8(ecTransport)
+      node.message = share("the response was dropped: the connection is not being read")
+      node.hasMessage = true
+      sz = node.message.len
     if not h.closed and (
       node.kind in {okCallComplete, okRouteEnded, okSubEnded} or
       (h.count < MaxOutQueue and h.bytes + sz <= MaxOutQueueBytes)
@@ -442,6 +468,14 @@ proc closeAndFreeOutHub(h: OutHub) =
   deinitLock(h.lock)
   deallocShared(h)
 
+func wireText*(s: string, max = MaxWireMessage): string =
+  ## [Fable's Stage 2 review, fix 7] A target's or the binding's text as the
+  ## wire takes it: valid UTF-8, at most `max` bytes cut on a boundary. A
+  ## message that failed the schema would end the connection.
+  if not isValidUtf8(s.toOpenArrayByte(0, s.high)):
+    return "(the message was not valid UTF-8)"
+  clipUtf8(s, max)
+
 # The binding's callbacks (all {.lcnCallback.}; they only push) ----------------------
 
 proc onCallComplete(
@@ -460,9 +494,12 @@ proc onCallComplete(
   if st.isErr:
     node.code = code8(st.error.code)
     if st.error.message.isSome and st.error.message.get.len > 0:
-      node.message = share(st.error.message.get)
+      node.message = share(wireText(st.error.message.get))
       node.hasMessage = true
-    if st.error.detail.isSome and st.error.detail.get.len > 0:
+    # A detail past the wire's bound is dropped, not cut: a cut CBOR value
+    # means nothing (fix 7).
+    if st.error.detail.isSome and st.error.detail.get.len > 0 and
+        st.error.detail.get.len <= MaxWireDetail:
       node.detail = share(st.error.detail.get)
       node.hasDetail = true
     wipe(st.eResultPrivate)
@@ -487,7 +524,10 @@ proc onRouteEvent(
   let q = ctx.queued.fetchAdd(1) + 1
   if q > MaxSubQueued:
     discard ctx.queued.fetchSub(1)
-    if not ctx.overflowed.exchange(true) and not ctx.scoped:
+    # [Fable's Stage 2 review, fix 3] A scoped event past the bound is dropped
+    # while 1024 of its call's wait unsent; the wire has no notice for it, and
+    # the next one is queued once the view reads. A subscription ends.
+    if not ctx.scoped and not ctx.overflowed.exchange(true):
       let endNode = cast[ptr OutNode](allocShared0(sizeof(OutNode)))
       endNode.kind = okSubEnded
       endNode.id = ctx.subId
@@ -500,6 +540,7 @@ proc onRouteEvent(
   if ctx.scoped:
     node.kind = okScopedEvent
     node.id = ctx.reqId
+    node.sub = ctx
     if eventName != nil:
       node.eventName = share($eventName)
     else:
@@ -510,7 +551,9 @@ proc onRouteEvent(
   if cborData != nil and cborDataLen > 0:
     node.payload = shareRaw(cborData, int(cborDataLen))
     node.hasPayload = true
-  discard pushOut(ctx.hub, node)
+  if not pushOut(ctx.hub, node):
+    # [fix 3] a refused event is not queued: its count is taken back
+    discard ctx.queued.fetchSub(1)
 
 proc onRouteEnd(reason: CErrorCode, userData: pointer) {.lcnCallback.} =
   let ctx = cast[ptr RouteCbCtx](userData)
@@ -1001,7 +1044,12 @@ proc sendMsg(
 proc refuse(
     cs: var ConnState, reqId: uint64, code: ErrorCode, message: string
 ): Result[void, string] =
-  cs.sendMsg(uvError(reqId, code8(code), message))
+  cs.sendMsg(uvError(reqId, code8(code), wireText(message)))
+
+func scopedSubCount(cs: ConnState): int =
+  ## [fix 2] The scoped events the connection's calls hold.
+  for cr in cs.calls.values:
+    result += cr.scopedSubs.len
 
 func targetOpt(cs: ConnState, ti: int): Opt[uint8] =
   ## A shell frame names its target by index; a view instance's never does.
@@ -1108,7 +1156,15 @@ proc drainOutQueue(cs: var ConnState): bool =
         sensitive = sens,
       )
     of okScopedEvent:
-      if node.id in cs.calls:
+      var live = false
+      cs.calls.withValue(node.id, cr):
+        live = true
+        # [fix 3] One off its subscription's count, as a plain event's below;
+        # the context is compared with the call's live ones, never read first.
+        for sc in cr.scopedSubs:
+          if pointer(sc.ctx) == node.sub:
+            discard sc.ctx.queued.fetchSub(1)
+      if live:
         sendRes = cs.sendMsg(
           uvScopedEvent(node.id, textOf(node.eventName), bytesOf(node.payload))
         )
@@ -1200,6 +1256,24 @@ proc handleCall(cs: var ConnState, req: var LcnUvCall): Result[void, string] =
   let sensitive = req.sensitive.get(false) or marked
   var scopedSubs: seq[ScopedSubRecord]
   if req.scoped_events.isSome:
+    # [Fable's Stage 2 review, fix 2] At most 16 names, none twice, counted
+    # with the connection's subscriptions.
+    let names = req.scoped_events.get
+    if names.len > MaxScopedEvents:
+      return cs.refuse(
+        req.req_id,
+        ecInvalidParams,
+        "a call names at most " & $MaxScopedEvents & " scoped events",
+      )
+    for i in 1 ..< names.len:
+      if names[i] in names[0 ..< i]:
+        return cs.refuse(
+          req.req_id,
+          ecInvalidParams,
+          "the scoped event " & names[i] & " is named twice",
+        )
+    if cs.subs.len + cs.scopedSubCount + names.len > MaxSubs:
+      return cs.refuse(req.req_id, ecNotReady, "too many subscriptions")
     for evName in req.scoped_events.get:
       if cs.targets[ti].surface.findEvent(evName).isNone:
         cs.cleanupScopedSubs(h, scopedSubs)
@@ -1303,7 +1377,7 @@ proc handleSubscribe(cs: var ConnState, req: LcnUvSubscribe): Result[void, strin
     return cs.refuse(req.req_id, ecNotAuthorised, "this connection makes no calls")
   let ti = cs.targetIndex(req.target).valueOr:
     return cs.refuse(req.req_id, ecInvalidParams, error)
-  if cs.subs.len >= MaxSubs:
+  if cs.subs.len + cs.scopedSubCount >= MaxSubs:
     return cs.refuse(req.req_id, ecNotReady, "too many subscriptions")
   let h = cs.routeFor(ti, 0).valueOr:
     return cs.refuse(req.req_id, error[0], error[1])
@@ -1522,9 +1596,7 @@ proc readAndDispatch(cs: var ConnState): bool =
   ## One frame: decoded, wiped, dispatched. False ends the connection. Only a
   ## view instance's shell connection accepts descriptors (G974 rule 4).
   let acceptFds = cs.server.viewShape and cs.role == roShell
-  var f = readViewFrame(
-    cs.fd, cs.server.idleTimeoutMs, acceptFds = acceptFds
-  ).valueOr:
+  var f = readViewFrame(cs.fd, cs.server.idleTimeoutMs, acceptFds = acceptFds).valueOr:
     if error.kind notin {feEof, feTimeout}:
       discard cs.refuse(0, ecInvalidParams, error.message)
     return false
@@ -1569,13 +1641,15 @@ proc serveConn(s: ptr Server, c: ConnInfo) =
         logError(
           "basecamp_view: " & $cs.calls.len & " calls did not end; their state is kept"
         )
+      # [Fable's Stage 2 review] The files close before the flag clears: a new
+      # view connection accepted in between never reads the last one's ids.
+      if s.viewShape:
+        closeAllFiles(s)
       withLock s.lock:
         if cs.role == roView:
           s.viewOpen = false
         elif cs.role == roShell:
           s.shellOpen = false
-      if s.viewShape:
-        closeAllFiles(s)
     if not leakHub:
       closeAndFreeOutHub(hub)
   # The first frame is hello.

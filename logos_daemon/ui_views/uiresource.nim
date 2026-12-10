@@ -100,7 +100,17 @@ func isNativeCode*(path: string, head: openArray[byte]): bool =
   ## its name.
   let lower = path.toLowerAscii
   for ext in [".so", ".dylib", ".dll", ".bundle"]:
-    if lower.endsWith(ext) or (ext & ".") in lower:
+    if lower.endsWith(ext):
+      return true
+  # A versioned shared library: `.so` then only dot-separated numbers
+  # (`libfoo.so.1.2`). [Fable's Stage 2 review] Not any name holding
+  # `.<ext>.`, which refused `app.bundle.js`; the bytes below still catch a
+  # library under another name.
+  let at = lower.rfind(".so.")
+  if at >= 0:
+    let tail = lower[at + 4 .. ^1]
+    if tail.len > 0 and tail[0] != '.' and tail[^1] != '.' and
+        tail.allCharsInSet({'0' .. '9', '.'}) and ".." notin tail:
       return true
   if head.len >= 4:
     let w = [head[0], head[1], head[2], head[3]]
@@ -125,8 +135,10 @@ func hasPluginLine*(qmldir: openArray[byte]): bool =
     text[i] = char(b)
   for raw in text.splitLines:
     let words = raw.strip.splitWhitespace
-    if words.len > 0 and
-        (words[0] == "plugin" or (words[0] == "optional" and words.len > 1 and words[1] == "plugin")):
+    if words.len > 0 and (
+      words[0] == "plugin" or
+      (words[0] == "optional" and words.len > 1 and words[1] == "plugin")
+    ):
       return true
   false
 
@@ -161,7 +173,10 @@ when defined(posix) or defined(windows):
       return err(package & "@" & version & "'s manifest: " & error.msg)
     if c.commitmentModel != CommitmentModel or c.hashProfile != HashProfile or
         c.hashSuite != HashSuite:
-      return err(package & "@" & version & "'s manifest commitment uses another model, profile or suite")
+      return err(
+        package & "@" & version &
+          "'s manifest commitment uses another model, profile or suite"
+      )
     var meta = Opt.none(InstalledArtifact)
     for a in f.record.artifacts:
       if a.id == UiAppMetaId:
@@ -201,7 +216,9 @@ when defined(posix) or defined(windows):
       let data = readBelow(a, r.path, MaxUiResourceBytes).valueOr:
         return err("the UI resource " & r.id & ": " & error.detail)
       if isNativeCode(r.path, data.toOpenArray(0, min(data.len, 4) - 1)):
-        return err("the UI resource " & r.id & " is native code, which a UI app may not carry")
+        return err(
+          "the UI resource " & r.id & " is native code, which a UI app may not carry"
+        )
       if r.path.extractFilename == "qmldir" and hasPluginLine(data):
         return err("the UI resource " & r.id & " loads a native plugin")
     ok(Opt.some(app))

@@ -54,7 +54,11 @@ lcn.uv_hello = {
 }
 
 ; target: on basecamp_shell, the index of one of its targets; on a view instance,
-; absent.
+; absent. scoped_events: at most 16 names, none twice, each an event of the
+; target's contract, counted with the connection's 256 subscriptions (the CDDL
+; profile has no count bound, so the instance checks it). While 1024 events of
+; one name wait unsent, a further one is dropped; the next is sent once the
+; client reads.
 lcn.uv_call = {
   op: "call",
   req_id: uint64,

@@ -81,6 +81,7 @@ func callMsg(
     target = Opt.none(uint8),
     scoped = Opt.none(seq[string]),
     sensitive = Opt.none(bool),
+    timeoutMs = Opt.none(uint64),
 ): LcnUvClientMsg =
   LcnUvClientMsg(
     kind: LcnUvClientMsgKind.lcn_Uv_call,
@@ -91,6 +92,7 @@ func callMsg(
       params_cbor: params,
       scoped_events: scoped,
       sensitive: sensitive,
+      timeout_ms: timeoutMs,
     ),
   )
 
@@ -262,6 +264,28 @@ suite "ui_views.unit: the wire, the settings, the files":
       check s.isErr or c.isErr
     checkpoint "accepted " & $accepted & " of 4000"
 
+  test "[Fable's Stage 2 review, fix 7] a text the relay sends: valid UTF-8, at most the wire's 512 bytes":
+    check wireText("short") == "short"
+    check wireText("") == ""
+    var accented = ""
+    for _ in 0 ..< 400:
+      accented.add("\xC3\xA9") # é, two bytes
+    let w = wireText(accented)
+    check w.len == 512 # cut between two characters
+    check isValidUtf8(w.toOpenArrayByte(0, w.high))
+    var odd = "x"
+    odd.add(accented)
+    let w2 = wireText(odd)
+    check w2.len == 511 # not inside the 256th é
+    check isValidUtf8(w2.toOpenArrayByte(0, w2.high))
+    check wireText("a\xFFb") == "(the message was not valid UTF-8)"
+    check wireText("\xED\xA0\x80") == "(the message was not valid UTF-8)" # a surrogate
+    var long = ""
+    for _ in 0 ..< 600:
+      long.add('x')
+    check wireText(long).len == 512
+    check wireText(long, 100).len == 100
+
   test "checkSettings: one target for a view, 1 to 16 for the shell, roots of 32 bytes":
     let a = mkTarget("a", "a-1", root32(1))
     let b = mkTarget("b", "b-1", root32(2))
@@ -399,6 +423,34 @@ proc daemonDiag(uiViews: string, modules = "", withPm = true, profile = ""): str
     result.add(""", "ui_views": """ & uiViews)
   if profile.len > 0:
     result.add(""", "permissions": {"profile": """" & profile & """"}""")
+  result.add("}")
+
+func commitmentDiag(root: openArray[byte]): string =
+  ## A `logos.schema_commitment` in diagnostic notation, with `root`.
+  var h = ""
+  for x in root:
+    h.add(toHex(x, 2).toLowerAscii)
+  """{"commitment_model": "logos.commitment-model.2026-10", "schema_root": h'""" & h &
+    """', "hash_profile": "logos.hash-profile.2026-08.choice-index", """ &
+    """"hash_suite": "logos.hash-suite.blake3-256"}"""
+
+proc intentsEntry(
+    instance = "intents-1",
+    primary = Opt.some(root32(9)),
+    implements = Opt.none(seq[byte]),
+): string =
+  ## [Fable's Stage 2 review, fix 8] The `modules` entry `ui_views.intents`
+  ## names, for `daemonDiag`'s `modules`; it states the intents contract
+  ## (`root32(9)`, every case's `contract_root`) as its primary contract.
+  result =
+    """, {"instance": """" & instance & """", "module": "intents_module",
+    "implementation": {"strategy": "hosted_dynamic", "placement": "process",
+    "artifact": """ &
+    diagArtifact("intents_module", libPath("intents_module")) & "}"
+  if primary.isSome:
+    result.add(""", "primary_contract": """ & commitmentDiag(primary.get))
+  if implements.isSome:
+    result.add(""", "implements": [""" & commitmentDiag(implements.get) & "]")
   result.add("}")
 
 func uvSession(): Session =
@@ -670,7 +722,15 @@ suite "ui_views.unit: the UI resource, read verified":
     check isNativeCode("qml/x.bin", [0xCA'u8, 0xFE, 0xBA, 0xBE]) # fat
     check isNativeCode("qml/x.bin", [byte('M'), byte('Z'), 0, 0]) # PE
     check isNativeCode("qml/libfoo.so.1", [byte('x')])
+    check isNativeCode("qml/libfoo.so.1.2", [byte('x')])
     check isNativeCode("qml/Foo.dylib", newSeq[byte]())
+    check isNativeCode("qml/Foo.bundle", newSeq[byte]())
+    # [Fable's Stage 2 review] a name that holds `.bundle.` or `.so.` and is
+    # no library loads (the bytes still say so for one that is)
+    check not isNativeCode("qml/app.bundle.js", [byte('/'), byte('/'), 0, 0])
+    check not isNativeCode("qml/a.so.js", [byte('/'), byte('/'), 0, 0])
+    check not isNativeCode("qml/libfoo.so.1.", [byte('x')])
+    check isNativeCode("qml/app.bundle.js", [0x7F'u8, 0x45, 0x4C, 0x46]) # ELF
     check not isNativeCode("qml/Main.qml", [byte('i'), byte('m'), byte('p'), byte('o')])
     check not isNativeCode("icons/a.png", [0x89'u8, byte('P'), byte('N'), byte('G')])
     proc bytesOf(t: string): seq[byte] =
@@ -694,7 +754,8 @@ suite "ui_views.unit: daemon-config ui_views and basecamp_shell's composition":
     let p = prepared(
         daemonDiag(
           """{"artifact": """ & viewArt & """, "auto_start": true, "intents": """ &
-            intents & "}"
+            intents & "}",
+          modules = intentsEntry(),
         )
       )
       .expect("prepareDaemon with ui_views")
@@ -854,40 +915,84 @@ suite "ui_views.unit: daemon-config ui_views and basecamp_shell's composition":
     check prepared(
       daemonDiag("""{"artifact": """ & viewArt & """, "in_process": ["b", "b"]}""")
     ).isErr
+    # Each intents case has i-1's `modules` entry (fix 8), so each is refused
+    # for its own reason, the one named.
+    proc intentsRefused(intents, why: string, entry = intentsEntry("i-1")): bool =
+      let p = prepared(
+        daemonDiag(
+          """{"artifact": """ & viewArt & """, "intents": """ & intents & "}",
+          modules = entry,
+        )
+      )
+      if p.isOk:
+        checkpoint "loaded, expected: " & why
+        return false
+      checkpoint p.error
+      why in p.error
+
+    let valid =
+      """{"instance": "i-1", "contract_root": h'""" & hexOf(root32(9)) &
+      """', "presenter_methods": [h'""" & hexOf(root32(1)) & "']}"
+    # The planted control: the valid value with its entry loads.
+    check prepared(
+      daemonDiag(
+        """{"artifact": """ & viewArt & """, "intents": """ & valid & "}",
+        modules = intentsEntry("i-1"),
+      )
+    ).isOk
+    # [Fable's Stage 2 review, fix 8] the instance is a `modules` entry
+    check intentsRefused(valid, "is not a modules entry", entry = "")
+    check intentsRefused(valid, "is not a modules entry", entry = intentsEntry("i-2"))
+    # [basecamp-ui's finding] the entry states contract_root: as its primary
+    # contract (the control above) or one it implements (this control); not
+    # stated, or another root, is refused
+    check prepared(
+      daemonDiag(
+        """{"artifact": """ & viewArt & """, "intents": """ & valid & "}",
+        modules = intentsEntry(
+          "i-1", primary = Opt.none(seq[byte]), implements = Opt.some(root32(9))
+        ),
+      )
+    ).isOk
+    check intentsRefused(
+      valid,
+      "is not a contract the modules entry i-1 states",
+      entry = intentsEntry("i-1", primary = Opt.none(seq[byte])),
+    )
+    check intentsRefused(
+      valid,
+      "is not a contract the modules entry i-1 states",
+      entry = intentsEntry("i-1", primary = Opt.some(root32(7))),
+    )
     let noMethods =
       """{"instance": "i-1", "contract_root": h'""" & hexOf(root32(9)) &
       """', "presenter_methods": []}"""
-    check prepared(
-      daemonDiag("""{"artifact": """ & viewArt & """, "intents": """ & noMethods & "}")
-    ).isErr
+    check intentsRefused(noMethods, "presenter_methods names no method")
     let twice =
       """{"instance": "i-1", "contract_root": h'""" & hexOf(root32(9)) &
       """', "presenter_methods": [h'""" & hexOf(root32(1)) & """', h'""" &
       hexOf(root32(1)) & "']}"
-    check prepared(
-      daemonDiag("""{"artifact": """ & viewArt & """, "intents": """ & twice & "}")
-    ).isErr
+    check intentsRefused(twice, "holds a root twice")
     let reserved =
       """{"instance": "basecamp_shell", "contract_root": h'""" & hexOf(root32(9)) &
       """', "presenter_methods": [h'""" & hexOf(root32(1)) & "']}"
-    check prepared(
-      daemonDiag("""{"artifact": """ & viewArt & """, "intents": """ & reserved & "}")
-    ).isErr
+    check intentsRefused(reserved, "is a reserved instance id")
     # [Fable's ruling on the shell's own intents, (D)] requester_methods: empty,
     # a root twice, or a root presenter_methods holds.
-    for req in [
-      "[]",
-      "[h'" & hexOf(root32(2)) & "', h'" & hexOf(root32(2)) & "']",
-      "[h'" & hexOf(root32(1)) & "']",
+    for (req, why) in [
+      ("[]", "requester_methods names no method"),
+      (
+        "[h'" & hexOf(root32(2)) & "', h'" & hexOf(root32(2)) & "']",
+        "requester_methods holds a root twice",
+      ),
+      ("[h'" & hexOf(root32(1)) & "']", "names a root presenter_methods holds"),
     ]:
       let withReq =
         """{"instance": "i-1", "contract_root": h'""" & hexOf(root32(9)) &
         """', "presenter_methods": [h'""" & hexOf(root32(1)) &
         """'], "requester_methods": """ & req & "}"
       checkpoint req
-      check prepared(
-        daemonDiag("""{"artifact": """ & viewArt & """, "intents": """ & withReq & "}")
-      ).isErr
+      check intentsRefused(withReq, why)
 
   test "[G984; Fable's ruling, items 2, 4, 6, 7] built-in apps: each a configured pair, its view composed like basecamp_shell, its backend a reader":
     let pmRoot = root32(0x31)
@@ -1055,6 +1160,20 @@ suite "ui_views.unit: daemon-config ui_views and basecamp_shell's composition":
       @[moduleEntry("w-be", "wallet_ui", r), moduleEntry(view, "squatter", r)],
       "takes its view's id",
     )
+    # [Fable's Stage 2 review] the backend is not ui_views.intents's instance
+    let uvIntents =
+      """{"artifact": """ & viewArt & """, "intents": {"instance": "w-be", """ &
+      """"contract_root": h'""" & hexOf(r) & """', "presenter_methods": [h'""" &
+      hexOf(root32(1)) & "']}}"
+    block:
+      let p = preparedWith(uvIntents, one, @[moduleEntry("w-be", "wallet_ui", r)])
+      check p.isErr and "is ui_views.intents's instance" in p.error
+      # The control: the same intents instance with another app's backend.
+      check preparedWith(
+        uvIntents,
+        @[LcnDcBuiltinApp(app: "logos.wallet_ui", backend: "x-be", contract_root: r)],
+        @[moduleEntry("w-be", "wallet_ui", r), moduleEntry("x-be", "x_ui", r)],
+      ).isOk
     var many: seq[LcnDcBuiltinApp]
     var ms: seq[LcnAppModule]
     for i in 0 .. MaxBuiltinApps:
@@ -1298,6 +1417,8 @@ when defined(posix) or defined(windows):
     hostExe = moduleHostProgram()
     viewArt = viewArtifact()
     meterLib = buildKitLibraryIn(liveTree, "meter_impl.nim", "uvmeter")
+    uvMeterLib = buildKitLibraryIn(liveTree, "uv_meter_impl.nim", "uvmeterx")
+      ## the channels the live shell case uses, and 40 (fix 3)
     meterSet = acceptContractSet(mirror("IFC/3.9.1.module.cddl")).expect("meter")
     meterRoot = @(meterSet.primary.root)
     (meterMethods, meterEvents) =
@@ -1371,8 +1492,8 @@ when defined(posix) or defined(windows):
       # route by root alone reaches it (engine.establish's per-candidate check).
       dc.modules = Opt.some(
         @[
-          hostedEntry("meter-1", "meter_module", meterRoot, meterLib),
-          hostedEntry("meter-2", "meter_module", meterRoot, meterLib),
+          hostedEntry("meter-1", "meter_module", meterRoot, uvMeterLib),
+          hostedEntry("meter-2", "meter_module", meterRoot, uvMeterLib),
         ]
       )
       var orch = dc.orchestration.get(LcnDcOrchestration())
@@ -1509,6 +1630,73 @@ when defined(posix) or defined(windows):
           break
       check sawScoped
       check saw11
+      # [Fable's Stage 2 review, fix 2] A call names at most 16 scoped events,
+      # none twice; the connection stays.
+      let ch5 = encodeCbor(cborMap((cbor("channel"), cbor(5'u64))))
+      var seventeen: seq[string]
+      for _ in 0 .. 16:
+        seventeen.add("meter.changed_event")
+      send(fd, callMsg(14, "read", ch5, t0, Opt.some(seventeen)))
+      let r14 = recv(fd).expect("r14")
+      must r14.kind == LcnUvServerMsgKind.lcn_Uv_error
+      checkpoint r14.arm_lcn_Uv_error.message
+      check r14.arm_lcn_Uv_error.req_id == 14'u64
+      check "at most 16 scoped events" in r14.arm_lcn_Uv_error.message
+      send(
+        fd,
+        callMsg(
+          15, "read", ch5, t0, Opt.some(@["meter.changed_event", "meter.changed_event"])
+        ),
+      )
+      let r15 = recv(fd).expect("r15")
+      must r15.kind == LcnUvServerMsgKind.lcn_Uv_error
+      checkpoint r15.arm_lcn_Uv_error.message
+      check "is named twice" in r15.arm_lcn_Uv_error.message
+      # [fix 3] A call's scoped events go on past 1024 while the client reads:
+      # channel 40 publishes two bursts of 520, each under the bound. A scoped
+      # publication took about 25 ms here (the publish path, not the relay),
+      # so the call asks the relay's longest deadline.
+      send(
+        fd,
+        callMsg(
+          16,
+          "read",
+          encodeCbor(cborMap((cbor("channel"), cbor(40'u64)))),
+          t0,
+          Opt.some(@["meter.changed_event"]),
+          timeoutMs = Opt.some(300_000'u64),
+        ),
+      )
+      var scoped16 = 0
+      var done16 = false
+      while not done16:
+        let ev = recv(fd, 120_000 * Slow).valueOr:
+          checkpoint "r16: " & error
+          break
+        if ev.kind == LcnUvServerMsgKind.lcn_Uv_scoped_event_msg and
+            ev.arm_lcn_Uv_scoped_event_msg.req_id == 16'u64:
+          inc scoped16
+        elif ev.kind == LcnUvServerMsgKind.lcn_Uv_call_complete and
+            ev.arm_lcn_Uv_call_complete.req_id == 16'u64:
+          check ev.arm_lcn_Uv_call_complete.code == 0'u8
+          if ev.arm_lcn_Uv_call_complete.payload_cbor.isSome:
+            let v16 =
+              decodeCbor(ev.arm_lcn_Uv_call_complete.payload_cbor.get).expect("v16")
+            checkpoint "r16: " & toDiag(v16)
+            # The module's callback took all 1040 publications.
+            let took = v16.lookup("reading").get.lookup("value").get
+            check took.kind == ckUint and took.uint == 1040'u64
+          done16 = true
+      # Events the completion overtook, if any.
+      while scoped16 < 1040:
+        let ev = recv(fd, 2_000 * Slow).valueOr:
+          break
+        if ev.kind == LcnUvServerMsgKind.lcn_Uv_scoped_event_msg and
+            ev.arm_lcn_Uv_scoped_event_msg.req_id == 16'u64:
+          inc scoped16
+      check done16
+      checkpoint "scoped events of call 16: " & $scoped16
+      check scoped16 == 1040
       # A method the surface does not have, and a target index past the list.
       send(fd, callMsg(12, "write", @[0xA0'u8], t0))
       let r12 = recv(fd).expect("r12")
@@ -1569,6 +1757,26 @@ when defined(posix) or defined(windows):
       must r30.kind == LcnUvServerMsgKind.lcn_Uv_call_complete
       check r30.arm_lcn_Uv_call_complete.req_id == 30'u64
       check r30.arm_lcn_Uv_call_complete.code == uint8(ord(ecCancelled))
+
+      # [Fable's Stage 2 review] With no Package Manager composed, a client still
+      # may not retire basecamp_shell: the refusal is keyed on ui_views.
+      block:
+        let reply = ctlCall(
+          s.socketPath(),
+          rcMessage(
+            LcnCtlMethodKind.Retire_module,
+            rc_types.LogosNSRuntimeControlRetireModuleRequest(
+              target: rc_types.LogosNSRuntimeModuleInstanceAddress(
+                module_instance_id: ShellInstance, runtime_instance_id: "rt"
+              ),
+              expected_execution_revision: 1,
+            ).encode.expect("enc"),
+          ),
+        )
+        must reply.outcome.kind == LcnCtlOutcomeKind.lcn_Ctl_rc_error
+        checkpoint reply.outcome.arm_lcn_Ctl_rc_error.message.get("")
+        check reply.outcome.arm_lcn_Ctl_rc_error.code == uint8(ord(ecNotAuthorised))
+        check "logosd's own" in reply.outcome.arm_lcn_Ctl_rc_error.message.get("")
 
       # A frame other than hello after hello, with the connection kept: a second
       # hello is refused and ends it; the role is free again afterwards.
@@ -2189,10 +2397,7 @@ when defined(posix):
       dflt.closeCa()
 
     test "[G985; Fable's built-in-backends ruling, intents settings, condition 1] S21: logosctl may not reconfigure the intents_module instance ui_views.intents names":
-      let entry =
-        """, {"instance": "intents-1", "module": "intents_module", "implementation": {
-          "strategy": "hosted_dynamic", "placement": "process", "artifact": """ &
-        diagArtifact("intents_module", libPath("intents_module")) & "}}"
+      let entry = intentsEntry()
       let intents =
         """{"instance": "intents-1", "contract_root": h'""" & hexOf(root32(9)) &
         """', "presenter_methods": [h'""" & hexOf(root32(8)) & "']}"
@@ -2242,10 +2447,7 @@ when defined(posix):
       off.closeCa()
 
     test "[Fable's ruling on the shell's own intents, (D)] S17 with ui_views.intents.requester_methods: basecamp_shell may call invoke_intent, get_intent_result and cancel_intent; without the list it may not":
-      let entry =
-        """, {"instance": "intents-1", "module": "intents_module", "implementation": {
-          "strategy": "hosted_dynamic", "placement": "process", "artifact": """ &
-        diagArtifact("intents_module", libPath("intents_module")) & "}}"
+      let entry = intentsEntry()
       # root32(8): a presenter method; 5, 4, 3: the three requester methods.
       let requesters = @[root32(5), root32(4), root32(3)]
       proc intentsOf(withReq: bool): string =
@@ -2414,6 +2616,10 @@ when defined(posix):
       # S3 names no placement, so policy admits a sandbox start that holds
       # host-ambient alone; the sandbox refuses it (PERMISSIONS.md l.196).
       check on.allows(startReq(CtlInstance, "sandbox", amb))
+      # [Fable's Stage 2 review, S3] The case S3 must keep: a sandbox start with
+      # empty settings, which no OS permission rule covers.
+      checkpoint "sandbox, empty settings"
+      check on.allows(startReq(CtlInstance, "sandbox", @[]))
       on.closeCa()
 
       # Without the rule (v2, no ui_views): the same sandbox starts refused.
@@ -2425,4 +2631,7 @@ when defined(posix):
       check not off.allows(startReq(CtlInstance, "sandbox", all))
       # Its planted control: the same Authority starts with host-ambient (S3).
       check off.allows(startReq(CtlInstance, "process", amb))
+      # [S3] Without S19 too: the sandbox start with empty settings.
+      checkpoint "no S19, sandbox, empty settings"
+      check off.allows(startReq(CtlInstance, "sandbox", @[]))
       off.closeCa()

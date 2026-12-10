@@ -203,7 +203,9 @@ lcn.dc_cli = {
 ; - in_process: the package names whose views may run inside the shell's own
 ;   process (macOS and Windows have no confined view host); any other app's view
 ;   is refused there. Changed offline only.
-; - intents: the intents module's instance, its primary contract root, and the
+; - intents: the intents module's instance (a modules entry, whose configuration
+;   binds its presenter and requesters), its contract root (which that entry
+;   states, as primary_contract or in implements), and the
 ;   declaration roots of its presenter methods and events, which only
 ;   basecamp_shell is granted; requester_methods, the roots of the requester
 ;   methods basecamp_shell may call as well (invoke_intent, get_intent_result,

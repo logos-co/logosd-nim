@@ -62,6 +62,7 @@ type
       ## before `issueLock` and `lock`, never under them
     statusLock: Lock ## `status` alone; never held across a call
     viewsOn: bool ## daemon-config `ui_views` and a composed Package Manager
+    uiViews: bool ## daemon-config `ui_views`, with or without a Package Manager
     pmStateDir: cstring ## the Package Manager's state directory (G977)
     viewIdleMs: int
     inProcess: SharedBuf ## `ui_views.in_process`, a CBOR array of names
@@ -974,34 +975,50 @@ proc setBuiltins*(
     mgr.builtins = allocBuf(encodeCbor(CborValue(kind: ckArray, items: items)))
     freeBuf(mgr.inProcess)
     mgr.inProcess = allocBuf(encodeCbor(CborValue(kind: ckArray, items: names)))
+    mgr.uiViews = true
 
 proc builtinsOf*(mgr: PinManager): seq[BuiltinApp] =
-  ## [G984] The configured pairs; none without `ui_views`.
+  ## [G984] The configured pairs; none without `ui_views`. [Fable's Stage 2
+  ## review] The buffer is logosd's own, written by `setBuiltins`: one that
+  ## does not read back is a defect, never "no built-in apps", which would
+  ## pass every G984 check.
   if mgr == nil:
     return
   withLock mgr.lock:
     if mgr.builtins.len == 0:
       return
     let v = decodeCbor(bytesOf(mgr.builtins))
-    if v.isOk and v.get.kind == ckArray:
-      for x in v.get.items:
-        if x.kind == ckArray and x.items.len == 6 and x.items[3].kind == ckBytes:
-          result.add(
-            BuiltinApp(
-              app: x.items[0].text,
-              backend: x.items[1].text,
-              module: x.items[2].text,
-              root: x.items[3].bytes,
-              pair: x.items[4].text,
-              view: x.items[5].text,
-            )
-          )
+    if v.isErr or v.get.kind != ckArray:
+      raiseAssert "the built-in apps buffer does not decode"
+    for x in v.get.items:
+      if x.kind != ckArray or x.items.len != 6 or x.items[3].kind != ckBytes:
+        raiseAssert "the built-in apps buffer holds an entry of another shape"
+      for i in [0, 1, 2, 4, 5]:
+        if x.items[i].kind != ckText:
+          raiseAssert "the built-in apps buffer holds an entry of another shape"
+      result.add(
+        BuiltinApp(
+          app: x.items[0].text,
+          backend: x.items[1].text,
+          module: x.items[2].text,
+          root: x.items[3].bytes,
+          pair: x.items[4].text,
+          view: x.items[5].text,
+        )
+      )
 
 proc viewsOn*(mgr: PinManager): bool =
   if mgr == nil:
     return false
   withLock mgr.lock:
     result = mgr.viewsOn
+
+proc uiViewsOn*(mgr: PinManager): bool =
+  ## Daemon-config `ui_views`, whether or not a Package Manager is composed.
+  if mgr == nil:
+    return false
+  withLock mgr.lock:
+    result = mgr.uiViews
 
 proc viewIdleMsOf*(mgr: PinManager): int =
   withLock mgr.lock:
