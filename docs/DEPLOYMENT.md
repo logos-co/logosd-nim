@@ -951,7 +951,13 @@ Item 15.
   lets the owner's `logosctl` instance start a `sandbox` instance with the OS permissions its settings
   hold, and nothing more. **Not built yet:** the Runtime's run-time pins select `process`, so an installed
   application's backend still runs there. Windows has no `sandbox`, so such a session there will run no
-  third-party package.
+  third-party package. **Linux 6.2 is the minimum for third-party applications** (the owner's "Kernel 6.2+
+  only", 2026-12-09; core G996): `sandbox` needs Landlock ABI 3, so on kernels 5.13-6.1, which do have
+  Landlock (Debian 12's 6.1, Ubuntu 22.04's first kernel 5.15), it is not offered and every third-party
+  backend's start is refused (`NOT_AUTHORISED`, `authority-evaluation-failed`). From core's G996 (Track B
+  fixes, not in the core this logosd pins yet) the Runtime writes the reason once per start as a
+  diagnostic ("the sandbox placement is not offered here: …"); `view-pairs` and the start's answer do not
+  carry it yet.
 - **A UI application's resource** (PM l.1182-1183, the access convention; G977). A package is a UI
   application when its signed record has a `basecamp-app-meta` artifact (`lcn.basecamp_app_meta.v1`). At
   `module create --package` logosd reads it from the Package Manager's installation root, read-only,
