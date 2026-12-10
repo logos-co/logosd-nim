@@ -828,17 +828,20 @@ proc systemRules*(
           )
         )
       rules.add rule("allow", shellSubject, patterns)
-    # S18 [G967 on; plan §2.2]: as S8, the shell can start, stop and recover any
-    # basecamp_view instance, and cannot retire, reconfigure or change the
-    # permissions of one: its settings come from protected state only.
+    # S18 [G967 on; plan §2.2; G975]: as S8, the shell can start, stop and
+    # recover any basecamp_view instance, and cannot reconfigure or change the
+    # permissions of one: its settings come from protected state only. The
+    # retirement of a basecamp_view instance is logosd's own (the sweep, an
+    # undone pairing, uninstall) and goes out as this same instance, so policy
+    # cannot tell it from a client's (and a runtime-control deny names modules
+    # alone): the socket refuses a client's `retire_module` of any
+    # basecamp_view instance, basecamp_shell included, as it does a client's
+    # `create_module` of one (Fable's stage-2 points §4, question 3).
     rules.add denyRule(
       "target-denied",
       ctlSubject,
       rcScope(
-        [
-          "retire_module", "update_configuration", "apply_configuration",
-          "update_permission_settings",
-        ],
+        ["update_configuration", "apply_configuration", "update_permission_settings"],
         Opt.none(seq[string]),
         Opt.some(subjectOf("modules", [ViewModule])),
       ),

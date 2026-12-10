@@ -661,6 +661,27 @@ proc createsView(params: seq[byte]): bool =
     return false
   q.module == ViewModule
 
+proc retiresView(s: ptr Server, params: seq[byte]): Result[bool, string] =
+  ## [G975] A `retire_module` whose target is a `basecamp_view` instance, by
+  ## the Runtime's record of it (never its name). Bytes that do not decode are
+  ## the Runtime's to refuse.
+  let q = LogosNSRuntimeControlRetireModuleRequest.decode(params).valueOr:
+    return ok(false)
+  let id = q.target.module_instance_id
+  if id == ShellInstance:
+    return ok(true)
+  let list = LogosNSRuntimeControlListModulesRequest(instance: Opt.some(id)).encode.valueOr:
+    return err(error)
+  let lo = rcCall(s, "list_modules", list, MaxDeadlineMs)
+  if lo.code != ecOk:
+    return err("list_modules: " & lo.message.get($lo.code))
+  let r = LogosNSRuntimeControlListModulesResponse.decode(lo.response).valueOr:
+    return err("list_modules does not decode: " & error)
+  for m in r.modules:
+    if m.instance == Opt.some(id) and m.module == ViewModule:
+      return ok(true)
+  ok(false)
+
 proc createView(s: ptr Server, pair: string): Result[string, string] =
   ## logosd's own `create_module` of `basecamp_view`, through the composed
   ## declaration: the Runtime gives the id (RUNTIME l.3492).
@@ -1566,8 +1587,23 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
         checkStartTarget(s, kind, rc.params)
       else:
         Result[void, string].ok()
-    # [G975; Fable's §4 question 3] basecamp_view instances are logosd's own.
+    # [G975; Fable's §4 question 3] basecamp_view instances are logosd's own:
+    # a client neither creates nor retires one (a lookup that fails refuses).
     let clientView = kind == LcnCtlMethodKind.Create_module and createsView(rc.params)
+    let clientRetire =
+      if kind == LcnCtlMethodKind.Retire_module and currentPinManager().viewsOn:
+        let v = retiresView(s, rc.params)
+        if v.isErr:
+          Opt.some("its target could not be looked up: " & v.error)
+        elif v.get:
+          Opt.some(
+            ViewModule & " instances are logosd's own; `logosctl revoke-auto-grants " &
+              "--package` removes an app's view"
+          )
+        else:
+          Opt.none(string)
+      else:
+        Opt.none(string)
     # [G977; plan §2.2 steps 1-2] A UI app's create is checked, and its pair
     # written `creating`, before the create reaches the Runtime; one pairing
     # at a time, until its pair is `ready` or gone.
@@ -1595,6 +1631,13 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
         s.production, uint8(ord(ecInvalidParams)), Opt.some(msg), Opt.none(seq[byte])
       )
       outcome = $ecInvalidParams
+    elif clientRetire.isSome:
+      let msg = clipped("retire_module refused: " & clientRetire.get)
+      logWarn("logosctl: " & msg)
+      result = rcErrorReply(
+        s.production, uint8(ord(ecNotAuthorised)), Opt.some(msg), Opt.none(seq[byte])
+      )
+      outcome = $ecNotAuthorised
     elif clientView:
       let msg =
         "create_module refused: " & ViewModule & " instances are logosd's own; " &

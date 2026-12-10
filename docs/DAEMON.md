@@ -625,8 +625,11 @@ When logosd composes the CLI module `lcn_call` (§7a), it adds five more:
   (`consumer-denied`) (**S16**); it may discover,
   route to and call its targets, the Package Manager's read methods and `installed_packages_changed_event`
   and, with `ui_views.intents`, that instance's presenter methods and events, each scope naming the
-  provider (**S17**); `logosctl` may not retire, reconfigure, apply the configuration of or change the
-  permission settings of any instance of module `basecamp_view` (**S18**).
+  provider (**S17**); `logosctl` may not reconfigure, apply the configuration of or change the
+  permission settings of any instance of module `basecamp_view` (**S18**). A `basecamp_view`
+  instance's retirement is logosd's own and goes out as the same instance, so the `logosctl` socket
+  refuses a client's `retire_module` of one, `basecamp_shell` included (`not-authorised`; G975), as it
+  refuses a client's `create_module` of `basecamp_view`.
 - **S19** (with `ui_views` under `permission-profile.v2`; DECISIONS G973; Fable's stage-2 points §6):
   `logosctl` may `start` any local instance into `sandbox` (mode `local-transport`) with any of profile
   v2's OS-enforced permissions (`fs-read`, `fs-write`, `net-outbound`, `net-listen`, `process-spawn`,
@@ -2256,8 +2259,9 @@ instance.
   `ui_views.intents`, the presenter methods and events of the named `intents_module` instance. Rules S16
   to S18 (§5): the route methods of Runtime Control only, no Runtime Control event and no execution
   authority (S16); discover, route and call access to its targets, providers named (S17); `logosctl` is
-  refused `retire_module`, `update_configuration`, `apply_configuration` and
-  `update_permission_settings` on module `basecamp_view` (S18).
+  refused `update_configuration`, `apply_configuration` and `update_permission_settings` on module
+  `basecamp_view` (S18); a client's `retire_module` of a `basecamp_view` instance is refused at the
+  socket.
 - **View instances** (shape `view`), one per UI application, created with the application by
   `logosctl module create --package` (the pairing, below): `<session>/run/views/v<pair>.sock`, one view
   connection and one shell connection at a time, the application's backend as the only target. A view's
