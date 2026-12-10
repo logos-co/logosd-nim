@@ -138,7 +138,11 @@ lcn.ctl_daemon_info = {
   socket: tstr,
 }
 
-; [G975] revision: view-pairs.cbor's. in_process: ui_views.in_process (G972).
+; [G975] revision: view-pairs.cbor's. in_process (G972): the apps marked now,
+; whose views may open with no confined view host: each built-in app
+; ui_views.in_process names, and [G1050] each package of
+; ui_views.in_process_packages whose pair is ready with a backend that runs that
+; package under that signer's key.
 ; Each pair: socket, the absolute path its view binds; usable, whether its view
 ; may start in this run (its input set), and reason when it may not;
 ; configured, a built-in app's pair, stated by ui_views.builtin_apps (G984).

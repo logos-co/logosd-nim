@@ -514,7 +514,10 @@ proc assembleDaemon*(
   if c.uiViews.isSome:
     # [G984] the configured pairs: the start gate, the sweep, view-pairs and
     # the refusals read them
-    pinMgr.setBuiltins(c.uiViews.get.builtinApps, c.uiViews.get.inProcess)
+    pinMgr.setBuiltins(
+      c.uiViews.get.builtinApps, c.uiViews.get.inProcess,
+      c.uiViews.get.inProcessPackages,
+    )
   setPinManager(pinMgr)
   var pmRel: PmReloader = nil
   if c.pm.isSome and comp.appConfig.protected_inputs.isSome:

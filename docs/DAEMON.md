@@ -329,9 +329,21 @@ lcn.dc_cli = {
 ; - system_packages: the package names whose backends keep the placement their
 ;   manifest asks; any other package's backend runs in sandbox (Windows: is
 ;   refused unless the development switch is on). Changed offline only.
-; - in_process: the package names whose views may run inside the shell's own
-;   process (macOS and Windows have no confined view host); any other app's view
-;   is refused there. Changed offline only.
+; - in_process: the built-in apps (builtin_apps) whose views may open with no
+;   confined view host, which no system has yet: in the shell's own process
+;   where there is no view host (macOS, Windows), in an unconfined one where
+;   there is (Linux). A name that is no built-in app is refused [G1050].
+;   Changed offline only.
+; - in_process_packages [G1050]: the packages whose views may open so, each
+;   with its signer's public key (the 48-byte key logosctl prints as the
+;   verified signer). The mark holds only while the package's backend runs
+;   under that key, so another publisher's package of the same name is never
+;   marked. No package twice, none with a built-in app's name. Changed offline
+;   only.
+;   A marked view has the shell's whole authority in its process, and the
+;   person's in an unconfined view host (G972): its screens can write any file
+;   you can.
+; - Basecamp opens no other package's view until a view host is confined.
 ; - intents: the intents module's instance (a modules entry, whose configuration
 ;   binds its presenter and requesters), its contract root (which that entry
 ;   states, as primary_contract or in implements), and the
@@ -352,8 +364,13 @@ lcn.dc_ui_views = {
   ? auto_start: bool,
   ? system_packages: [* tstr .size (1..128)],
   ? in_process: [* tstr .size (1..128)],
+  ? in_process_packages: [* lcn.dc_in_process_package],
   ? intents: lcn.dc_ui_views_intents,
   ? builtin_apps: [* lcn.dc_builtin_app],
+}
+lcn.dc_in_process_package = {
+  package: tstr .size (1..128),
+  signer: bstr .size 48,
 }
 lcn.dc_builtin_app = {
   app: tstr .size (1..128),
@@ -1610,7 +1627,11 @@ lcn.ctl_daemon_info = {
   socket: tstr,
 }
 
-; [G975] revision: view-pairs.cbor's. in_process: ui_views.in_process (G972).
+; [G975] revision: view-pairs.cbor's. in_process (G972): the apps marked now,
+; whose views may open with no confined view host: each built-in app
+; ui_views.in_process names, and [G1050] each package of
+; ui_views.in_process_packages whose pair is ready with a backend that runs that
+; package under that signer's key.
 ; Each pair: socket, the absolute path its view binds; usable, whether its view
 ; may start in this run (its input set), and reason when it may not;
 ; configured, a built-in app's pair, stated by ui_views.builtin_apps (G984).
@@ -2463,9 +2484,27 @@ created. Nothing removes one online: `revoke-auto-grants` naming the app, its ba
 are refused (`not-authorised`); it changes with `ui_views.builtin_apps`. `ui_views.in_process` may name
 it. The pair record does not hold it.
 
-`logosctl view-pairs` (op `view-pairs`) answers the record's revision, `ui_views.in_process`, and per
-pair its id, app, instances, socket path, state, and whether its view may start in this run (with the
-reason when not); the built-in apps' pairs come first, `ready`, usable, with `configured: true`.
+**The mark ([G1050]; Fable's ruling on the QML write hole, point 5).** No system has a confined view host
+yet, so Basecamp opens an app's view only when it is marked:
+- in its own process where there is no view host (macOS, Windows), with the shell's whole authority;
+- in an unconfined view host where there is one (Linux), with the person's.
+
+Either way, a marked app's screens can write any file you can (G972).
+- `ui_views.in_process` names built-in apps only. A built-in app's name is safe as a mark, since no
+  package may take it.
+- A package is marked in `ui_views.in_process_packages`, with its signer's public key.
+- **When a package mark holds:** while the package's pair is `ready` and its backend's verified handoff
+  names that package and that key (and the package signing profile). It does not hold when:
+  - another publisher's package of the same name is installed after a removal;
+  - a trust file lets a second anchor sign the name;
+  - the backend's handoff cannot be read.
+- The marked names are computed at each `view-pairs` answer.
+- **Not closed:** the shell reads `view-pairs`, then loads the app's files. A removal and a new install
+  between the two are the shell's to notice, by the pair or the revision it read.
+
+`logosctl view-pairs` (op `view-pairs`) answers the record's revision, the apps marked now (`in_process`,
+above), and per pair its id, app, instances, socket path, state, and whether its view may start in this
+run (with the reason when not); the built-in apps' pairs come first, `ready`, usable, with `configured: true`.
 Without `ui_views`, or without a composed Package Manager and with no built-in app, it answers
 `not-ready`. [G1034] A `ready` pair whose backend's package version is no longer installed is not
 usable, with the reason "its backend's package P@V is not installed; installing that version again

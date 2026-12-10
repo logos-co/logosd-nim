@@ -308,6 +308,35 @@ when defined(posix) or defined(windows):
         entryOf("logos.uiplug", "1.0.0", locator = "fetch-fake/state/uiplug-1.0.0"),
       ]
     )
+    # [G1050] the same app, name and version, from another publisher
+    uiMeter100Key2 = buildModuleLgx(
+      "logos.uimeter",
+      "1.0.0",
+      "meter_module",
+      "meter",
+      meterBytes,
+      meterRoot,
+      "org2",
+      orgKey2,
+      extra = @[
+        (UiAppMetaId, "data", "ui/basecamp-app.cbor", uiMeta),
+        (
+          "qml-main",
+          "resource",
+          "ui/qml/Main.qml",
+          bytesOf("import QtQuick\nItem {}\n"),
+        ),
+      ],
+    )
+    uiObjects2 = uiObjects & @[("uimeter2-1.0.0", uiMeter100Key2)]
+    uiCatalog2 = catalogBytes(
+      [
+        entryOf("logos.meter", "1.0.0", locator = "fetch-fake/state/meter-1.0.0"),
+        entryOf("logos.uimeter", "1.0.0", locator = "fetch-fake/state/uimeter2-1.0.0"),
+        entryOf("logos.uiplug", "1.0.0", locator = "fetch-fake/state/uiplug-1.0.0"),
+      ],
+      sequence = 2'u64,
+    )
     viewArt = viewArtifact()
     rotatedObjects = @[("meter-1.0.0", meter100Key2), ("meter-2.0.0", meter200)]
     rotatedCatalog = catalogBytes(
@@ -1350,6 +1379,101 @@ when defined(posix) or defined(windows):
       checkpoint vraw2
       for m in vj{"result"}{"modules"}.getElems:
         check m{"instance"}.getStr != view
+      check stopDaemonProc(d) == 0
+
+    test "[G1050; Fable's ruling on the QML write hole, point 5] the in-process mark names its signer: another publisher's package of the same name is not marked":
+      let c = newCase()
+      var dc = baseConfig(allowPins = true, catalogDoc = uiCatalog)
+      proc markFor(key: openArray[byte]): LcnDcUiViews =
+        LcnDcUiViews(
+          artifact: Opt.some(viewArt),
+          in_process_packages:
+            Opt.some(@[LcnDcInProcessPackage(package: "logos.uimeter", signer: @key)]),
+        )
+
+      dc.ui_views = Opt.some(markFor(orgPub1))
+      check c.initWith(dc).code == 0
+      c.stock(catalogDoc = uiCatalog, objs = uiObjects)
+      # The trust file lets a second publisher sign the name.
+      c.addAnchor("org1", orgPub1, "logos.meter", "logos.uimeter", "logos.uiplug")
+      c.addAnchor("org2", orgPub2, "logos.uimeter")
+      var d = c.readyWithCatalog(pkgCheck = "logos.uimeter")
+      c.installPackage(d, "logos.uimeter", "1.0.0")
+      proc marked(): seq[string] =
+        let (pc, j, raw) = c.ctlJson("view-pairs")
+        checkpoint raw
+        check pc == 0
+        for x in j{"result"}{"in_process"}.getElems:
+          result.add(x.getStr)
+
+      proc pairApp(key: string): string =
+        ## The pairing; the backend's instance.
+        let (_, ij, _) = c.ctlJson("package", "inspect", "logos.uimeter", "1.0.0")
+        let root =
+          ij{"result"}{"inspection"}{"manifest_commitment"}{"value_root"}.getStr
+        let (gc, gj, graw) = c.ctlJson(
+          "module", "create", "meter_module", "--package", "logos.uimeter@1.0.0",
+          "--expect-commitment", root, "--request-key", key,
+        )
+        checkpoint graw
+        check gc == 0
+        gj{"result"}{"verified_selection"}{"signer"}{"public_key"}.getStr
+
+      # No pair: nothing is marked.
+      check marked().len == 0
+      # org1's package under org1's mark: the mark holds.
+      check pairApp("mk-1") == hexOf(orgPub1)
+      check marked() == @["logos.uimeter"]
+
+      # The app is removed: its pair, its pin, its package.
+      let (uc, _, uraw) = c.ctlJson("revoke-auto-grants", "--package", "logos.uimeter")
+      checkpoint uraw
+      check uc == 0
+      discard c.ctl("clear-package-pin", "meter_module")
+      let (_, lj, _) = c.ctlJson("module", "ls", "--module", "meter_module")
+      for m in lj{"result"}{"modules"}.getElems:
+        check c.ctl("module", "retire", m{"instance"}.getStr).code == 0
+      let rm = c.ctl("package", "remove", "logos.uimeter", "1.0.0")
+      checkpoint rm.stderr
+      check rm.code == 0
+      check marked().len == 0
+      check stopDaemonProc(d) == 0
+
+      # Another publisher's logos.uimeter@1.0.0 is installed and paired.
+      c.stock(uiCatalog2, uiObjects2)
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          var pm = dc.package_manager.get
+          pm.catalog.digest = @(blake3(uiCatalog2))
+          dc.package_manager = Opt.some(pm)
+      )
+      d = c.readyWithCatalog(pkgCheck = "logos.uimeter")
+      c.installPackage(d, "logos.uimeter", "1.0.0")
+      check pairApp("mk-2") == hexOf(orgPub2)
+      # Planted: a mark by name alone would hold here. It names org1's key.
+      let (pc2, pj2, praw2) = c.ctlJson("view-pairs")
+      checkpoint praw2
+      check pc2 == 0
+      check pj2{"result"}{"pairs"}.getElems.len == 1
+      check pj2{"result"}{"pairs"}[0]{"app"}.getStr == "logos.uimeter"
+      check pj2{"result"}{"in_process"}.getElems.len == 0
+      check stopDaemonProc(d) == 0
+
+      # Control: the mark names org2's key, and holds.
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          dc.ui_views = Opt.some(markFor(orgPub2))
+      )
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      check eventually(
+        "the mark of org2's key holds",
+        d,
+        proc(): bool =
+          let (_, j, _) = c.ctlJson("view-pairs")
+          let xs = j{"result"}{"in_process"}.getElems
+          xs.len == 1 and xs[0].getStr == "logos.uimeter",
+      )
       check stopDaemonProc(d) == 0
 
     proc viewReady(c: Case, d: Child, view, socket: string): bool =

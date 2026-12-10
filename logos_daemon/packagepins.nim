@@ -66,6 +66,9 @@ type
     pmStateDir: cstring ## the Package Manager's state directory (G977)
     viewIdleMs: int
     inProcess: SharedBuf ## `ui_views.in_process`, a CBOR array of names
+    inProcessPkgs: SharedBuf
+      ## [G1050] `ui_views.in_process_packages`, checked: a CBOR array of
+      ## [package, signer]
     builtins: SharedBuf
       ## [G984] `ui_views.builtin_apps`, checked: a CBOR array of
       ## [app, backend, module, root, pair, view]
@@ -499,6 +502,7 @@ proc freePinManager*(mgr: PinManager) =
     return
   freeBuf(mgr.ctxCbor)
   freeBuf(mgr.inProcess)
+  freeBuf(mgr.inProcessPkgs)
   freeBuf(mgr.builtins)
   freeBuf(mgr.status)
   freeText(mgr.sessionDir)
@@ -988,15 +992,22 @@ proc setViews*(
     mgr.viewsOn = true
 
 proc setBuiltins*(
-    mgr: PinManager, apps: openArray[BuiltinApp], inProcess: openArray[string]
+    mgr: PinManager,
+    apps: openArray[BuiltinApp],
+    inProcess: openArray[string],
+    inProcessPackages: openArray[InProcessPackage],
 ) =
-  ## [G984] With `ui_views`, before `runtimeStart`: the configured pairs and
-  ## `ui_views.in_process`, whether or not a Package Manager is composed.
+  ## [G984] With `ui_views`, before `runtimeStart`: the configured pairs,
+  ## `ui_views.in_process` and ([G1050]) `ui_views.in_process_packages`,
+  ## whether or not a Package Manager is composed.
   if mgr == nil:
     return
   var names: seq[CborValue]
   for x in inProcess:
     names.add(cbor(x))
+  var marks: seq[CborValue]
+  for x in inProcessPackages:
+    marks.add(CborValue(kind: ckArray, items: @[cbor(x.package), cbor(x.signer)]))
   var items: seq[CborValue]
   for b in apps:
     items.add(
@@ -1017,6 +1028,8 @@ proc setBuiltins*(
     mgr.builtins = allocBuf(encodeCbor(CborValue(kind: ckArray, items: items)))
     freeBuf(mgr.inProcess)
     mgr.inProcess = allocBuf(encodeCbor(CborValue(kind: ckArray, items: names)))
+    freeBuf(mgr.inProcessPkgs)
+    mgr.inProcessPkgs = allocBuf(encodeCbor(CborValue(kind: ckArray, items: marks)))
     mgr.uiViews = true
 
 proc builtinsOf*(mgr: PinManager): seq[BuiltinApp] =
@@ -1073,6 +1086,30 @@ proc inProcessOf*(mgr: PinManager): seq[string] =
       for x in v.get.items:
         if x.kind == ckText:
           result.add(x.text)
+
+func markHolds*(h: InstanceHandoffInfo, m: InProcessPackage): bool =
+  ## [G1050] An in-process mark holds for a verified handoff of the marked
+  ## package under the mark's signer key, in the package signing profile.
+  h.resolved and h.package == m.package and h.signerProfile == PackageSigningProfileId and
+    h.signerPublicKey == m.signer
+
+proc inProcessPackagesOf*(mgr: PinManager): seq[InProcessPackage] =
+  ## [G1050] The package marks; none without `ui_views`. The buffer is logosd's
+  ## own, written by `setBuiltins`: one that does not read back is a defect,
+  ## never "no marks".
+  if mgr == nil:
+    return
+  withLock mgr.lock:
+    if mgr.inProcessPkgs.len == 0:
+      return
+    let v = decodeCbor(bytesOf(mgr.inProcessPkgs))
+    if v.isErr or v.get.kind != ckArray:
+      raiseAssert "the in-process packages buffer does not decode"
+    for x in v.get.items:
+      if x.kind != ckArray or x.items.len != 2 or x.items[0].kind != ckText or
+          x.items[1].kind != ckBytes:
+        raiseAssert "the in-process packages buffer holds an entry of another shape"
+      result.add(InProcessPackage(package: x.items[0].text, signer: x.items[1].bytes))
 
 proc sessionOf*(mgr: PinManager): Session =
   ## Set once, at `newPinManager`.

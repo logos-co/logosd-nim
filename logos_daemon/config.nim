@@ -87,7 +87,10 @@ const
   DefaultCliWorkers* = 8 ## [G344] `cli`
   MaxCliStreams* = 64
   DefaultCliStreams* = 8
-  MaxViewsPackages* = 256 ## [IMPL] `ui_views.system_packages`, `ui_views.in_process`
+  MaxViewsPackages* = 256
+    ## [IMPL] `ui_views.system_packages`, `ui_views.in_process`, and
+    ## `ui_views.in_process_packages`, each
+  PackageSignerKeyLen* = 48 ## [G1050] PKG's `package_signer.public_key`
   MaxIntentsRoots* = 64 ## [IMPL] `ui_views.intents`'s presenter roots
   MaxBuiltinApps* = 16 ## [IMPL] `ui_views.builtin_apps`
   BuiltinPairDomain* = "logos-core-nim.builtin-view-pair.v1"
@@ -136,12 +139,19 @@ type
     pair*: string ## logosd's, from the app's name: stable across starts
     view*: string ## logosd's id of the app's view instance
 
+  InProcessPackage* = object
+    ## [G1050] one `ui_views.in_process_packages` entry: the mark holds while
+    ## the package's backend runs under this signer's key.
+    package*: string
+    signer*: seq[byte] ## the package signer's public key, 48 bytes
+
   UiViewsSettings* = object ## [G967 on] the `ui_views` section, checked
     artifact*: Opt[LcnAppArtifact] ## none: the library installed with logosd
     socketDir*: string ## empty: `run/`
     idleTimeoutMs*: int
     autoStart*: bool
     systemPackages*, inProcess*: seq[string]
+    inProcessPackages*: seq[InProcessPackage] ## [G1050]
     intents*: Opt[IntentsTarget]
     builtinApps*: seq[BuiltinApp] ## [G984]
 
@@ -814,6 +824,44 @@ proc checkPackageNames(
     return err(what & " names more than " & $MaxViewsPackages & " packages")
   ok(names.get(@[]))
 
+proc checkInProcess(x: LcnDcUiViews, c: var UiViewsSettings): Result[void, string] =
+  ## [G1050; Fable's ruling on the QML write hole, point 5] A view in the
+  ## shell's process can write any file the person can. A built-in app is
+  ## marked by its name, which no package may take (G984). A package is marked
+  ## with its signer's key, so another publisher's package of the same name is
+  ## never marked.
+  var builtin = initHashSet[string]()
+  for b in c.builtinApps:
+    builtin.incl(b.app)
+  for n in c.inProcess:
+    if n notin builtin:
+      return err(
+        "ui_views.in_process names " & n &
+          ", which is no built-in app; a package is marked in " &
+          "ui_views.in_process_packages, with its signer's key"
+      )
+  let xs = x.in_process_packages.get(@[])
+  if xs.len > MaxViewsPackages:
+    return err(
+      "ui_views.in_process_packages names more than " & $MaxViewsPackages & " packages"
+    )
+  var seen = initHashSet[string]()
+  for e in xs:
+    if seen.containsOrIncl(e.package):
+      return err("ui_views.in_process_packages names " & e.package & " twice")
+    if e.package in builtin:
+      return err(
+        "ui_views.in_process_packages names " & e.package &
+          ", a built-in app's name; ui_views.in_process marks a built-in app"
+      )
+    if e.signer.len != PackageSignerKeyLen:
+      return err(
+        "ui_views.in_process_packages: " & e.package & "'s signer is not a " &
+          $PackageSignerKeyLen & "-byte public key"
+      )
+    c.inProcessPackages.add(InProcessPackage(package: e.package, signer: e.signer))
+  ok()
+
 proc checkRoots(xs: seq[seq[byte]], what: string): Result[void, string] =
   if xs.len > MaxIntentsRoots:
     return err(what & " holds more than " & $MaxIntentsRoots & " roots")
@@ -987,6 +1035,7 @@ proc checkUiViews(dc: LcnDaemonConfig): Result[Opt[UiViewsSettings], string] =
       )
     )
   ?checkBuiltinApps(dc, x.builtin_apps.get(@[]), c)
+  ?checkInProcess(x, c)
   ok(Opt.some(c))
 
 proc checkAudit(

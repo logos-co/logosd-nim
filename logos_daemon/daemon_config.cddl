@@ -200,9 +200,21 @@ lcn.dc_cli = {
 ; - system_packages: the package names whose backends keep the placement their
 ;   manifest asks; any other package's backend runs in sandbox (Windows: is
 ;   refused unless the development switch is on). Changed offline only.
-; - in_process: the package names whose views may run inside the shell's own
-;   process (macOS and Windows have no confined view host); any other app's view
-;   is refused there. Changed offline only.
+; - in_process: the built-in apps (builtin_apps) whose views may open with no
+;   confined view host, which no system has yet: in the shell's own process
+;   where there is no view host (macOS, Windows), in an unconfined one where
+;   there is (Linux). A name that is no built-in app is refused [G1050].
+;   Changed offline only.
+; - in_process_packages [G1050]: the packages whose views may open so, each
+;   with its signer's public key (the 48-byte key logosctl prints as the
+;   verified signer). The mark holds only while the package's backend runs
+;   under that key, so another publisher's package of the same name is never
+;   marked. No package twice, none with a built-in app's name. Changed offline
+;   only.
+;   A marked view has the shell's whole authority in its process, and the
+;   person's in an unconfined view host (G972): its screens can write any file
+;   you can.
+; - Basecamp opens no other package's view until a view host is confined.
 ; - intents: the intents module's instance (a modules entry, whose configuration
 ;   binds its presenter and requesters), its contract root (which that entry
 ;   states, as primary_contract or in implements), and the
@@ -223,8 +235,13 @@ lcn.dc_ui_views = {
   ? auto_start: bool,
   ? system_packages: [* tstr .size (1..128)],
   ? in_process: [* tstr .size (1..128)],
+  ? in_process_packages: [* lcn.dc_in_process_package],
   ? intents: lcn.dc_ui_views_intents,
   ? builtin_apps: [* lcn.dc_builtin_app],
+}
+lcn.dc_in_process_package = {
+  package: tstr .size (1..128),
+  signer: bstr .size 48,
 }
 lcn.dc_builtin_app = {
   app: tstr .size (1..128),

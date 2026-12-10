@@ -945,11 +945,22 @@ Item 15.
   provider alone. The limit holds where an operator binds the catalog to the HTTPS fetch module; Logos
   Basecamp's managed mode binds it to the local store (binding `local`, instance `local_store`), where a
   locator names an object the store already holds and nothing is fetched.
-- **In-process applications** (G972, owner's choice). On macOS and Windows Basecamp runs an application's
-  QML inside its own process only when the operator lists the package (or the built-in application) in
-  `ui_views.in_process` (protected, offline); `logosctl view-pairs` reports the list. Such an application
-  holds the shell's whole authority, the owner's `logosctl.sock` included: its view instance gives
-  attribution, not isolation.
+- **Marked applications** (G972, owner's choice; G1050). No system has a confined view host yet (Basecamp's
+  `confinementAvailable()` is false), so Basecamp opens an application's view only when the operator marks
+  it:
+  - on macOS and Windows, in Basecamp's own process;
+  - on Linux, in an unconfined view host.
+
+  Both marks are protected and changed offline:
+  - a built-in application, by name, in `ui_views.in_process`;
+  - a package, by name and its signer's public key, in `ui_views.in_process_packages`. That mark holds
+    only while the package's backend runs under that key, so another publisher's package of the same
+    name is never marked.
+
+  `logosctl view-pairs` reports the applications marked now. In Basecamp's process such an application
+  holds the shell's whole authority, the owner's `logosctl.sock` included; in an unconfined view host it
+  holds the person's. Either way, **its screens can write any file you can.** Its view instance gives
+  attribution, not isolation. (The field keeps its name, `in_process`, on Linux too.)
 - **Placement of package instances** (G973, owner's choice: "screens only"). In a `ui_views` session every
   package instance that is not a system package (`ui_views.system_packages`) is to run in `sandbox`.
   The policy part is built: under `permission-profile.v2` the system rule S19 ([DAEMON.md](DAEMON.md) §5)

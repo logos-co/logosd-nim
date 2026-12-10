@@ -4,7 +4,8 @@
 ## daemon-config `ui_views`, which composes `basecamp_shell`. The view-instance
 ## shape (pairing, files) is driven end to end with pairing (S2-4).
 
-import std/[algorithm, monotimes, os, random, strutils, tables, tempfiles, times]
+import
+  std/[algorithm, monotimes, os, random, sequtils, strutils, tables, tempfiles, times]
 import unittest2
 import results
 import logos_sdk_common/base/hex
@@ -1102,6 +1103,61 @@ suite "ui_views.unit: daemon-config ui_views and basecamp_shell's composition":
         views.add(m.instance)
     check views == @[ShellInstance]
     check plain.config.uiViews.get.builtinApps.len == 0
+
+  test "[G1050; Fable's ruling on the QML write hole, point 5] in_process marks built-in apps only; a package's mark names its signer":
+    let pmRoot = root32(0x61)
+    let apps = @[
+      LcnDcBuiltinApp(
+        app: "logos.package_manager_ui", backend: "pm-ui-be", contract_root: pmRoot
+      )
+    ]
+    let extra = @[moduleEntry("pm-ui-be", "package_manager_ui", pmRoot)]
+    let key = newSeqWith(48, 7'u8)
+    proc mark(pkg: string, k: seq[byte]): string =
+      """{"package": """" & pkg & """", "signer": h'""" & hexOf(k) & "'}"
+
+    proc load(inProcess, packages: string): Result[Prepared, string] =
+      preparedWith(
+        """{"artifact": """ & viewArt & """, "in_process": [""" & inProcess &
+          """], "in_process_packages": [""" & packages & "]}",
+        apps,
+        extra,
+      )
+
+    proc refused(inProcess, packages, why: string): bool =
+      let p = load(inProcess, packages)
+      if p.isOk:
+        checkpoint "loaded, expected: " & why
+        return false
+      checkpoint p.error
+      why in p.error
+
+    # Control: a built-in app by name, a package with its signer's key.
+    let ok = load("\"logos.package_manager_ui\"", mark("logos.uimeter", key))
+    check ok.isOk
+    if ok.isOk:
+      let uv = ok.get.config.uiViews.get
+      check uv.inProcess == @["logos.package_manager_ui"]
+      check uv.inProcessPackages ==
+        @[InProcessPackage(package: "logos.uimeter", signer: key)]
+    # A package's name in in_process: refused (the mark by name alone).
+    check refused("\"logos.uimeter\"", "", "which is no built-in app")
+    check refused(
+      "\"logos.package_manager_ui\", \"logos.uimeter\"",
+      mark("logos.other", key),
+      "logos.uimeter, which is no built-in app",
+    )
+    # A package marked twice, or under a built-in app's name.
+    check refused(
+      "", mark("logos.uimeter", key) & ", " & mark("logos.uimeter", key), "twice"
+    )
+    check refused("", mark("logos.package_manager_ui", key), "a built-in app's name")
+    # A signer that is not a 48-byte key.
+    let short = load("", mark("logos.uimeter", newSeqWith(32, 7'u8)))
+    check short.isErr
+    if short.isErr:
+      checkpoint short.error
+      check "signer" in short.error
 
   test "[G984; Fable's ruling, item 2] builtin_apps refused at load: a package-backed or absent backend, a reserved one, another root, twice, a taken view id, too many":
     let r = root32(0x41)

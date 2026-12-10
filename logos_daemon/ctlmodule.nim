@@ -1159,6 +1159,7 @@ proc viewPairsOf(mgr: PinManager): Result[LcnCtlViewPairsResult, (ErrorCode, str
     doc = readViewPairs(sess).valueOr:
       return err((ecModule, clipped("view-pairs.cbor: " & error)))
   var res = LcnCtlViewPairsResult(revision: doc.revision, in_process: mgr.inProcessOf)
+  let marks = mgr.inProcessPackagesOf
   for b in builtins:
     res.pairs.add(
       LcnCtlViewPair(
@@ -1175,11 +1176,23 @@ proc viewPairsOf(mgr: PinManager): Result[LcnCtlViewPairsResult, (ErrorCode, str
   for p in doc.pairs:
     var (usable, reason) = mgr.pairStatusOf(p.pair)
     let ready = p.state.kind == LcnViewPairStateKind.Ready
+    var mark = Opt.none(InProcessPackage)
+    for m in marks:
+      if m.package == p.app:
+        mark = Opt.some(m)
+    var h = Result[InstanceHandoffInfo, string].err("not read")
+    if ready and p.backend.isSome and (usable or mark.isSome):
+      h = mgr.handoffOf(p.backend.get)
+    if mark.isSome and h.isOk and markHolds(h.get, mark.get):
+      # [G1050; Fable's ruling on the QML write hole, point 5] The mark holds
+      # while the pair is ready and its backend runs the marked package under
+      # the mark's signer key: another publisher's package of the same name
+      # is not marked.
+      res.in_process.add(p.app)
     if ready and usable and p.backend.isSome:
       # [G1034; Fable, basecamp-app-upgrade.md, condition 3] A raw
       # remove_package, or `--even-if-held`, can take the backend's version
       # away: its next start would fail, so the app is not usable.
-      let h = mgr.handoffOf(p.backend.get)
       if h.isErr:
         (usable, reason) = (false, "its backend's handoff cannot be read: " & h.error)
       else:
