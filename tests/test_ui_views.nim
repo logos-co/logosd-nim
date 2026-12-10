@@ -4,7 +4,7 @@
 ## daemon-config `ui_views`, which composes `basecamp_shell`. The view-instance
 ## shape (pairing, files) is driven end to end with pairing (S2-4).
 
-import std/[algorithm, monotimes, os, random, strutils, tempfiles, times]
+import std/[algorithm, monotimes, os, random, strutils, tables, tempfiles, times]
 import unittest2
 import results
 import logos_sdk_common/base/hex
@@ -13,7 +13,15 @@ import logos_sdk_common/crypto/blake3
 import logos_sdk_common/iface/[accept, outcome]
 import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/testing/specdata
-from logos_core/authority/scopes import sortSet
+from logos_core/authority/scopes import sortSet, caContractInfo
+import logos_core/runtime/authz
+from logos_core/runtime/authscopes import evaluateRequest, AuthorityModule
+from logos_core/runtime/plumbing import InstanceHandoffInfo
+from logos_core/permissions import
+  profileV1, profileV2, PermissionSetting, HostAmbient, HostAmbientConstraints, FsRead,
+  FsWrite, NetListen, NetOutbound, ProcessSpawn, Resources
+from logos_sdk_common/hash/hashinput import Digest
+import logos_sdk_common/base/clock
 import logos_core/durable
 from logos_core/runtime/protinput import
   ProtectedInputName, removeProtectedInput, writeProtectedInput
@@ -21,13 +29,15 @@ import logos_core/transport/io/sock
 import
   ../logos_daemon/
     [compose, config, ctlwire, daemon_config_types, session, sessioninit, trustfile]
+from ../logos_daemon/packagepins import viewGrantScopes, AutoGrantSource
 import
-  ../logos_daemon/ui_views/[
-    files, pairs, server, ui_view_types, uiresource, viewsettings, wire,
-  ]
+  ../logos_daemon/ui_views/
+    [files, pairs, server, ui_view_types, uiresource, viewsettings, wire]
 
 when defined(posix):
   import std/posix
+  # Its `root`, `access` and `subject` would hide this file's locals of those names.
+  import logos_core/testing/authfixture except root, access, subject
   import ../logos_daemon/cli/fdpass
 
 when defined(posix) or defined(windows):
@@ -321,8 +331,8 @@ suite "ui_views.unit: the wire, the settings, the files":
         clong(framed.len)
       discard posix.close(one[0])
       var got = readViewFrame(sv[1], 2_000, acceptFds = true).expect(
-        "a frame with one descriptor"
-      )
+          "a frame with one descriptor"
+        )
       check got.fds.len == 1
       check decodeClientFrame(got.bytes).get.kind == LcnUvClientMsgKind.lcn_Uv_hello
       closeFds(got.fds)
@@ -560,8 +570,10 @@ suite "ui_views.unit: the UI resource, read verified":
 
   test "[G977] the resource names the module the create makes, and app_id is the package's name":
     let good = meta(
-      ("schema", UiAppMetaSchema), ("backend_module", "wallet_backend"),
-      ("display_name", "Wallet"), ("main_qml", "Main.qml"),
+      ("schema", UiAppMetaSchema),
+      ("backend_module", "wallet_backend"),
+      ("display_name", "Wallet"),
+      ("main_qml", "Main.qml"),
     )
     let app = checkUiAppMeta(good, "logos.wallet", "wallet_backend").get
     check app.backendModule == "wallet_backend"
@@ -597,9 +609,12 @@ suite "ui_views.unit: the UI resource, read verified":
     proc bytesOf(t: string): seq[byte] =
       for ch in t:
         result.add(byte(ch))
+
     check hasPluginLine(bytesOf("module Foo\nplugin foo\n"))
     check hasPluginLine(bytesOf("module Foo\n  optional plugin foo\n"))
-    check not hasPluginLine(bytesOf("module Foo\ntypeinfo foo.qmltypes\nMain 1.0 Main.qml\n"))
+    check not hasPluginLine(
+      bytesOf("module Foo\ntypeinfo foo.qmltypes\nMain 1.0 Main.qml\n")
+    )
 
 suite "ui_views.unit: daemon-config ui_views and basecamp_shell's composition":
   let viewArt = diagArtifact("basecamp_view", libPath("basecamp_view"))
@@ -699,6 +714,7 @@ suite "ui_views.unit: daemon-config ui_views and basecamp_shell's composition":
         for sc in r.lookup("scopes").get.items:
           if sc.lookup("placements").isSome:
             result.add(r)
+
     let p = prepared(
         daemonDiag("""{"artifact": """ & viewArt & "}", profile = PermissionProfileV2Id)
       )
@@ -742,9 +758,12 @@ suite "ui_views.unit: daemon-config ui_views and basecamp_shell's composition":
       check names.len == 6
       check "logos-core-nim.host-ambient" notin names
     # Under v1 its names would not load, and without ui_views there is none.
-    let v1 = prepared(daemonDiag("""{"artifact": """ & viewArt & "}")).expect("ui_views, v1")
+    let v1 =
+      prepared(daemonDiag("""{"artifact": """ & viewArt & "}")).expect("ui_views, v1")
     check s19Of(v1).len == 0
-    let noViews = prepared(daemonDiag("", profile = PermissionProfileV2Id)).expect("v2, no ui_views")
+    let noViews = prepared(daemonDiag("", profile = PermissionProfileV2Id)).expect(
+        "v2, no ui_views"
+      )
     check s19Of(noViews).len == 0
 
   test "[G975] reserved names: basecamp_shell and the module basecamp_view":
@@ -873,20 +892,27 @@ when defined(posix) or defined(windows):
       ),
     )
 
-  proc publishRule(subjects: seq[string], root: seq[byte]): LcnApRule =
-    LcnApRule(
-      kind: LcnApRuleKind.lcn_Ap_allow,
-      arm_lcn_Ap_allow: LcnApAllow(
-        subject: LcnApSubject(instances: Opt.some(subjects)),
+  proc publishRule(
+      subjects: seq[string], root: seq[byte]
+  ): daemon_config_types.LcnApRule =
+    daemon_config_types.LcnApRule(
+      kind: daemon_config_types.LcnApRuleKind.lcn_Ap_allow,
+      arm_lcn_Ap_allow: daemon_config_types.LcnApAllow(
+        subject: daemon_config_types.LcnApSubject(instances: Opt.some(subjects)),
         scopes: @[
-          LcnApScope(
-            kind: LcnApScopeKind.lcn_Ap_provider_access,
-            arm_lcn_Ap_provider_access: LcnApProviderAccess(
-              contract: LcnApProviderAccessContractChoice(
-                kind: LcnApProviderAccessContractChoiceKind.logos_Schema_commitment,
+          daemon_config_types.LcnApScope(
+            kind: daemon_config_types.LcnApScopeKind.lcn_Ap_provider_access,
+            arm_lcn_Ap_provider_access: daemon_config_types.LcnApProviderAccess(
+              contract: daemon_config_types.LcnApProviderAccessContractChoice(
+                kind:
+                  daemon_config_types.LcnApProviderAccessContractChoiceKind.logos_Schema_commitment,
                 arm_logos_Schema_commitment: SchemaCommitment(schema_root: root),
               ),
-              actions: @[LcnApAction(kind: LcnApActionKind.Publish_event)],
+              actions: @[
+                daemon_config_types.LcnApAction(
+                  kind: daemon_config_types.LcnApActionKind.Publish_event
+                )
+              ],
             ),
           )
         ],
@@ -1125,3 +1151,342 @@ when defined(posix) or defined(windows):
       defer:
         discard fdClose(fd3)
       check again.kind == LcnUvServerMsgKind.lcn_Uv_ready
+
+when defined(posix):
+  suite "ui_views.unit: one app's view reaches its own app's backend alone":
+    # [G975; brief Stage 2; per-app plan §3, the logosd unit tests] Two UI
+    # apps' backends, A (a-be, provider p-a, contract ca) and B (b-be, p-b,
+    # cb), and A's view instance v-a holding the grant issueViewGrant issues
+    # (viewGrantScopes). The policy is the one compose builds with ui_views
+    # and a Package Manager (S1 to S18). The Capability Authority decides each
+    # request in the form the Runtime asks it.
+    const RtUv = "rt-uv"
+    let viewArt = diagArtifact("basecamp_view", libPath("basecamp_view"))
+
+    type CaEnv = object
+      facts: SharedFacts
+      clock: clock.Clock
+      sink: ChannelSink
+      a: Authority
+      dir: string
+
+    proc openCa(views = true, v2 = false): CaEnv =
+      ## The composed policy: with ui_views or without, under profile v1 or v2.
+      let p = prepared(
+          daemonDiag(
+            (if views: """{"artifact": """ & viewArt & "}" else: ""),
+            profile = (if v2: PermissionProfileV2Id else: ""),
+          )
+        )
+        .expect("the composed policy")
+      let app = p.composition.appConfig
+      doAssert app.policy.kind == LcnAppPolicyKind.Capability_authority
+      let policy = app.policy.arm_Capability_authority.policy
+      result.dir = createTempDir("lcn-uv-", "-ca")
+      let dir = result.dir / "authority"
+      privateDir(dir)
+      result.facts = newSharedFacts(RtUv)
+      result.clock = newTestClock()
+      result.sink = newChannelSink()
+      result.a = openTest(
+        dir,
+        policy.encode.get,
+        result.facts,
+        result.clock,
+        result.sink.sink,
+        runtimeId = RtUv,
+        profile = (if v2: profileV2 else: profileV1),
+      )
+
+    proc closeCa(e: var CaEnv) =
+      closeAuthority(e.a)
+      freeChannelSink(e.sink)
+      freeClock(e.clock)
+      removeDir(e.dir)
+      freeSharedFacts(e.facts)
+
+    proc allows(e: CaEnv, q: AuthzRequest): bool =
+      let req = evaluateRequest(q, RtUv).expect("an evaluate request")
+      let r = e.a.evaluate(systemCaller(), req)
+      if r.kind != LogosNSCapabilityAuthorityEvaluateResponseKind.Map_decision:
+        let e = r.arm_Map_error.error
+        raiseAssert "not a decision: " & $e.code.kind & " " & e.message.get("")
+      r.arm_Map_decision.decision.result.kind ==
+        LogosNSCapabilityAuthorityDecisionResultKind.Allow
+
+    func digestOf(x: byte): Digest =
+      for i in 0 ..< result.len:
+        result[i] = x
+
+    test "[G975] A's view: A's backend by its grant; B's backend, Runtime Control's lifecycle and lists, and the Capability Authority's methods refused":
+      var e = openCa()
+      let modOf = proc(i: string): string =
+        case i
+        of "a-be": "appa"
+        of "b-be": "appb"
+        of AuthorityInstance: AuthorityModule
+        else: ViewModule
+      for i in ["v-a", ShellInstance, "a-be", "b-be", AuthorityInstance]:
+        check e.facts.putInstance(i, InstanceFacts(module: modOf(i))).isOk
+      check e.facts.putProvider("p-a", "a-be").isOk
+      check e.facts.putProvider("p-b", "b-be").isOk
+      check e.facts.putProvider("p-ca", AuthorityInstance).isOk
+      let ca = digestOf(0xA1)
+      let cb = digestOf(0xB2)
+      let decl = root32(0x11)
+      let scopes = viewGrantScopes(
+          RtUv,
+          InstanceHandoffInfo(
+            instance: "a-be",
+            module: "appa",
+            providerId: "p-a",
+            primaryContract: Opt.some(ca),
+          ),
+        )
+        .expect("A's view grant")
+      check e.a.issueProtected(AutoGrantSource, address("v-a", RtUv), scopes).isOk
+
+      proc pReq(
+          action: AuthzAction,
+          operation, consumer, provider: string,
+          contract: Digest,
+          declaration: seq[byte] = @[],
+      ): AuthzRequest =
+        AuthzRequest(
+          action: action,
+          operation: operation,
+          consumer: consumer,
+          target: provider,
+          provider: provider,
+          route: "route-1",
+          module: (if provider == "p-a": "appa" else: "appb"),
+          contract: @contract,
+          declaration: declaration,
+        )
+
+      # A's view reaches A's backend: its grant, and S16's route methods.
+      check e.allows(pReq(aaCall, "m", "v-a", "p-a", ca, decl))
+      check e.allows(pReq(aaRoute, "establish_route", "v-a", "p-a", ca))
+      check e.allows(pReq(aaRoute, "renew_route", "v-a", "p-a", ca))
+      check e.allows(pReq(aaSubscribeEvent, "ev", "v-a", "p-a", ca, decl))
+      check e.allows(pReq(aaDiscover, "describe_provider", "v-a", "p-a", ca))
+      # As the engine asks them: establish_route names no route; renew_route
+      # and close_route name theirs (get_self asks no policy).
+      for (m, route) in [
+        ("establish_route", ""), ("renew_route", "route-1"), ("close_route", "route-1")
+      ]:
+        checkpoint m
+        check e.allows(
+          AuthzRequest(
+            action: aaRuntimeControl,
+            operation: m,
+            consumer: "v-a",
+            target: route,
+            route: route,
+          )
+        )
+      # Not B's backend: not B's contract, and not A's contract at B's provider.
+      for c in [cb, ca]:
+        checkpoint (if c == ca: "A's contract at p-b" else: "B's contract")
+        check not e.allows(pReq(aaCall, "m", "v-a", "p-b", c, decl))
+        check not e.allows(pReq(aaRoute, "establish_route", "v-a", "p-b", c))
+        check not e.allows(pReq(aaRoute, "renew_route", "v-a", "p-b", c))
+        check not e.allows(pReq(aaSubscribeEvent, "ev", "v-a", "p-b", c, decl))
+      check not e.allows(pReq(aaDiscover, "describe_provider", "v-a", "p-b", cb))
+      # describe_provider's own check (the provider, by selector): A's alone.
+      for (p, m) in [("p-a", "appa"), ("p-b", "appb")]:
+        check e.allows(
+          AuthzRequest(
+            action: aaObserve,
+            operation: "describe_provider",
+            consumer: "v-a",
+            target: p,
+            provider: p,
+            providerSelector: true,
+            module: m,
+          )
+        ) == (p == "p-a")
+      # No admin operation, for A's view or for basecamp_shell.
+      let caInfo = caContractInfo()
+      for consumer in ["v-a", ShellInstance]:
+        checkpoint consumer
+        for op in [
+          "start_module", "stop_module", "recover_module", "retire_module",
+          "update_configuration", "apply_configuration", "update_permission_settings",
+        ]:
+          for t in ["a-be", "b-be", "v-a", ShellInstance, AuthorityInstance]:
+            checkpoint op & " " & t
+            check not e.allows(
+              AuthzRequest(
+                action: aaLifecycle,
+                operation: op,
+                consumer: consumer,
+                target: t,
+                instance: t,
+                module: modOf(t),
+              )
+            )
+        for m in ["appa", "appb", ViewModule]:
+          check not e.allows(
+            AuthzRequest(
+              action: aaLifecycle,
+              operation: "create_module",
+              consumer: consumer,
+              module: m,
+            )
+          )
+        for op in ["list_modules", "list_routes", "list_remote_listeners"]:
+          check not e.allows(
+            AuthzRequest(
+              action: aaObserve, operation: op, consumer: consumer, filters: true
+            )
+          )
+        check not e.allows(
+          AuthzRequest(
+            action: aaRuntimeControl, operation: "shutdown_runtime", consumer: consumer
+          )
+        )
+        for t in ["a-be", "b-be"]:
+          check not e.allows(
+            AuthzRequest(
+              action: aaExecute,
+              operation: "start_module",
+              consumer: consumer,
+              target: t,
+              instance: t,
+              module: modOf(t),
+            )
+          )
+        # The Capability Authority: no route, call or description.
+        for name in ["issue_grant", "revoke_grant", "list_grants", "evaluate"]:
+          checkpoint name
+          let root = caInfo.methods[name]
+          let access =
+            LogosNSRuntimeControlRouteAccess(methods: Opt.some(@[root])).encode.get
+          for (action, op, d, acc) in [
+            (aaRoute, "establish_route", newSeq[byte](), access),
+            (aaCall, name, root, newSeq[byte]()),
+          ]:
+            check not e.allows(
+              AuthzRequest(
+                action: action,
+                operation: op,
+                consumer: consumer,
+                target: "p-ca",
+                provider: "p-ca",
+                route: "route-ca",
+                module: AuthorityModule,
+                contract: caInfo.commitment.schema_root,
+                declaration: d,
+                access: acc,
+              )
+            )
+        check not e.allows(
+          AuthzRequest(
+            action: aaDiscover,
+            operation: "describe_provider",
+            consumer: consumer,
+            target: "p-ca",
+            provider: "p-ca",
+            module: AuthorityModule,
+            contract: caInfo.commitment.schema_root,
+          )
+        )
+      e.closeCa()
+
+    test "[G973; Fable's stage-2 points §6] S19 as the Capability Authority decides it: logosctl's sandbox start with v2's OS permissions; refused without the rule, and for a process start":
+      # The start the Runtime asks for an installed app's backend in `sandbox`:
+      # an execution by logosctl, in a Module Host, with the instance's saved
+      # settings as permission scopes. One allow rule must hold every scope.
+      proc oneKey(k: string, v: CborValue): seq[byte] =
+        encodeCbor(cborMap((cbor(k), v)))
+
+      let osPerms = [
+        (FsRead, oneKey("paths", cborArray(cbor("/srv/appa")))),
+        (FsWrite, oneKey("paths", cborArray(cbor("/srv/appa/state")))),
+        (NetListen, oneKey("scope", cbor("loopback"))),
+        (NetOutbound, oneKey("scope", cbor("loopback"))),
+        (ProcessSpawn, oneKey("max_processes", cbor(4))),
+        (Resources, oneKey("max_open_files", cbor(256))), # at least 128 (resources.cddl)
+      ]
+      var names: seq[string]
+      var all: seq[PermissionSetting]
+      for (n, c) in osPerms:
+        names.add(n)
+        all.add(PermissionSetting(permission: n, constraints: c))
+      var want = sandboxPermissionNames()
+      want.sort()
+      check names == want # every name S19 holds is asked for below
+      let amb = @[
+        PermissionSetting(permission: HostAmbient, constraints: HostAmbientConstraints)
+      ]
+      proc startReq(
+          consumer, placement: string, perms: seq[PermissionSetting]
+      ): AuthzRequest =
+        AuthzRequest(
+          action: aaExecute,
+          operation: "start_module",
+          consumer: consumer,
+          target: "a-be",
+          instance: "a-be",
+          module: "appa",
+          hosted: true,
+          placement: placement,
+          package: "logos.appa",
+          version: "1.0.0",
+          artifact: "appa",
+          permissions: perms,
+        )
+
+      proc putFacts(e: CaEnv) =
+        for (i, m) in [(CtlInstance, CtlModule), (ShellInstance, ViewModule)]:
+          check e.facts.putInstance(i, InstanceFacts(module: m)).isOk
+        # The backend's own package and version: an execution scope naming
+        # them resolves only against the instance's facts (CA l.453).
+        var sel = gammaSelection()
+        sel.package = Opt.some(
+          LogosNSRuntimeControlExecutionSelectionPackageMap(
+            package: "logos.appa", version: "1.0.0"
+          )
+        )
+        check e.facts.putInstance(
+          "a-be", InstanceFacts(module: "appa", selection: Opt.some(sel))
+        ).isOk
+
+      # With ui_views under v2 (S19): each OS permission alone, and all six.
+      var on = openCa(views = true, v2 = true)
+      on.putFacts()
+      for x in all:
+        checkpoint "sandbox " & x.permission
+        check on.allows(startReq(CtlInstance, "sandbox", @[x]))
+      checkpoint "sandbox, all six"
+      check on.allows(startReq(CtlInstance, "sandbox", all))
+      # Its planted controls: logosctl's alone, and never beside host-ambient
+      # (S19 holds no host-ambient and S3 no OS permission).
+      checkpoint "basecamp_shell's sandbox start"
+      check not on.allows(startReq(ShellInstance, "sandbox", all))
+      checkpoint "sandbox, all six and host-ambient"
+      check not on.allows(startReq(CtlInstance, "sandbox", all & amb))
+      # A process start with an OS permission is not covered: S19 holds
+      # `sandbox` alone, and S3 host-ambient alone.
+      for x in all:
+        checkpoint "process " & x.permission
+        check not on.allows(startReq(CtlInstance, "process", @[x]))
+        check not on.allows(startReq(CtlInstance, "process", @[x] & amb))
+      # Its planted control: the same process start with host-ambient (S3).
+      check on.allows(startReq(CtlInstance, "process", amb))
+      # S3 names no placement, so policy admits a sandbox start that holds
+      # host-ambient alone; the sandbox refuses it (PERMISSIONS.md l.196).
+      check on.allows(startReq(CtlInstance, "sandbox", amb))
+      on.closeCa()
+
+      # Without the rule (v2, no ui_views): the same sandbox starts refused.
+      var off = openCa(views = false, v2 = true)
+      off.putFacts()
+      for x in all:
+        checkpoint "no S19, sandbox " & x.permission
+        check not off.allows(startReq(CtlInstance, "sandbox", @[x]))
+      check not off.allows(startReq(CtlInstance, "sandbox", all))
+      # Its planted control: the same Authority starts with host-ambient (S3).
+      check off.allows(startReq(CtlInstance, "process", amb))
+      off.closeCa()

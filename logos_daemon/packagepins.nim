@@ -1011,7 +1011,7 @@ proc setViewInput*(
     return err(error.message)
   ok()
 
-proc viewGrantScopes(
+proc viewGrantScopes*(
     runtimeId: string, h: InstanceHandoffInfo
 ): Result[seq[Scope], string] =
   ## [G975; Fable's §2] `discover` on every contract of the backend's surface,
