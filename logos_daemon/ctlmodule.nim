@@ -1181,30 +1181,43 @@ proc viewPairsOf(mgr: PinManager): Result[LcnCtlViewPairsResult, (ErrorCode, str
       if m.package == p.app:
         mark = Opt.some(m)
     var h = Result[InstanceHandoffInfo, string].err("not read")
-    if ready and p.backend.isSome and (usable or mark.isSome):
-      h = mgr.handoffOf(p.backend.get)
-    if mark.isSome and h.isOk and markHolds(h.get, mark.get):
-      # [G1050; Fable's ruling on the QML write hole, point 5] The mark holds
-      # while the pair is ready and its backend runs the marked package under
-      # the mark's signer key: another publisher's package of the same name
-      # is not marked.
-      res.in_process.add(p.app)
     if ready and usable and p.backend.isSome:
       # [G1034; Fable, basecamp-app-upgrade.md, condition 3] A raw
       # remove_package, or `--even-if-held`, can take the backend's version
       # away: its next start would fail, so the app is not usable.
+      # [G1050; Fable's Stage 2 recheck, addendum 2] Installed means the
+      # package the backend runs: after such a removal, another package of
+      # the same name and version (another publisher's, or other bytes) can
+      # be installed, and the app's files on disk are then not the ones its
+      # backend's handoff verified.
+      h = mgr.handoffOf(p.backend.get)
       if h.isErr:
         (usable, reason) = (false, "its backend's handoff cannot be read: " & h.error)
       else:
-        let inst = mgr.packageInstalled(h.get.package, h.get.version)
-        if inst.isErr:
-          (usable, reason) = (false, inst.error)
-        elif not inst.get:
+        let named = h.get.package & "@" & h.get.version
+        let rec = mgr.installedRecord(h.get.package, h.get.version)
+        if rec.isErr:
+          (usable, reason) = (false, rec.error)
+        elif rec.get.isNone:
           (usable, reason) = (
             false,
-            "its backend's package " & h.get.package & "@" & h.get.version &
+            "its backend's package " & named &
               " is not installed; installing that version again makes the app usable",
           )
+        elif not runsInstalled(h.get, rec.get.get):
+          (usable, reason) = (
+            false,
+            "the installed " & named & " is not the package its backend runs " &
+              "(another manifest commitment or signer); installing the package " &
+              "it runs again makes the app usable",
+          )
+    if ready and usable and mark.isSome and markHolds(h.get, mark.get):
+      # [G1050; Fable's ruling on the QML write hole, point 5] The mark holds
+      # while the pair is ready and its backend runs the marked package under
+      # the mark's signer key: another publisher's package of the same name
+      # is not marked. [Fable's Stage 2 recheck, addendum 2] Only for a usable
+      # pair, so only while the installed record is the one the backend runs.
+      res.in_process.add(p.app)
     res.pairs.add(
       LcnCtlViewPair(
         pair: p.pair,
@@ -1535,6 +1548,9 @@ proc pinRefusal(
   ## version, or the same pin set again after it was cleared. A create by a
   ## subject an operator rule allows, not through this socket, is not
   ## tracked here (DAEMON.md §7).
+  ## [Fable's Stage 2 recheck, addendum 2] `pinGate` is held across a call to
+  ## the Runtime, `instancesOf` below: a slow answer holds every create's
+  ## entry into and exit from `creating` for that long. Fine at this size.
   if s.creatingLost > 0:
     return Opt.some(
       (

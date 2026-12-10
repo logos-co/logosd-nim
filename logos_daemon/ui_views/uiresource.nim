@@ -171,11 +171,22 @@ when defined(posix) or defined(windows):
         return ok(Opt.some(e))
     ok(Opt.none(IndexEntry))
 
-  proc isInstalled*(pmStateDir, package, version: string): Result[bool, string] =
-    ## [G1034] Whether the Package Manager's installed index has
-    ## `package@version`. A store or an index that cannot be read is an error,
-    ## not an answer.
-    ok((?indexEntryOf(pmStateDir / InstallDir, package, version)).isSome)
+  proc installedRecordOf*(
+      pmStateDir, package, version: string
+  ): Result[Opt[InstalledRecord], string] =
+    ## [G1034] `package@version`'s record in the Package Manager's installed
+    ## store, read checked against its signed manifest; none when the index
+    ## does not have it. [G1050; Fable's Stage 2 recheck, addendum 2] Its
+    ## manifest commitment and its signer say whose it is: a name and a
+    ## version alone do not. A store or a record that cannot be read is an
+    ## error, not an answer.
+    let root = pmStateDir / InstallDir
+    let entry = ?indexEntryOf(root, package, version)
+    if entry.isNone:
+      return ok(Opt.none(InstalledRecord))
+    let (_, f) = readRecordFiles(root, entry.get).valueOr:
+      return err(package & "@" & version & ": " & error.detail)
+    ok(Opt.some(f.record))
 
   proc readUiApp*(
       pmStateDir, package, version, module: string, approved: Opt[seq[byte]]

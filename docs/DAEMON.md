@@ -338,8 +338,11 @@ lcn.dc_cli = {
 ;   with its signer's public key (the 48-byte key logosctl prints as the
 ;   verified signer). The mark holds only while the package's backend runs
 ;   under that key, so another publisher's package of the same name is never
-;   marked. No package twice, none with a built-in app's name. Changed offline
-;   only.
+;   marked, and only while its pair is usable: the installed package is the
+;   one that backend runs (its manifest commitment and signer). After the
+;   publisher rotates its key, the mark holds again only once the new key is
+;   written here. No package twice, none with a built-in app's name. Changed
+;   offline only.
 ;   A marked view has the shell's whole authority in its process, and the
 ;   person's in an unconfined view host (G972): its screens can write any file
 ;   you can.
@@ -1630,13 +1633,15 @@ lcn.ctl_daemon_info = {
 ; [G975] revision: view-pairs.cbor's. in_process (G972): the apps marked now,
 ; whose views may open with no confined view host: each built-in app
 ; ui_views.in_process names, and [G1050] each package of
-; ui_views.in_process_packages whose pair is ready with a backend that runs that
-; package under that signer's key.
+; ui_views.in_process_packages whose pair is usable, with a backend that runs
+; that package under that signer's key.
 ; Each pair: socket, the absolute path its view binds; usable, whether its view
 ; may start in this run (its input set), and reason when it may not;
 ; configured, a built-in app's pair, stated by ui_views.builtin_apps (G984).
 ; [G1034] A ready pair whose backend's package version is not installed is
-; not usable, and its reason says so.
+; not usable, and its reason says so; [G1050] so is one whose installed
+; package is not the one its backend runs (another manifest commitment or
+; signer, after a forced removal and a new install).
 lcn.ctl_view_pairs_result = {
   revision: uint64,
   in_process: [* tstr .size (1..128)],
@@ -2493,11 +2498,18 @@ Either way, a marked app's screens can write any file you can (G972).
 - `ui_views.in_process` names built-in apps only. A built-in app's name is safe as a mark, since no
   package may take it.
 - A package is marked in `ui_views.in_process_packages`, with its signer's public key.
-- **When a package mark holds:** while the package's pair is `ready` and its backend's verified handoff
-  names that package and that key (and the package signing profile). It does not hold when:
+- **When a package mark holds:** while the package's pair is `ready` and usable, and its backend's verified
+  handoff names that package and that key (and the package signing profile). Usable includes that the
+  installed `package@version` is the package the backend runs: the same manifest commitment and the same
+  signer (Fable's Stage 2 recheck, addendum 2). It does not hold when:
   - another publisher's package of the same name is installed after a removal;
+  - the package is removed under its running backend (a raw `remove_package`, or `--even-if-held`), and
+    when another package of the same name and version is then installed: another publisher's, or other
+    bytes under the same key;
   - a trust file lets a second anchor sign the name;
-  - the backend's handoff cannot be read.
+  - the backend's handoff cannot be read;
+  - the publisher has rotated its signing key, until the operator writes the new key. That is the safe
+    way round.
 - The marked names are computed at each `view-pairs` answer.
 - **Not closed:** the shell reads `view-pairs`, then loads the app's files. A removal and a new install
   between the two are the shell's to notice, by the pair or the revision it read.

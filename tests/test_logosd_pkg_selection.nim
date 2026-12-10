@@ -337,6 +337,46 @@ when defined(posix) or defined(windows):
       ],
       sequence = 2'u64,
     )
+    # [G1050; Fable's Stage 2 recheck, addendum 2] the same app, name, version
+    # and publisher, with other bytes: another manifest commitment
+    uiMeter100Other = buildModuleLgx(
+      "logos.uimeter",
+      "1.0.0",
+      "meter_module",
+      "meter",
+      meterBytes,
+      meterRoot,
+      "org1",
+      orgKey1,
+      extra = @[
+        (UiAppMetaId, "data", "ui/basecamp-app.cbor", uiMeta),
+        (
+          "qml-main",
+          "resource",
+          "ui/qml/Main.qml",
+          bytesOf("import QtQuick\nItem { objectName: \"other\" }\n"),
+        ),
+      ],
+    )
+    uiCatalogOther = catalogBytes(
+      [
+        entryOf("logos.meter", "1.0.0", locator = "fetch-fake/state/meter-1.0.0"),
+        entryOf(
+          "logos.uimeter", "1.0.0", locator = "fetch-fake/state/uimeter-other-1.0.0"
+        ),
+        entryOf("logos.uiplug", "1.0.0", locator = "fetch-fake/state/uiplug-1.0.0"),
+      ],
+      sequence = 3'u64,
+    )
+    # the first catalog's entries again, at a later sequence
+    uiCatalogBack = catalogBytes(
+      [
+        entryOf("logos.meter", "1.0.0", locator = "fetch-fake/state/meter-1.0.0"),
+        entryOf("logos.uimeter", "1.0.0", locator = "fetch-fake/state/uimeter-1.0.0"),
+        entryOf("logos.uiplug", "1.0.0", locator = "fetch-fake/state/uiplug-1.0.0"),
+      ],
+      sequence = 4'u64,
+    )
     viewArt = viewArtifact()
     rotatedObjects = @[("meter-1.0.0", meter100Key2), ("meter-2.0.0", meter200)]
     rotatedCatalog = catalogBytes(
@@ -1474,6 +1514,136 @@ when defined(posix) or defined(windows):
           let xs = j{"result"}{"in_process"}.getElems
           xs.len == 1 and xs[0].getStr == "logos.uimeter",
       )
+      check stopDaemonProc(d) == 0
+
+    test "[G1050; Fable's Stage 2 recheck, addendum 2] the mark holds only while the installed package is the one its backend runs":
+      # Planted: the marked app's package is removed under its running
+      # backend, then another package of the same name and version is
+      # installed, another publisher's and then other bytes under the mark's
+      # own key. A mark by the backend's handoff alone, and a pair usable by
+      # name and version alone, would hold for both. The control: the package
+      # the backend runs, installed again.
+      let c = newCase()
+      var dc = baseConfig(allowPins = true, catalogDoc = uiCatalog)
+      dc.ui_views = Opt.some(
+        LcnDcUiViews(
+          artifact: Opt.some(viewArt),
+          in_process_packages: Opt.some(
+            @[LcnDcInProcessPackage(package: "logos.uimeter", signer: @orgPub1)]
+          ),
+        )
+      )
+      check c.initWith(dc).code == 0
+      c.stock(
+        catalogDoc = uiCatalog,
+        objs = uiObjects2 & @[("uimeter-other-1.0.0", uiMeter100Other)],
+      )
+      c.addAnchor("org1", orgPub1, "logos.meter", "logos.uimeter", "logos.uiplug")
+      c.addAnchor("org2", orgPub2, "logos.uimeter")
+      let d = c.readyWithCatalog(pkgCheck = "logos.uimeter")
+      c.installPackage(d, "logos.uimeter", "1.0.0")
+      proc viewPairs(): JsonNode =
+        let (pc, j, raw) = c.ctlJson("view-pairs")
+        checkpoint raw
+        check pc == 0
+        j{"result"}
+
+      proc marked(): seq[string] =
+        for x in viewPairs(){"in_process"}.getElems:
+          result.add(x.getStr)
+
+      proc pairNow(): JsonNode =
+        let ps = viewPairs(){"pairs"}.getElems
+        check ps.len == 1
+        if ps.len == 1:
+          ps[0]
+        else:
+          newJObject()
+
+      proc inspected(): (string, string) =
+        ## What the catalog gives for logos.uimeter@1.0.0: its signer's key
+        ## and its manifest's value root.
+        let (_, j, _) = c.ctlJson("package", "inspect", "logos.uimeter", "1.0.0")
+        let i = j{"result"}{"inspection"}
+        (
+          i{"signer"}{"public_key"}.getStr,
+          i{"manifest_commitment"}{"value_root"}.getStr,
+        )
+
+      let (ownKey, ownRoot) = inspected()
+      check ownKey == hexOf(orgPub1)
+      let (gc, gj, graw) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.uimeter@1.0.0",
+        "--expect-commitment", ownRoot, "--request-key", "mi-1",
+      )
+      checkpoint graw
+      check gc == 0
+      check eventually(
+        "the pair is usable and marked",
+        d,
+        proc(): bool =
+          pairNow(){"usable"}.getBool and marked() == @["logos.uimeter"],
+      )
+
+      proc forceRemove() =
+        let r = c.ctl("package", "remove", "logos.uimeter", "1.0.0", "--even-if-held")
+        checkpoint r.stdout & r.stderr
+        check r.code == 0
+
+      proc catalogTo(doc: seq[byte], name: string, key, root: string) =
+        ## Reloads the catalog online and waits until it gives `key` and
+        ## `root` for logos.uimeter@1.0.0 (an empty `root`: any but ownRoot).
+        writeFile(c.s.modulesDir / FakeState / "objects" / name, textOf(doc))
+        let r = c.ctl(
+          "reload-package-catalog",
+          "--storage",
+          "main",
+          "--object",
+          "fetch-fake/state/" & name,
+          "--digest",
+          hexOf(blake3(doc)),
+        )
+        checkpoint r.stdout & r.stderr
+        check r.code == 0
+        check eventually(
+          "the catalog " & name & " is read",
+          d,
+          proc(): bool =
+            let (k, v) = inspected()
+            k == key and (if root.len > 0: v == root
+            else: v.len > 0 and v != ownRoot),
+        )
+
+      proc notUsable(why: string) =
+        let p = pairNow()
+        checkpoint $p
+        check not p{"usable"}.getBool
+        check why in p{"reason"}.getStr
+        check marked().len == 0
+
+      # Removed under the running backend: not usable, and not marked.
+      forceRemove()
+      notUsable("its backend's package logos.uimeter@1.0.0 is not installed")
+
+      # Planted 1: another publisher's logos.uimeter@1.0.0, the same bytes
+      # (the manifest names no signer, so the commitment is the same): the
+      # signer differs.
+      catalogTo(uiCatalog2, "catalog-2", hexOf(orgPub2), ownRoot)
+      c.installPackage(d, "logos.uimeter", "1.0.0")
+      notUsable("is not the package its backend runs")
+
+      # Planted 2: the mark's own key, other bytes: the commitment differs.
+      forceRemove()
+      catalogTo(uiCatalogOther, "catalog-other", hexOf(orgPub1), "")
+      c.installPackage(d, "logos.uimeter", "1.0.0")
+      notUsable("is not the package its backend runs")
+
+      # Control: the package the backend runs, installed again.
+      forceRemove()
+      catalogTo(uiCatalogBack, "catalog-back", hexOf(orgPub1), ownRoot)
+      c.installPackage(d, "logos.uimeter", "1.0.0")
+      check pairNow(){"usable"}.getBool
+      check marked() == @["logos.uimeter"]
       check stopDaemonProc(d) == 0
 
     proc viewReady(c: Case, d: Child, view, socket: string): bool =

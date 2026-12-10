@@ -141,13 +141,15 @@ lcn.ctl_daemon_info = {
 ; [G975] revision: view-pairs.cbor's. in_process (G972): the apps marked now,
 ; whose views may open with no confined view host: each built-in app
 ; ui_views.in_process names, and [G1050] each package of
-; ui_views.in_process_packages whose pair is ready with a backend that runs that
-; package under that signer's key.
+; ui_views.in_process_packages whose pair is usable, with a backend that runs
+; that package under that signer's key.
 ; Each pair: socket, the absolute path its view binds; usable, whether its view
 ; may start in this run (its input set), and reason when it may not;
 ; configured, a built-in app's pair, stated by ui_views.builtin_apps (G984).
 ; [G1034] A ready pair whose backend's package version is not installed is
-; not usable, and its reason says so.
+; not usable, and its reason says so; [G1050] so is one whose installed
+; package is not the one its backend runs (another manifest commitment or
+; signer, after a forced removal and a new install).
 lcn.ctl_view_pairs_result = {
   revision: uint64,
   in_process: [* tstr .size (1..128)],

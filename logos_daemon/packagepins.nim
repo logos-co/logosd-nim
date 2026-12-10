@@ -26,6 +26,7 @@ from logos_core/permissions import HostAmbient, HostAmbientConstraints
 import logos_sdk_common/contracts/rc_types
 import ./[config, logging, package_pins_types, session]
 import ./ui_views/uiresource
+from logos_core/pm/installed import InstalledRecord
 
 export results, package_pins_types
 
@@ -1140,17 +1141,31 @@ proc pinsOf*(mgr: PinManager): Result[seq[LcnPackagePinEntry], string] =
     let doc = ?readPackagePins(Session(dir: $mgr.sessionDir))
     return ok(doc.pins)
 
-proc packageInstalled*(
+proc installedRecord*(
     mgr: PinManager, package, version: string
-): Result[bool, string] =
-  ## [G1034] Whether `package@version` is in the Package Manager's installed
-  ## store (`setViews` named its state directory).
+): Result[Opt[InstalledRecord], string] =
+  ## [G1034] `package@version`'s record in the Package Manager's installed
+  ## store (`setViews` named its state directory); none when it is not
+  ## installed.
   var dir: string
   withLock mgr.lock:
     dir = $mgr.pmStateDir
   if dir.len == 0:
     return err("no Package Manager state directory in this run")
-  isInstalled(dir, package, version)
+  installedRecordOf(dir, package, version)
+
+func runsInstalled*(h: InstanceHandoffInfo, r: InstalledRecord): bool =
+  ## [G1050; Fable's Stage 2 recheck, addendum 2] Whether the installed record
+  ## is the package the backend's verified handoff runs: the same manifest
+  ## commitment and the same signer. The same name and version are not
+  ## enough: after a forced removal another package of that name and version
+  ## can be installed, another publisher's or other bytes under the same key.
+  let a = h.manifestCommitment
+  let b = r.commitment
+  a.commitmentModel == b.commitmentModel and a.hashProfile == b.hashProfile and
+    a.hashSuite == b.hashSuite and a.schemaRoot == b.schemaRoot and
+    a.schemaSubtreeRoot == b.schemaSubtreeRoot and a.valueRoot == b.valueRoot and
+    h.signerProfile == r.signer.profile and h.signerPublicKey == @(r.signer.key)
 
 proc uiAppOf*(
     mgr: PinManager, module: string, pin: LcnPackagePinEntry

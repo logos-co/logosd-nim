@@ -209,8 +209,11 @@ lcn.dc_cli = {
 ;   with its signer's public key (the 48-byte key logosctl prints as the
 ;   verified signer). The mark holds only while the package's backend runs
 ;   under that key, so another publisher's package of the same name is never
-;   marked. No package twice, none with a built-in app's name. Changed offline
-;   only.
+;   marked, and only while its pair is usable: the installed package is the
+;   one that backend runs (its manifest commitment and signer). After the
+;   publisher rotates its key, the mark holds again only once the new key is
+;   written here. No package twice, none with a built-in app's name. Changed
+;   offline only.
 ;   A marked view has the shell's whole authority in its process, and the
 ;   person's in an unconfined view host (G972): its screens can write any file
 ;   you can.

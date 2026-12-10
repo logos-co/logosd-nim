@@ -955,7 +955,11 @@ Item 15.
   - a built-in application, by name, in `ui_views.in_process`;
   - a package, by name and its signer's public key, in `ui_views.in_process_packages`. That mark holds
     only while the package's backend runs under that key, so another publisher's package of the same
-    name is never marked.
+    name is never marked. It also holds only while the application is usable: if its package is removed
+    under the running backend and another package of the same name and version is installed, that one
+    is not what the backend runs, and the mark stops. **After the publisher rotates its signing key, the
+    mark stops holding until you write the new key** in `in_process_packages`. That is the safe way
+    round.
 
   `logosctl view-pairs` reports the applications marked now. In Basecamp's process such an application
   holds the shell's whole authority, the owner's `logosctl.sock` included; in an unconfined view host it
