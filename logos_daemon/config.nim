@@ -201,6 +201,12 @@ type
     limitsOrigin*: LimitsOrigin
     allowRuntimePins*: bool
       ## [5-8] offline opt-in for runtime package pins (`package_manager.allow_runtime_pins`)
+    catalogProvider*: string
+      ## [G988] the provider instance of the catalog's binding
+      ## (`package_manager.catalog.storage`): S22's one storage provider
+    readers*: seq[string]
+      ## [G988] `package_manager.readers` as written; empty when absent (the
+      ## defaults are never a built-in app's backend, so S22 reads this list)
 
   PrepSettings* = object
     ## [IMPL-DECISION G568] The checked preparations (DECISIONS G562): P7's
@@ -652,6 +658,7 @@ proc checkPackageManager(
     return err("package_manager.storage holds no binding")
   var names = initHashSet[string]()
   var providers: seq[string]
+  var catalogProvider = ""
   for b in p.storage:
     let w = "package_manager.storage: binding " & b.binding
     if names.containsOrIncl(b.binding):
@@ -665,6 +672,8 @@ proc checkPackageManager(
     if not byId.getOrDefault(b.instance).isHosted:
       return err(w & ": " & b.instance & " is not hosted_dynamic")
     providers.add(b.instance)
+    if b.binding == p.catalog.storage:
+      catalogProvider = b.instance
   if p.catalog.storage notin names:
     return
       err("package_manager.catalog.storage: " & p.catalog.storage & " is not a binding")
@@ -691,6 +700,8 @@ proc checkPackageManager(
         resolverLimits: checked.resolverLimits,
         limitsOrigin: origin,
         allowRuntimePins: p.allow_runtime_pins.get(false),
+        catalogProvider: catalogProvider,
+        readers: p.readers.get(@[]),
       )
     )
   )

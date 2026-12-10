@@ -30,6 +30,8 @@ import
   ../logos_daemon/
     [compose, config, ctlwire, daemon_config_types, session, sessioninit, trustfile]
 from ../logos_daemon/packagepins import viewGrantScopes, AutoGrantSource
+from logos_core/pm/contractset import pmContractSet
+import logos_sdk_common/contracts/generated/lcn_storage_fetch_root
 import
   ../logos_daemon/ui_views/
     [files, pairs, server, ui_view_types, uiresource, viewsettings, wire]
@@ -444,21 +446,29 @@ proc preparedWith(
     extra: seq[LcnAppModule],
     readers = Opt.none(seq[string]),
     profile = "",
+    mirror = false,
 ): Result[Prepared, string] =
   ## [G984] `daemonDiag`'s config with `extra` in `modules`,
   ## `ui_views.builtin_apps` and, if given, `package_manager.readers`.
+  ## [G988] `mirror`: a second binding, `mirror`, to a second storage provider
+  ## `st2`; the catalog stays on `local` (`st`).
   let v = ?parseDiag(daemonDiag(uiViews, profile = profile))
   var dc = ?LcnDaemonConfig.decode(encodeCbor(v))
   var ms = dc.modules.get(@[])
   for m in extra:
     ms.add(m)
+  if mirror:
+    ms.add(moduleEntry("st2", "storesvc2", root32(0x5E)))
   dc.modules = Opt.some(ms)
   var uv = dc.ui_views.get
   uv.builtin_apps = Opt.some(apps)
   dc.ui_views = Opt.some(uv)
-  if readers.isSome:
+  if readers.isSome or mirror:
     var pm = dc.package_manager.get
-    pm.readers = readers
+    if readers.isSome:
+      pm.readers = readers
+    if mirror:
+      pm.storage.add(LcnPmBinding(binding: "mirror", instance: "st2"))
     dc.package_manager = Opt.some(pm)
   prepareDaemon(uvSession(), ?dc.encode, TrustFileState(file: floorTrust()))
 
@@ -1040,6 +1050,175 @@ suite "ui_views.unit: daemon-config ui_views and basecamp_shell's composition":
     check preparedWith(uv, many[0 ..< MaxBuiltinApps], ms).isOk # the limit itself
     check refused(many, ms, "names more than")
 
+  test "[G988; Fable's built-in-backends ruling (b), its rule table] S22: a listed built-in backend reads the Package Manager and the catalog's one provider, nothing else":
+    let pmRoot = root32(0x31)
+    let amRoot = root32(0x32)
+    let apps = @[
+      LcnDcBuiltinApp(
+        app: "logos.package_manager_ui", backend: "pm-ui-be", contract_root: pmRoot
+      ),
+      LcnDcBuiltinApp(
+        app: "logos.app_manager_ui", backend: "am-ui-be", contract_root: amRoot
+      ),
+    ]
+    let extra = @[
+      moduleEntry("pm-ui-be", "package_manager_ui", pmRoot),
+      moduleEntry("am-ui-be", "app_manager_ui", amRoot, sandbox = true),
+    ]
+    let uvJson = """{"artifact": """ & viewArt & "}"
+    let cs = pmContractSet().expect("the pinned Package Manager contract")
+    let pmContractRoot = @(cs.primary.root)
+    let (readMethods, readEvents) = pmReadAccess().expect("the read roots")
+    let (writeMethods, _) = memberRoots(
+        cs, ["install_package", "update_package", "remove_package"], newSeq[string]()
+      )
+      .expect("the write roots")
+
+    proc rulesOf(p: Prepared, inst: string): seq[CborValue] =
+      let pol = p.composition.appConfig.policy.arm_Capability_authority.policy.toCbor
+      for r in pol.lookup("rules").get.items:
+        let insts = r.lookup("subject").get.lookup("instances")
+        if insts.isSome:
+          for x in insts.get.items:
+            if x.text == inst:
+              result.add(r)
+
+    proc textsOf(v: CborValue): seq[string] =
+      for x in v.items:
+        result.add(x.text)
+
+    proc bytesOf(v: CborValue): seq[seq[byte]] =
+      for x in v.items:
+        result.add(x.bytes)
+
+    func sortedRoots(xs: seq[seq[byte]]): seq[seq[byte]] =
+      ## Ascending by bytes, as a policy set is written.
+      result = xs
+      result.sort(
+        proc(a, b: seq[byte]): int =
+          for i in 0 ..< min(a.len, b.len):
+            if a[i] != b[i]:
+              return cmp(a[i], b[i])
+          cmp(a.len, b.len)
+      )
+
+    proc s22Problems(rs: seq[CborValue]): seq[string] =
+      ## What S22's three rules for one backend may hold, exactly: anything
+      ## else is a problem, so a write method or a second provider is caught.
+      var rc, pmCall, pmEv, sf = 0
+      for r in rs:
+        if r.lookup("kind").get.text != "allow":
+          result.add("a rule that is not an allow")
+        for sc in r.lookup("scopes").get.items:
+          case sc.lookup("kind").get.text
+          of "runtime-control":
+            inc rc
+            if sc.lookup("methods").get.textsOf.sorted !=
+                @["close_route", "establish_route", "renew_route"]:
+              result.add("runtime-control methods")
+            if sc.lookup("targets").isSome or sc.lookup("events").isSome:
+              result.add("runtime-control targets or events")
+          of "provider-access":
+            let acts = sc.lookup("actions").get.textsOf.sorted
+            let providers = sc.lookup("providers").get.lookup("instances").get.textsOf
+            let root = sc.lookup("contract").get.lookup("schema_root").get.bytes
+            let access = sc.lookup("access").get
+            if root == pmContractRoot:
+              if providers != @[PmInstance]:
+                result.add("Package Manager providers " & $providers)
+              if acts == @["subscribe-event"]:
+                inc pmEv
+                if access.lookup("subscribe_events").get.bytesOf !=
+                    sortedRoots(readEvents):
+                  result.add("Package Manager events")
+              elif acts == @["call", "establish-route", "renew-route"]:
+                inc pmCall
+                if access.lookup("methods").get.bytesOf != sortedRoots(readMethods):
+                  result.add("Package Manager methods")
+              else:
+                result.add("Package Manager actions " & $acts)
+            elif root == @LcnStorageFetchRoot:
+              inc sf
+              if providers != @["st"]:
+                result.add("storage providers " & $providers)
+              if acts != @["call", "establish-route", "renew-route"]:
+                result.add("storage actions " & $acts)
+              if access.lookup("methods").get.bytesOf !=
+                  sortedRoots(
+                    @[@LcnStorageFetchStatObjectRoot, @LcnStorageFetchReadObjectRoot]
+                  ):
+                result.add("storage methods")
+            else:
+              result.add("another contract")
+          else:
+            result.add("a " & sc.lookup("kind").get.text & " scope")
+      if (rc, pmCall, pmEv, sf) != (1, 1, 1, 1):
+        result.add("scope counts " & $(rc, pmCall, pmEv, sf))
+
+    let p = preparedWith(
+        uvJson,
+        apps,
+        extra,
+        readers = Opt.some(@[ShellInstance, "pm-ui-be"]),
+        mirror = true,
+      )
+      .expect("builtin_apps, one backend a reader, two bindings")
+    check p.config.pm.get.catalogProvider == "st"
+    let rs = rulesOf(p, "pm-ui-be")
+    check rs.len == 3
+    let problems = s22Problems(rs)
+    checkpoint $problems
+    check problems.len == 0
+    # The watch is the one read method beyond Fable's table: the event comes
+    # only through it.
+    check readMethods.len == 4
+    # The planted controls, on copies of the composed rules: a write method,
+    # or the second provider, added to a backend's rule is caught.
+    for w in writeMethods:
+      var planted: seq[CborValue]
+      for r in rs:
+        planted.add(decodeCbor(encodeCbor(r)).get)
+      for r in planted:
+        for sc in r.lookup("scopes").get.items:
+          let m = sc.lookup("access")
+          if m.isSome and m.get.lookup("methods").isSome and
+              sc.lookup("contract").get.lookup("schema_root").get.bytes == pmContractRoot:
+            m.get.lookup("methods").get.items.add(cbor(w))
+      check s22Problems(planted).len > 0
+    block:
+      var planted: seq[CborValue]
+      for r in rs:
+        planted.add(decodeCbor(encodeCbor(r)).get)
+      for r in planted:
+        for sc in r.lookup("scopes").get.items:
+          if sc.lookup("contract").isSome and
+              sc.lookup("contract").get.lookup("schema_root").get.bytes ==
+              @LcnStorageFetchRoot:
+            sc.lookup("providers").get.lookup("instances").get.items.add(cbor("st2"))
+      check s22Problems(planted).len > 0
+    # A built-in backend readers does not list gets none, and neither does any
+    # backend when readers is absent (its defaults name none) or without a
+    # Package Manager.
+    check rulesOf(p, "am-ui-be").len == 0
+    let dflt =
+      preparedWith(uvJson, apps, extra, mirror = true).expect("default readers")
+    check rulesOf(dflt, "pm-ui-be").len == 0
+    check rulesOf(dflt, "am-ui-be").len == 0
+    # Both listed: each gets its own three, the same shape.
+    let both = preparedWith(
+        uvJson,
+        apps,
+        extra,
+        readers = Opt.some(@[ShellInstance, "pm-ui-be", "am-ui-be"]),
+        mirror = true,
+      )
+      .expect("both backends readers")
+    for b in ["pm-ui-be", "am-ui-be"]:
+      checkpoint b
+      let br = rulesOf(both, b)
+      check br.len == 3
+      check s22Problems(br).len == 0
+
 when defined(posix) or defined(windows):
   const
     ReadyMs = 120_000 * Slow
@@ -1409,16 +1588,24 @@ when defined(posix):
         builtins: seq[LcnDcBuiltinApp] = @[],
         extra: seq[LcnAppModule] = @[],
         diag = "",
+        readers = Opt.none(seq[string]),
+        mirror = false,
     ): CaEnv =
       ## The composed policy: with ui_views or without, under profile v1 or
-      ## v2; with built-in apps (G984), their backends in `extra`; or `diag`'s.
+      ## v2; with built-in apps (G984), their backends in `extra`, `readers`
+      ## and a second storage binding (`mirror`, G988); or `diag`'s.
       let p =
         if diag.len > 0:
           prepared(diag).expect("the composed policy of diag")
         elif builtins.len > 0:
-          preparedWith("""{"artifact": """ & viewArt & "}", builtins, extra).expect(
-            "the composed policy with builtin_apps"
+          preparedWith(
+            """{"artifact": """ & viewArt & "}",
+            builtins,
+            extra,
+            readers = readers,
+            mirror = mirror,
           )
+            .expect("the composed policy with builtin_apps")
         else:
           prepared(
             daemonDiag(
@@ -1766,6 +1953,212 @@ when defined(posix):
           AuthzRequest(action: aaObserve, operation: op, consumer: view, filters: true)
         )
       e.closeCa()
+
+    test "[G988; Fable's built-in-backends ruling (b)] S22 as the Capability Authority decides it: a listed built-in backend reads the Package Manager and the catalog's provider; no write, no other provider":
+      let pmRoot = digestOf(0x31)
+      let amRoot = digestOf(0x32)
+      let apps = @[
+        LcnDcBuiltinApp(
+          app: "logos.package_manager_ui", backend: "pm-ui-be", contract_root: @pmRoot
+        ),
+        LcnDcBuiltinApp(
+          app: "logos.app_manager_ui", backend: "am-ui-be", contract_root: @amRoot
+        ),
+      ]
+      let extra = @[
+        moduleEntry("pm-ui-be", "package_manager_ui", @pmRoot),
+        moduleEntry("am-ui-be", "app_manager_ui", @amRoot),
+      ]
+      let cs = pmContractSet().expect("the pinned Package Manager contract")
+      var pmc: Digest
+      for i in 0 ..< 32:
+        pmc[i] = cs.primary.root[i]
+      var sfc: Digest
+      for i in 0 ..< 32:
+        sfc[i] = LcnStorageFetchRoot[i]
+      let (reads, readEvents) = pmReadAccess().expect("the read roots")
+      let (writes, _) = memberRoots(
+          cs,
+          ["install_package", "update_package", "remove_package", "get_runtime_handoff"],
+          newSeq[string](),
+        )
+        .expect("the other roots")
+      let (_, progress) = memberRoots(
+          cs, newSeq[string](), ["operation_progress_event"]
+        )
+        .expect("operation_progress")
+      # pm-ui-be listed; am-ui-be a built-in backend readers does not list.
+      var e = openCa(
+        builtins = apps,
+        extra = extra,
+        readers = Opt.some(@[ShellInstance, "pm-ui-be"]),
+        mirror = true,
+      )
+      # The planted control for pm-ui-be: the same deployment with readers
+      # absent, whose defaults name no backend.
+      var dflt = openCa(builtins = apps, extra = extra, mirror = true)
+      let modOf = proc(i: string): string =
+        case i
+        of "pm-ui-be": "package_manager_ui"
+        of "am-ui-be": "app_manager_ui"
+        of PmInstance: PmModule
+        of "st": "storesvc"
+        of "st2": "storesvc2"
+        else: ViewModule
+      for env in [e, dflt]:
+        for i in ["pm-ui-be", "am-ui-be", PmInstance, "st", "st2"]:
+          check env.facts.putInstance(i, InstanceFacts(module: modOf(i))).isOk
+        check env.facts.putProvider("p-pm", PmInstance).isOk
+        check env.facts.putProvider("p-st", "st").isOk
+        check env.facts.putProvider("p-st2", "st2").isOk
+
+      proc pReq(
+          action: AuthzAction,
+          operation, consumer, provider: string,
+          contract: Digest,
+          declaration: seq[byte] = @[],
+      ): AuthzRequest =
+        AuthzRequest(
+          action: action,
+          operation: operation,
+          consumer: consumer,
+          target: provider,
+          provider: provider,
+          route: "route-1",
+          module: (
+            case provider
+            of "p-pm": PmModule
+            of "p-st": "storesvc"
+            else: "storesvc2"
+          ),
+          contract: @contract,
+          declaration: declaration,
+        )
+
+      func byteSorted(xs: seq[seq[byte]]): seq[seq[byte]] =
+        result = xs
+        result.sort(
+          proc(a, b: seq[byte]): int =
+            for i in 0 ..< min(a.len, b.len):
+              if a[i] != b[i]:
+                return cmp(a[i], b[i])
+            cmp(a.len, b.len)
+        )
+
+      # The access a route's establishment asks, as a client's would.
+      let pmAccess =
+        LogosNSRuntimeControlRouteAccess(
+          methods: Opt.some(byteSorted(reads)),
+          subscribe_events: Opt.some(byteSorted(readEvents)),
+        ).encode.get
+      let sfAccess =
+        LogosNSRuntimeControlRouteAccess(
+          methods: Opt.some(
+            byteSorted(
+              @[@LcnStorageFetchStatObjectRoot, @LcnStorageFetchReadObjectRoot]
+            )
+          )
+        ).encode.get
+      # Asking more: a write method on the Package Manager's route, or
+      # fetch_readiness on the storage route.
+      let pmWider =
+        LogosNSRuntimeControlRouteAccess(
+          methods: Opt.some(byteSorted(reads & @[writes[0]]))
+        ).encode.get
+      let sfWider =
+        LogosNSRuntimeControlRouteAccess(
+          methods: Opt.some(
+            byteSorted(
+              @[
+                @LcnStorageFetchStatObjectRoot,
+                @LcnStorageFetchReadObjectRoot,
+                @LcnStorageFetchFetchReadinessRoot,
+              ]
+            )
+          )
+        ).encode.get
+
+      proc routeReq(
+          op, consumer, provider: string, contract: Digest, access: seq[byte]
+      ): AuthzRequest =
+        result = pReq(aaRoute, op, consumer, provider, contract)
+        result.access = access
+
+      proc rcReq(consumer, m: string): AuthzRequest =
+        let route = (if m == "establish_route": "" else: "route-1")
+        AuthzRequest(
+          action: aaRuntimeControl,
+          operation: m,
+          consumer: consumer,
+          target: route,
+          route: route,
+        )
+
+      for (env, consumer, allowed) in [
+        (e, "pm-ui-be", true), (e, "am-ui-be", false), (dflt, "pm-ui-be", false)
+      ]:
+        checkpoint consumer & (if allowed: " (listed)" else: " (not listed)")
+        # The reads, the watch included, and their event.
+        for m in reads:
+          check env.allows(pReq(aaCall, "m", consumer, "p-pm", pmc, m)) == allowed
+        for op in ["establish_route", "renew_route"]:
+          checkpoint op
+          check env.allows(routeReq(op, consumer, "p-pm", pmc, pmAccess)) == allowed
+          check not env.allows(routeReq(op, consumer, "p-pm", pmc, pmWider))
+        for ev in readEvents:
+          check env.allows(pReq(aaSubscribeEvent, "ev", consumer, "p-pm", pmc, ev)) ==
+            allowed
+        # The catalog's provider: stat_object and read_object.
+        for m in [@LcnStorageFetchStatObjectRoot, @LcnStorageFetchReadObjectRoot]:
+          check env.allows(pReq(aaCall, "m", consumer, "p-st", sfc, m)) == allowed
+        for op in ["establish_route", "renew_route"]:
+          checkpoint op
+          check env.allows(routeReq(op, consumer, "p-st", sfc, sfAccess)) == allowed
+          check not env.allows(routeReq(op, consumer, "p-st", sfc, sfWider))
+        for m in ["establish_route", "renew_route", "close_route"]:
+          checkpoint m
+          check env.allows(rcReq(consumer, m)) == allowed
+        # Never, listed or not: the operations and the handoff, operation
+        # progress, fetch_readiness, the other binding's provider, discovery,
+        # Runtime Control's lists and descriptions, and any lifecycle.
+        for m in writes:
+          check not env.allows(pReq(aaCall, "m", consumer, "p-pm", pmc, m))
+        for ev in progress:
+          check not env.allows(pReq(aaSubscribeEvent, "ev", consumer, "p-pm", pmc, ev))
+        check not env.allows(
+          pReq(aaCall, "m", consumer, "p-st", sfc, @LcnStorageFetchFetchReadinessRoot)
+        )
+        for m in [@LcnStorageFetchStatObjectRoot, @LcnStorageFetchReadObjectRoot]:
+          check not env.allows(pReq(aaCall, "m", consumer, "p-st2", sfc, m))
+        check not env.allows(
+          routeReq("establish_route", consumer, "p-st2", sfc, sfAccess)
+        )
+        check not env.allows(
+          pReq(aaDiscover, "describe_provider", consumer, "p-pm", pmc)
+        )
+        check not env.allows(
+          pReq(aaDiscover, "describe_provider", consumer, "p-st", sfc)
+        )
+        for op in ["list_modules", "list_routes"]:
+          check not env.allows(
+            AuthzRequest(
+              action: aaObserve, operation: op, consumer: consumer, filters: true
+            )
+          )
+        for op in ["start_module", "stop_module", "retire_module"]:
+          for t in [PmInstance, "st"]:
+            check not env.allows(
+              AuthzRequest(
+                action: aaLifecycle,
+                operation: op,
+                consumer: consumer,
+                target: t,
+                instance: t,
+                module: modOf(t),
+              )
+            )
+      e.closeCa()
+      dflt.closeCa()
 
     test "[G985; Fable's built-in-backends ruling, intents settings, condition 1] S21: logosctl may not reconfigure the intents_module instance ui_views.intents names":
       let entry =

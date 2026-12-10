@@ -938,8 +938,9 @@ Item 15.
   bytes, CID bytes, or local store locator", and the HTTPS fetch module refuses loopback and private
   targets but keeps no list of hosts; so a backend allowed `read_object` there, or `inspect_package`
   with a source, can make the node fetch a public address it chooses, with no network permission of
-  its own. The UI catalog's locator is to come from protected configuration, and a grant names one
-  provider.
+  its own. The UI catalog's locator is to come from protected configuration, and S22 (DAEMON.md §5;
+  DECISIONS G988) gives a built-in backend `stat_object` and `read_object` at the catalog binding's
+  provider alone.
 - **In-process applications** (G972, owner's choice). On macOS and Windows Basecamp runs an application's
   QML inside its own process only when the operator lists the package (or the built-in application) in
   `ui_views.in_process` (protected, offline); `logosctl view-pairs` reports the list. Such an application

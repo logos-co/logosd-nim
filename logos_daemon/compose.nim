@@ -406,7 +406,9 @@ proc systemRules*(
   ## [G402] S9 to S11 with a `package_manager` section (`pm`); [G491] S12 too;
   ## [G503] S13 too, and S14 when lcn_call is composed as well.
   ## [G568] S2 also holds P5's preparations (`prep`).
-  ## [G967 on] S16 to S18 with a `ui_views` section (`views`).
+  ## [G967 on] S16 to S18 with a `ui_views` section (`views`); [G984] S20 for
+  ## its built-in apps, [G985] S21 with `ui_views.intents`, and [G988] S22 for a
+  ## built-in app's backend `package_manager.readers` lists (with `pm`).
   ## [G973] S19 with `views` under profile v2 (`sandboxStarts`): its names are
   ## v2's, and under v1 they would not load.
   ## The composed Package Manager's start is S2's: `orchestratorValue` puts it in
@@ -860,6 +862,77 @@ proc systemRules*(
         ),
         rcScope(["describe_provider"], Opt.none(seq[string]), Opt.some(backend)),
       )
+    # S22 [G988; Fable's built-in-backends ruling (b), its rule table; planning
+    # 2026-12-09]: a built-in app's backend that `package_manager.readers` lists
+    # reads the composed Package Manager and the catalog's one storage provider,
+    # and nothing else of either. Basecamp holds no description of those two
+    # providers, so logosd composes their rules from the pinned contract data
+    # (managed mode writes the intents ones from intents_module's `.lcnbd`).
+    # - Runtime Control: the three methods a route needs. No `list_modules`
+    #   and no `describe_provider`: a `single` route request enumerates no
+    #   candidates and needs no `discover` decision (RUNTIME l.1423); the
+    #   Runtime takes the first candidate the authority allows, and the rules
+    #   below name one provider each. A module-wide `establish_route` opens nothing
+    #   by itself (as S16).
+    # - The Package Manager: basecamp_shell's reads (S17), the watch included,
+    #   since `installed_packages_changed` arrives only through a watch's own
+    #   call, never broadcast (PM l.1744-1745). No operation, no
+    #   handoff, no `operation_progress`: under (b) the shell executes.
+    # - Storage fetch: `stat_object` and `read_object`, at the catalog binding's
+    #   provider alone; no `fetch_readiness`, no other binding.
+    if pm.isSome:
+      let pmSubject = subjectOf("instances", [pm.get.instance])
+      let contract = ?pmContract()
+      let (methods, events) = ?pmReadAccess()
+      let catalog = subjectOf("instances", [pm.get.catalogProvider])
+      for b in views.get.builtinApps:
+        if b.backend notin pm.get.readers:
+          continue
+        let backend = subjectOf("instances", [b.backend])
+        rules.add rule(
+          "allow",
+          backend,
+          rcScope(
+            ["close_route", "establish_route", "renew_route"], Opt.none(seq[string])
+          ),
+        )
+        rules.add rule(
+          "allow",
+          backend,
+          cborMap(
+            (t("kind"), t("provider-access")),
+            (t("contract"), contract),
+            (t("actions"), texts(["call", "establish-route", "renew-route"])),
+            (t("providers"), pmSubject),
+            (t("access"), cborMap((t("methods"), byteRoots(methods)))),
+          ),
+          cborMap(
+            (t("kind"), t("provider-access")),
+            (t("contract"), contract),
+            (t("actions"), texts(["subscribe-event"])),
+            (t("providers"), pmSubject),
+            (t("access"), cborMap((t("subscribe_events"), byteRoots(events)))),
+          ),
+        )
+        rules.add rule(
+          "allow",
+          backend,
+          cborMap(
+            (t("kind"), t("provider-access")),
+            (t("contract"), storageFetchContract()),
+            (t("actions"), texts(["call", "establish-route", "renew-route"])),
+            (t("providers"), catalog),
+            (
+              t("access"),
+              cborMap(
+                (
+                  t("methods"),
+                  roots([LcnStorageFetchStatObjectRoot, LcnStorageFetchReadObjectRoot]),
+                )
+              ),
+            ),
+          ),
+        )
     # S18 [G967 on; plan §2.2; G975]: as S8, the shell can start, stop and
     # recover any basecamp_view instance, and cannot reconfigure or change the
     # permissions of one: its settings come from protected state only. The
