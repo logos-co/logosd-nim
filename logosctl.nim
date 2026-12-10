@@ -1266,7 +1266,7 @@ fields); --provider names an export of that listener."""
       err(usage("unknown permissions command " & sub))
 
   proc cmdRevokeAutoGrants(cl: var Client, c: Cli): Result[Done, Fail] =
-    ## [BC-C5] Online cleanup of Option 2 protected grants on package uninstall.
+    ## [G979] Online cleanup of Option 2 protected grants on package uninstall.
     let inst = c.opt("instance")
     let pkg = c.opt("package")
     if inst.isNone and pkg.isNone:
@@ -1283,7 +1283,7 @@ fields); --provider names an export of that listener."""
     ok(cl.done("revoke-auto-grants", jsonOf(res.toCbor), text))
 
   proc cmdClearPackagePin(cl: var Client, c: Cli): Result[Done, Fail] =
-    ## [BC-C5] Online removal of a live runtime package pin and its persisted entry.
+    ## [G979] Online removal of a live runtime package pin and its persisted entry.
     let module = ?c.arg(1, "MODULE")
     let r = cl.exchange(clearPinMessage(module)).valueOr:
       return err(error[0])

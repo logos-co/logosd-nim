@@ -671,7 +671,7 @@ when defined(posix) or defined(windows):
       check readsBefore == 1
 
       # 2. Install logos.watch@1.0.0, create package-backed instance, then test
-      #    revoke-auto-grants & clear-package-pin (BC-C5)
+      #    revoke-auto-grants & clear-package-pin (G979)
       let (instRc, instOut, instErr) =
         runCtl(ctlExe, s.dir, ["package", "install", "logos.watch", "1.0.0"], root)
       checkpoint instOut & instErr

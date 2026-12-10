@@ -29,7 +29,7 @@
 ##   file the user picked (`file`, SCM_RIGHTS); the view connection reads it by id
 ##   (`read`). Every id ends with the view connection.
 ## - **Wiping.** A frame is wiped after decoding, a call's parameters right after
-##   `prepare_call`, and a sensitive call's answer after it is sent (as BC-C10).
+##   `prepare_call`, and a sensitive call's answer after it is sent (G967).
 ##
 ## Threads: one accept thread, and one worker per connection slot. Only the worker of
 ## the connection that makes calls touches routes and their handles, so a handle's
@@ -1248,7 +1248,7 @@ proc handleCall(cs: var ConnState, req: var LcnUvCall): Result[void, string] =
     addr callbacks,
     addr call,
   )
-  # [BC-C10] The parameters are copied: wiped now.
+  # [G967] The parameters are copied: wiped now.
   wipe(req.params_cbor)
   let shaped = checkOutcome(pr, handleShape(call.vtable, call.state))
   var refusal = Opt.none(AbiFailure)

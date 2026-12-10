@@ -246,7 +246,7 @@ func pinMessage*(
   )
 
 func clearPinMessage*(module: string): LcnCtlMessage =
-  ## [BC-C5] `clear-package-pin`: clears a live runtime package pin and removes
+  ## [G979] `clear-package-pin`: clears a live runtime package pin and removes
   ## it from persisted `state/package-pins.cbor`.
   LcnCtlMessage(
     command: LcnCtlCommand(
@@ -258,7 +258,7 @@ func clearPinMessage*(module: string): LcnCtlMessage =
 func revokeAutoGrantsMessage*(
     instance = Opt.none(string), package = Opt.none(string)
 ): LcnCtlMessage =
-  ## [BC-C5] `revoke-auto-grants`: revokes persisted Option 2 protected grants
+  ## [G979] `revoke-auto-grants`: revokes persisted Option 2 protected grants
   ## for a package/instance during uninstall cleanup.
   LcnCtlMessage(
     command: LcnCtlCommand(

@@ -706,7 +706,6 @@ proc instanceKnown*(mgr: PinManager, instance: string): bool =
   let h = runtimeInstanceHandoff(mgr.rt, instance)
   h.isOk or h.error.message != NotPackageBacked[0]
 
-
 proc checkPermissionUpdate*(mgr: PinManager, params: seq[byte]): Result[void, string] =
   ## [G970] An `update_permission_settings` request that reaches the Runtime
   ## through `logosctl` for a package-backed instance of this Runtime may set
@@ -733,7 +732,8 @@ proc checkPermissionUpdate*(mgr: PinManager, params: seq[byte]): Result[void, st
   let h = runtimeInstanceHandoff(mgr.rt, instance).valueOr:
     if error.message in NotPackageBacked:
       return ok()
-    return err("the verified handoff of " & instance & " cannot be read: " & error.message)
+    return
+      err("the verified handoff of " & instance & " cannot be read: " & error.message)
   if not h.resolved:
     return err(instance & "'s package handoff is not verified yet")
   for p in q.permissions:
@@ -794,7 +794,7 @@ proc onInstanceCreated*(mgr: PinManager, instance: string) =
 proc clearRuntimePin*(
     mgr: PinManager, module: string, uid: uint32, pid: int32
 ): Result[bool, (ErrorCode, string)] =
-  ## [BC-C5] Clears a live runtime package pin (`runtimeClearPackagePin`) and
+  ## [G979] Clears a live runtime package pin (`runtimeClearPackagePin`) and
   ## removes `module` from persisted `state/package-pins.cbor`.
   if mgr == nil:
     return err((ecNotReady, "runtime package pins are not available"))
@@ -833,7 +833,7 @@ proc clearRuntimePin*(
 proc revokeAutoGrants*(
     mgr: PinManager, instance, package: string, uid: uint32, pid: int32
 ): Result[(uint32, seq[string]), (ErrorCode, string)] =
-  ## [BC-C5; CAP-0155] Iterates persisted `state/package-auto-grants.cbor`
+  ## [G979; CAP-0155] Iterates persisted `state/package-auto-grants.cbor`
   ## entries matching `instance` and/or `package`, calls
   ## `runtimeRevokeProtectedGrant` for each tracked protected grant, and
   ## removes revoked entries from `state/package-auto-grants.cbor`.
@@ -886,7 +886,7 @@ proc revokeAutoGrants*(
           anyRevoked = true
           continue
         let rr = runtimeRevokeProtectedGrant(
-          mgr.rt, AutoGrantSource, gid, Opt.some("package uninstall cleanup (BC-C5)")
+          mgr.rt, AutoGrantSource, gid, Opt.some("package uninstall cleanup (G979)")
         )
         if rr.isOk:
           inc revokedCount
@@ -992,7 +992,9 @@ proc uiAppOf*(
     dir = $mgr.pmStateDir
   readUiApp(dir, pin.package, pin.version, module, pin.expected_manifest_root)
 
-proc handoffOf*(mgr: PinManager, instance: string): Result[InstanceHandoffInfo, string] =
+proc handoffOf*(
+    mgr: PinManager, instance: string
+): Result[InstanceHandoffInfo, string] =
   let h = runtimeInstanceHandoff(mgr.rt, instance)
   if h.isErr:
     return err(h.error.message)
@@ -1009,7 +1011,9 @@ proc setViewInput*(
     return err(error.message)
   ok()
 
-proc viewGrantScopes(runtimeId: string, h: InstanceHandoffInfo): Result[seq[Scope], string] =
+proc viewGrantScopes(
+    runtimeId: string, h: InstanceHandoffInfo
+): Result[seq[Scope], string] =
   ## [G975; Fable's §2] `discover` on every contract of the backend's surface,
   ## with no providers; `call`, `establish-route`, `renew-route` and
   ## `subscribe-event` on its primary contract, on that provider alone; and
@@ -1104,8 +1108,8 @@ proc statusDoc(mgr: PinManager): seq[(string, bool, string)] =
   if v.isErr or v.get.kind != ckMap:
     return
   for (k, x) in v.get.entries:
-    if k.kind == ckText and x.kind == ckArray and x.items.len == 2 and
-        x.items[0].isBool and x.items[1].kind == ckText:
+    if k.kind == ckText and x.kind == ckArray and x.items.len == 2 and x.items[0].isBool and
+        x.items[1].kind == ckText:
       result.add((k.text, x.items[0].asBool, x.items[1].text))
 
 proc setPairStatus*(mgr: PinManager, pair: string, usable: bool, reason = "") =
@@ -1115,7 +1119,9 @@ proc setPairStatus*(mgr: PinManager, pair: string, usable: bool, reason = "") =
     for (p, u, r) in mgr.statusDoc:
       if p != pair:
         entries.add((cbor(p), CborValue(kind: ckArray, items: @[cbor(u), cbor(r)])))
-    entries.add((cbor(pair), CborValue(kind: ckArray, items: @[cbor(usable), cbor(reason)])))
+    entries.add(
+      (cbor(pair), CborValue(kind: ckArray, items: @[cbor(usable), cbor(reason)]))
+    )
     freeBuf(mgr.status)
     mgr.status = allocBuf(encodeCbor(CborValue(kind: ckMap, entries: entries)))
 

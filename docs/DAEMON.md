@@ -1416,11 +1416,11 @@ lcn.ctl_message = {
 ; records a durable runtime package pin before a subsequent create_module
 ; (Step 5-8; RUNTIME l.3483-3490). clear-package-pin / revoke-auto-grants:
 ; uninstall cleanup for runtime package pins and Option 2 protected grants
-; (BC-C5; CAP-0155). host-stats: OS PID, RSS and CPU time of live supervised
+; (G979; CAP-0155). host-stats: OS PID, RSS and CPU time of live supervised
 ; logos-module-host children. reload-package-trust / reload-package-catalog:
 ; owner-only online refresh of package_manager's protected input via
-; SideTable.replaceProtected while leaving sibling modules running (O-BC1;
-; BC-C7; BC-C9).
+; SideTable.replaceProtected while leaving sibling modules running (G965,
+; G966; the owner's O-BC1).
 lcn.ctl_command =
   lcn.ctl_info_command /
   lcn.ctl_rc_command /
@@ -2222,7 +2222,7 @@ l.1435); an error exits 5 with the code. Revoking a revoked grant answers the sa
 Besides one Runtime Control call per command (§7), the `logosctl` instance serves logosd's own commands
 (`daemon-info` and `set-package-pin` there).
 
-- **Online `logosctl.sock` extensions (`BC-C5`; DECISIONS G966, the owner's O-BC1):**
+- **Online `logosctl.sock` extensions (DECISIONS G979, G966, the owner's O-BC1):**
   - `revoke-auto-grants`: revokes persisted Option 2 protected grants (`state/package-auto-grants.cbor`)
     via `runtimeRevokeProtectedGrant` (`CAP-0155`) on package uninstall.
   - `clear-package-pin`: clears a live runtime package pin (`runtimeClearPackagePin`) and removes it

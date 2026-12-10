@@ -1418,7 +1418,7 @@ proc cliRecord(
 proc pmInputOf(
     c: DaemonConfig, cliComposed, shellComposed: bool, modules: openArray[LcnAppModule]
 ): Result[seq[byte], string] =
-  ## [IMPL-DECISION G399, G498; BC-C5] The composed `lcn.pm_input`: the checked
+  ## [IMPL-DECISION G399, G498; G967] The composed `lcn.pm_input`: the checked
   ## section's, with its readers (C4) and the Runtime their calls come from.
   ## Without `package_manager.readers` the default readers are every composed
   ## daemon consumer (`lcn_call`, `basecamp_shell` [G967 on]), and
