@@ -13,6 +13,8 @@
 import std/[os, sets, strutils, tables]
 import results
 import logos_sdk_common/cbor
+import logos_sdk_common/base/hex
+import logos_sdk_common/crypto/blake3
 import logos_core/loader/contract
 from logos_core/pm/input import
   decodePmInput, PmInputFormat, PmInput, ResolverLimits, names, depth, candidates,
@@ -87,6 +89,9 @@ const
   DefaultCliStreams* = 8
   MaxViewsPackages* = 256 ## [IMPL] `ui_views.system_packages`, `ui_views.in_process`
   MaxIntentsRoots* = 64 ## [IMPL] `ui_views.intents`'s presenter roots
+  MaxBuiltinApps* = 16 ## [IMPL] `ui_views.builtin_apps`
+  BuiltinPairDomain* = "logos-core-nim.builtin-view-pair.v1"
+    ## [G984] the domain of a built-in app's pair id
   DefaultRouteIdleMs* = 600_000 ## [G348] ten minutes
   MinRouteIdleMs* = 1_000
   MaxRouteIdleMs* = 86_400_000
@@ -119,6 +124,15 @@ type
     instance*: string
     root*: seq[byte]
     methods*, events*: seq[seq[byte]] ## the presenter's declaration roots
+    module*: Opt[string]
+      ## [G985] its `modules` entry's module, when it is one: S21 names it
+
+  BuiltinApp* = object ## [G984] one `ui_views.builtin_apps` entry, checked
+    app*, backend*: string
+    module*: string ## the backend's module, from its `modules` entry
+    root*: seq[byte] ## the backend's primary contract root, the view's one target
+    pair*: string ## logosd's, from the app's name: stable across starts
+    view*: string ## logosd's id of the app's view instance
 
   UiViewsSettings* = object ## [G967 on] the `ui_views` section, checked
     artifact*: Opt[LcnAppArtifact] ## none: the library installed with logosd
@@ -127,6 +141,7 @@ type
     autoStart*: bool
     systemPackages*, inProcess*: seq[string]
     intents*: Opt[IntentsTarget]
+    builtinApps*: seq[BuiltinApp] ## [G984]
 
   StoreSettings* = object ## [G301] the call-evidence store
     maxRecords*: int
@@ -213,6 +228,22 @@ func isReservedInstance*(id: string): bool =
 
 func isReservedModule*(name: string): bool =
   name in ReservedModules
+
+func builtinPairOf*(app: string): string =
+  ## [G984] A built-in app's pair id: the first 4 bytes of BLAKE3 over the
+  ## domain, a zero byte and the app's name, as 8 lowercase hex digits.
+  var b: seq[byte]
+  for ch in BuiltinPairDomain:
+    b.add(byte(ch))
+  b.add(0'u8)
+  for ch in app:
+    b.add(byte(ch))
+  let d = blake3(b)
+  toHex(d[0 ..< 4])
+
+func builtinViewOf*(pair: string): string =
+  ## [G984] A built-in app's view instance: logosd's id, no app name in it.
+  ViewModule & "_" & pair
 
 proc decodeDaemonConfig*(bytes: openArray[byte]): Result[LcnDaemonConfig, string] =
   ## Check 1: one deterministic-CBOR value, nothing after it, matching the
@@ -781,6 +812,66 @@ proc checkRoots(xs: seq[seq[byte]], what: string): Result[void, string] =
       return err(what & " holds a root twice")
   ok()
 
+proc checkBuiltinApps(
+    dc: LcnDaemonConfig, xs: seq[LcnDcBuiltinApp], c: var UiViewsSettings
+): Result[void, string] =
+  ## [G984; Fable's basecamp-builtin-backends ruling, item 2] Each built-in
+  ## app's backend is a hosted_dynamic `modules` entry, not package-backed and
+  ## not reserved; each app and each backend appears once; its view's id is
+  ## logosd's and no `modules` entry takes it.
+  if xs.len > MaxBuiltinApps:
+    return err("ui_views.builtin_apps names more than " & $MaxBuiltinApps & " apps")
+  var apps, backends, pairs = initHashSet[string]()
+  for b in xs:
+    let what = "ui_views.builtin_apps: " & b.app
+    if apps.containsOrIncl(b.app):
+      return err("ui_views.builtin_apps names the app " & b.app & " twice")
+    if backends.containsOrIncl(b.backend):
+      return err("ui_views.builtin_apps names the backend " & b.backend & " twice")
+    if b.backend.isReservedInstance:
+      return err(what & ": its backend " & b.backend & " is a reserved instance id")
+    if b.contract_root.len != 32:
+      return err(what & ": contract_root must be 32 bytes")
+    var entry = Opt.none(LcnAppModule)
+    for m in dc.modules.get(@[]):
+      if m.instance == b.backend:
+        entry = Opt.some(m)
+    if entry.isNone:
+      return err(what & ": its backend " & b.backend & " is not a modules entry")
+    case entry.get.implementation.kind
+    of LcnAppImplementationKind.Process_hosted_dynamic,
+        LcnAppImplementationKind.Sandbox_hosted_dynamic:
+      discard
+    of LcnAppImplementationKind.Process_package,
+        LcnAppImplementationKind.Sandbox_package:
+      return err(
+        what & ": its backend " & b.backend &
+          " is package-backed; a built-in app's backend is a deployment module"
+      )
+    else:
+      return err(what & ": its backend " & b.backend & " is not hosted_dynamic")
+    if entry.get.primary_contract.isSome and
+        entry.get.primary_contract.get.schema_root != b.contract_root:
+      return err(what & ": contract_root is not its backend's primary contract")
+    let pair = builtinPairOf(b.app)
+    if pairs.containsOrIncl(pair):
+      return err(what & ": its pair id is another built-in app's; rename one")
+    let view = builtinViewOf(pair)
+    for m in dc.modules.get(@[]):
+      if m.instance == view:
+        return err(what & ": the modules entry " & view & " takes its view's id")
+    c.builtinApps.add(
+      BuiltinApp(
+        app: b.app,
+        backend: b.backend,
+        module: entry.get.module,
+        root: b.contract_root,
+        pair: pair,
+        view: view,
+      )
+    )
+  ok()
+
 proc checkUiViews(dc: LcnDaemonConfig): Result[Opt[UiViewsSettings], string] =
   ## [G967 on] The optional `ui_views` section.
   if dc.ui_views.isNone:
@@ -819,14 +910,20 @@ proc checkUiViews(dc: LcnDaemonConfig): Result[Opt[UiViewsSettings], string] =
       return err("ui_views.intents.presenter_methods names no method")
     ?checkRoots(i.presenter_methods, "ui_views.intents.presenter_methods")
     ?checkRoots(i.presenter_events.get(@[]), "ui_views.intents.presenter_events")
+    var module = Opt.none(string)
+    for m in dc.modules.get(@[]):
+      if m.instance == i.instance:
+        module = Opt.some(m.module)
     c.intents = Opt.some(
       IntentsTarget(
         instance: i.instance,
         root: i.contract_root,
         methods: i.presenter_methods,
         events: i.presenter_events.get(@[]),
+        module: module,
       )
     )
+  ?checkBuiltinApps(dc, x.builtin_apps.get(@[]), c)
   ok(Opt.some(c))
 
 proc checkAudit(

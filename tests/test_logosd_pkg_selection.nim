@@ -251,7 +251,12 @@ when defined(posix) or defined(windows):
       orgKey1,
       extra = @[
         (UiAppMetaId, "data", "ui/basecamp-app.cbor", uiMeta),
-        ("qml-main", "resource", "ui/qml/Main.qml", bytesOf("import QtQuick\nItem {}\n")),
+        (
+          "qml-main",
+          "resource",
+          "ui/qml/Main.qml",
+          bytesOf("import QtQuick\nItem {}\n"),
+        ),
       ],
     )
     uiPlug100 = buildModuleLgx(
@@ -275,10 +280,16 @@ when defined(posix) or defined(windows):
             )
           ),
         ),
-        ("qml-dir", "resource", "ui/qml/qmldir", bytesOf("module UiPlug\nplugin uiplug\n")),
+        (
+          "qml-dir",
+          "resource",
+          "ui/qml/qmldir",
+          bytesOf("module UiPlug\nplugin uiplug\n"),
+        ),
       ],
     )
-    uiObjects = baseObjects & @[("uimeter-1.0.0", uiMeter100), ("uiplug-1.0.0", uiPlug100)]
+    uiObjects =
+      baseObjects & @[("uimeter-1.0.0", uiMeter100), ("uiplug-1.0.0", uiPlug100)]
     uiCatalog = catalogBytes(
       [
         entryOf("logos.meter", "1.0.0", locator = "fetch-fake/state/meter-1.0.0"),
@@ -888,15 +899,23 @@ when defined(posix) or defined(windows):
       checkpoint lraw
       check lc == 0 and lj{"result"}{"modules"}.getElems.len == 0
       check "package auto-grant: issued " notin d.errText
-      # The same create again, with its request key: it names the retired
-      # instance, and the answer says so (Fable's §5.4 finding 5).
+      # The same create again, with its request key. The Runtime dropped the
+      # key with the retired instance (RUN-1028), so it makes a fresh one,
+      # which is checked, refused and retired in turn: the answer names that
+      # one and says no retirement failed (Fable's §5.4 finding 5).
       let (rpc, _, rpraw) = c.ctlJson(
         "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
         "--expect-commitment", other, "--request-key", "commit-k1",
       )
       checkpoint rpraw
       check rpc != 0
-      check "an earlier create with this request key" in rpraw
+      check "differs from the approved one" in rpraw
+      check "was retired" in rpraw
+      check "failed" notin rpraw
+      let (_, lj2, lraw2) = c.ctlJson("module", "ls", "--module", "meter_module")
+      checkpoint lraw2
+      check lj2{"result"}{"modules"}.getElems.len == 0
+      check "package auto-grant: issued " notin d.errText
 
       # The commitment the approval named: created, with its two grants.
       let (gc, gj, graw) = c.ctlJson(
@@ -982,6 +1001,7 @@ when defined(posix) or defined(windows):
       proc rootOf(pkg: string): string =
         let (_, j, _) = c.ctlJson("package", "inspect", pkg, "1.0.0")
         j{"result"}{"inspection"}{"manifest_commitment"}{"value_root"}.getStr
+
       let uiRoot = rootOf("logos.uimeter")
       check uiRoot.len == 64
 
@@ -996,15 +1016,21 @@ when defined(posix) or defined(windows):
       let (_, l0, _) = c.ctlJson("module", "ls", "--module", "meter_module")
       check l0{"result"}{"modules"}.getElems.len == 0
       # A client may not create basecamp_view (Fable's §4 question 3).
-      let (vc, _, vraw) = c.ctlJson(
-        "module", "create", "basecamp_view", "--request-key", "ui-v0"
-      )
+      let (vc, _, vraw) =
+        c.ctlJson("module", "create", "basecamp_view", "--request-key", "ui-v0")
       checkpoint vraw
       check vc != 0 and "logosd's own" in vraw
       # Native code in a UI resource is refused (plan §2.5).
       let (pc, _, praw) = c.ctlJson(
-        "module", "create", "watch_module", "--package", "logos.uiplug@1.0.0",
-        "--expect-commitment", rootOf("logos.uiplug"), "--request-key", "ui-p1",
+        "module",
+        "create",
+        "watch_module",
+        "--package",
+        "logos.uiplug@1.0.0",
+        "--expect-commitment",
+        rootOf("logos.uiplug"),
+        "--request-key",
+        "ui-p1",
       )
       checkpoint praw
       check pc != 0 and "loads a native plugin" in praw
@@ -1074,8 +1100,8 @@ when defined(posix) or defined(windows):
           return false
         let m = decodeServerFrame(f.bytes).valueOr:
           return false
-        m.kind == LcnUvServerMsgKind.lcn_Uv_ready and
-          m.arm_lcn_Uv_ready.instance == view and m.arm_lcn_Uv_ready.targets.len == 1
+        m.kind == LcnUvServerMsgKind.lcn_Uv_ready and m.arm_lcn_Uv_ready.instance == view and
+          m.arm_lcn_Uv_ready.targets.len == 1
 
       check viewAnswers()
 
@@ -1096,7 +1122,8 @@ when defined(posix) or defined(windows):
       # The store reader (Fable's §5.1 tests), on the installed store.
       check stopDaemonProc(d) == 0
       let pmDir = c.s.modulesDir / PmState
-      let rootBytes = readPackagePins(c.s).get.pins.filterIt(it.module == "meter_module")[0].expected_manifest_root
+      let rootBytes =
+        readPackagePins(c.s).get.pins.filterIt(it.module == "meter_module")[0].expected_manifest_root
       check readUiApp(pmDir, "logos.uimeter", "1.0.0", "meter_module", rootBytes).get.isSome
       var uiManifest, meterManifest = ""
       for f in walkDirRec(pmDir / "install" / "r"):
@@ -1113,13 +1140,16 @@ when defined(posix) or defined(windows):
       proc writable(path: string): set[FilePermission] =
         result = getFilePermissions(path)
         setFilePermissions(path, result + {fpUserWrite})
+
       proc refusedWith(path, bytes: string): bool =
         let saved = readFile(path)
         let perms = writable(path)
         writeFile(path, bytes)
-        result = readUiApp(pmDir, "logos.uimeter", "1.0.0", "meter_module", rootBytes).isErr
+        result =
+          readUiApp(pmDir, "logos.uimeter", "1.0.0", "meter_module", rootBytes).isErr
         writeFile(path, saved)
         setFilePermissions(path, perms)
+
       let meta = readFile(metaPath)
       var flipped = meta
       flipped[^1] = char(uint8(flipped[^1]) xor 1)
@@ -1135,7 +1165,8 @@ when defined(posix) or defined(windows):
       let dirPerms = writable(uiDir)
       moveFile(metaPath, metaPath & ".kept")
       createSymlink(metaPath & ".kept", metaPath)
-      check readUiApp(pmDir, "logos.uimeter", "1.0.0", "meter_module", rootBytes).isErr # a link
+      check readUiApp(pmDir, "logos.uimeter", "1.0.0", "meter_module", rootBytes).isErr
+        # a link
       removeFile(metaPath)
       moveFile(metaPath & ".kept", metaPath)
       setFilePermissions(uiDir, dirPerms)
@@ -1184,6 +1215,197 @@ when defined(posix) or defined(windows):
       checkpoint vraw2
       for m in vj{"result"}{"modules"}.getElems:
         check m{"instance"}.getStr != view
+      check stopDaemonProc(d) == 0
+
+    proc viewReady(c: Case, d: Child, view, socket: string): bool =
+      ## The view starts, binds its socket, and its `ready` names it and one
+      ## target.
+      let (stc, _, straw) =
+        c.ctlJson("module", "start", "basecamp_view", "--instance", view)
+      checkpoint straw
+      if stc != 0 or not c.reaches(d, view, "ready"):
+        return false
+      let fd = connectView(socket, 30_000 * Slow).valueOr:
+        checkpoint error
+        return false
+      defer:
+        discard fdClose(fd)
+      writeViewClientMsg(
+        fd,
+        LcnUvClientMsg(
+          kind: LcnUvClientMsgKind.lcn_Uv_hello,
+          arm_lcn_Uv_hello:
+            LcnUvHello(role: LcnUvHelloRoleChoice(kind: LcnUvHelloRoleChoiceKind.View)),
+        ),
+        30_000 * Slow,
+      ).isOkOr:
+        return false
+      let f = readViewFrame(fd, 30_000 * Slow).valueOr:
+        return false
+      let m = decodeServerFrame(f.bytes).valueOr:
+        return false
+      m.kind == LcnUvServerMsgKind.lcn_Uv_ready and m.arm_lcn_Uv_ready.instance == view and
+        m.arm_lcn_Uv_ready.targets.len == 1
+
+    proc builtinCase(app: string): (Case, Child) =
+      ## [G984] A logosd whose `ui_views.builtin_apps` names `app`, its backend
+      ## the configured, started `bi-watch`; logos.meter and logos.uimeter
+      ## installed.
+      let c = newCase()
+      var dc = baseConfig(
+        allowPins = true,
+        catalogDoc = uiCatalog,
+        extraModules =
+          @[hostedEntry("bi-watch", "watch_module", watchLib, watchRoot, "bi-watch")],
+        extraStart = @["bi-watch"],
+      )
+      dc.ui_views = Opt.some(
+        LcnDcUiViews(
+          artifact: Opt.some(viewArt),
+          builtin_apps: Opt.some(
+            @[LcnDcBuiltinApp(app: app, backend: "bi-watch", contract_root: watchRoot)]
+          ),
+        )
+      )
+      check c.initWith(dc).code == 0
+      c.stock(catalogDoc = uiCatalog, objs = uiObjects)
+      c.addAnchor("org1", orgPub1, "logos.meter", "logos.uimeter", "logos.uiplug")
+      let d = c.readyWithCatalog(pkgCheck = "logos.uimeter")
+      for p in ["logos.meter", "logos.uimeter"]:
+        c.installPackage(d, p, "1.0.0")
+      (c, d)
+
+    proc rootOf(c: Case, pkg: string): string =
+      let (_, j, _) = c.ctlJson("package", "inspect", pkg, "1.0.0")
+      j{"result"}{"inspection"}{"manifest_commitment"}{"value_root"}.getStr
+
+    test "[G984; Fable's ruling, items 2, 6, 9] a built-in app's configured pair: view-pairs, its view, no online removal, and the start sweep keeps it":
+      var (c, d) = builtinCase("logos.builtin_watch")
+      let bpair = builtinPairOf("logos.builtin_watch")
+      let bview = builtinViewOf(bpair)
+      let bsocket = viewSocketPath(c.s, bpair)
+      proc pairsNow(): seq[JsonNode] =
+        let (pc, pj, praw) = c.ctlJson("view-pairs")
+        checkpoint praw
+        check pc == 0
+        pj{"result"}{"pairs"}.getElems
+
+      # Item 6: view-pairs reports it, ready, usable, marked configured.
+      let ps0 = pairsNow()
+      check ps0.len == 1
+      if ps0.len == 1:
+        let p = ps0[0]
+        check p{"app"}.getStr == "logos.builtin_watch"
+        check p{"pair"}.getStr == bpair
+        check p{"backend"}.getStr == "bi-watch"
+        check p{"view"}.getStr == bview
+        check p{"socket"}.getStr == bsocket
+        check p{"state"}.getStr == "ready"
+        check p{"usable"}.getBool
+        check p{"configured"}.getBool
+      # Its view starts through logosctl, binds its socket, one target.
+      check c.viewReady(d, bview, bsocket)
+
+      # A package's pair beside it; not marked configured.
+      let (gc, gj, graw) = c.ctlJson(
+        "module",
+        "create",
+        "meter_module",
+        "--package",
+        "logos.uimeter@1.0.0",
+        "--expect-commitment",
+        c.rootOf("logos.uimeter"),
+        "--request-key",
+        "bi-k1",
+      )
+      checkpoint graw
+      check gc == 0
+      let backend = gj{"result"}{"instance"}.getStr
+      let ps1 = pairsNow()
+      check ps1.len == 2
+      var paired = ""
+      for p in ps1:
+        if p{"app"}.getStr == "logos.uimeter":
+          check p{"pair"}.getStr != bpair
+          check p{"configured"}.isNil
+          check p{"backend"}.getStr == backend
+          paired = p{"view"}.getStr
+      check paired.len > 0 and paired != bview
+
+      # Item 9: no online command retires, unpins or revokes the built-in app.
+      for args in [
+        @["module", "retire", bview],
+        @["module", "retire", "bi-watch"],
+        @["revoke-auto-grants", "--package", "logos.builtin_watch"],
+        @["revoke-auto-grants", "--instance", "bi-watch"],
+        @["revoke-auto-grants", "--instance", bview],
+        @["clear-package-pin", "watch_module"],
+      ]:
+        let (xc, _, xraw) = c.ctlJson(args)
+        checkpoint xraw
+        check xc != 0 and "is a deployment module" in xraw
+      check c.stateOf(bview).len > 0
+      check pairsNow().len == 2
+
+      # The start sweep: with the package's pair gone from the record, its
+      # view is a stray basecamp_view and goes; the configured view stays.
+      check stopDaemonProc(d) == 0
+      var doc = readViewPairs(c.s).get
+      doc.pairs = doc.pairs.filterIt(it.app != "logos.uimeter")
+      check writeViewPairs(c.s, doc).isOk
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      check eventually(
+        "the stray view retired",
+        d,
+        proc(): bool =
+          let (_, vj, _) = c.ctlJson("module", "ls", "--module", "basecamp_view")
+          var names: seq[string]
+          for m in vj{"result"}{"modules"}.getElems:
+            names.add(m{"instance"}.getStr)
+          paired notin names and bview in names,
+      )
+      check pairsNow().len == 1
+      check c.viewReady(d, bview, bsocket)
+      # The planted control for item 9: the same revoke for the package's app
+      # is not refused.
+      let (uc, _, uraw) = c.ctlJson("revoke-auto-grants", "--package", "logos.uimeter")
+      checkpoint uraw
+      check uc == 0
+      check stopDaemonProc(d) == 0
+
+    test "[G984; Fable's ruling, item 5] a package named like a built-in app is refused at create, and nothing is created":
+      var (c, d) = builtinCase("logos.uimeter")
+      let (nc, _, nraw) = c.ctlJson(
+        "module",
+        "create",
+        "meter_module",
+        "--package",
+        "logos.uimeter@1.0.0",
+        "--expect-commitment",
+        c.rootOf("logos.uimeter"),
+        "--request-key",
+        "bi-k1",
+      )
+      checkpoint nraw
+      check nc != 0 and "has the name of a built-in app" in nraw
+      let (_, l0, _) = c.ctlJson("module", "ls", "--module", "meter_module")
+      check l0{"result"}{"modules"}.getElems.len == 0
+      check readPackagePins(c.s).get.pins.filterIt(it.package == "logos.uimeter").len ==
+        0
+      let (_, pj, _) = c.ctlJson("view-pairs")
+      let ps = pj{"result"}{"pairs"}.getElems
+      check ps.len == 1 and ps[0]{"configured"}.getBool
+      # The planted control: the same module from a package with another name
+      # is created.
+      let (gc, _, graw) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+        "--request-key", "bi-k2",
+      )
+      checkpoint graw
+      check gc == 0
+      let (_, l1, _) = c.ctlJson("module", "ls", "--module", "meter_module")
+      check l1{"result"}{"modules"}.getElems.len == 1
       check stopDaemonProc(d) == 0
 
     test "[G967 on; plan §2.5] permissions set on a package instance: only what its verified manifest requests":

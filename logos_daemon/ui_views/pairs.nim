@@ -117,11 +117,15 @@ proc writeViewPairs*(s: Session, doc: LcnViewPairs): Result[void, string] =
     return err("state directory: " & error)
   writeAtomic(s.stateDir, ViewPairsName, bytes)
 
-proc newPairId*(doc: LcnViewPairs): Result[string, string] =
-  ## A random pair id no pair in `doc` has.
+proc newPairId*(
+    doc: LcnViewPairs, configured: openArray[string] = []
+): Result[string, string] =
+  ## A random pair id no pair in `doc` has, nor a built-in app's (G984).
   var taken: HashSet[string]
   for p in doc.pairs:
     taken.incl(p.pair)
+  for p in configured:
+    taken.incl(p)
   for _ in 1 .. PairIdTries:
     var b: array[PairIdLen div 2, byte]
     if not urandom(b):

@@ -206,6 +206,11 @@ lcn.dc_cli = {
 ; - intents: the intents module's instance, its primary contract root, and the
 ;   declaration roots of its presenter methods and events, which only
 ;   basecamp_shell is granted.
+; - builtin_apps [G984]: the built-in apps, each a configured pair: `backend`
+;   is a hosted_dynamic `modules` entry, not package-backed; logosd composes
+;   its view instance, with that one target by `contract_root`. Each app and
+;   each backend appears once; no package may take an app's name. Changed
+;   offline only.
 lcn.dc_ui_views = {
   ? artifact: lcn.app_artifact,
   ? socket_dir: lcn.app_path,
@@ -214,6 +219,12 @@ lcn.dc_ui_views = {
   ? system_packages: [* tstr .size (1..128)],
   ? in_process: [* tstr .size (1..128)],
   ? intents: lcn.dc_ui_views_intents,
+  ? builtin_apps: [* lcn.dc_builtin_app],
+}
+lcn.dc_builtin_app = {
+  app: tstr .size (1..128),
+  backend: tstr .size (1..128),
+  contract_root: bstr .size 32,
 }
 
 lcn.dc_ui_views_intents = {

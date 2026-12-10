@@ -134,7 +134,8 @@ lcn.ctl_daemon_info = {
 
 ; [G975] revision: view-pairs.cbor's. in_process: ui_views.in_process (G972).
 ; Each pair: socket, the absolute path its view binds; usable, whether its view
-; may start in this run (its input set), and reason when it may not.
+; may start in this run (its input set), and reason when it may not;
+; configured, a built-in app's pair, stated by ui_views.builtin_apps (G984).
 lcn.ctl_view_pairs_result = {
   revision: uint64,
   in_process: [* tstr .size (1..128)],
@@ -150,6 +151,7 @@ lcn.ctl_view_pair = {
   state: "creating" / "ready" / "removing",
   usable: bool,
   ? reason: tstr .size (1..512),
+  ? configured: true,
 }
 
 lcn.ctl_clear_pin_result = {

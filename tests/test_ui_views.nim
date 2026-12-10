@@ -399,11 +399,68 @@ proc daemonDiag(uiViews: string, modules = "", withPm = true, profile = ""): str
     result.add(""", "permissions": {"profile": """" & profile & """"}""")
   result.add("}")
 
+func uvSession(): Session =
+  Session(dir: (when defined(windows): "C:/tmp/lcn-uv-test" else: "/tmp/lcn-uv-test"))
+
 proc prepared(diag: string): Result[Prepared, string] =
   let v = ?parseDiag(diag)
-  let s =
-    Session(dir: (when defined(windows): "C:/tmp/lcn-uv-test" else: "/tmp/lcn-uv-test"))
-  prepareDaemon(s, encodeCbor(v), TrustFileState(file: floorTrust()))
+  prepareDaemon(uvSession(), encodeCbor(v), TrustFileState(file: floorTrust()))
+
+func moduleEntry(
+    instance, module: string, root: seq[byte], package = false, sandbox = false
+): LcnAppModule =
+  ## A `modules` entry with `root` as its primary contract: hosted_dynamic in
+  ## `process` (or `sandbox`), or package-backed.
+  result = LcnAppModule(
+    instance: instance,
+    module: module,
+    primary_contract: Opt.some(SchemaCommitment(schema_root: root)),
+  )
+  let art =
+    LcnAppArtifact(id: module, local_path: libPath(module), hash: newSeq[byte](32))
+  if package:
+    result.implementation = LcnAppImplementation(
+      kind: LcnAppImplementationKind.Process_package,
+      arm_Process_package: LcnAppImplementationARProcessPackageMap(
+        package: LcnAppPackagePin(package: "logos." & module, version: "1.0.0")
+      ),
+    )
+  elif sandbox:
+    result.implementation = LcnAppImplementation(
+      kind: LcnAppImplementationKind.Sandbox_hosted_dynamic,
+      arm_Sandbox_hosted_dynamic:
+        LcnAppImplementationARSandboxHostedDynamicMap(artifact: art),
+    )
+  else:
+    result.implementation = LcnAppImplementation(
+      kind: LcnAppImplementationKind.Process_hosted_dynamic,
+      arm_Process_hosted_dynamic:
+        LcnAppImplementationARProcessHostedDynamicMap(artifact: art),
+    )
+
+proc preparedWith(
+    uiViews: string,
+    apps: seq[LcnDcBuiltinApp],
+    extra: seq[LcnAppModule],
+    readers = Opt.none(seq[string]),
+    profile = "",
+): Result[Prepared, string] =
+  ## [G984] `daemonDiag`'s config with `extra` in `modules`,
+  ## `ui_views.builtin_apps` and, if given, `package_manager.readers`.
+  let v = ?parseDiag(daemonDiag(uiViews, profile = profile))
+  var dc = ?LcnDaemonConfig.decode(encodeCbor(v))
+  var ms = dc.modules.get(@[])
+  for m in extra:
+    ms.add(m)
+  dc.modules = Opt.some(ms)
+  var uv = dc.ui_views.get
+  uv.builtin_apps = Opt.some(apps)
+  dc.ui_views = Opt.some(uv)
+  if readers.isSome:
+    var pm = dc.package_manager.get
+    pm.readers = readers
+    dc.package_manager = Opt.some(pm)
+  prepareDaemon(uvSession(), ?dc.encode, TrustFileState(file: floorTrust()))
 
 func hexOf(b: openArray[byte]): string =
   for x in b:
@@ -807,6 +864,182 @@ suite "ui_views.unit: daemon-config ui_views and basecamp_shell's composition":
       daemonDiag("""{"artifact": """ & viewArt & """, "intents": """ & reserved & "}")
     ).isErr
 
+  test "[G984; Fable's ruling, items 2, 4, 6, 7] built-in apps: each a configured pair, its view composed like basecamp_shell, its backend a reader":
+    let pmRoot = root32(0x31)
+    let amRoot = root32(0x32)
+    let apps = @[
+      LcnDcBuiltinApp(
+        app: "logos.package_manager_ui", backend: "pm-ui-be", contract_root: pmRoot
+      ),
+      LcnDcBuiltinApp(
+        app: "logos.app_manager_ui", backend: "am-ui-be", contract_root: amRoot
+      ),
+    ]
+    let p = preparedWith(
+        """{"artifact": """ & viewArt &
+          """, "in_process": ["logos.package_manager_ui"]}""",
+        apps,
+        @[
+          moduleEntry("pm-ui-be", "package_manager_ui", pmRoot),
+          moduleEntry("am-ui-be", "app_manager_ui", amRoot, sandbox = true),
+          moduleEntry("third-be", "third_ui", root32(0x33)),
+        ],
+        readers = Opt.some(@[ShellInstance, "pm-ui-be", "am-ui-be"]),
+      )
+      .expect("prepareDaemon with builtin_apps")
+    let app = p.composition.appConfig
+    let uv = p.config.uiViews.get
+    # Item 7: in_process takes a built-in app's name.
+    check uv.inProcess == @["logos.package_manager_ui"]
+    var shellArt = Opt.none(LcnAppArtifact)
+    for m in app.modules:
+      if m.instance == ShellInstance:
+        shellArt = Opt.some(m.implementation.arm_Process_hosted_dynamic.artifact)
+    check shellArt.isSome
+    check uv.builtinApps.len == 2
+    var pairs: seq[string]
+    for i, b in uv.builtinApps:
+      checkpoint b.app
+      check b.app == apps[i].app
+      check b.backend == apps[i].backend
+      check b.root == apps[i].contract_root
+      # The pair id and the instance id are logosd's, from the app's name;
+      # no app id in either.
+      check b.pair == builtinPairOf(b.app)
+      check isPairId(b.pair)
+      check b.view == ViewModule & "_" & b.pair
+      check b.app notin b.view
+      pairs.add(b.pair)
+      # Its view: a composed basecamp_view, the shell's artifact, in process,
+      # its own state, no configuration (its settings are its protected input).
+      var rec = Opt.none(LcnAppModule)
+      for m in app.modules:
+        if m.instance == b.view:
+          rec = Opt.some(m)
+      check rec.isSome
+      if rec.isSome:
+        check rec.get.module == ViewModule
+        check rec.get.implementation.kind ==
+          LcnAppImplementationKind.Process_hosted_dynamic
+        check rec.get.implementation.arm_Process_hosted_dynamic.artifact == shellArt.get
+        check rec.get.state_assignment == Opt.some(b.view)
+        check rec.get.configuration.isNone
+        check rec.get.provisioned_configuration.isNone
+      var input = Opt.none(seq[byte])
+      for pi in app.protected_inputs.get:
+        if pi.instance == b.view:
+          input = Opt.some(pi.input)
+      check input.isSome
+      if input.isSome:
+        let st = decodeSettings(input.get).expect("settings decode")
+        check st.encode.get == input.get # canonical
+        check st.shape.kind == BasecampViewSettingsShapeChoiceKind.View
+        check checkSettings(st).isOk
+        # One target, its backend, by root, with the whole contract (S20
+        # decides what passes).
+        check st.targets.len == 1
+        check st.targets[0].instance == b.backend
+        check st.targets[0].contract_root == b.root
+        check st.targets[0].methods.isNone
+        check st.targets[0].subscribe_events.isNone
+        check st.socket == viewSocketPath(uvSession(), b.pair)
+      # Adopted like basecamp_shell (G505); started on demand, like a pair's.
+      check b.view in app.artifact_adoption.get
+      for d in p.composition.orchestrator.defaults.get(@[]):
+        check d.instance != b.view
+    check pairs.len == 2 and pairs[0] != pairs[1]
+    # Stable: the same name gives the same pair at every start.
+    check builtinPairOf("logos.package_manager_ui") == pairs[0]
+    # Item 4: the built-in backends are the Package Manager's readers; the
+    # third-party backend is not, so the Package Manager answers it no
+    # records (its own C4 check, G498).
+    var readers: seq[string]
+    for pi in app.protected_inputs.get:
+      if pi.instance == PmInstance:
+        let pmIn = decodeCbor(pi.input).expect("pm_input")
+        for r in pmIn.lookup("readers").get.items:
+          readers.add(r.text)
+    check "pm-ui-be" in readers
+    check "am-ui-be" in readers
+    check "third-be" notin readers
+    # The planted control: without builtin_apps, basecamp_shell is the one
+    # basecamp_view instance, and nothing has a view's protected input.
+    let plain =
+      prepared(daemonDiag("""{"artifact": """ & viewArt & "}")).expect("ui_views alone")
+    var views: seq[string]
+    for m in plain.composition.appConfig.modules:
+      if m.module == ViewModule:
+        views.add(m.instance)
+    check views == @[ShellInstance]
+    check plain.config.uiViews.get.builtinApps.len == 0
+
+  test "[G984; Fable's ruling, item 2] builtin_apps refused at load: a package-backed or absent backend, a reserved one, another root, twice, a taken view id, too many":
+    let r = root32(0x41)
+    let uv = """{"artifact": """ & viewArt & "}"
+    let one =
+      @[LcnDcBuiltinApp(app: "logos.wallet_ui", backend: "w-be", contract_root: r)]
+    # The planted control: a hosted_dynamic backend loads, in process or in
+    # sandbox.
+    check preparedWith(uv, one, @[moduleEntry("w-be", "wallet_ui", r)]).isOk
+    check preparedWith(uv, one, @[moduleEntry("w-be", "wallet_ui", r, sandbox = true)]).isOk
+    proc refused(
+        apps: seq[LcnDcBuiltinApp], extra: seq[LcnAppModule], why: string
+    ): bool =
+      let p = preparedWith(uv, apps, extra)
+      if p.isOk:
+        checkpoint "loaded, expected: " & why
+        return false
+      checkpoint p.error
+      why in p.error
+
+    check refused(
+      one, @[moduleEntry("w-be", "wallet_ui", r, package = true)], "is package-backed"
+    )
+    check refused(one, @[], "is not a modules entry")
+    check refused(
+      one, @[moduleEntry("w-be2", "wallet_ui", r)], "is not a modules entry"
+    )
+    for reserved in [PmInstance, ShellInstance, CtlInstance, CliInstance]:
+      checkpoint reserved
+      check refused(
+        @[LcnDcBuiltinApp(app: "logos.wallet_ui", backend: reserved, contract_root: r)],
+        @[],
+        "is a reserved instance id",
+      )
+    check refused(
+      one,
+      @[moduleEntry("w-be", "wallet_ui", root32(0x42))],
+      "not its backend's primary contract",
+    )
+    let both = @[moduleEntry("w-be", "wallet_ui", r), moduleEntry("x-be", "x_ui", r)]
+    check refused(
+      one & @[
+        LcnDcBuiltinApp(app: "logos.wallet_ui", backend: "x-be", contract_root: r)
+      ],
+      both,
+      "names the app logos.wallet_ui twice",
+    )
+    check refused(
+      one & @[LcnDcBuiltinApp(app: "logos.other_ui", backend: "w-be", contract_root: r)],
+      both,
+      "names the backend w-be twice",
+    )
+    let view = builtinViewOf(builtinPairOf("logos.wallet_ui"))
+    check refused(
+      one,
+      @[moduleEntry("w-be", "wallet_ui", r), moduleEntry(view, "squatter", r)],
+      "takes its view's id",
+    )
+    var many: seq[LcnDcBuiltinApp]
+    var ms: seq[LcnAppModule]
+    for i in 0 .. MaxBuiltinApps:
+      many.add(
+        LcnDcBuiltinApp(app: "logos.ui" & $i, backend: "be-" & $i, contract_root: r)
+      )
+      ms.add(moduleEntry("be-" & $i, "mod" & $i, r))
+    check preparedWith(uv, many[0 ..< MaxBuiltinApps], ms).isOk # the limit itself
+    check refused(many, ms, "names more than")
+
 when defined(posix) or defined(windows):
   const
     ReadyMs = 120_000 * Slow
@@ -1170,15 +1403,30 @@ when defined(posix):
       a: Authority
       dir: string
 
-    proc openCa(views = true, v2 = false): CaEnv =
-      ## The composed policy: with ui_views or without, under profile v1 or v2.
-      let p = prepared(
-          daemonDiag(
-            (if views: """{"artifact": """ & viewArt & "}" else: ""),
-            profile = (if v2: PermissionProfileV2Id else: ""),
+    proc openCa(
+        views = true,
+        v2 = false,
+        builtins: seq[LcnDcBuiltinApp] = @[],
+        extra: seq[LcnAppModule] = @[],
+        diag = "",
+    ): CaEnv =
+      ## The composed policy: with ui_views or without, under profile v1 or
+      ## v2; with built-in apps (G984), their backends in `extra`; or `diag`'s.
+      let p =
+        if diag.len > 0:
+          prepared(diag).expect("the composed policy of diag")
+        elif builtins.len > 0:
+          preparedWith("""{"artifact": """ & viewArt & "}", builtins, extra).expect(
+            "the composed policy with builtin_apps"
           )
-        )
-        .expect("the composed policy")
+        else:
+          prepared(
+            daemonDiag(
+              (if views: """{"artifact": """ & viewArt & "}" else: ""),
+              profile = (if v2: PermissionProfileV2Id else: ""),
+            )
+          )
+            .expect("the composed policy")
       let app = p.composition.appConfig
       doAssert app.policy.kind == LcnAppPolicyKind.Capability_authority
       let policy = app.policy.arm_Capability_authority.policy
@@ -1393,6 +1641,184 @@ when defined(posix):
           )
         )
       e.closeCa()
+
+    test "[G984; Fable's ruling, item 3] a built-in app's view reaches its own backend alone, by its composition rule (S20), with no grant":
+      let ca = digestOf(0xA1)
+      let cb = digestOf(0xB2)
+      let decl = root32(0x11)
+      let view = builtinViewOf(builtinPairOf("logos.appa"))
+      var e = openCa(
+        builtins =
+          @[LcnDcBuiltinApp(app: "logos.appa", backend: "a-be", contract_root: @ca)],
+        extra = @[moduleEntry("a-be", "appa", @ca), moduleEntry("b-be", "appb", @cb)],
+      )
+      let modOf = proc(i: string): string =
+        case i
+        of "a-be": "appa"
+        of "b-be": "appb"
+        of AuthorityInstance: AuthorityModule
+        else: ViewModule
+      # v-x: a basecamp_view instance that no rule names and no grant holds.
+      for i in [view, "v-x", ShellInstance, "a-be", "b-be", AuthorityInstance]:
+        check e.facts.putInstance(i, InstanceFacts(module: modOf(i))).isOk
+      check e.facts.putProvider("p-a", "a-be").isOk
+      check e.facts.putProvider("p-b", "b-be").isOk
+      check e.facts.putProvider("p-ca", AuthorityInstance).isOk
+
+      proc pReq(
+          action: AuthzAction,
+          operation, consumer, provider: string,
+          contract: Digest,
+          declaration: seq[byte] = @[],
+      ): AuthzRequest =
+        AuthzRequest(
+          action: action,
+          operation: operation,
+          consumer: consumer,
+          target: provider,
+          provider: provider,
+          route: "route-1",
+          module: (if provider == "p-a": "appa" else: "appb"),
+          contract: @contract,
+          declaration: declaration,
+        )
+
+      # The built-in view reaches its backend: S20 and S16, no grant issued.
+      # The planted control: v-x, the same module with no rule, is refused
+      # every one of them.
+      for (consumer, allowed) in [(view, true), ("v-x", false)]:
+        checkpoint consumer
+        check e.allows(pReq(aaCall, "m", consumer, "p-a", ca, decl)) == allowed
+        check e.allows(pReq(aaRoute, "establish_route", consumer, "p-a", ca)) == allowed
+        check e.allows(pReq(aaRoute, "renew_route", consumer, "p-a", ca)) == allowed
+        check e.allows(pReq(aaSubscribeEvent, "ev", consumer, "p-a", ca, decl)) ==
+          allowed
+        check e.allows(pReq(aaDiscover, "describe_provider", consumer, "p-a", ca)) ==
+          allowed
+        check e.allows(
+          AuthzRequest(
+            action: aaObserve,
+            operation: "describe_provider",
+            consumer: consumer,
+            target: "p-a",
+            provider: "p-a",
+            providerSelector: true,
+            module: "appa",
+          )
+        ) == allowed
+      for (m, route) in [
+        ("establish_route", ""), ("renew_route", "route-1"), ("close_route", "route-1")
+      ]:
+        checkpoint m
+        check e.allows(
+          AuthzRequest(
+            action: aaRuntimeControl,
+            operation: m,
+            consumer: view,
+            target: route,
+            route: route,
+          )
+        )
+      # Not the other backend: not its contract, and not A's contract there.
+      for c in [cb, ca]:
+        checkpoint (if c == ca: "A's contract at p-b" else: "B's contract")
+        check not e.allows(pReq(aaCall, "m", view, "p-b", c, decl))
+        check not e.allows(pReq(aaRoute, "establish_route", view, "p-b", c))
+        check not e.allows(pReq(aaRoute, "renew_route", view, "p-b", c))
+        check not e.allows(pReq(aaSubscribeEvent, "ev", view, "p-b", c, decl))
+      check not e.allows(pReq(aaDiscover, "describe_provider", view, "p-b", cb))
+      check not e.allows(
+        AuthzRequest(
+          action: aaObserve,
+          operation: "describe_provider",
+          consumer: view,
+          target: "p-b",
+          provider: "p-b",
+          providerSelector: true,
+          module: "appb",
+        )
+      )
+      # No admin operation.
+      for op in [
+        "start_module", "stop_module", "recover_module", "retire_module",
+        "update_configuration", "apply_configuration", "update_permission_settings",
+      ]:
+        for t in ["a-be", "b-be", view, ShellInstance, AuthorityInstance]:
+          checkpoint op & " " & t
+          check not e.allows(
+            AuthzRequest(
+              action: aaLifecycle,
+              operation: op,
+              consumer: view,
+              target: t,
+              instance: t,
+              module: modOf(t),
+            )
+          )
+      for m in ["appa", "appb", ViewModule]:
+        check not e.allows(
+          AuthzRequest(
+            action: aaLifecycle, operation: "create_module", consumer: view, module: m
+          )
+        )
+      for op in ["list_modules", "list_routes", "list_remote_listeners"]:
+        check not e.allows(
+          AuthzRequest(action: aaObserve, operation: op, consumer: view, filters: true)
+        )
+      e.closeCa()
+
+    test "[G985; Fable's built-in-backends ruling, intents settings, condition 1] S21: logosctl may not reconfigure the intents_module instance ui_views.intents names":
+      let entry =
+        """, {"instance": "intents-1", "module": "intents_module", "implementation": {
+          "strategy": "hosted_dynamic", "placement": "process", "artifact": """ &
+        diagArtifact("intents_module", libPath("intents_module")) & "}}"
+      let intents =
+        """{"instance": "intents-1", "contract_root": h'""" & hexOf(root32(9)) &
+        """', "presenter_methods": [h'""" & hexOf(root32(8)) & "']}"
+      var on = openCa(
+        diag = daemonDiag(
+          """{"artifact": """ & viewArt & """, "intents": """ & intents & "}",
+          modules = entry,
+        )
+      )
+      # The planted control: the same deployment without ui_views.intents.
+      var off =
+        openCa(diag = daemonDiag("""{"artifact": """ & viewArt & "}", modules = entry))
+      proc putFacts(e: CaEnv) =
+        for (i, m) in [
+          (CtlInstance, CtlModule), ("intents-1", "intents_module"), ("st", "storesvc")
+        ]:
+          check e.facts.putInstance(i, InstanceFacts(module: m)).isOk
+
+      on.putFacts()
+      off.putFacts()
+      proc req(op, target, module: string): AuthzRequest =
+        AuthzRequest(
+          action: aaLifecycle,
+          operation: op,
+          consumer: CtlInstance,
+          target: target,
+          instance: target,
+          module: module,
+        )
+
+      for op in ["update_configuration", "apply_configuration"]:
+        checkpoint op
+        check not on.allows(req(op, "intents-1", "intents_module"))
+        check off.allows(req(op, "intents-1", "intents_module"))
+        # S21 names that module alone.
+        check on.allows(req(op, "st", "storesvc"))
+      # S3 never allows update_permission_settings (an operator rule must,
+      # G729); S21 denies it too, and a deny wins over such a rule.
+      check not on.allows(
+        req("update_permission_settings", "intents-1", "intents_module")
+      )
+      # The lifecycle S21 leaves alone.
+      for op in ["stop_module", "recover_module"]:
+        checkpoint op
+        check on.allows(req(op, "intents-1", "intents_module"))
+      on.closeCa()
+      off.closeCa()
 
     test "[G973; Fable's stage-2 points §6] S19 as the Capability Authority decides it: logosctl's sandbox start with v2's OS permissions; refused without the rule, and for a process start":
       # The start the Runtime asks for an installed app's backend in `sandbox`:

@@ -335,6 +335,11 @@ lcn.dc_cli = {
 ; - intents: the intents module's instance, its primary contract root, and the
 ;   declaration roots of its presenter methods and events, which only
 ;   basecamp_shell is granted.
+; - builtin_apps [G984]: the built-in apps, each a configured pair: `backend`
+;   is a hosted_dynamic `modules` entry, not package-backed; logosd composes
+;   its view instance, with that one target by `contract_root`. Each app and
+;   each backend appears once; no package may take an app's name. Changed
+;   offline only.
 lcn.dc_ui_views = {
   ? artifact: lcn.app_artifact,
   ? socket_dir: lcn.app_path,
@@ -343,6 +348,12 @@ lcn.dc_ui_views = {
   ? system_packages: [* tstr .size (1..128)],
   ? in_process: [* tstr .size (1..128)],
   ? intents: lcn.dc_ui_views_intents,
+  ? builtin_apps: [* lcn.dc_builtin_app],
+}
+lcn.dc_builtin_app = {
+  app: tstr .size (1..128),
+  backend: tstr .size (1..128),
+  contract_root: bstr .size 32,
 }
 
 lcn.dc_ui_views_intents = {
@@ -639,6 +650,21 @@ When logosd composes the CLI module `lcn_call` (§7a), it adds five more:
   and narrower than S3: `start` only, `sandbox` only, never `host-ambient`; S3 covers the stop. A
   permission the profile gains later is covered only once `daemon config set` writes the policy again;
   until then a start that carries it is denied.
+- **S20** (with `ui_views.builtin_apps`; DECISIONS G984; Fable's built-in-backends ruling, item 3): one
+  allow rule per built-in app, its subject the app's view instance `basecamp_view_<pair>`, with the
+  scopes an installed app's view grant holds (G975): `discover` on the backend's primary contract, with
+  no provider; `call`, `establish-route`, `renew-route` and `subscribe-event` on that contract, the
+  backend alone as provider; and Runtime Control's `describe_provider`, the backend alone as target. It
+  is S17's counterpart for a view: a composition rule instead of a grant, as the pair is stated by
+  protected input instead of made by `module create --package`. S16 covers the view's other Runtime
+  Control methods.
+- **S21** (with `ui_views.intents` naming a `modules` entry; DECISIONS G985; Fable's built-in-backends
+  ruling, the intents settings, condition 1): as S12 and S18, `logosctl` may not reconfigure, apply the
+  configuration of or change the permission settings of that entry's module (`target-denied`). The
+  module's configuration binds its presenter and the instances that may ask its confirmations
+  (`intents_module`'s `intents_config.config`), so it changes offline only. A runtime-control deny names
+  modules, so S21 covers every instance of that module. An `intents` instance that is not a `modules`
+  entry gets no S21: logosd provisions no configuration for it.
 - **What an operator rule can add.** The system rules give `lcn_call` no provider access besides S14's
   (the Package Manager) and S15's (`issue_grant`, `list_grants` and `revoke_grant`): operator rules grant it the rest, provider by
   provider (§7a, "Grants"), or protected auto-grants cover runtime-created package instances. An operator rule may also grant it more Runtime Control
@@ -1285,8 +1311,10 @@ package-backed entries or `package_manager.allow_runtime_pins = true` are config
   `create_module` of that module, the `logosctl` instance reads the new instance's verified handoff
   (`runtimeInstanceHandoff`); when its commitment is not the approved one (or uses another model,
   profile or suite), the instance retires it before anyone can start it, issues none of its automatic
-  grants, and answers `invalid-params` with the reason. A create with no `--package` after a restart is
-  checked the same way, since the pin keeps the root; a new `set-package-pin` replaces it.
+  grants, and answers `invalid-params` with the reason. The Runtime drops a retired instance's create
+  keys (RUN-1028), so the same create replayed with its request key makes a fresh instance, refused and
+  retired in the same way. A create with no `--package` after a restart is checked the same way, since
+  the pin keeps the root; a new `set-package-pin` replaces it.
 - **Offline pin administration (`logosctl pin list`, `logosctl pin remove MODULE`).** Runs under the
   session lock against `state/package-pins.cbor` and never alters existing Runtime instances (R l.3490).
 - **Option 2 protected auto-grants.** Under `capability-authority`, when `create_module` succeeds for a
@@ -1530,7 +1558,8 @@ lcn.ctl_daemon_info = {
 
 ; [G975] revision: view-pairs.cbor's. in_process: ui_views.in_process (G972).
 ; Each pair: socket, the absolute path its view binds; usable, whether its view
-; may start in this run (its input set), and reason when it may not.
+; may start in this run (its input set), and reason when it may not;
+; configured, a built-in app's pair, stated by ui_views.builtin_apps (G984).
 lcn.ctl_view_pairs_result = {
   revision: uint64,
   in_process: [* tstr .size (1..128)],
@@ -1546,6 +1575,7 @@ lcn.ctl_view_pair = {
   state: "creating" / "ready" / "removing",
   usable: bool,
   ? reason: tstr .size (1..512),
+  ? configured: true,
 }
 
 lcn.ctl_clear_pin_result = {
@@ -2266,6 +2296,7 @@ instance.
   `logosctl module create --package` (the pairing, below): `<session>/run/views/v<pair>.sock`, one view
   connection and one shell connection at a time, the application's backend as the only target. A view's
   id is the Runtime's; which application it serves comes from the pair record below, never from a name.
+  A built-in application's view is composed instead (below).
 - **Settings are protected input** (G976): `basecamp_view` has no configuration. `basecamp_shell` reads
   its settings from `protected_inputs` (state assignment `basecamp_shell`); a view instance from the
   input logosd sets for it (`runtimeReplaceProtectedInput`, G400 as amended by G965 and G975), at most
@@ -2326,9 +2357,36 @@ retired. `logosctl module start` and `recover` of a view instance need a `ready`
 this run set. `revoke-auto-grants` and `clear-package-pin` of a UI app mark its pair `removing`, retire
 the view and revoke its grant before the backend's own steps, then remove the pair.
 
+**Built-in applications** (G984; Fable's built-in-backends ruling, option (a) as configured pairs). An
+application that is part of the deployment, not a package, is stated by `ui_views.builtin_apps` (§3), each
+`{app, backend, contract_root}`, offline only. The checks at load: `backend` is a `modules` entry of
+strategy `hosted_dynamic` (`process` or `sandbox`), not package-backed and not a reserved instance;
+`contract_root`, 32 bytes, equals its primary contract's root when the entry gives one; each app and
+each backend appears once; at most 16 apps; no `modules` entry takes a view's id. For each, logosd
+composes, as it composes `basecamp_shell`:
+
+- the pair id: the first four bytes of BLAKE3 over `logos-core-nim.builtin-view-pair.v1`, a zero byte
+  and the app's name, as 8 lowercase hex digits, the same at every start (two apps whose ids collide are
+  refused: rename one); a package's new pair never takes it;
+- the view instance `basecamp_view_<pair>`: shape `view`, the shell's artifact, `process`, state
+  assignment its own id, in `artifact_adoption`, not started at start; `logosctl module start` and
+  `recover` of it need no pair record entry;
+- its settings as its protected input: one target, `backend`, by `contract_root`, with the whole
+  contract; the socket `<session>/run/views/v<pair>.sock`;
+- its authority: S20 (§5) and S16.
+
+The start sweep keeps these views. Nothing installs under a built-in app's name: `set-package-pin` (and so
+`module create --package`) of a package with that name is refused (`not-authorised`), and nothing is
+created. Nothing removes one online: `revoke-auto-grants` naming the app, its backend or its view,
+`clear-package-pin` of its backend's module, and a client's `retire_module` of its backend or its view
+are refused (`not-authorised`); it changes with `ui_views.builtin_apps`. `ui_views.in_process` may name
+it. The pair record does not hold it.
+
 `logosctl view-pairs` (op `view-pairs`) answers the record's revision, `ui_views.in_process`, and per
 pair its id, app, instances, socket path, state, and whether its view may start in this run (with the
-reason when not). Without `ui_views` or a composed Package Manager it answers `not-ready`.
+reason when not); the built-in apps' pairs come first, `ready`, usable, with `configured: true`.
+Without `ui_views`, or without a composed Package Manager and with no built-in app, it answers
+`not-ready`.
 
 The pair record, `<session>/state/view-pairs.cbor` (0600, beside `package-auto-grants.cbor`), one entry
 per UI application:

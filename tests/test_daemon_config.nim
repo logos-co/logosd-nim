@@ -144,7 +144,7 @@ const
     "lcn.dc_test_hooks", "lcn.dc_test_diagnostics", "lcn.dc_remote",
     "lcn.dc_remote_endpoint", "lcn.dc_remote_node", "lcn.dc_remote_signing",
     "lcn.dc_preparation", "lcn.dc_preparation_undo", "lcn.dc_ui_views",
-    "lcn.dc_ui_views_intents",
+    "lcn.dc_ui_views_intents", "lcn.dc_builtin_app",
   ]
   TrustRules = ["lcn.trust_mark", "lcn.ev_key_binding"]
   TrustdocRules = [

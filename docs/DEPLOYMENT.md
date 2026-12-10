@@ -21,9 +21,9 @@ CONFORMANCE and `conformance/`.
   deploys no Package Manager, so it makes no complete-system claim: it claims the individual specifications
   only (BCP l.283-284).
 - **A session with `ui_views` makes no complete-system claim.** With that section logosd serves the Logos
-  Basecamp presentation surface (§15, §17): the `basecamp_shell` instance and, one per UI application,
-  a view instance whose only target is that application's backend (the owner's choice of 2026-12-09;
-  DECISIONS G967 on). The surface does not yet meet BCP l.386: Basecamp's approval sheets still show
+  Basecamp presentation surface (§15, §17): the `basecamp_shell` instance and, one per UI application
+  (an installed package's, or a built-in one that `ui_views.builtin_apps` states, G984), a view instance
+  whose only target is that application's backend (the owner's choice of 2026-12-09; DECISIONS G967 on). The surface does not yet meet BCP l.386: Basecamp's approval sheets still show
   requester-supplied descriptions as if they were authenticated facts (§17), and an installed
   application's backend does not yet run in `sandbox` as the owner chose (§15; DECISIONS G973). Until both
   are done, such a session claims the
@@ -114,7 +114,7 @@ CONFORMANCE and `conformance/`.
 | 13 | l.376 | deadlines: start points, phases, effects, escalation, shared-process limits | Supported | — | five deadlines; a Module Host may be ended by force; a direct realization never | [§13](#13-deadlines) | BCP-0078 |
 | 14 | l.377 | configuration-preserving upgrade; verified defaults | Supported | — | the operator carries configuration; defaults come from accepted declarations | [§14](#14-upgrade-and-verified-defaults) | BCP-0079 |
 | 15a | l.378 | presentation profile | None | — | none selected, and Core assigns none (BCP l.346); the CLI writes to the launcher's terminal, which is not a presentation profile | [§15](#15-presentation) | BCP-0048 |
-| 15b | l.378 | platform integration of a presentation surface (with `ui_views`) | Supported | — | the consumer-only module `basecamp_view` serves Logos Basecamp as `basecamp_shell` over `run/basecamp-shell.sock` and, per UI application, as its view instance over `run/views/v<pair>.sock`, with the `logos-core-nim.ui-view.v1` wire; Basecamp's view hosts are its own processes, not Loader realizations | [§15](#15-presentation) | BCP-0048 |
+| 15b | l.378 | platform integration of a presentation surface (with `ui_views`) | Supported | — | the consumer-only module `basecamp_view` serves Logos Basecamp as `basecamp_shell` over `run/basecamp-shell.sock` and, per UI application (installed or built-in, G984), as its view instance over `run/views/v<pair>.sock`, with the `logos-core-nim.ui-view.v1` wire; Basecamp's view hosts are its own processes, not Loader realizations | [§15](#15-presentation) | BCP-0048 |
 | 16a | l.380 | Package Manager installation, inventory, shared state | Supported | — | the packaged Package Manager (`logos_package_manager`, composed hosted with a `package_manager` section) installs into its own instance's `install/` state directory, one inventory per instance, never shared | [§1](#1-package-manager) | BCP-0080 |
 | 16b | l.380 | operating-system integration material | Supported | — | a systemd user unit and a launchd agent, owner-installed | [§16](#16-facilities-that-cannot-be-supplied) | BCP-0080 |
 | 17 | l.380-382 | a facility or constraint that cannot be supplied fails | Supported | — | the dependent realization fails; nothing falls back | [§16](#16-facilities-that-cannot-be-supplied) | BCP-0081 |
@@ -917,10 +917,34 @@ Item 15.
   Module Loader: a view is presentation, outside the participant model (RUNTIME l.133), and what it does on
   the node it does through its application's view instance, under that instance's identity. This surface
   promises no confinement of views yet.
+- **Built-in applications** (G984; Fable's ruling of 2026-12-09, option (a) as configured pairs). An
+  application that is part of the deployment, not a package: Basecamp's Package Manager and App Manager
+  screens. `ui_views.builtin_apps` (protected, offline) states each as `{app, backend, contract_root}`;
+  its backend is a `hosted_dynamic` `modules` entry (`process`, or `sandbox` where it runs), whose
+  library and BLAKE3-256 the deployment states like any configured module's. No package signature covers
+  either: their trust is the bundle's and the artifact hashes in protected configuration (BCP l.365,
+  l.372), as for the Package Manager and `intents_module`. For each, logosd composes a `basecamp_view`
+  instance `basecamp_view_<pair>`, its settings its protected input (one target, the backend, by its
+  root), binding `run/views/v<pair>.sock`; the pair id is the first four bytes of BLAKE3 over
+  `logos-core-nim.builtin-view-pair.v1`, a zero byte and the application's name, so it is the same at
+  every start, and neither the id nor the socket's name holds the name. The system rule S20
+  ([DAEMON.md](DAEMON.md) §5) gives the view what an installed application's view grant gives. A
+  built-in application's authority beyond its view comes from protected input too:
+  `package_manager.readers` and operator rules name its backend, and `intents_module`'s settings name it
+  among the confirmation requesters (G985). Nothing installs under its name: `set-package-pin` and
+  `module create --package` of a package with that name are refused. It changes offline only:
+  `revoke-auto-grants`, `clear-package-pin` and a client's `retire_module` are refused for it.
+  `logosctl view-pairs` reports it with `configured: true`. **A limit:** a storage-fetch object is "URL
+  bytes, CID bytes, or local store locator", and the HTTPS fetch module refuses loopback and private
+  targets but keeps no list of hosts; so a backend allowed `read_object` there, or `inspect_package`
+  with a source, can make the node fetch a public address it chooses, with no network permission of
+  its own. The UI catalog's locator is to come from protected configuration, and a grant names one
+  provider.
 - **In-process applications** (G972, owner's choice). On macOS and Windows Basecamp runs an application's
-  QML inside its own process only when the operator lists the package in `ui_views.in_process`
-  (protected, offline); `logosctl view-pairs` reports the list. Such an application holds the shell's whole
-  authority, the owner's `logosctl.sock` included: its view instance gives attribution, not isolation.
+  QML inside its own process only when the operator lists the package (or the built-in application) in
+  `ui_views.in_process` (protected, offline); `logosctl view-pairs` reports the list. Such an application
+  holds the shell's whole authority, the owner's `logosctl.sock` included: its view instance gives
+  attribution, not isolation.
 - **Placement of package instances** (G973, owner's choice: "screens only"). In a `ui_views` session every
   package instance that is not a system package (`ui_views.system_packages`) is to run in `sandbox`.
   The policy part is built: under `permission-profile.v2` the system rule S19 ([DAEMON.md](DAEMON.md) §5)

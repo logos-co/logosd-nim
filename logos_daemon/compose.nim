@@ -66,6 +66,7 @@ import logos_sdk_common/contracts/generated/lcn_storage_fetch_root
 import logos_core/orchestration/[settings, needs]
 import ./cli/callsettings
 import ./ui_views/viewsettings
+from ./ui_views/pairs import viewSocketPath
 from logos_core/pm/contractset import pmContractSet
 import ./[config, remoteexposure, session, trustfile]
 
@@ -828,6 +829,37 @@ proc systemRules*(
           )
         )
       rules.add rule("allow", shellSubject, patterns)
+    # S20 [G984; Fable's basecamp-builtin-backends ruling, item 3]: a built-in
+    # app's view, which logosd composes, holds what a paired view's grant holds
+    # (G975): `discover` on its backend's primary contract, with no provider;
+    # `call`, `establish-route`, `renew-route` and `subscribe-event` on it, on
+    # that backend alone; and Runtime Control's `describe_provider` on that
+    # backend. S16 covers its other Runtime Control methods.
+    for b in views.get.builtinApps:
+      var root: array[32, byte]
+      for k in 0 ..< 32:
+        root[k] = b.root[k]
+      let contract = commitmentValue(root)
+      let backend = subjectOf("instances", [b.backend])
+      rules.add rule(
+        "allow",
+        subjectOf("instances", [b.view]),
+        cborMap(
+          (t("kind"), t("provider-access")),
+          (t("contract"), contract),
+          (t("actions"), texts(["discover"])),
+        ),
+        cborMap(
+          (t("kind"), t("provider-access")),
+          (t("contract"), contract),
+          (
+            t("actions"),
+            texts(["call", "establish-route", "renew-route", "subscribe-event"]),
+          ),
+          (t("providers"), backend),
+        ),
+        rcScope(["describe_provider"], Opt.none(seq[string]), Opt.some(backend)),
+      )
     # S18 [G967 on; plan §2.2; G975]: as S8, the shell can start, stop and
     # recover any basecamp_view instance, and cannot reconfigure or change the
     # permissions of one: its settings come from protected state only. The
@@ -846,6 +878,22 @@ proc systemRules*(
         Opt.some(subjectOf("modules", [ViewModule])),
       ),
     )
+    # S21 [G985; Fable's built-in-backends ruling, intents settings, condition
+    # 1]: as S12 and S18, no online command changes the presenter and the
+    # confirmation requesters `intents_module`'s configuration binds. A
+    # runtime-control deny names modules, so S21 names the module of the
+    # `modules` entry `ui_views.intents` names; one that is not an entry has
+    # no configuration logosd provisions.
+    if views.get.intents.isSome and views.get.intents.get.module.isSome:
+      rules.add denyRule(
+        "target-denied",
+        ctlSubject,
+        rcScope(
+          ["update_configuration", "apply_configuration", "update_permission_settings"],
+          Opt.none(seq[string]),
+          Opt.some(subjectOf("modules", [views.get.intents.get.module.get])),
+        ),
+      )
     # S19 [G973; Fable's stage-2 points §6]: S3's counterpart for `sandbox`.
     # The logosctl instance may start any local instance into `sandbox` with
     # any of profile v2's OS-enforced permissions: what an instance holds is
@@ -1357,6 +1405,41 @@ func shellRecord(artifact: LcnAppArtifact): LcnAppModule =
     state_assignment: Opt.some(ShellState),
   )
 
+func builtinViewRecord(artifact: LcnAppArtifact, b: BuiltinApp): LcnAppModule =
+  ## [G984] A built-in app's view instance: composed like basecamp_shell, in
+  ## `process`, its settings its protected input (G976), under its own state
+  ## assignment.
+  LcnAppModule(
+    instance: b.view,
+    module: ViewModule,
+    implementation: LcnAppImplementation(
+      kind: LcnAppImplementationKind.Process_hosted_dynamic,
+      arm_Process_hosted_dynamic:
+        LcnAppImplementationARProcessHostedDynamicMap(artifact: artifact),
+    ),
+    state_assignment: Opt.some(b.view),
+  )
+
+proc builtinViewSettings*(
+    s: Session, c: DaemonConfig, b: BuiltinApp
+): Result[seq[byte], string] =
+  ## [G984] A built-in app's view settings: a paired view's (G975), from
+  ## protected configuration instead of a verified handoff. One target, the
+  ## backend, by `contract_root`, with the whole contract (S20 decides what
+  ## passes); its socket `<session>/run/views/v<pair>.sock`.
+  encodeSettings(
+    BasecampViewSettings(
+      socket: viewSocketPath(s, b.pair),
+      shape:
+        BasecampViewSettingsShapeChoice(kind: BasecampViewSettingsShapeChoiceKind.View),
+      deployment: deploymentOf(c),
+      targets: @[
+        BasecampViewTarget(name: "backend", instance: b.backend, contract_root: b.root)
+      ],
+      idle_timeout_ms: uint32(c.uiViews.get.idleTimeoutMs),
+    )
+  )
+
 func viewDeclaration(artifact: LcnAppArtifact): LcnAppDeclaration =
   ## [G975, G976] An app's view instance: what logosd's own `create_module` of
   ## `basecamp_view` makes (the pairing, `ctlmodule.nim`). The artifact is
@@ -1464,6 +1547,7 @@ proc protectedInputsOf(
     cliComposed, shellComposed: bool,
     modules: openArray[LcnAppModule],
     shellInput: Opt[seq[byte]],
+    builtinInputs: openArray[(string, seq[byte])] = [],
 ): Result[Opt[seq[LcnAppProtectedInput]], string] =
   ## [IMPL-DECISION G399, G400] With `package_manager`, its instance's
   ## `lcn.pm_input`; [G976] with `ui_views`, basecamp_shell's settings. An app's
@@ -1474,6 +1558,9 @@ proc protectedInputsOf(
     inputs.add(LcnAppProtectedInput(instance: c.pm.get.instance, input: input))
   if shellInput.isSome:
     inputs.add(LcnAppProtectedInput(instance: ShellInstance, input: shellInput.get))
+  for (instance, input) in builtinInputs:
+    # [G984] each built-in app's view
+    inputs.add(LcnAppProtectedInput(instance: instance, input: input))
   if inputs.len == 0:
     return ok(Opt.none(seq[LcnAppProtectedInput]))
   ok(Opt.some(inputs))
@@ -1553,6 +1640,7 @@ proc compose*(
     modules.add(?cliRecord(s, c, cliArt.get))
   var shellComposed = false
   var shellInput = Opt.none(seq[byte])
+  var builtinInputs: seq[(string, seq[byte])]
   var declarations = dc.declarations
   if c.uiViews.isSome:
     var art = viewArtifact(c, exe)
@@ -1564,6 +1652,9 @@ proc compose*(
       )
     modules.add(shellRecord(art.get))
     shellInput = Opt.some(?shellSettings(s, c))
+    for b in c.uiViews.get.builtinApps:
+      modules.add(builtinViewRecord(art.get, b))
+      builtinInputs.add((b.view, ?builtinViewSettings(s, c, b)))
     var decls = declarations.get(@[])
     decls.add(viewDeclaration(art.get))
     declarations = Opt.some(decls)
@@ -1582,7 +1673,8 @@ proc compose*(
       preparationGrants(c),
       c.uiViews,
       sandboxStarts =
-        c.uiViews.isSome and permissionProfileName(permissionProfileChoice(dc)) == ProfileV2,
+        c.uiViews.isSome and
+        permissionProfileName(permissionProfileChoice(dc)) == ProfileV2,
     )
     policy = LcnAppPolicy(
       kind: LcnAppPolicyKind.Capability_authority,
@@ -1621,6 +1713,8 @@ proc compose*(
     adoption.add(CliInstance)
   if shellComposed:
     adoption.add(ShellInstance)
+    for b in c.uiViews.get.builtinApps:
+      adoption.add(b.view) # [G984] composed like basecamp_shell
   if pmMark.isSome:
     adoption.add(PmInstance)
   var moduleHost = dc.runtime.module_host
@@ -1630,8 +1724,9 @@ proc compose*(
   var remoteProgram = r.remote_program
   if c.remote.enabled and remoteProgram.isNone:
     remoteProgram = defaultRemoteProgram(exe)
-  let protectedInputs =
-    ?protectedInputsOf(c, cliArt.isSome, shellComposed, modules, shellInput)
+  let protectedInputs = ?protectedInputsOf(
+    c, cliArt.isSome, shellComposed, modules, shellInput, builtinInputs
+  )
   var app = LcnAppConfig(
     runtime: LcnAppRuntime(
       work_dir: s.workDir,

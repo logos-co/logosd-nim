@@ -65,6 +65,9 @@ type
     pmStateDir: cstring ## the Package Manager's state directory (G977)
     viewIdleMs: int
     inProcess: SharedBuf ## `ui_views.in_process`, a CBOR array of names
+    builtins: SharedBuf
+      ## [G984] `ui_views.builtin_apps`, checked: a CBOR array of
+      ## [app, backend, module, root, pair, view]
     status: SharedBuf
       ## [G975] this run's view of each pair: a CBOR map, pair -> [usable,
       ## reason]; usable once its view's input is set this run
@@ -495,6 +498,7 @@ proc freePinManager*(mgr: PinManager) =
     return
   freeBuf(mgr.ctxCbor)
   freeBuf(mgr.inProcess)
+  freeBuf(mgr.builtins)
   freeBuf(mgr.status)
   freeText(mgr.sessionDir)
   freeText(mgr.runtimeId)
@@ -939,6 +943,59 @@ proc setViews*(
     freeBuf(mgr.inProcess)
     mgr.inProcess = allocBuf(encodeCbor(CborValue(kind: ckArray, items: items)))
     mgr.viewsOn = true
+
+proc setBuiltins*(
+    mgr: PinManager, apps: openArray[BuiltinApp], inProcess: openArray[string]
+) =
+  ## [G984] With `ui_views`, before `runtimeStart`: the configured pairs and
+  ## `ui_views.in_process`, whether or not a Package Manager is composed.
+  if mgr == nil:
+    return
+  var names: seq[CborValue]
+  for x in inProcess:
+    names.add(cbor(x))
+  var items: seq[CborValue]
+  for b in apps:
+    items.add(
+      CborValue(
+        kind: ckArray,
+        items: @[
+          cbor(b.app),
+          cbor(b.backend),
+          cbor(b.module),
+          cbor(b.root),
+          cbor(b.pair),
+          cbor(b.view),
+        ],
+      )
+    )
+  withLock mgr.lock:
+    freeBuf(mgr.builtins)
+    mgr.builtins = allocBuf(encodeCbor(CborValue(kind: ckArray, items: items)))
+    freeBuf(mgr.inProcess)
+    mgr.inProcess = allocBuf(encodeCbor(CborValue(kind: ckArray, items: names)))
+
+proc builtinsOf*(mgr: PinManager): seq[BuiltinApp] =
+  ## [G984] The configured pairs; none without `ui_views`.
+  if mgr == nil:
+    return
+  withLock mgr.lock:
+    if mgr.builtins.len == 0:
+      return
+    let v = decodeCbor(bytesOf(mgr.builtins))
+    if v.isOk and v.get.kind == ckArray:
+      for x in v.get.items:
+        if x.kind == ckArray and x.items.len == 6 and x.items[3].kind == ckBytes:
+          result.add(
+            BuiltinApp(
+              app: x.items[0].text,
+              backend: x.items[1].text,
+              module: x.items[2].text,
+              root: x.items[3].bytes,
+              pair: x.items[4].text,
+              view: x.items[5].text,
+            )
+          )
 
 proc viewsOn*(mgr: PinManager): bool =
   if mgr == nil:
