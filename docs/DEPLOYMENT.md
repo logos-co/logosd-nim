@@ -24,8 +24,9 @@ CONFORMANCE and `conformance/`.
   Basecamp presentation surface (§15, §17): the `basecamp_shell` instance and, one per UI application,
   a view instance whose only target is that application's backend (the owner's choice of 2026-12-09;
   DECISIONS G967 on). The surface does not yet meet BCP l.386: Basecamp's approval sheets still show
-  requester-supplied descriptions as if they were authenticated facts (§17), and the pairing that creates
-  each application's view instance is still being built. Until both are done, such a session claims the
+  requester-supplied descriptions as if they were authenticated facts (§17), and an installed
+  application's backend does not yet run in `sandbox` as the owner chose (§15; DECISIONS G973). Until both
+  are done, such a session claims the
   individual specifications only, and this document describes what it does without claiming it. The
   claim, once restored, is joint: logosd at one version with Logos Basecamp at another as presenter.
   The claiming session follows BCP §5.1's bootstrap: it binds a Module Loader first (`direct_static`) and
@@ -1012,11 +1013,15 @@ Items 18a–18c and 19.
     `basecamp_shell`; the application's backend for a view instance), each with its contract root and the
     methods and events it may reach; a frame names a target by its index in `ready`, and the route goes by
     that root to the granted provider. No frame names a module, an application or an instance, and no
-    request chooses an artifact or creates an instance. *Presentation handoff:* `ready` with the targets,
-    and opaque request and subscription numbers; never a route handle, a ticket or an address that
-    authenticates. *Failure:* an `error` with the Core code; a frame that does not decode, an oversized
-    header or a second `hello` closes the connection, and a closed connection ends its calls and
-    subscriptions.
+    request chooses an artifact or creates an instance. *Presentation handoff:* `ready` with the instance's
+    own id (the shell compares it with the pair's `view`) and the targets, and opaque request and
+    subscription numbers; never a route handle, a ticket or an address that authenticates. Files go by id
+    (DECISIONS G974): the shell passes one descriptor of a regular file opened read-only on a view
+    instance's shell connection and gets a `file_id`; only that instance's view connection reads it, at
+    an offset, at most 1 MiB a read; the id dies with `close_file`, either connection's end or the
+    instance's stop, and is never reused. A descriptor anywhere else ends the connection. *Failure:* an
+    `error` with the Core code; a frame that does not decode, an oversized header or a second `hello`
+    closes the connection, and a closed connection ends its calls, subscriptions and files.
   - **Logos Basecamp's `basecamp://` links** (Basecamp's `app/links/`). *Mechanism:* Basecamp registers
     the scheme with the operating system for its user (macOS: the bundle's `CFBundleURLTypes`; Linux: a
     desktop entry in `~/.local/share/applications`; Windows: `HKCU\Software\Classes\basecamp`), and
