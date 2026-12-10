@@ -4,7 +4,7 @@
 ## daemon-config `ui_views`, which composes `basecamp_shell`. The view-instance
 ## shape (pairing, files) is driven end to end with pairing (S2-4).
 
-import std/[algorithm, monotimes, os, random, strutils, times]
+import std/[algorithm, monotimes, os, random, strutils, tempfiles, times]
 import unittest2
 import results
 import logos_sdk_common/base/hex
@@ -15,6 +15,8 @@ import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/testing/specdata
 from logos_core/authority/scopes import sortSet
 import logos_core/durable
+from logos_core/runtime/protinput import
+  ProtectedInputName, removeProtectedInput, writeProtectedInput
 import logos_core/transport/io/sock
 import
   ../logos_daemon/
@@ -514,6 +516,40 @@ suite "ui_views.unit: the pair record, view-pairs.cbor":
           cmp(a.pair, b.pair)
       )
     check checkPairsDoc(d).isOk
+
+when defined(posix):
+  suite "ui_views.unit: the relay's settings, its protected input":
+    test "[G976; Fable's basecamp-stage2-points §4 condition 2] the planted control: no input, a bad one, a link, an oversized one: the init fails before it binds":
+      # `initModule` reads its settings with `settingsOf` before `bindSocket`:
+      # each refusal here is an init that binds nothing.
+      let dir = createTempDir("uvpi", "")
+      defer:
+        removeDir(dir)
+      check server.settingsOf(Opt.none(string)).isErr
+      let none = server.settingsOf(Opt.some(dir))
+      check none.isErr and "no protected input" in none.error
+      check writeProtectedInput(dir, @[0xFF'u8, 0x00, 0x13]).isOk
+      check server.settingsOf(Opt.some(dir)).isErr
+      let good = settingsOf(true, @[mkTarget("backend", "b-1", root32(1))])
+      check writeProtectedInput(dir, encodeSettings(good).get).isOk
+      let got = server.settingsOf(Opt.some(dir))
+      check got.isOk and got.get.encode.get == encodeSettings(good).get
+      # One that decodes but does not check: a view with two targets.
+      let two = settingsOf(
+        true, @[mkTarget("a", "a-1", root32(1)), mkTarget("b", "b-1", root32(2))]
+      )
+      check writeProtectedInput(dir, two.encode.get).isOk
+      check server.settingsOf(Opt.some(dir)).isErr
+      # Over 16 KiB.
+      check writeProtectedInput(dir, newSeq[byte](MaxViewSettingsBytes + 1)).isOk
+      check server.settingsOf(Opt.some(dir)).isErr
+      # A link where the input belongs.
+      check removeProtectedInput(dir).isOk
+      let elsewhere = dir / "elsewhere"
+      createDir(elsewhere)
+      check writeProtectedInput(elsewhere, encodeSettings(good).get).isOk
+      createSymlink(elsewhere / ProtectedInputName, dir / ProtectedInputName)
+      check server.settingsOf(Opt.some(dir)).isErr
 
 suite "ui_views.unit: the UI resource, read verified":
   proc meta(fields: varargs[(string, string)]): seq[byte] =
