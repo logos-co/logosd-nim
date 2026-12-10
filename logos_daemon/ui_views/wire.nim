@@ -108,7 +108,8 @@ proc readExact(
           var discarded = false
           let r = recvNoFds(fd, addr buf[got], buf.len - got, discarded)
           if discarded:
-            return err(frameError(feTooLarge, "a descriptor came where none is accepted"))
+            return
+              err(frameError(feTooLarge, "a descriptor came where none is accepted"))
           if r > 0:
             got += r
             continue

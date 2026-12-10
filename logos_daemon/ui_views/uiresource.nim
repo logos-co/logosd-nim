@@ -86,12 +86,14 @@ proc checkUiAppMeta*(
   let appId = ?metaText(v, "app_id")
   if appId.isSome and appId.get != package:
     return err("the UI resource's app_id is not the package's name " & package)
+  let displayName = ?metaText(v, "display_name")
+  let mainQml = ?metaText(v, "main_qml")
   ok(
     UiApp(
       package: package,
       backendModule: backend.get,
-      displayName: (?metaText(v, "display_name")).get(package),
-      mainQml: (?metaText(v, "main_qml")).get(""),
+      displayName: displayName.get(package),
+      mainQml: mainQml.get(""),
     )
   )
 

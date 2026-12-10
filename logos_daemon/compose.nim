@@ -1739,7 +1739,8 @@ proc compose*(
     shellInput = Opt.some(?shellSettings(s, c))
     for b in c.uiViews.get.builtinApps:
       modules.add(builtinViewRecord(art.get, b))
-      builtinInputs.add((b.view, ?builtinViewSettings(s, c, b)))
+      let settings = ?builtinViewSettings(s, c, b)
+      builtinInputs.add((b.view, settings))
     var decls = declarations.get(@[])
     decls.add(viewDeclaration(art.get))
     declarations = Opt.some(decls)
