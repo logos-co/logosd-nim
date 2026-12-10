@@ -29,9 +29,11 @@
 ; by its index in the ready frame's list.
 ;
 ; Route handles and one-time route tickets never cross the socket; only uint64
-; req_id, sub_id and file_id values do. When sensitive is true on a call or its
-; completion (or the method is marked _sensitive), both ends wipe the frame and
-; payload buffers after use.
+; req_id, sub_id and file_id values do. When sensitive is true on a call, its
+; completion or a write, both ends wipe the frame and payload buffers after use.
+; [G1052] A call to a method marked _sensitive (its request or its response)
+; must come with sensitive: true; one without it is refused INVALID_PARAMS, its
+; parameters wiped, and the target sees nothing. This holds on every instance.
 
 lcn.uv_client_frame = {
   protocol: "logos-core-nim.ui-view.v1",
@@ -45,6 +47,7 @@ lcn.uv_client_msg =
   lcn.uv_subscribe /
   lcn.uv_unsubscribe /
   lcn.uv_read /
+  lcn.uv_write /
   lcn.uv_file /
   lcn.uv_close_file
 
@@ -101,35 +104,80 @@ lcn.uv_read = {
   length: uint32,
 }
 
+; [G1051] On a view connection: data appended to a file the shell gave this
+; instance for writing (file with write), at the instance's own position for
+; that file, by pwrite, never at the descriptor's shared offset. The answer is
+; write_result. One frame is handled at a time: a write answers before the
+; connection's next frame is read.
+lcn.uv_write = {
+  op: "write",
+  req_id: uint64,
+  file_id: uint64,
+  data: bstr .size (1..1048576),
+  ? sensitive: true,
+}
+
 ; On a view instance's shell connection (POSIX only): the frame carries one
-; descriptor of a regular file opened read-only, as SCM_RIGHTS ancillary data on
-; the same sendmsg. The answer is file_opened, whose file_id the shell passes to
-; the view host. This transfers a platform capability to a module instance, so
-; RUNTIME l.3779's five items (G974):
+; descriptor of a regular file, as SCM_RIGHTS ancillary data on the same
+; sendmsg. Without write, a file to read, opened read-only (G974). With write, a
+; new file to append to (G1051): regular, empty, with one name (st_nlink 1),
+; opened exactly O_WRONLY. Its mode is not checked (Fable's W1: a volume
+; without modes shows group and other bits on every file); the shell creates
+; it O_CREAT | O_EXCL with mode 0600 in the open itself, never a later fchmod.
+; max_bytes: 1 to 68719476736 (64 GiB), absent the most. The answer is
+; file_opened, whose file_id the shell passes to the view host. This transfers
+; a platform capability to a module instance, so RUNTIME l.3779's five items
+; (G974, G1051):
 ; - Recipient binding: this view instance, over the shell connection the shell
 ;   opened to its owner-only socket; only this instance's view connection reads
-;   it. file and close_file come on the shell connection only, read and call on
-;   the view connection only.
-; - Permitted operations: read only, at an offset (pread), at most 1048576 bytes
-;   a frame, on a regular file whose descriptor is read-only (fstat, F_GETFL);
-;   anything else is closed and refused. Writing a file is not in this protocol.
+;   or writes it. file and close_file come on the shell connection only, read,
+;   write and call on the view connection only. A read file is never written,
+;   and a write file never read.
+; - Permitted operations: a read file is read only, at an offset (pread), at
+;   most 1048576 bytes a frame. A write file is appended to only, at most
+;   1048576 bytes a frame and max_bytes in all, by pwrite at the instance's own
+;   position: no offset on the wire, no hole, no rewrite, and the descriptor
+;   never read. A descriptor that fails its checks (fstat, F_GETFL) is closed
+;   and refused.
 ; - Lifetime: until close_file, the end of the view connection, the end of the
 ;   shell connection, or the instance's stop, whichever is first. Ids are never
-;   reused within the instance's life; they need not be secret, being valid on
-;   one connection of one instance.
+;   reused within the instance's life, and are handed out in increasing order;
+;   they need not be secret, being valid on one connection of one instance.
 ; - Revocation: close_file, or closing either connection; the descriptor is
-;   closed at once.
+;   closed at once, after a write in progress on it ends. Every close of a
+;   write file is a barrier: no write lands after it, so once the shell has
+;   file_closed the file is final. A pwrite that never returns (a dead network
+;   mount) holds every close: the shell's wait for file_closed has its own
+;   deadline, past which the save failed, and the instance's stop then rests on
+;   the Runtime ending its process.
 ; - Failure: an unknown or dead file_id, a refused descriptor and a passed limit
-;   (64 files a view instance holds) each answer an error frame or a read_result
-;   with a code, and the connection stays. The view connection accepts no
-;   descriptor: one sent there is discarded by the kernel and the connection
-;   ends.
+;   (64 files a view instance holds) each answer an error frame, a read_result
+;   or a write_result with a code, and the connection stays. A write past
+;   max_bytes writes nothing of its frame; it and an I/O error (code MODULE:
+;   ENOSPC, EFBIG, EIO, ...) mark the file failed, and every later write on it
+;   is refused. A write_result for a known write file carries written, the
+;   file's length as the instance wrote it, on success and failure alike. The
+;   view connection accepts no descriptor: one sent there is discarded by the
+;   kernel and the connection ends.
 lcn.uv_file = {
   op: "file",
   req_id: uint64,
+  ? write: lcn.uv_file_write,
 }
 
-; Closes a file the shell gave; the answer is file_closed.
+lcn.uv_file_write = {
+  ? max_bytes: uint64,
+}
+
+; Closes a file the shell gave; the answer is file_closed. A close_file of an id
+; already closed (by close_file, or the end of a connection) also answers
+; file_closed; only an id never handed out is unknown.
+; [G1051; Fable's W2] For a file to write, file_closed carries written, its
+; final length as the instance wrote it, and failed: true when a write on it
+; failed. The shell renames only a file not failed whose length by its own
+; fstat equals written. (The ends of the last 64 files to write closed are
+; kept; an older one's file_closed carries neither, and is no ground for a
+; rename.)
 lcn.uv_close_file = {
   op: "close_file",
   req_id: uint64,
@@ -150,6 +198,7 @@ lcn.uv_server_msg =
   lcn.uv_sub_ended /
   lcn.uv_route_ended /
   lcn.uv_read_result /
+  lcn.uv_write_result /
   lcn.uv_file_opened /
   lcn.uv_file_closed /
   lcn.uv_error
@@ -222,6 +271,16 @@ lcn.uv_read_result = {
   ? message: tstr .size (0..512),
 }
 
+; [G1051] written: on every answer for a known write file, the file's length as
+; the instance wrote it.
+lcn.uv_write_result = {
+  ev: "write_result",
+  req_id: uint64,
+  code: uint8,
+  ? written: uint64,
+  ? message: tstr .size (0..512),
+}
+
 lcn.uv_file_opened = {
   ev: "file_opened",
   req_id: uint64,
@@ -233,6 +292,8 @@ lcn.uv_file_closed = {
   ev: "file_closed",
   req_id: uint64,
   file_id: uint64,
+  ? written: uint64,
+  ? failed: true,
 }
 
 lcn.uv_error = {

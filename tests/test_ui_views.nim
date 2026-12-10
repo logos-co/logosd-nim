@@ -48,6 +48,7 @@ when defined(posix) or defined(windows):
     logos_core/testing/
       [childbuild, kittree, modulehostbuild, sanitizerenv, shortdir, slowdown]
   import logos_sdk/testing/kitbuild
+  import logos_sdk_common/testing/testdirs
   import ./support/[daemonbuild, daemonproc, viewbuild]
 
 func root32(b: byte): seq[byte] =
@@ -166,6 +167,23 @@ suite "ui_views.unit: the wire, the settings, the files":
         kind: LcnUvClientMsgKind.lcn_Uv_close_file,
         arm_lcn_Uv_close_file: LcnUvCloseFile(req_id: 7, file_id: 1),
       ),
+      # [G1051] a file to write, with and without max_bytes, and a write
+      LcnUvClientMsg(
+        kind: LcnUvClientMsgKind.lcn_Uv_file,
+        arm_lcn_Uv_file: LcnUvFile(
+          req_id: 8, write: Opt.some(LcnUvFileWrite(max_bytes: Opt.some(4096'u64)))
+        ),
+      ),
+      LcnUvClientMsg(
+        kind: LcnUvClientMsgKind.lcn_Uv_file,
+        arm_lcn_Uv_file: LcnUvFile(req_id: 9, write: Opt.some(LcnUvFileWrite())),
+      ),
+      LcnUvClientMsg(
+        kind: LcnUvClientMsgKind.lcn_Uv_write,
+        arm_lcn_Uv_write: LcnUvWrite(
+          req_id: 10, file_id: 2, data: @[1'u8, 2, 3], sensitive: Opt.some(true)
+        ),
+      ),
     ]
     for m in clients:
       checkpoint $m.kind
@@ -188,6 +206,12 @@ suite "ui_views.unit: the wire, the settings, the files":
       uvRouteEnded(Opt.some(1'u8), uint8(ord(ecTransport)), Opt.some("gone")),
       uvReadResult(5, 0, Opt.some(@[1'u8, 2, 3])),
       uvFileOpened(6, 1, 1234),
+      uvWriteResult(10, 0, Opt.some(3'u64)),
+      uvFileClosed(12, 2, Opt.some(3'u64), failed = true),
+      uvFileClosed(13, 3, Opt.some(0'u64)),
+      uvWriteResult(
+        11, uint8(ord(ecModule)), Opt.some(3'u64), Opt.some("pwrite: File too large")
+      ),
       LcnUvServerMsg(
         kind: LcnUvServerMsgKind.lcn_Uv_file_closed,
         arm_lcn_Uv_file_closed: LcnUvFileClosed(req_id: 7, file_id: 1),
@@ -226,6 +250,25 @@ suite "ui_views.unit: the wire, the settings, the files":
     var c = callMsg(1, "store", @[0xDE'u8, 0xAD, 0xBE, 0xEF])
     wipeClientMsg(c)
     check c.arm_lcn_Uv_call.params_cbor.len == 0
+    # [G1051; Q7] A flagged write's data is wiped; an unflagged one's is the
+    # relay's frame only (the control).
+    proc writeOf(sensitive: bool): LcnUvClientMsg =
+      LcnUvClientMsg(
+        kind: LcnUvClientMsgKind.lcn_Uv_write,
+        arm_lcn_Uv_write: LcnUvWrite(
+          req_id: 3,
+          file_id: 1,
+          data: @[0xDE'u8, 0xAD],
+          sensitive: (if sensitive: Opt.some(true) else: Opt.none(bool)),
+        ),
+      )
+
+    var w = writeOf(true)
+    wipeClientMsg(w)
+    check w.arm_lcn_Uv_write.data.len == 0
+    var plain = writeOf(false)
+    wipeClientMsg(plain)
+    check plain.arm_lcn_Uv_write.data == @[0xDE'u8, 0xAD]
 
   test "hostile bytes: random and mutated frames never break the decoders":
     var rng = initRand(0x5EED_0967)
@@ -337,6 +380,83 @@ suite "ui_views.unit: the wire, the settings, the files":
       check dfd >= 0
       check readableFileSize(dfd).isErr
       discard posix.close(dfd)
+
+    test "[G1051; Fable's F11 conditions 2 and 3, W1] a file to write: new, empty, one name, write-only, whatever its mode; appended at the given offset":
+      let dir = getTempDir() / ("lcnuvw-" & $getCurrentProcessId())
+      createDir(dir)
+      defer:
+        removeDir(dir)
+      proc made(name: string, mode: int, flags = O_WRONLY or O_CREAT or O_EXCL): cint =
+        ## A new file, created with `mode` in the open and set to it (the
+        ## umask may take bits off), opened with `flags`.
+        let path = dir / name
+        let fd = posix.open(cstring(path), flags, Mode(mode))
+        doAssert fd >= 0, path
+        doAssert posix.chmod(cstring(path), Mode(mode)) == 0
+        fd
+
+      # The control: what the shell sends, O_CREAT | O_EXCL with 0600 in the
+      # open, write-only; and an owner write-only file.
+      let good = made("good", 0o600)
+      check writableFileCheck(good).isOk
+      let wo = made("wo", 0o200)
+      check writableFileCheck(wo).isOk
+      discard posix.close(wo)
+      # [Fable's W1] Group or other bits: accepted. Who else may read the
+      # file is the shell's rule, in its open; a volume without modes shows
+      # such bits on every file.
+      for (name, mode) in [("g", 0o640), ("o", 0o604), ("gw", 0o620), ("ow", 0o602)]:
+        let fd = made(name, mode)
+        checkpoint name
+        check writableFileCheck(fd).isOk
+        discard posix.close(fd)
+      # Read-only, or read and write: refused (the view host never reads it).
+      for (name, flags) in [("ro", O_RDONLY or O_CREAT), ("rw", O_RDWR or O_CREAT)]:
+        let fd = made(name, 0o600, flags)
+        checkpoint name
+        check writableFileCheck(fd).error.contains("not opened write-only")
+        discard posix.close(fd)
+      # Not empty: refused.
+      let full = made("full", 0o600)
+      var x = byte('x')
+      check posix.write(full, addr x, 1) == 1
+      check writableFileCheck(full).error.contains("not empty")
+      discard posix.close(full)
+      # A second name: refused; the control, the same file with one name.
+      let linked = made("linked", 0o600)
+      check posix.link(cstring(dir / "linked"), cstring(dir / "linked2")) == 0
+      check writableFileCheck(linked).error.contains("2 names")
+      check posix.unlink(cstring(dir / "linked2")) == 0
+      check writableFileCheck(linked).isOk
+      discard posix.close(linked)
+      # A directory, and a pipe: refused.
+      let dfd = posix.open(cstring(dir), O_RDONLY)
+      check writableFileCheck(dfd).error.contains("not a regular file")
+      discard posix.close(dfd)
+      var pp: array[2, cint]
+      check pipe(pp) == 0
+      check writableFileCheck(pp[1]).error.contains("not a regular file")
+      discard posix.close(pp[0])
+      discard posix.close(pp[1])
+      # appendAt writes at the offset given, whatever the descriptor's own
+      # (shared) offset: the test moves it between the writes.
+      proc wrote(r: tuple[written: int, error: string], n: int): bool =
+        checkpoint r.error
+        r.written == n and r.error.len == 0
+
+      check appendAt(good, 0, [byte('a'), byte('b'), byte('c')]).wrote(3)
+      check lseek(good, 1000, SEEK_SET) == 1000
+      check appendAt(good, 3, [byte('d'), byte('e')]).wrote(2)
+      check lseek(good, 0, SEEK_SET) == 0
+      check appendAt(good, 5, [byte('f')]).wrote(1)
+      discard posix.close(good)
+      check readFile(dir / "good") == "abcdef"
+      # An offset and length past any file: nothing written.
+      let past = made("past", 0o600)
+      check appendAt(past, uint64(high(int64)) - 1, [byte('x'), byte('y'), byte('z')]).written ==
+        0
+      discard posix.close(past)
+      check getFileSize(dir / "past") == 0
 
     test "readViewFrame: oversize, partial, and a second descriptor are refused":
       var sv: array[2, cint]
@@ -1502,6 +1622,25 @@ when defined(posix) or defined(windows):
     meterRoot = @(meterSet.primary.root)
     (meterMethods, meterEvents) =
       memberRoots(meterSet, ["read"], ["meter.changed_event"]).expect("meter roots")
+    ledgerSkips = kitMm == "refc" or (defined(msan) and otherMm == "refc")
+      ## [G277] a refc logosd refuses every route to a contract that marks a
+      ## payload, as the ledger's `seal` does; [G342] a refc library is built
+      ## without the sanitizer (as test_logosd's ledger)
+    ledgerLib =
+      if ledgerSkips:
+        ""
+      else:
+        buildKitLibraryIn(
+          liveTree, "ledger_lib.nim", "uvledger", otherMm, exports = "ledger_module"
+        )
+    ledgerSet = acceptContractSet(readFile(fixtureDir / "ledger_module.cddl")).expect(
+        "the ledger_module contract set"
+      )
+    ledgerRoot = @(ledgerSet.primary.root)
+    (ledgerMethods, ledgerEvents) = memberRoots(
+        ledgerSet, ["post", "seal"], ["ledger.posted_event"]
+      )
+      .expect("ledger roots")
 
   proc hostedEntry(
       instance, module: string, root: seq[byte], lib: string
@@ -1869,6 +2008,120 @@ when defined(posix) or defined(windows):
       defer:
         discard fdClose(fd3)
       check again.kind == LcnUvServerMsgKind.lcn_Uv_ready
+
+    test "[G1052; Fable's QML design addendum, F14] S6: a call to a marked method must come flagged; one that does not is refused before any call":
+      if ledgerSkips:
+        skip()
+      else:
+        # basecamp_shell's target is the ledger (`ledger_module.cddl`), whose
+        # `seal` marks its request and its response, and whose `post` marks
+        # nothing.
+        let root =
+          makeShortBase("lcnuv", deepest = "/s/run/basecamp-shell.sock", perCase = true)
+        defer:
+          try:
+            removeDir(root)
+          except CatchableError:
+            discard
+        let s = Session(dir: root / "s")
+        var dc = defaultDaemonConfig("assigned-by-init")
+        dc.runtime.module_host = Opt.some(hostExe)
+        dc.runtime.module_host_env = Opt.some(@SanitizerEnv)
+        dc.runtime.stop_deadline_ms = Opt.some(uint32(5_000 * Slow))
+        dc.runtime.shutdown_grace_ms = Opt.some(uint32(5_000 * Slow))
+        dc.modules =
+          Opt.some(@[hostedEntry("ledger-1", "ledger_module", ledgerRoot, ledgerLib)])
+        var orch = dc.orchestration.get(LcnDcOrchestration())
+        orch.start = Opt.some(@["ledger-1"])
+        dc.orchestration = Opt.some(orch)
+        dc.policy.arm_Capability_authority.rules =
+          @[publishRule(@["ledger-1"], ledgerRoot)]
+        dc.ui_views = Opt.some(
+          LcnDcUiViews(
+            artifact: Opt.some(viewArt),
+            auto_start: Opt.some(true),
+            intents: Opt.some(
+              LcnDcUiViewsIntents(
+                instance: "ledger-1",
+                contract_root: ledgerRoot,
+                presenter_methods: ledgerMethods,
+                presenter_events: Opt.some(ledgerEvents),
+              )
+            ),
+          )
+        )
+        let initRes = initSession(s, InitOptions(config: Opt.some(dc), exe: dExe))
+        if initRes.isErr:
+          checkpoint "initSession failed: " & initRes.error
+        must initRes.isOk
+        let dChild = spawnChild(dExe, ["--session-dir", s.dir], root, "logosd-uv-s6")
+        defer:
+          if dChild.alive:
+            discard ctlCall(
+              s.socketPath(),
+              rcMessage(
+                LcnCtlMethodKind.Shutdown_runtime,
+                LogosNSRuntimeControlShutdownRuntimeRequest().encode.expect("enc"),
+              ),
+            )
+            if waitExit(dChild, StopMs) < 0:
+              killChild(dChild)
+        let shellSock = s.runDir / ShellSocketName
+        if not waitSocket(s.socketPath(), ReadyMs) or not waitSocket(shellSock, ReadyMs):
+          checkpoint "logosd stderr:\n" & dChild.errText
+          fail()
+        let (fd, ready) = helloOn(shellSock)
+        defer:
+          discard fdClose(fd)
+        must ready.kind == LcnUvServerMsgKind.lcn_Uv_ready
+        must ready.arm_lcn_Uv_ready.targets.len == 1
+        check ready.arm_lcn_Uv_ready.targets[0].contract_root == ledgerRoot
+        let t0 = Opt.some(0'u8)
+        let secret = @[1'u8, 2, 3]
+        let sealParams = encodeCbor(cborMap((cbor("secret"), cbor(secret))))
+
+        proc refused(req: uint64): bool =
+          let r = recv(fd).expect("the answer to " & $req)
+          if r.kind != LcnUvServerMsgKind.lcn_Uv_error:
+            checkpoint "not an error frame: " & $r.kind
+            return false
+          checkpoint r.arm_lcn_Uv_error.message
+          r.arm_lcn_Uv_error.req_id == req and
+            r.arm_lcn_Uv_error.code == uint8(ord(ecInvalidParams)) and
+            "is marked sensitive; its call must come flagged" in
+            r.arm_lcn_Uv_error.message
+
+        # Unflagged, and flagged false: refused before any call.
+        send(fd, callMsg(1, "seal", sealParams, t0))
+        check refused(1)
+        send(fd, callMsg(2, "seal", sealParams, t0, sensitive = Opt.some(false)))
+        check refused(2)
+        # The control: flagged, the call is made and answers.
+        send(fd, callMsg(3, "seal", sealParams, t0, sensitive = Opt.some(true)))
+        let r3 = recv(fd).expect("r3")
+        must r3.kind == LcnUvServerMsgKind.lcn_Uv_call_complete
+        checkpoint r3.arm_lcn_Uv_call_complete.message.get("")
+        must r3.arm_lcn_Uv_call_complete.code == 0'u8
+        check r3.arm_lcn_Uv_call_complete.sensitive.get(false)
+        let v3 = decodeCbor(r3.arm_lcn_Uv_call_complete.payload_cbor.get).expect("v3")
+        check v3.lookup("sealed").get.bytes == @[3'u8 xor 0x5A, 2 xor 0x5A, 1 xor 0x5A]
+        # The control: a method that marks nothing, unflagged, is called.
+        send(
+          fd,
+          callMsg(
+            4,
+            "post",
+            encodeCbor(cborMap((cbor("key"), cbor("k")), (cbor("amount"), cbor(5'u64)))),
+            t0,
+          ),
+        )
+        let r4 = recv(fd).expect("r4")
+        must r4.kind == LcnUvServerMsgKind.lcn_Uv_call_complete
+        checkpoint r4.arm_lcn_Uv_call_complete.message.get("")
+        check r4.arm_lcn_Uv_call_complete.code == 0'u8
+        let v4 = decodeCbor(r4.arm_lcn_Uv_call_complete.payload_cbor.get).expect("v4")
+        check v4.lookup("total").get.uint == 5'u64
+        # The connection stayed through both refusals: r3 and r4 came on it.
 
 when defined(posix):
   suite "ui_views.unit: one app's view reaches its own app's backend alone":

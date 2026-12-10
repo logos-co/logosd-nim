@@ -2425,9 +2425,52 @@ instance.
   elsewhere frames are read with no ancillary buffer, so the kernel discards one, and the connection
   ends. Two costs: the bytes cross the relay twice and the view host's QML engine, and a secret file read
   this way stays in that engine's memory, which nothing erases.
+- **Files to write** ([G1051]; Fable's QML design addendum, F11). The save service's half in logosd: a
+  `file` frame with `write: {? max_bytes}` passes a new file the person chose to save to.
+  - **The relay checks the descriptor:** a regular file, empty, with one name (`st_nlink` 1), opened
+    exactly `O_WRONLY`. Anything else is closed and refused.
+  - **Its mode is the shell's** (Fable's W1). The shell creates the file owner-only in the `open` itself
+    (`O_CREAT | O_EXCL`, mode `0600`, never a later `fchmod`; Fable's read of QML design draft 3). The
+    relay does not check the mode: a volume without modes (FAT, exFAT, most network mounts) shows group
+    and other bits on every file, and a check would refuse every save there.
+  - **`max_bytes`** is 1 to 64 GiB `[IMPL]`, and absent means 64 GiB.
+  - **The view connection appends** with `write {file_id, data ≤ 1 MiB, ? sensitive}`. The relay writes
+    with `pwrite` at its own position for the file, never at the descriptor's shared offset: no offset on
+    the wire, no hole, no rewrite.
+  - **`write_result`** carries `written`, the file's length as the relay wrote it, on every answer for a
+    known file to write.
+  - **A failure is sticky:** a write past `max_bytes` writes nothing of its frame, and it and an I/O error
+    (`MODULE`: `ENOSPC`, `EFBIG`, ...) fail the file, so every later write is refused.
+  - **A read file is never written, and a write file never read.**
+  - **Every close of a file to write is a barrier:** `close_file`, the end of either connection, or the
+    instance's stop waits for a write in progress, and none lands after it. A `close_file` of an id
+    already closed answers `file_closed`. Once the shell has `file_closed`, the file is final.
+  - **`file_closed` says how it ended** (Fable's W2): `written`, the file's final length, and
+    `failed: true` when a write on it failed. The relay keeps this for the last 64 files to write it
+    closed, whichever close it was. The shell renames only a file not failed whose length by its own
+    `fstat` equals `written`, after its device and inode check and `fsync`. A view host that goes on after
+    `ENOSPC` therefore never has a broken file renamed over the chosen one. The relay never sees a path
+    and does not `fsync`.
+  - **A `pwrite` that never returns** (a dead network mount) holds every close of that file (Fable's W3).
+    The shell's wait for `file_closed` has its own deadline; past it the save failed and nothing is
+    renamed. The instance's stop then rests on the Runtime ending its process.
+  - **A view instance ignores `SIGXFSZ`** `[IMPL]`, so a write past `RLIMIT_FSIZE` answers `EFBIG`
+    instead of ending it. It is alone in its Module Host (placement `process`).
+  - `sensitive: true` on a write wipes its decoded data after the write. The view host flags a download's
+    writes when its chunk response is marked; the relay cannot tie bytes to a call, so it honours the
+    flag.
+  - What a view host can do with it: append up to `max_bytes` bytes to one new, empty, single-name file
+    the person chose, and nothing else. **The cost is disk** (Fable's W4): up to `max_bytes` for each file
+    chosen, 64 GiB when absent, so one save dialog lets a view fill the disk. It takes the person's own
+    choice of a file.
 - **Admission:** the peer's uid (Windows: the owner SID) before a byte is read; a refused peer is logged.
 - **Wiping:** frame buffers after decoding, parameters after the call, and for `_sensitive` methods the
   answer's bytes and frames after they are sent.
+- **A marked method's call must come flagged** ([G1052]; Fable's QML design addendum, F14, S6). A call to a
+  method marked sensitive, on its request or its response, without `sensitive: true` is refused
+  `INVALID_PARAMS` before any call: its parameters are wiped, and the target sees nothing. This holds on
+  every instance, a view instance and `basecamp_shell` alike. Before G1052 the relay flagged such a call
+  itself.
 - **Administration** is not on these sockets: grants, the Module Inspector, starts and stops go through
   `logosctl.sock` (§7) and `lcn_call.sock` (§7a).
 

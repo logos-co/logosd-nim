@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; logos-core-nim.ui-view.v1: the presentation protocol between Logos Basecamp and\x0A; one basecamp_view instance: an app\'s view instance (whose id the Runtime gave\x0A; at its create) or the shell\'s instance (basecamp_shell), over the instance\'s\x0A; owner-only socket (DECISIONS G967, G974; tier5-plans/basecamp-per-app-plan.md\x0A; section 2.3).\x0A;\x0A; Frames are a 4-byte big-endian length (<= 16777216 bytes = 16 MiB) followed by\x0A; one Logos deterministic-CBOR value (lcn.uv_client_frame from the client,\x0A; lcn.uv_server_frame from the instance). (Names ending in _request, _response or\x0A; _event are callable or event rules in INTERFACE section 1.3, so wire rule names\x0A; avoid those suffixes.)\x0A;\x0A; The first client frame is hello, which fixes the connection\'s role:\x0A; - \"view\": the app\'s calls, subscriptions and file reads. A view instance hands\x0A;   it to the app\'s view host; only the view host writes it.\x0A; - \"shell\": the shell\'s frames. On a view instance: file and close_file, which\x0A;   give and take back the files the user picked for this app. On basecamp_shell:\x0A;   the shell\'s own calls and subscriptions, each naming one of its targets.\x0A; An instance serves at most one connection of each role at a time (basecamp_shell\x0A; only \"shell\"); a second is refused with an error frame, closed and logged. A\x0A; second hello on a connection is refused. The shell sends hello on both of a\x0A; view instance\'s connections and reads both ready answers before it starts the\x0A; view host, so the view host never chooses a role.\x0A;\x0A; There is no app id, module, instance, contract root, schema or administration on\x0A; the wire: the instance\'s targets are fixed by its settings (settings.cddl),\x0A; provisioned by logosd from protected state. A view instance has exactly one\x0A; target, its app\'s backend, and its frames name none; basecamp_shell\'s name one\x0A; by its index in the ready frame\'s list.\x0A;\x0A; Route handles and one-time route tickets never cross the socket; only uint64\x0A; req_id, sub_id and file_id values do. When sensitive is true on a call or its\x0A; completion (or the method is marked _sensitive), both ends wipe the frame and\x0A; payload buffers after use.\x0A\x0Alcn.uv_client_frame = {\x0A  protocol: \"logos-core-nim.ui-view.v1\",\x0A  msg: lcn.uv_client_msg,\x0A}\x0A\x0Alcn.uv_client_msg =\x0A  lcn.uv_hello /\x0A  lcn.uv_call /\x0A  lcn.uv_cancel /\x0A  lcn.uv_subscribe /\x0A  lcn.uv_unsubscribe /\x0A  lcn.uv_read /\x0A  lcn.uv_file /\x0A  lcn.uv_close_file\x0A\x0Alcn.uv_hello = {\x0A  op: \"hello\",\x0A  role: \"view\" / \"shell\",\x0A}\x0A\x0A; target: on basecamp_shell, the index of one of its targets; on a view instance,\x0A; absent. scoped_events: at most 16 names, none twice, each an event of the\x0A; target\'s contract, counted with the connection\'s 256 subscriptions (the CDDL\x0A; profile has no count bound, so the instance checks it). While 1024 events of\x0A; one name wait unsent, a further one is dropped; the next is sent once the\x0A; client reads.\x0Alcn.uv_call = {\x0A  op: \"call\",\x0A  req_id: uint64,\x0A  ? target: uint8,\x0A  method: tstr .size (1..128),\x0A  params_cbor: bstr .size (0..16777216),\x0A  ? timeout_ms: uint64,\x0A  ? sensitive: bool,\x0A  ? scoped_events: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.uv_cancel = {\x0A  op: \"cancel\",\x0A  req_id: uint64,\x0A  target_req_id: uint64,\x0A}\x0A\x0Alcn.uv_subscribe = {\x0A  op: \"subscribe\",\x0A  req_id: uint64,\x0A  ? target: uint8,\x0A  event_name: tstr .size (1..128),\x0A}\x0A\x0Alcn.uv_unsubscribe = {\x0A  op: \"unsubscribe\",\x0A  req_id: uint64,\x0A  sub_id: uint64,\x0A}\x0A\x0A; On a view connection: length (1 to 1048576) bytes, at offset, of a file the\x0A; shell gave this instance, read from the descriptor the shell opened (never by\x0A; path). The answer is read_result; data shorter than length means the end of\x0A; the file.\x0Alcn.uv_read = {\x0A  op: \"read\",\x0A  req_id: uint64,\x0A  file_id: uint64,\x0A  offset: uint64,\x0A  length: uint32,\x0A}\x0A\x0A; On a view instance\'s shell connection (POSIX only): the frame carries one\x0A; descriptor of a regular file opened read-only, as SCM_RIGHTS ancillary data on\x0A; the same sendmsg. The answer is file_opened, whose file_id the shell passes to\x0A; the view host. This transfers a platform capability to a module instance, so\x0A; RUNTIME l.3779\'s five items (G974):\x0A; - Recipient binding: this view instance, over the shell connection the shell\x0A;   opened to its owner-only socket; only this instance\'s view connection reads\x0A;   it. file and close_file come on the shell connection only, read and call on\x0A;   the view connection only.\x0A; - Permitted operations: read only, at an offset (pread), at most 1048576 bytes\x0A;   a frame, on a regular file whose descriptor is read-only (fstat, F_GETFL);\x0A;   anything else is closed and refused. Writing a file is not in this protocol.\x0A; - Lifetime: until close_file, the end of the view connection, the end of the\x0A;   shell connection, or the instance\'s stop, whichever is first. Ids are never\x0A;   reused within the instance\'s life; they need not be secret, being valid on\x0A;   one connection of one instance.\x0A; - Revocation: close_file, or closing either connection; the descriptor is\x0A;   closed at once.\x0A; - Failure: an unknown or dead file_id, a refused descriptor and a passed limit\x0A;   (64 files a view instance holds) each answer an error frame or a read_result\x0A;   with a code, and the connection stays. The view connection accepts no\x0A;   descriptor: one sent there is discarded by the kernel and the connection\x0A;   ends.\x0Alcn.uv_file = {\x0A  op: \"file\",\x0A  req_id: uint64,\x0A}\x0A\x0A; Closes a file the shell gave; the answer is file_closed.\x0Alcn.uv_close_file = {\x0A  op: \"close_file\",\x0A  req_id: uint64,\x0A  file_id: uint64,\x0A}\x0A\x0Alcn.uv_server_frame = {\x0A  protocol: \"logos-core-nim.ui-view.v1\",\x0A  msg: lcn.uv_server_msg,\x0A}\x0A\x0Alcn.uv_server_msg =\x0A  lcn.uv_ready /\x0A  lcn.uv_call_complete /\x0A  lcn.uv_scoped_event_msg /\x0A  lcn.uv_sub_opened /\x0A  lcn.uv_event_push /\x0A  lcn.uv_sub_ended /\x0A  lcn.uv_route_ended /\x0A  lcn.uv_read_result /\x0A  lcn.uv_file_opened /\x0A  lcn.uv_file_closed /\x0A  lcn.uv_error\x0A\x0A; The answer to hello: the role, the instance\'s own id (get_self; the shell\x0A; compares it with the pair\'s view, G975), and its targets in index order (a view\x0A; instance lists its one backend).\x0Alcn.uv_ready = {\x0A  ev: \"ready\",\x0A  role: \"view\" / \"shell\",\x0A  instance: tstr .size (1..128),\x0A  targets: [* lcn.uv_target_info],\x0A}\x0A\x0Alcn.uv_target_info = {\x0A  name: tstr .size (1..64),\x0A  contract_root: bstr .size 32,\x0A}\x0A\x0Alcn.uv_call_complete = {\x0A  ev: \"call_complete\",\x0A  req_id: uint64,\x0A  code: uint8,\x0A  ? payload_cbor: bstr .size (0..16777216),\x0A  ? message: tstr .size (0..512),\x0A  ? detail: bstr .size (0..4096),\x0A  ? sensitive: bool,\x0A}\x0A\x0Alcn.uv_scoped_event_msg = {\x0A  ev: \"scoped_event\",\x0A  req_id: uint64,\x0A  event_name: tstr .size (1..128),\x0A  payload_cbor: bstr .size (0..16777216),\x0A}\x0A\x0Alcn.uv_sub_opened = {\x0A  ev: \"sub_opened\",\x0A  req_id: uint64,\x0A  sub_id: uint64,\x0A}\x0A\x0Alcn.uv_event_push = {\x0A  ev: \"event_push\",\x0A  sub_id: uint64,\x0A  payload_cbor: bstr .size (0..16777216),\x0A}\x0A\x0Alcn.uv_sub_ended = {\x0A  ev: \"sub_ended\",\x0A  sub_id: uint64,\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A}\x0A\x0A; A target\'s route ended; its calls and subscriptions ended with it. The next\x0A; call on that target opens a new route.\x0Alcn.uv_route_ended = {\x0A  ev: \"route_ended\",\x0A  ? target: uint8,\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A}\x0A\x0Alcn.uv_read_result = {\x0A  ev: \"read_result\",\x0A  req_id: uint64,\x0A  code: uint8,\x0A  ? data: bstr .size (0..1048576),\x0A  ? message: tstr .size (0..512),\x0A}\x0A\x0Alcn.uv_file_opened = {\x0A  ev: \"file_opened\",\x0A  req_id: uint64,\x0A  file_id: uint64,\x0A  size: uint64,\x0A}\x0A\x0Alcn.uv_file_closed = {\x0A  ev: \"file_closed\",\x0A  req_id: uint64,\x0A  file_id: uint64,\x0A}\x0A\x0Alcn.uv_error = {\x0A  ev: \"error\",\x0A  req_id: uint64,\x0A  code: uint8,\x0A  message: tstr .size (0..512),\x0A}\x0A"
+  primaryDocument = "; logos-core-nim.ui-view.v1: the presentation protocol between Logos Basecamp and\x0A; one basecamp_view instance: an app\'s view instance (whose id the Runtime gave\x0A; at its create) or the shell\'s instance (basecamp_shell), over the instance\'s\x0A; owner-only socket (DECISIONS G967, G974; tier5-plans/basecamp-per-app-plan.md\x0A; section 2.3).\x0A;\x0A; Frames are a 4-byte big-endian length (<= 16777216 bytes = 16 MiB) followed by\x0A; one Logos deterministic-CBOR value (lcn.uv_client_frame from the client,\x0A; lcn.uv_server_frame from the instance). (Names ending in _request, _response or\x0A; _event are callable or event rules in INTERFACE section 1.3, so wire rule names\x0A; avoid those suffixes.)\x0A;\x0A; The first client frame is hello, which fixes the connection\'s role:\x0A; - \"view\": the app\'s calls, subscriptions and file reads. A view instance hands\x0A;   it to the app\'s view host; only the view host writes it.\x0A; - \"shell\": the shell\'s frames. On a view instance: file and close_file, which\x0A;   give and take back the files the user picked for this app. On basecamp_shell:\x0A;   the shell\'s own calls and subscriptions, each naming one of its targets.\x0A; An instance serves at most one connection of each role at a time (basecamp_shell\x0A; only \"shell\"); a second is refused with an error frame, closed and logged. A\x0A; second hello on a connection is refused. The shell sends hello on both of a\x0A; view instance\'s connections and reads both ready answers before it starts the\x0A; view host, so the view host never chooses a role.\x0A;\x0A; There is no app id, module, instance, contract root, schema or administration on\x0A; the wire: the instance\'s targets are fixed by its settings (settings.cddl),\x0A; provisioned by logosd from protected state. A view instance has exactly one\x0A; target, its app\'s backend, and its frames name none; basecamp_shell\'s name one\x0A; by its index in the ready frame\'s list.\x0A;\x0A; Route handles and one-time route tickets never cross the socket; only uint64\x0A; req_id, sub_id and file_id values do. When sensitive is true on a call, its\x0A; completion or a write, both ends wipe the frame and payload buffers after use.\x0A; [G1052] A call to a method marked _sensitive (its request or its response)\x0A; must come with sensitive: true; one without it is refused INVALID_PARAMS, its\x0A; parameters wiped, and the target sees nothing. This holds on every instance.\x0A\x0Alcn.uv_client_frame = {\x0A  protocol: \"logos-core-nim.ui-view.v1\",\x0A  msg: lcn.uv_client_msg,\x0A}\x0A\x0Alcn.uv_client_msg =\x0A  lcn.uv_hello /\x0A  lcn.uv_call /\x0A  lcn.uv_cancel /\x0A  lcn.uv_subscribe /\x0A  lcn.uv_unsubscribe /\x0A  lcn.uv_read /\x0A  lcn.uv_write /\x0A  lcn.uv_file /\x0A  lcn.uv_close_file\x0A\x0Alcn.uv_hello = {\x0A  op: \"hello\",\x0A  role: \"view\" / \"shell\",\x0A}\x0A\x0A; target: on basecamp_shell, the index of one of its targets; on a view instance,\x0A; absent. scoped_events: at most 16 names, none twice, each an event of the\x0A; target\'s contract, counted with the connection\'s 256 subscriptions (the CDDL\x0A; profile has no count bound, so the instance checks it). While 1024 events of\x0A; one name wait unsent, a further one is dropped; the next is sent once the\x0A; client reads.\x0Alcn.uv_call = {\x0A  op: \"call\",\x0A  req_id: uint64,\x0A  ? target: uint8,\x0A  method: tstr .size (1..128),\x0A  params_cbor: bstr .size (0..16777216),\x0A  ? timeout_ms: uint64,\x0A  ? sensitive: bool,\x0A  ? scoped_events: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.uv_cancel = {\x0A  op: \"cancel\",\x0A  req_id: uint64,\x0A  target_req_id: uint64,\x0A}\x0A\x0Alcn.uv_subscribe = {\x0A  op: \"subscribe\",\x0A  req_id: uint64,\x0A  ? target: uint8,\x0A  event_name: tstr .size (1..128),\x0A}\x0A\x0Alcn.uv_unsubscribe = {\x0A  op: \"unsubscribe\",\x0A  req_id: uint64,\x0A  sub_id: uint64,\x0A}\x0A\x0A; On a view connection: length (1 to 1048576) bytes, at offset, of a file the\x0A; shell gave this instance, read from the descriptor the shell opened (never by\x0A; path). The answer is read_result; data shorter than length means the end of\x0A; the file.\x0Alcn.uv_read = {\x0A  op: \"read\",\x0A  req_id: uint64,\x0A  file_id: uint64,\x0A  offset: uint64,\x0A  length: uint32,\x0A}\x0A\x0A; [G1051] On a view connection: data appended to a file the shell gave this\x0A; instance for writing (file with write), at the instance\'s own position for\x0A; that file, by pwrite, never at the descriptor\'s shared offset. The answer is\x0A; write_result. One frame is handled at a time: a write answers before the\x0A; connection\'s next frame is read.\x0Alcn.uv_write = {\x0A  op: \"write\",\x0A  req_id: uint64,\x0A  file_id: uint64,\x0A  data: bstr .size (1..1048576),\x0A  ? sensitive: true,\x0A}\x0A\x0A; On a view instance\'s shell connection (POSIX only): the frame carries one\x0A; descriptor of a regular file, as SCM_RIGHTS ancillary data on the same\x0A; sendmsg. Without write, a file to read, opened read-only (G974). With write, a\x0A; new file to append to (G1051): regular, empty, with one name (st_nlink 1),\x0A; opened exactly O_WRONLY. Its mode is not checked (Fable\'s W1: a volume\x0A; without modes shows group and other bits on every file); the shell creates\x0A; it O_CREAT | O_EXCL with mode 0600 in the open itself, never a later fchmod.\x0A; max_bytes: 1 to 68719476736 (64 GiB), absent the most. The answer is\x0A; file_opened, whose file_id the shell passes to the view host. This transfers\x0A; a platform capability to a module instance, so RUNTIME l.3779\'s five items\x0A; (G974, G1051):\x0A; - Recipient binding: this view instance, over the shell connection the shell\x0A;   opened to its owner-only socket; only this instance\'s view connection reads\x0A;   or writes it. file and close_file come on the shell connection only, read,\x0A;   write and call on the view connection only. A read file is never written,\x0A;   and a write file never read.\x0A; - Permitted operations: a read file is read only, at an offset (pread), at\x0A;   most 1048576 bytes a frame. A write file is appended to only, at most\x0A;   1048576 bytes a frame and max_bytes in all, by pwrite at the instance\'s own\x0A;   position: no offset on the wire, no hole, no rewrite, and the descriptor\x0A;   never read. A descriptor that fails its checks (fstat, F_GETFL) is closed\x0A;   and refused.\x0A; - Lifetime: until close_file, the end of the view connection, the end of the\x0A;   shell connection, or the instance\'s stop, whichever is first. Ids are never\x0A;   reused within the instance\'s life, and are handed out in increasing order;\x0A;   they need not be secret, being valid on one connection of one instance.\x0A; - Revocation: close_file, or closing either connection; the descriptor is\x0A;   closed at once, after a write in progress on it ends. Every close of a\x0A;   write file is a barrier: no write lands after it, so once the shell has\x0A;   file_closed the file is final. A pwrite that never returns (a dead network\x0A;   mount) holds every close: the shell\'s wait for file_closed has its own\x0A;   deadline, past which the save failed, and the instance\'s stop then rests on\x0A;   the Runtime ending its process.\x0A; - Failure: an unknown or dead file_id, a refused descriptor and a passed limit\x0A;   (64 files a view instance holds) each answer an error frame, a read_result\x0A;   or a write_result with a code, and the connection stays. A write past\x0A;   max_bytes writes nothing of its frame; it and an I/O error (code MODULE:\x0A;   ENOSPC, EFBIG, EIO, ...) mark the file failed, and every later write on it\x0A;   is refused. A write_result for a known write file carries written, the\x0A;   file\'s length as the instance wrote it, on success and failure alike. The\x0A;   view connection accepts no descriptor: one sent there is discarded by the\x0A;   kernel and the connection ends.\x0Alcn.uv_file = {\x0A  op: \"file\",\x0A  req_id: uint64,\x0A  ? write: lcn.uv_file_write,\x0A}\x0A\x0Alcn.uv_file_write = {\x0A  ? max_bytes: uint64,\x0A}\x0A\x0A; Closes a file the shell gave; the answer is file_closed. A close_file of an id\x0A; already closed (by close_file, or the end of a connection) also answers\x0A; file_closed; only an id never handed out is unknown.\x0A; [G1051; Fable\'s W2] For a file to write, file_closed carries written, its\x0A; final length as the instance wrote it, and failed: true when a write on it\x0A; failed. The shell renames only a file not failed whose length by its own\x0A; fstat equals written. (The ends of the last 64 files to write closed are\x0A; kept; an older one\'s file_closed carries neither, and is no ground for a\x0A; rename.)\x0Alcn.uv_close_file = {\x0A  op: \"close_file\",\x0A  req_id: uint64,\x0A  file_id: uint64,\x0A}\x0A\x0Alcn.uv_server_frame = {\x0A  protocol: \"logos-core-nim.ui-view.v1\",\x0A  msg: lcn.uv_server_msg,\x0A}\x0A\x0Alcn.uv_server_msg =\x0A  lcn.uv_ready /\x0A  lcn.uv_call_complete /\x0A  lcn.uv_scoped_event_msg /\x0A  lcn.uv_sub_opened /\x0A  lcn.uv_event_push /\x0A  lcn.uv_sub_ended /\x0A  lcn.uv_route_ended /\x0A  lcn.uv_read_result /\x0A  lcn.uv_write_result /\x0A  lcn.uv_file_opened /\x0A  lcn.uv_file_closed /\x0A  lcn.uv_error\x0A\x0A; The answer to hello: the role, the instance\'s own id (get_self; the shell\x0A; compares it with the pair\'s view, G975), and its targets in index order (a view\x0A; instance lists its one backend).\x0Alcn.uv_ready = {\x0A  ev: \"ready\",\x0A  role: \"view\" / \"shell\",\x0A  instance: tstr .size (1..128),\x0A  targets: [* lcn.uv_target_info],\x0A}\x0A\x0Alcn.uv_target_info = {\x0A  name: tstr .size (1..64),\x0A  contract_root: bstr .size 32,\x0A}\x0A\x0Alcn.uv_call_complete = {\x0A  ev: \"call_complete\",\x0A  req_id: uint64,\x0A  code: uint8,\x0A  ? payload_cbor: bstr .size (0..16777216),\x0A  ? message: tstr .size (0..512),\x0A  ? detail: bstr .size (0..4096),\x0A  ? sensitive: bool,\x0A}\x0A\x0Alcn.uv_scoped_event_msg = {\x0A  ev: \"scoped_event\",\x0A  req_id: uint64,\x0A  event_name: tstr .size (1..128),\x0A  payload_cbor: bstr .size (0..16777216),\x0A}\x0A\x0Alcn.uv_sub_opened = {\x0A  ev: \"sub_opened\",\x0A  req_id: uint64,\x0A  sub_id: uint64,\x0A}\x0A\x0Alcn.uv_event_push = {\x0A  ev: \"event_push\",\x0A  sub_id: uint64,\x0A  payload_cbor: bstr .size (0..16777216),\x0A}\x0A\x0Alcn.uv_sub_ended = {\x0A  ev: \"sub_ended\",\x0A  sub_id: uint64,\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A}\x0A\x0A; A target\'s route ended; its calls and subscriptions ended with it. The next\x0A; call on that target opens a new route.\x0Alcn.uv_route_ended = {\x0A  ev: \"route_ended\",\x0A  ? target: uint8,\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A}\x0A\x0Alcn.uv_read_result = {\x0A  ev: \"read_result\",\x0A  req_id: uint64,\x0A  code: uint8,\x0A  ? data: bstr .size (0..1048576),\x0A  ? message: tstr .size (0..512),\x0A}\x0A\x0A; [G1051] written: on every answer for a known write file, the file\'s length as\x0A; the instance wrote it.\x0Alcn.uv_write_result = {\x0A  ev: \"write_result\",\x0A  req_id: uint64,\x0A  code: uint8,\x0A  ? written: uint64,\x0A  ? message: tstr .size (0..512),\x0A}\x0A\x0Alcn.uv_file_opened = {\x0A  ev: \"file_opened\",\x0A  req_id: uint64,\x0A  file_id: uint64,\x0A  size: uint64,\x0A}\x0A\x0Alcn.uv_file_closed = {\x0A  ev: \"file_closed\",\x0A  req_id: uint64,\x0A  file_id: uint64,\x0A  ? written: uint64,\x0A  ? failed: true,\x0A}\x0A\x0Alcn.uv_error = {\x0A  ev: \"error\",\x0A  req_id: uint64,\x0A  code: uint8,\x0A  message: tstr .size (0..512),\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -68,6 +68,7 @@ type
     lcn_Uv_read
     lcn_Uv_subscribe
     lcn_Uv_unsubscribe
+    lcn_Uv_write
 
   LcnUvClientMsg* = object
     case kind*: LcnUvClientMsgKind
@@ -87,6 +88,8 @@ type
       arm_lcn_Uv_subscribe*: LcnUvSubscribe
     of LcnUvClientMsgKind.lcn_Uv_unsubscribe:
       arm_lcn_Uv_unsubscribe*: LcnUvUnsubscribe
+    of LcnUvClientMsgKind.lcn_Uv_write:
+      arm_lcn_Uv_write*: LcnUvWrite
 
   LcnUvCloseFile* = object
     file_id*: uint64
@@ -107,17 +110,23 @@ type
   LcnUvFile* = object
     op*: string = "file"
     req_id*: uint64
+    write*: Opt[LcnUvFileWrite]
 
   LcnUvFileClosed* = object
     ev*: string = "file_closed"
+    failed*: Opt[bool]
     file_id*: uint64
     req_id*: uint64
+    written*: Opt[uint64]
 
   LcnUvFileOpened* = object
     ev*: string = "file_opened"
     file_id*: uint64
     req_id*: uint64
     size*: uint64
+
+  LcnUvFileWrite* = object
+    max_bytes*: Opt[uint64]
 
   LcnUvHelloRoleChoiceKind* {.pure.} = enum
     Shell
@@ -193,6 +202,7 @@ type
     lcn_Uv_scoped_event_msg
     lcn_Uv_sub_ended
     lcn_Uv_sub_opened
+    lcn_Uv_write_result
 
   LcnUvServerMsg* = object
     case kind*: LcnUvServerMsgKind
@@ -218,6 +228,8 @@ type
       arm_lcn_Uv_sub_ended*: LcnUvSubEnded
     of LcnUvServerMsgKind.lcn_Uv_sub_opened:
       arm_lcn_Uv_sub_opened*: LcnUvSubOpened
+    of LcnUvServerMsgKind.lcn_Uv_write_result:
+      arm_lcn_Uv_write_result*: LcnUvWriteResult
 
   LcnUvSubEnded* = object
     code*: uint8
@@ -244,6 +256,20 @@ type
     op*: string = "unsubscribe"
     req_id*: uint64
     sub_id*: uint64
+
+  LcnUvWrite* = object
+    data*: seq[byte]
+    file_id*: uint64
+    op*: string = "write"
+    req_id*: uint64
+    sensitive*: Opt[bool]
+
+  LcnUvWriteResult* = object
+    code*: uint8
+    ev*: string = "write_result"
+    message*: Opt[string]
+    req_id*: uint64
+    written*: Opt[uint64]
 
 proc toCbor*(x: LcnUvCall): CborValue
 proc fromChecked*(T: type LcnUvCall, v: CborValue): LcnUvCall
@@ -289,6 +315,10 @@ proc toCbor*(x: LcnUvFileOpened): CborValue
 proc fromChecked*(T: type LcnUvFileOpened, v: CborValue): LcnUvFileOpened
 proc stepEncLcnUvFileOpened*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnUvFileOpened*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnUvFileWrite): CborValue
+proc fromChecked*(T: type LcnUvFileWrite, v: CborValue): LcnUvFileWrite
+proc stepEncLcnUvFileWrite*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnUvFileWrite*(w: var DecWork, v: CborValue, dst: pointer)
 proc toCbor*(x: LcnUvHello): CborValue
 proc fromChecked*(T: type LcnUvHello, v: CborValue): LcnUvHello
 proc toCbor*(x: LcnUvHelloRoleChoice): CborValue
@@ -349,6 +379,14 @@ proc toCbor*(x: LcnUvUnsubscribe): CborValue
 proc fromChecked*(T: type LcnUvUnsubscribe, v: CborValue): LcnUvUnsubscribe
 proc stepEncLcnUvUnsubscribe*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnUvUnsubscribe*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnUvWrite): CborValue
+proc fromChecked*(T: type LcnUvWrite, v: CborValue): LcnUvWrite
+proc stepEncLcnUvWrite*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnUvWrite*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnUvWriteResult): CborValue
+proc fromChecked*(T: type LcnUvWriteResult, v: CborValue): LcnUvWriteResult
+proc stepEncLcnUvWriteResult*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnUvWriteResult*(w: var DecWork, v: CborValue, dst: pointer)
 
 proc stepEncLcnUvCall*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnUvCall](src)
@@ -566,6 +604,8 @@ proc stepEncLcnUvClientMsg*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     w.later(stepEncLcnUvSubscribe, addr x.arm_lcn_Uv_subscribe, addr dst[])
   of LcnUvClientMsgKind.lcn_Uv_unsubscribe:
     w.later(stepEncLcnUvUnsubscribe, addr x.arm_lcn_Uv_unsubscribe, addr dst[])
+  of LcnUvClientMsgKind.lcn_Uv_write:
+    w.later(stepEncLcnUvWrite, addr x.arm_lcn_Uv_write, addr dst[])
 
 proc stepDecLcnUvClientMsg*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnUvClientMsg](dst)
@@ -583,15 +623,18 @@ proc stepDecLcnUvClientMsg*(w: var DecWork, v: CborValue, dst: pointer) =
     r[] = LcnUvClientMsg(kind: LcnUvClientMsgKind.lcn_Uv_hello)
     w.later(stepDecLcnUvHello, v, addr r.arm_lcn_Uv_hello)
   of 4:
+    r[] = LcnUvClientMsg(kind: LcnUvClientMsgKind.lcn_Uv_write)
+    w.later(stepDecLcnUvWrite, v, addr r.arm_lcn_Uv_write)
+  of 5:
     r[] = LcnUvClientMsg(kind: LcnUvClientMsgKind.lcn_Uv_cancel)
     w.later(stepDecLcnUvCancel, v, addr r.arm_lcn_Uv_cancel)
-  of 5:
+  of 6:
     r[] = LcnUvClientMsg(kind: LcnUvClientMsgKind.lcn_Uv_subscribe)
     w.later(stepDecLcnUvSubscribe, v, addr r.arm_lcn_Uv_subscribe)
-  of 6:
+  of 7:
     r[] = LcnUvClientMsg(kind: LcnUvClientMsgKind.lcn_Uv_close_file)
     w.later(stepDecLcnUvCloseFile, v, addr r.arm_lcn_Uv_close_file)
-  of 7:
+  of 8:
     r[] = LcnUvClientMsg(kind: LcnUvClientMsgKind.lcn_Uv_unsubscribe)
     w.later(stepDecLcnUvUnsubscribe, v, addr r.arm_lcn_Uv_unsubscribe)
   else:
@@ -698,7 +741,10 @@ proc fromChecked*(T: type LcnUvEventPush, v: CborValue): LcnUvEventPush =
 
 proc stepEncLcnUvFile*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnUvFile](src)
-  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](2))
+  var n = 2
+  if x.write.isSome:
+    inc n
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
   dst[] = node
   var k = 0
   node.entries[k].key = cbor("op")
@@ -707,11 +753,19 @@ proc stepEncLcnUvFile*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   node.entries[k].key = cbor("req_id")
   node.entries[k].value = cbor(uint64(x.req_id))
   inc k
+  if x.write.isSome:
+    node.entries[k].key = cbor("write")
+    w.later(stepEncLcnUvFileWrite, addr x.write.get, addr node.entries[k].value)
+    inc k
 
 proc stepDecLcnUvFile*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnUvFile](dst)
   r[] = LcnUvFile()
   r.req_id = uint64(v.lookup("req_id").get.uint)
+  let f13 = v.lookup("write")
+  if f13.isSome:
+    r.write = Opt.some(default(LcnUvFileWrite))
+    w.later(stepDecLcnUvFileWrite, f13.get, addr r.write.get)
 
 proc toCbor*(x: LcnUvFile): CborValue =
   runEnc(stepEncLcnUvFile, addr x)
@@ -723,24 +777,43 @@ proc fromChecked*(T: type LcnUvFile, v: CborValue): LcnUvFile =
 
 proc stepEncLcnUvFileClosed*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnUvFileClosed](src)
-  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](3))
+  var n = 3
+  if x.failed.isSome:
+    inc n
+  if x.written.isSome:
+    inc n
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
   dst[] = node
   var k = 0
   node.entries[k].key = cbor("ev")
   node.entries[k].value = cbor("file_closed")
   inc k
+  if x.failed.isSome:
+    node.entries[k].key = cbor("failed")
+    node.entries[k].value = cbor(true)
+    inc k
   node.entries[k].key = cbor("file_id")
   node.entries[k].value = cbor(uint64(x.file_id))
   inc k
   node.entries[k].key = cbor("req_id")
   node.entries[k].value = cbor(uint64(x.req_id))
   inc k
+  if x.written.isSome:
+    node.entries[k].key = cbor("written")
+    node.entries[k].value = cbor(uint64(x.written.get))
+    inc k
 
 proc stepDecLcnUvFileClosed*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnUvFileClosed](dst)
   r[] = LcnUvFileClosed()
+  let f14 = v.lookup("failed")
+  if f14.isSome:
+    r.failed = Opt.some(true)
   r.file_id = uint64(v.lookup("file_id").get.uint)
   r.req_id = uint64(v.lookup("req_id").get.uint)
+  let f15 = v.lookup("written")
+  if f15.isSome:
+    r.written = Opt.some(uint64(f15.get.uint))
 
 proc toCbor*(x: LcnUvFileClosed): CborValue =
   runEnc(stepEncLcnUvFileClosed, addr x)
@@ -781,6 +854,34 @@ proc toCbor*(x: LcnUvFileOpened): CborValue =
 proc fromChecked*(T: type LcnUvFileOpened, v: CborValue): LcnUvFileOpened =
   var r: LcnUvFileOpened
   runDec(stepDecLcnUvFileOpened, v, addr r)
+  r
+
+proc stepEncLcnUvFileWrite*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnUvFileWrite](src)
+  var n = 0
+  if x.max_bytes.isSome:
+    inc n
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
+  dst[] = node
+  var k = 0
+  if x.max_bytes.isSome:
+    node.entries[k].key = cbor("max_bytes")
+    node.entries[k].value = cbor(uint64(x.max_bytes.get))
+    inc k
+
+proc stepDecLcnUvFileWrite*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnUvFileWrite](dst)
+  r[] = LcnUvFileWrite()
+  let f16 = v.lookup("max_bytes")
+  if f16.isSome:
+    r.max_bytes = Opt.some(uint64(f16.get.uint))
+
+proc toCbor*(x: LcnUvFileWrite): CborValue =
+  runEnc(stepEncLcnUvFileWrite, addr x)
+
+proc fromChecked*(T: type LcnUvFileWrite, v: CborValue): LcnUvFileWrite =
+  var r: LcnUvFileWrite
+  runDec(stepDecLcnUvFileWrite, v, addr r)
   r
 
 proc stepEncLcnUvHelloRoleChoice*(w: var EncWork, src: pointer, dst: ptr CborValue) =
@@ -824,8 +925,8 @@ proc stepEncLcnUvHello*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnUvHello*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnUvHello](dst)
   r[] = LcnUvHello()
-  let f13 = v.lookup("role").get
-  w.later(stepDecLcnUvHelloRoleChoice, f13, addr r.role)
+  let f17 = v.lookup("role").get
+  w.later(stepDecLcnUvHelloRoleChoice, f17, addr r.role)
 
 proc toCbor*(x: LcnUvHello): CborValue =
   runEnc(stepEncLcnUvHello, addr x)
@@ -904,12 +1005,12 @@ proc stepDecLcnUvReadResult*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnUvReadResult](dst)
   r[] = LcnUvReadResult()
   r.code = uint8(v.lookup("code").get.uint)
-  let f14 = v.lookup("data")
-  if f14.isSome:
-    r.data = Opt.some(f14.get.bytes)
-  let f15 = v.lookup("message")
-  if f15.isSome:
-    r.message = Opt.some(f15.get.text)
+  let f18 = v.lookup("data")
+  if f18.isSome:
+    r.data = Opt.some(f18.get.bytes)
+  let f19 = v.lookup("message")
+  if f19.isSome:
+    r.message = Opt.some(f19.get.text)
   r.req_id = uint64(v.lookup("req_id").get.uint)
 
 proc toCbor*(x: LcnUvReadResult): CborValue =
@@ -961,22 +1062,22 @@ proc stepEncLcnUvReady*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   w.later(stepEncLcnUvReadyRoleChoice, addr x.role, addr node.entries[k].value)
   inc k
   node.entries[k].key = cbor("targets")
-  let a17 = newCborArray(x.targets.len)
-  node.entries[k].value = a17
-  for i18 in 0 ..< x.targets.len:
-    w.later(stepEncLcnUvTargetInfo, addr x.targets[i18], addr a17.items[i18])
+  let a21 = newCborArray(x.targets.len)
+  node.entries[k].value = a21
+  for i22 in 0 ..< x.targets.len:
+    w.later(stepEncLcnUvTargetInfo, addr x.targets[i22], addr a21.items[i22])
   inc k
 
 proc stepDecLcnUvReady*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnUvReady](dst)
   r[] = LcnUvReady()
   r.instance = v.lookup("instance").get.text
-  let f16 = v.lookup("role").get
-  w.later(stepDecLcnUvReadyRoleChoice, f16, addr r.role)
-  let f19 = v.lookup("targets").get
-  r.targets.setLen(f19.items.len)
-  for i20 in 0 ..< f19.items.len:
-    w.later(stepDecLcnUvTargetInfo, f19.items[i20], addr r.targets[i20])
+  let f20 = v.lookup("role").get
+  w.later(stepDecLcnUvReadyRoleChoice, f20, addr r.role)
+  let f23 = v.lookup("targets").get
+  r.targets.setLen(f23.items.len)
+  for i24 in 0 ..< f23.items.len:
+    w.later(stepDecLcnUvTargetInfo, f23.items[i24], addr r.targets[i24])
 
 proc toCbor*(x: LcnUvReady): CborValue =
   runEnc(stepEncLcnUvReady, addr x)
@@ -1015,12 +1116,12 @@ proc stepDecLcnUvRouteEnded*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnUvRouteEnded](dst)
   r[] = LcnUvRouteEnded()
   r.code = uint8(v.lookup("code").get.uint)
-  let f21 = v.lookup("message")
-  if f21.isSome:
-    r.message = Opt.some(f21.get.text)
-  let f22 = v.lookup("target")
-  if f22.isSome:
-    r.target = Opt.some(uint8(f22.get.uint))
+  let f25 = v.lookup("message")
+  if f25.isSome:
+    r.message = Opt.some(f25.get.text)
+  let f26 = v.lookup("target")
+  if f26.isSome:
+    r.target = Opt.some(uint8(f26.get.uint))
 
 proc toCbor*(x: LcnUvRouteEnded): CborValue =
   runEnc(stepEncLcnUvRouteEnded, addr x)
@@ -1078,8 +1179,8 @@ proc stepEncLcnUvServerFrame*(w: var EncWork, src: pointer, dst: ptr CborValue) 
 proc stepDecLcnUvServerFrame*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnUvServerFrame](dst)
   r[] = LcnUvServerFrame()
-  let f23 = v.lookup("msg").get
-  w.later(stepDecLcnUvServerMsg, f23, addr r.msg)
+  let f27 = v.lookup("msg").get
+  w.later(stepDecLcnUvServerMsg, f27, addr r.msg)
 
 proc toCbor*(x: LcnUvServerFrame): CborValue =
   runEnc(stepEncLcnUvServerFrame, addr x)
@@ -1114,6 +1215,8 @@ proc stepEncLcnUvServerMsg*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     w.later(stepEncLcnUvSubEnded, addr x.arm_lcn_Uv_sub_ended, addr dst[])
   of LcnUvServerMsgKind.lcn_Uv_sub_opened:
     w.later(stepEncLcnUvSubOpened, addr x.arm_lcn_Uv_sub_opened, addr dst[])
+  of LcnUvServerMsgKind.lcn_Uv_write_result:
+    w.later(stepEncLcnUvWriteResult, addr x.arm_lcn_Uv_write_result, addr dst[])
 
 proc stepDecLcnUvServerMsg*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnUvServerMsg](dst)
@@ -1146,9 +1249,12 @@ proc stepDecLcnUvServerMsg*(w: var DecWork, v: CborValue, dst: pointer) =
     r[] = LcnUvServerMsg(kind: LcnUvServerMsgKind.lcn_Uv_route_ended)
     w.later(stepDecLcnUvRouteEnded, v, addr r.arm_lcn_Uv_route_ended)
   of 9:
+    r[] = LcnUvServerMsg(kind: LcnUvServerMsgKind.lcn_Uv_write_result)
+    w.later(stepDecLcnUvWriteResult, v, addr r.arm_lcn_Uv_write_result)
+  of 10:
     r[] = LcnUvServerMsg(kind: LcnUvServerMsgKind.lcn_Uv_call_complete)
     w.later(stepDecLcnUvCallComplete, v, addr r.arm_lcn_Uv_call_complete)
-  of 10:
+  of 11:
     r[] = LcnUvServerMsg(kind: LcnUvServerMsgKind.lcn_Uv_scoped_event_msg)
     w.later(stepDecLcnUvScopedEventMsg, v, addr r.arm_lcn_Uv_scoped_event_msg)
   else:
@@ -1188,9 +1294,9 @@ proc stepDecLcnUvSubEnded*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnUvSubEnded](dst)
   r[] = LcnUvSubEnded()
   r.code = uint8(v.lookup("code").get.uint)
-  let f24 = v.lookup("message")
-  if f24.isSome:
-    r.message = Opt.some(f24.get.text)
+  let f28 = v.lookup("message")
+  if f28.isSome:
+    r.message = Opt.some(f28.get.text)
   r.sub_id = uint64(v.lookup("sub_id").get.uint)
 
 proc toCbor*(x: LcnUvSubEnded): CborValue =
@@ -1257,9 +1363,9 @@ proc stepDecLcnUvSubscribe*(w: var DecWork, v: CborValue, dst: pointer) =
   r[] = LcnUvSubscribe()
   r.event_name = v.lookup("event_name").get.text
   r.req_id = uint64(v.lookup("req_id").get.uint)
-  let f25 = v.lookup("target")
-  if f25.isSome:
-    r.target = Opt.some(uint8(f25.get.uint))
+  let f29 = v.lookup("target")
+  if f29.isSome:
+    r.target = Opt.some(uint8(f29.get.uint))
 
 proc toCbor*(x: LcnUvSubscribe): CborValue =
   runEnc(stepEncLcnUvSubscribe, addr x)
@@ -1322,6 +1428,97 @@ proc toCbor*(x: LcnUvUnsubscribe): CborValue =
 proc fromChecked*(T: type LcnUvUnsubscribe, v: CborValue): LcnUvUnsubscribe =
   var r: LcnUvUnsubscribe
   runDec(stepDecLcnUvUnsubscribe, v, addr r)
+  r
+
+proc stepEncLcnUvWrite*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnUvWrite](src)
+  var n = 4
+  if x.sensitive.isSome:
+    inc n
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("data")
+  node.entries[k].value = cbor(x.data)
+  inc k
+  node.entries[k].key = cbor("file_id")
+  node.entries[k].value = cbor(uint64(x.file_id))
+  inc k
+  node.entries[k].key = cbor("op")
+  node.entries[k].value = cbor("write")
+  inc k
+  node.entries[k].key = cbor("req_id")
+  node.entries[k].value = cbor(uint64(x.req_id))
+  inc k
+  if x.sensitive.isSome:
+    node.entries[k].key = cbor("sensitive")
+    node.entries[k].value = cbor(true)
+    inc k
+
+proc stepDecLcnUvWrite*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnUvWrite](dst)
+  r[] = LcnUvWrite()
+  r.data = v.lookup("data").get.bytes
+  r.file_id = uint64(v.lookup("file_id").get.uint)
+  r.req_id = uint64(v.lookup("req_id").get.uint)
+  let f30 = v.lookup("sensitive")
+  if f30.isSome:
+    r.sensitive = Opt.some(true)
+
+proc toCbor*(x: LcnUvWrite): CborValue =
+  runEnc(stepEncLcnUvWrite, addr x)
+
+proc fromChecked*(T: type LcnUvWrite, v: CborValue): LcnUvWrite =
+  var r: LcnUvWrite
+  runDec(stepDecLcnUvWrite, v, addr r)
+  r
+
+proc stepEncLcnUvWriteResult*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnUvWriteResult](src)
+  var n = 3
+  if x.message.isSome:
+    inc n
+  if x.written.isSome:
+    inc n
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("code")
+  node.entries[k].value = cbor(uint64(x.code))
+  inc k
+  node.entries[k].key = cbor("ev")
+  node.entries[k].value = cbor("write_result")
+  inc k
+  if x.message.isSome:
+    node.entries[k].key = cbor("message")
+    node.entries[k].value = cbor(x.message.get)
+    inc k
+  node.entries[k].key = cbor("req_id")
+  node.entries[k].value = cbor(uint64(x.req_id))
+  inc k
+  if x.written.isSome:
+    node.entries[k].key = cbor("written")
+    node.entries[k].value = cbor(uint64(x.written.get))
+    inc k
+
+proc stepDecLcnUvWriteResult*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnUvWriteResult](dst)
+  r[] = LcnUvWriteResult()
+  r.code = uint8(v.lookup("code").get.uint)
+  let f31 = v.lookup("message")
+  if f31.isSome:
+    r.message = Opt.some(f31.get.text)
+  r.req_id = uint64(v.lookup("req_id").get.uint)
+  let f32 = v.lookup("written")
+  if f32.isSome:
+    r.written = Opt.some(uint64(f32.get.uint))
+
+proc toCbor*(x: LcnUvWriteResult): CborValue =
+  runEnc(stepEncLcnUvWriteResult, addr x)
+
+proc fromChecked*(T: type LcnUvWriteResult, v: CborValue): LcnUvWriteResult =
+  var r: LcnUvWriteResult
+  runDec(stepDecLcnUvWriteResult, v, addr r)
   r
 
 proc fromCbor*(T: type LcnUvCall, v: CborValue): Result[LcnUvCall, string] =
@@ -1476,6 +1673,20 @@ proc encode*(x: LcnUvFileOpened): Result[seq[byte], string] =
 proc decode*(T: type LcnUvFileOpened, data: openArray[byte]): Result[LcnUvFileOpened, string] =
   ## One deterministic-CBOR `lcn.uv_file_opened` value.
   let v = ?generatedSchema().decodeChecked("lcn.uv_file_opened", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnUvFileWrite, v: CborValue): Result[LcnUvFileWrite, string] =
+  ## A value checked against `lcn.uv_file_write`.
+  ?generatedSchema().check("lcn.uv_file_write", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnUvFileWrite): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.uv_file_write`.
+  generatedSchema().encodeChecked("lcn.uv_file_write", toCbor(x))
+
+proc decode*(T: type LcnUvFileWrite, data: openArray[byte]): Result[LcnUvFileWrite, string] =
+  ## One deterministic-CBOR `lcn.uv_file_write` value.
+  let v = ?generatedSchema().decodeChecked("lcn.uv_file_write", data)
   ok(fromChecked(T, v))
 
 proc fromCbor*(T: type LcnUvHello, v: CborValue): Result[LcnUvHello, string] =
@@ -1658,4 +1869,32 @@ proc encode*(x: LcnUvUnsubscribe): Result[seq[byte], string] =
 proc decode*(T: type LcnUvUnsubscribe, data: openArray[byte]): Result[LcnUvUnsubscribe, string] =
   ## One deterministic-CBOR `lcn.uv_unsubscribe` value.
   let v = ?generatedSchema().decodeChecked("lcn.uv_unsubscribe", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnUvWrite, v: CborValue): Result[LcnUvWrite, string] =
+  ## A value checked against `lcn.uv_write`.
+  ?generatedSchema().check("lcn.uv_write", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnUvWrite): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.uv_write`.
+  generatedSchema().encodeChecked("lcn.uv_write", toCbor(x))
+
+proc decode*(T: type LcnUvWrite, data: openArray[byte]): Result[LcnUvWrite, string] =
+  ## One deterministic-CBOR `lcn.uv_write` value.
+  let v = ?generatedSchema().decodeChecked("lcn.uv_write", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnUvWriteResult, v: CborValue): Result[LcnUvWriteResult, string] =
+  ## A value checked against `lcn.uv_write_result`.
+  ?generatedSchema().check("lcn.uv_write_result", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnUvWriteResult): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.uv_write_result`.
+  generatedSchema().encodeChecked("lcn.uv_write_result", toCbor(x))
+
+proc decode*(T: type LcnUvWriteResult, data: openArray[byte]): Result[LcnUvWriteResult, string] =
+  ## One deterministic-CBOR `lcn.uv_write_result` value.
+  let v = ?generatedSchema().decodeChecked("lcn.uv_write_result", data)
   ok(fromChecked(T, v))

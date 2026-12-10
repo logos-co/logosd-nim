@@ -10,6 +10,7 @@ when defined(posix) or defined(windows):
   import logos_sdk_common/cbor
   import logos_sdk_common/crypto/blake3
   import logos_sdk_common/iface/[accept, surface]
+  from logos_sdk_common/iface/outcome import ErrorCode
   import logos_sdk_common/pins
   import logos_sdk_common/contracts/generated/lcn_storage_fetch_root
   import logos_sdk_common/contracts/rc_types
@@ -1680,6 +1681,173 @@ when defined(posix) or defined(windows):
       m.kind == LcnUvServerMsgKind.lcn_Uv_ready and m.arm_lcn_Uv_ready.instance == view and
         m.arm_lcn_Uv_ready.targets.len == 1
 
+    when defined(posix):
+      # The relay's wire, as the shell and a view host speak it (G974, G1051).
+      proc sendUv(fd: cint, msg: LcnUvClientMsg, fds: openArray[cint] = []): bool =
+        writeViewClientMsg(fd, msg, 30_000 * Slow, fds = fds).isOk
+
+      proc recvUv(fd: cint, ms = 30_000 * Slow): Result[LcnUvServerMsg, string] =
+        var f = readViewFrame(fd, ms).valueOr:
+          return err($error.kind & ": " & error.message)
+        closeFds(f.fds)
+        decodeServerFrame(f.bytes)
+
+      proc hello(socket: string, shell: bool): (cint, Result[LcnUvServerMsg, string]) =
+        let fd = connectView(socket, 30_000 * Slow).expect("connect " & socket)
+        let role =
+          if shell: LcnUvHelloRoleChoiceKind.Shell else: LcnUvHelloRoleChoiceKind.View
+        discard sendUv(
+          fd,
+          LcnUvClientMsg(
+            kind: LcnUvClientMsgKind.lcn_Uv_hello,
+            arm_lcn_Uv_hello: LcnUvHello(role: LcnUvHelloRoleChoice(kind: role)),
+          ),
+        )
+        (fd, recvUv(fd))
+
+      proc helloReady(socket: string, shell: bool): cint =
+        ## A connection of the role once the last one's end freed it.
+        let until = getMonoTime() + initDuration(milliseconds = 30_000 * Slow)
+        while true:
+          let (fd, a) = hello(socket, shell)
+          if a.isOk and a.get.kind == LcnUvServerMsgKind.lcn_Uv_ready:
+            return fd
+          discard fdClose(fd)
+          if getMonoTime() >= until:
+            checkpoint "no " & (if shell: "shell" else: "view") & " connection"
+            return -1
+          sleep(50)
+
+      func fileMsg(req: uint64): LcnUvClientMsg =
+        LcnUvClientMsg(
+          kind: LcnUvClientMsgKind.lcn_Uv_file, arm_lcn_Uv_file: LcnUvFile(req_id: req)
+        )
+
+      func readMsg(req, id, offset: uint64, length: uint32): LcnUvClientMsg =
+        LcnUvClientMsg(
+          kind: LcnUvClientMsgKind.lcn_Uv_read,
+          arm_lcn_Uv_read:
+            LcnUvRead(req_id: req, file_id: id, offset: offset, length: length),
+        )
+
+      func closeFileMsg(req, id: uint64): LcnUvClientMsg =
+        LcnUvClientMsg(
+          kind: LcnUvClientMsgKind.lcn_Uv_close_file,
+          arm_lcn_Uv_close_file: LcnUvCloseFile(req_id: req, file_id: id),
+        )
+
+      proc giveFile(
+          sh: cint,
+          req: uint64,
+          path: string,
+          flags: cint,
+          write = Opt.none(LcnUvFileWrite),
+          mode = 0o600,
+      ): Result[LcnUvServerMsg, string] =
+        ## The shell's `file`: `path` opened with `flags` (and `mode`, when it
+        ## creates the file), its descriptor passed; with `write`, a file to
+        ## write (G1051).
+        let f = posix.open(cstring(path), flags, posix.Mode(mode))
+        if f < 0:
+          return err("open " & path & ": " & $posix.strerror(posix.errno))
+        defer:
+          discard posix.close(f)
+        var m = fileMsg(req)
+        m.arm_lcn_Uv_file.write = write
+        if not sendUv(sh, m, [f]):
+          return err("send file")
+        recvUv(sh)
+
+      proc readOn(vw: cint, req, id, offset: uint64, length: uint32): LcnUvReadResult =
+        if not sendUv(vw, readMsg(req, id, offset, length)):
+          return LcnUvReadResult(code: 255)
+        let r = recvUv(vw)
+        if r.isErr or r.get.kind != LcnUvServerMsgKind.lcn_Uv_read_result:
+          checkpoint "read " & $req & ": " & (if r.isErr: r.error
+          else: $r.get.kind)
+          return LcnUvReadResult(code: 255)
+        r.get.arm_lcn_Uv_read_result
+
+      proc refusedWith(r: Result[LcnUvServerMsg, string], why: string): bool =
+        if r.isErr or r.get.kind != LcnUvServerMsgKind.lcn_Uv_error:
+          checkpoint "not an error frame: " & (if r.isErr: r.error
+          else: $r.get.kind)
+          return false
+        checkpoint r.get.arm_lcn_Uv_error.message
+        why in r.get.arm_lcn_Uv_error.message
+
+      func writeMsg(
+          req, id: uint64, data: seq[byte], sensitive = false
+      ): LcnUvClientMsg =
+        LcnUvClientMsg(
+          kind: LcnUvClientMsgKind.lcn_Uv_write,
+          arm_lcn_Uv_write: LcnUvWrite(
+            req_id: req,
+            file_id: id,
+            data: data,
+            sensitive: (if sensitive: Opt.some(true) else: Opt.none(bool)),
+          ),
+        )
+
+      proc writeResultOf(r: Result[LcnUvServerMsg, string]): LcnUvWriteResult =
+        if r.isErr or r.get.kind != LcnUvServerMsgKind.lcn_Uv_write_result:
+          checkpoint "not a write_result: " & (if r.isErr: r.error
+          else: $r.get.kind)
+          return LcnUvWriteResult(code: 255)
+        checkpoint "write_result " & $r.get.arm_lcn_Uv_write_result.req_id & ": " &
+          $r.get.arm_lcn_Uv_write_result.code & " " &
+          r.get.arm_lcn_Uv_write_result.message.get("") & " written " &
+          $r.get.arm_lcn_Uv_write_result.written
+        r.get.arm_lcn_Uv_write_result
+
+      proc writeOn(
+          vw: cint, req, id: uint64, data: seq[byte], sensitive = false
+      ): LcnUvWriteResult =
+        if not sendUv(vw, writeMsg(req, id, data, sensitive)):
+          return LcnUvWriteResult(code: 255)
+        writeResultOf(recvUv(vw))
+
+      proc openedId(r: Result[LcnUvServerMsg, string]): uint64 =
+        ## The file_id of a file_opened; 0 for anything else.
+        if r.isErr or r.get.kind != LcnUvServerMsgKind.lcn_Uv_file_opened:
+          checkpoint "not file_opened: " & (
+            if r.isErr: r.error
+            else:
+            $r.get.kind & " " & (
+              if r.get.kind == LcnUvServerMsgKind.lcn_Uv_error:
+                r.get.arm_lcn_Uv_error.message
+              else:
+                ""
+            )
+          )
+          return 0
+        r.get.arm_lcn_Uv_file_opened.file_id
+
+      proc closedAs(sh: cint, req, id: uint64): Opt[LcnUvFileClosed] =
+        ## close_file's file_closed for `id`, if that is the answer.
+        if not sendUv(sh, closeFileMsg(req, id)):
+          return Opt.none(LcnUvFileClosed)
+        let r = recvUv(sh)
+        if r.isErr or r.get.kind != LcnUvServerMsgKind.lcn_Uv_file_closed or
+            r.get.arm_lcn_Uv_file_closed.file_id != id:
+          checkpoint "not file_closed: " & (if r.isErr: r.error else: $r.get.kind)
+          return Opt.none(LcnUvFileClosed)
+        checkpoint "file_closed " & $id & ": written " &
+          $r.get.arm_lcn_Uv_file_closed.written & ", failed " &
+          $r.get.arm_lcn_Uv_file_closed.failed
+        Opt.some(r.get.arm_lcn_Uv_file_closed)
+
+      proc closedOk(sh: cint, req, id: uint64): bool =
+        ## close_file answers file_closed for `id`.
+        closedAs(sh, req, id).isSome
+
+      proc closedWith(sh: cint, req, id, written: uint64, failed: bool): bool =
+        ## [G1051; Fable's W2] file_closed for a file to write: its length and
+        ## whether it failed.
+        let fc = closedAs(sh, req, id)
+        fc.isSome and fc.get.written == Opt.some(written) and
+          fc.get.failed.get(false) == failed
+
     proc builtinCase(app: string): (Case, Child) =
       ## [G984] A logosd whose `ui_views.builtin_apps` names `app`, its backend
       ## the configured, started `bi-watch`; logos.meter and logos.uimeter
@@ -2081,100 +2249,14 @@ when defined(posix) or defined(windows):
       # running relay (G974's rules).
       must c.viewReady(d, view, socket)
       when defined(posix):
-        proc sendUv(fd: cint, msg: LcnUvClientMsg, fds: openArray[cint] = []): bool =
-          writeViewClientMsg(fd, msg, 30_000 * Slow, fds = fds).isOk
-
-        proc recvUv(fd: cint, ms = 30_000 * Slow): Result[LcnUvServerMsg, string] =
-          var f = readViewFrame(fd, ms).valueOr:
-            return err($error.kind & ": " & error.message)
-          closeFds(f.fds)
-          decodeServerFrame(f.bytes)
-
-        proc hello(shell: bool): (cint, Result[LcnUvServerMsg, string]) =
-          let fd = connectView(socket, 30_000 * Slow).expect("connect " & socket)
-          let role =
-            if shell: LcnUvHelloRoleChoiceKind.Shell else: LcnUvHelloRoleChoiceKind.View
-          discard sendUv(
-            fd,
-            LcnUvClientMsg(
-              kind: LcnUvClientMsgKind.lcn_Uv_hello,
-              arm_lcn_Uv_hello: LcnUvHello(role: LcnUvHelloRoleChoice(kind: role)),
-            ),
-          )
-          (fd, recvUv(fd))
-
-        proc helloReady(shell: bool): cint =
-          ## A connection of the role once the last one's end freed it.
-          let until = getMonoTime() + initDuration(milliseconds = 30_000 * Slow)
-          while true:
-            let (fd, a) = hello(shell)
-            if a.isOk and a.get.kind == LcnUvServerMsgKind.lcn_Uv_ready:
-              return fd
-            discard fdClose(fd)
-            if getMonoTime() >= until:
-              checkpoint "no " & (if shell: "shell" else: "view") & " connection"
-              return -1
-            sleep(50)
-
-        func fileMsg(req: uint64): LcnUvClientMsg =
-          LcnUvClientMsg(
-            kind: LcnUvClientMsgKind.lcn_Uv_file,
-            arm_lcn_Uv_file: LcnUvFile(req_id: req),
-          )
-
-        func readMsg(req, id, offset: uint64, length: uint32): LcnUvClientMsg =
-          LcnUvClientMsg(
-            kind: LcnUvClientMsgKind.lcn_Uv_read,
-            arm_lcn_Uv_read:
-              LcnUvRead(req_id: req, file_id: id, offset: offset, length: length),
-          )
-
-        func closeFileMsg(req, id: uint64): LcnUvClientMsg =
-          LcnUvClientMsg(
-            kind: LcnUvClientMsgKind.lcn_Uv_close_file,
-            arm_lcn_Uv_close_file: LcnUvCloseFile(req_id: req, file_id: id),
-          )
-
-        proc giveFile(
-            sh: cint, req: uint64, path: string, flags: cint
-        ): Result[LcnUvServerMsg, string] =
-          let f = posix.open(cstring(path), flags)
-          if f < 0:
-            return err("open " & path)
-          defer:
-            discard posix.close(f)
-          if not sendUv(sh, fileMsg(req), [f]):
-            return err("send file")
-          recvUv(sh)
-
-        proc readOn(
-            vw: cint, req, id, offset: uint64, length: uint32
-        ): LcnUvReadResult =
-          if not sendUv(vw, readMsg(req, id, offset, length)):
-            return LcnUvReadResult(code: 255)
-          let r = recvUv(vw)
-          if r.isErr or r.get.kind != LcnUvServerMsgKind.lcn_Uv_read_result:
-            checkpoint "read " & $req & ": " & (if r.isErr: r.error
-            else: $r.get.kind)
-            return LcnUvReadResult(code: 255)
-          r.get.arm_lcn_Uv_read_result
-
-        proc refusedWith(r: Result[LcnUvServerMsg, string], why: string): bool =
-          if r.isErr or r.get.kind != LcnUvServerMsgKind.lcn_Uv_error:
-            checkpoint "not an error frame: " & (if r.isErr: r.error
-            else: $r.get.kind)
-            return false
-          checkpoint r.get.arm_lcn_Uv_error.message
-          why in r.get.arm_lcn_Uv_error.message
-
         # Both roles on the view instance; a second connection of either is
         # refused while the first is open.
-        let (sh, shAnswer) = hello(shell = true)
+        let (sh, shAnswer) = hello(socket, shell = true)
         must shAnswer.isOk and shAnswer.get.kind == LcnUvServerMsgKind.lcn_Uv_ready
         check shAnswer.get.arm_lcn_Uv_ready.role.kind == LcnUvReadyRoleChoiceKind.Shell
         check shAnswer.get.arm_lcn_Uv_ready.instance == view
         # (viewReady's view connection may still be ending.)
-        let vw = helloReady(shell = false)
+        let vw = helloReady(socket, shell = false)
         must vw >= 0
         proc secondRefused(shell: bool): bool =
           ## A second connection of a role, once the spare slot is free: a
@@ -2183,7 +2265,7 @@ when defined(posix) or defined(windows):
           ## asynchronously, answered "busy" meanwhile.
           let until = getMonoTime() + initDuration(milliseconds = 30_000 * Slow)
           while true:
-            let (fd2, a2) = hello(shell)
+            let (fd2, a2) = hello(socket, shell)
             discard fdClose(fd2)
             if a2.isOk and a2.get.kind == LcnUvServerMsgKind.lcn_Uv_error and
                 "is busy or closing" in a2.get.arm_lcn_Uv_error.message and
@@ -2254,14 +2336,14 @@ when defined(posix) or defined(windows):
         # The end of the view connection closes them too, so the next view
         # connection reads none of the last one's ids (the files close before
         # the role is free again).
-        let sh2 = helloReady(shell = true)
+        let sh2 = helloReady(socket, shell = true)
         must sh2 >= 0
         let fo2 = giveFile(sh2, 400, picked, posix.O_RDONLY)
         must fo2.isOk and fo2.get.kind == LcnUvServerMsgKind.lcn_Uv_file_opened
         let fid2 = fo2.get.arm_lcn_Uv_file_opened.file_id
         check readOn(vw, 401, fid2, 0, 3).code == 0'u8 # the control
         discard fdClose(vw)
-        let vw2 = helloReady(shell = false)
+        let vw2 = helloReady(socket, shell = false)
         must vw2 >= 0
         check readOn(vw2, 402, fid2, 0, 3).code != 0'u8
         discard fdClose(vw2)
@@ -2418,6 +2500,298 @@ when defined(posix) or defined(windows):
       checkpoint braw
       check bc != 0 and "has the name of a built-in app" in braw
       check stopDaemonProc(d) == 0
+
+    test "[G1051; Fable's QML design addendum, F11] a file to write through the running relay: the descriptor's checks, append only at the relay's position, max_bytes, failures sticky, every close a barrier, EFBIG":
+      when defined(posix):
+        const
+          WriteHoldVar = "LCN_TEST_UV_WRITE_HOLD_FILE"
+          FsizeVar = "LCN_TEST_UV_FSIZE_LIMIT"
+          FsizeLimit = 2 * 1024 * 1024 ## the view instance's RLIMIT_FSIZE
+          MaxWrite = 68719476736'u64 ## `ui_view.cddl`: max_bytes, at most 64 GiB
+          Mib = 1024 * 1024
+        let c = newCase()
+        let hold = c.dir / "write-hold"
+        putEnv(WriteHoldVar, hold)
+        putEnv(FsizeVar, $FsizeLimit)
+        defer:
+          delEnv(WriteHoldVar)
+          delEnv(FsizeVar)
+        var dc = baseConfig(allowPins = true, catalogDoc = uiCatalog)
+        dc.runtime.module_host_env = Opt.some(@SanitizerEnv & @[WriteHoldVar, FsizeVar])
+        dc.ui_views = Opt.some(LcnDcUiViews(artifact: Opt.some(viewArt)))
+        check c.initWith(dc).code == 0
+        c.stock(catalogDoc = uiCatalog, objs = uiObjects)
+        c.addAnchor("org1", orgPub1, "logos.meter", "logos.uimeter", "logos.uiplug")
+        var d = c.readyWithCatalog(pkgCheck = "logos.uimeter")
+        for p in ["logos.meter", "logos.uimeter"]:
+          c.installPackage(d, p, "1.0.0")
+        let (gc, _, graw) = c.ctlJson(
+          "module",
+          "create",
+          "meter_module",
+          "--package",
+          "logos.uimeter@1.0.0",
+          "--expect-commitment",
+          c.rootOf("logos.uimeter"),
+          "--request-key",
+          "wf-k1",
+        )
+        checkpoint graw
+        must gc == 0
+        let (_, pj, _) = c.ctlJson("view-pairs")
+        let pairs = pj{"result"}{"pairs"}.getElems
+        must pairs.len == 1
+        let view = pairs[0]{"view"}.getStr
+        let socket = pairs[0]{"socket"}.getStr
+        must c.viewReady(d, view, socket)
+        let sh = helloReady(socket, shell = true)
+        must sh >= 0
+        let vw = helloReady(socket, shell = false)
+        must vw >= 0
+        let wnew = posix.O_WRONLY or posix.O_CREAT or posix.O_EXCL
+        let asked = Opt.some(LcnUvFileWrite())
+        var req = 0'u64
+        proc next(): uint64 =
+          inc req
+          req
+
+        proc fresh(name: string, mode = 0o600): string =
+          ## A file the test made, set to `mode` (the umask may take bits off).
+          result = c.dir / name
+          let fd = posix.open(cstring(result), wnew, posix.Mode(0o600))
+          doAssert fd >= 0, result
+          discard posix.close(fd)
+          doAssert posix.chmod(cstring(result), posix.Mode(mode)) == 0
+
+        # The descriptor's checks; each refusal keeps the connection, and the
+        # control is what the shell sends: O_CREAT | O_EXCL, 0600 in the open,
+        # write-only.
+        let ok1 = giveFile(sh, next(), c.dir / "w-ok", wnew, asked)
+        let okId = openedId(ok1)
+        check okId > 0
+        check ok1.get.arm_lcn_Uv_file_opened.size == 0'u64
+        check closedOk(sh, next(), okId)
+        check giveFile(sh, next(), fresh("w-ro"), posix.O_RDONLY, asked).refusedWith(
+          "not opened write-only"
+        )
+        check giveFile(sh, next(), fresh("w-rw"), posix.O_RDWR, asked).refusedWith(
+          "not opened write-only"
+        )
+        writeFile(c.dir / "w-full", "x")
+        discard posix.chmod(cstring(c.dir / "w-full"), posix.Mode(0o600))
+        check giveFile(sh, next(), c.dir / "w-full", posix.O_WRONLY, asked).refusedWith(
+          "not empty"
+        )
+        check giveFile(sh, next(), c.dir, posix.O_RDONLY, asked).refusedWith(
+          "not a regular file"
+        )
+        block:
+          var pp: array[2, cint]
+          check posix.pipe(pp) == 0
+          var m = fileMsg(next())
+          m.arm_lcn_Uv_file.write = asked
+          check sendUv(sh, m, [pp[1]])
+          check recvUv(sh).refusedWith("not a regular file")
+          discard posix.close(pp[0])
+          discard posix.close(pp[1])
+        # [Fable's W1] The mode is the shell's: group or other bits are
+        # accepted (a volume without modes shows them on every file).
+        for mode in [0o640, 0o604]:
+          let r =
+            giveFile(sh, next(), fresh("w-mode-" & $mode, mode), posix.O_WRONLY, asked)
+          check closedOk(sh, next(), openedId(r))
+        let wo = giveFile(sh, next(), fresh("w-0200", 0o200), posix.O_WRONLY, asked)
+        check closedOk(sh, next(), openedId(wo)) # the control: owner write-only
+        let linked = fresh("w-linked")
+        check posix.link(cstring(linked), cstring(linked & "2")) == 0
+        check giveFile(sh, next(), linked, posix.O_WRONLY, asked).refusedWith("2 names")
+        check posix.unlink(cstring(linked & "2")) == 0
+        check closedOk(
+          sh, next(), openedId(giveFile(sh, next(), linked, posix.O_WRONLY, asked))
+        )
+        for most in [0'u64, MaxWrite + 1]:
+          check giveFile(
+            sh,
+            next(),
+            fresh("w-max-" & $most),
+            posix.O_WRONLY,
+            Opt.some(LcnUvFileWrite(max_bytes: Opt.some(most))),
+          )
+            .refusedWith("max_bytes is 1 to")
+        for most in [1'u64, MaxWrite]:
+          let r = giveFile(
+            sh,
+            next(),
+            fresh("w-max-ok-" & $most),
+            posix.O_WRONLY,
+            Opt.some(LcnUvFileWrite(max_bytes: Opt.some(most))),
+          )
+          check closedOk(sh, next(), openedId(r))
+
+        # Append only, at the relay's own position: the test moves the shared
+        # offset through its own descriptor of the same open file between the
+        # writes; `written` is the running total on every answer.
+        block:
+          let path = c.dir / "w-append"
+          let own = posix.open(cstring(path), wnew, posix.Mode(0o600))
+          must own >= 0
+          var m = fileMsg(next())
+          m.arm_lcn_Uv_file.write = asked
+          check sendUv(sh, m, [own])
+          let id = openedId(recvUv(sh))
+          must id > 0
+          let a = writeOn(vw, next(), id, bytesOf("abc"))
+          check a.code == 0'u8 and a.written == Opt.some(3'u64)
+          check posix.lseek(own, 1000, posix.SEEK_SET) == 1000
+          let b = writeOn(vw, next(), id, bytesOf("def"))
+          check b.code == 0'u8 and b.written == Opt.some(6'u64)
+          check posix.lseek(own, 0, posix.SEEK_SET) == 0
+          let s = writeOn(vw, next(), id, bytesOf("ghi"), sensitive = true)
+          check s.code == 0'u8 and s.written == Opt.some(9'u64) # flagged: accepted
+          discard posix.close(own)
+          check closedWith(sh, next(), id, 9, failed = false)
+          check readFile(path) == "abcdefghi"
+
+        # max_bytes: a write past it writes nothing of its frame and fails the
+        # file; a later write that would fit is refused too (sticky). The
+        # control: writes that reach max_bytes exactly.
+        block:
+          let most = Opt.some(LcnUvFileWrite(max_bytes: Opt.some(5'u64)))
+          let over = openedId(giveFile(sh, next(), c.dir / "w-over", wnew, most))
+          must over > 0
+          check writeOn(vw, next(), over, bytesOf("abc")).written == Opt.some(3'u64)
+          let past = writeOn(vw, next(), over, bytesOf("def"))
+          check past.code == uint8(ord(ErrorCode.ecInvalidParams))
+          check past.written == Opt.some(3'u64)
+          check past.message.get("").contains("max_bytes")
+          let after = writeOn(vw, next(), over, bytesOf("d"))
+          check after.code != 0'u8 and after.written == Opt.some(3'u64)
+          check after.message.get("").contains("failed")
+          # [Fable's W2] file_closed says the file failed, and again for a
+          # second close_file of the id.
+          check closedWith(sh, next(), over, 3, failed = true)
+          check closedWith(sh, next(), over, 3, failed = true)
+          check readFile(c.dir / "w-over") == "abc"
+          let exact = openedId(giveFile(sh, next(), c.dir / "w-exact", wnew, most))
+          must exact > 0
+          check writeOn(vw, next(), exact, bytesOf("abc")).code == 0'u8
+          let full = writeOn(vw, next(), exact, bytesOf("de"))
+          check full.code == 0'u8 and full.written == Opt.some(5'u64)
+          check closedWith(sh, next(), exact, 5, failed = false) # the control
+          check readFile(c.dir / "w-exact") == "abcde"
+
+        # The kinds and the roles: a read file is never written, a write file
+        # never read; write is the view connection's. The controls are above.
+        block:
+          writeFile(c.dir / "r-file", "0123")
+          let rid = openedId(giveFile(sh, next(), c.dir / "r-file", posix.O_RDONLY))
+          must rid > 0
+          let wid = openedId(giveFile(sh, next(), c.dir / "w-kinds", wnew, asked))
+          must wid > 0
+          let onRead = writeOn(vw, next(), rid, bytesOf("x"))
+          check onRead.code == uint8(ord(ErrorCode.ecInvalidParams))
+          check onRead.message.get("").contains("a file to read")
+          check onRead.written.isNone
+          let rr = readOn(vw, next(), wid, 0, 4)
+          check rr.code == uint8(ord(ErrorCode.ecInvalidParams))
+          check rr.message.get("").contains("a file to write")
+          check sendUv(sh, writeMsg(next(), wid, bytesOf("x")))
+          check refusedWith(recvUv(sh), "write is a view connection's")
+          check readOn(vw, next(), rid, 0, 4).data.get(@[]) == bytesOf("0123")
+          # After close_file a write is refused; close_file again answers
+          # file_closed; an id never handed out is unknown.
+          check writeOn(vw, next(), wid, bytesOf("x")).code == 0'u8
+          check closedOk(sh, next(), wid)
+          let late = writeOn(vw, next(), wid, bytesOf("y"))
+          check late.code == uint8(ord(ErrorCode.ecInvalidParams))
+          check closedOk(sh, next(), wid)
+          check sendUv(sh, closeFileMsg(next(), 1_000_000'u64))
+          check refusedWith(recvUv(sh), "unknown file_id")
+          check readFile(c.dir / "w-kinds") == "x"
+          check closedOk(sh, next(), rid)
+
+        # Every close is a barrier. A held write (the test build waits while
+        # the hold file exists), then close_file: file_closed comes only once
+        # the write ended, and then the file holds the write.
+        var heldBefore = 0
+        proc held(): bool =
+          eventually(
+            "the write held",
+            d,
+            proc(): bool =
+              d.errText.count("a write is held while " & hold) > heldBefore,
+          )
+
+        block:
+          let id = openedId(giveFile(sh, next(), c.dir / "w-barrier", wnew, asked))
+          must id > 0
+          writeFile(hold, "")
+          heldBefore = d.errText.count("a write is held while " & hold)
+          let wreq = next()
+          check sendUv(vw, writeMsg(wreq, id, bytesOf("held bytes")))
+          must held()
+          check sendUv(sh, closeFileMsg(next(), id))
+          check recvUv(sh, 1_000).isErr # nothing yet: the close waits
+          check getFileSize(c.dir / "w-barrier") == 0
+          removeFile(hold)
+          let w = writeResultOf(recvUv(vw))
+          check w.code == 0'u8 and w.written == Opt.some(10'u64)
+          let fc = recvUv(sh)
+          check fc.isOk and fc.get.kind == LcnUvServerMsgKind.lcn_Uv_file_closed
+          if fc.isOk and fc.get.kind == LcnUvServerMsgKind.lcn_Uv_file_closed:
+            check fc.get.arm_lcn_Uv_file_closed.written == Opt.some(10'u64)
+            check fc.get.arm_lcn_Uv_file_closed.failed.isNone
+          check readFile(c.dir / "w-barrier") == "held bytes"
+          check writeOn(vw, next(), id, bytesOf("z")).code != 0'u8
+
+        # EFBIG: the view instance's files are limited to FsizeLimit; a write
+        # past it fails the file (MODULE), and the instance lives on. The
+        # controls: the writes under the limit, and a new file afterwards.
+        block:
+          let id = openedId(giveFile(sh, next(), c.dir / "w-big", wnew, asked))
+          must id > 0
+          let chunk = newSeq[byte](Mib)
+          check writeOn(vw, next(), id, chunk).code == 0'u8
+          let two = writeOn(vw, next(), id, chunk)
+          check two.code == 0'u8 and two.written == Opt.some(uint64(FsizeLimit))
+          let big = writeOn(vw, next(), id, bytesOf("x"))
+          check big.code == uint8(ord(ErrorCode.ecModule))
+          check big.written == Opt.some(uint64(FsizeLimit))
+          check big.message.get("").contains("pwrite")
+          check writeOn(vw, next(), id, bytesOf("y")).code != 0'u8 # sticky
+          check closedWith(sh, next(), id, uint64(FsizeLimit), failed = true)
+          check getFileSize(c.dir / "w-big") == FsizeLimit
+          let again = openedId(giveFile(sh, next(), c.dir / "w-after", wnew, asked))
+          must again > 0
+          check writeOn(vw, next(), again, bytesOf("alive")).code == 0'u8
+          check closedOk(sh, next(), again)
+
+        # A held write, then the shell connection ends: its files close once
+        # the write ended, so the write lands whole; a new shell connection's
+        # close_file of that id answers file_closed.
+        block:
+          let id = openedId(giveFile(sh, next(), c.dir / "w-end", wnew, asked))
+          must id > 0
+          writeFile(hold, "")
+          heldBefore = d.errText.count("a write is held while " & hold)
+          check sendUv(vw, writeMsg(next(), id, bytesOf("last write")))
+          must held()
+          discard fdClose(sh)
+          sleep(300)
+          removeFile(hold)
+          let w = writeResultOf(recvUv(vw))
+          check w.code == 0'u8 and w.written == Opt.some(10'u64)
+          check readFile(c.dir / "w-end") == "last write"
+          let sh2 = helloReady(socket, shell = true)
+          must sh2 >= 0
+          # Closed with the connection; its end is kept for this answer.
+          check closedWith(sh2, next(), id, 10, failed = false)
+          check writeOn(vw, next(), id, bytesOf("z")).code != 0'u8
+          discard fdClose(sh2)
+        discard fdClose(vw)
+        check stopDaemonProc(d) == 0
+      else:
+        skip()
 
     test "[G1034; Fable, basecamp-app-upgrade.md, the logosctl refusal] package remove and update refuse a version a pin or an instance names; held-packages lists them; --even-if-held removes it, and view-pairs then marks its app not usable":
       let c = newCase()

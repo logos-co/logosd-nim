@@ -36,7 +36,8 @@ elif defined(windows):
 const
   UiViewProtocol* = "logos-core-nim.ui-view.v1"
   MaxUiViewFrameBytes* = 16 * 1024 * 1024 ## 16 MiB (TRN's largest frame)
-  MaxReadBytes* = 1024 * 1024 ## `read`'s largest length (`ui_view.cddl`)
+  MaxReadBytes* = 1024 * 1024
+    ## `read`'s largest length, and `write`'s largest data (`ui_view.cddl`)
   MaxFrameFds* = 1 ## a `file` frame's one descriptor; any more are refused
   HeaderBytes = 4
 
@@ -288,10 +289,14 @@ proc wipeServerMsg*(msg: var LcnUvServerMsg) =
     discard
 
 proc wipeClientMsg*(msg: var LcnUvClientMsg) =
-  ## Zero-wipes a call's parameters in place.
+  ## Zero-wipes a call's parameters in place, and a flagged write's data
+  ## (G1051; Q7).
   case msg.kind
   of LcnUvClientMsgKind.lcn_Uv_call:
     wipe(msg.arm_lcn_Uv_call.params_cbor)
+  of LcnUvClientMsgKind.lcn_Uv_write:
+    if msg.arm_lcn_Uv_write.sensitive.get(false):
+      wipe(msg.arm_lcn_Uv_write.data)
   else:
     discard
 
@@ -455,6 +460,30 @@ func uvReadResult*(
     kind: LcnUvServerMsgKind.lcn_Uv_read_result,
     arm_lcn_Uv_read_result:
       LcnUvReadResult(req_id: reqId, code: code, data: move(data), message: message),
+  )
+
+func uvWriteResult*(
+    reqId: uint64, code: uint8, written = Opt.none(uint64), message = Opt.none(string)
+): LcnUvServerMsg =
+  ## [G1051] `written`: on every answer for a known file to write.
+  LcnUvServerMsg(
+    kind: LcnUvServerMsgKind.lcn_Uv_write_result,
+    arm_lcn_Uv_write_result:
+      LcnUvWriteResult(req_id: reqId, code: code, written: written, message: message),
+  )
+
+func uvFileClosed*(
+    reqId, fileId: uint64, written = Opt.none(uint64), failed = false
+): LcnUvServerMsg =
+  ## [G1051; Fable's W2] `written` and `failed`: a file to write's end.
+  LcnUvServerMsg(
+    kind: LcnUvServerMsgKind.lcn_Uv_file_closed,
+    arm_lcn_Uv_file_closed: LcnUvFileClosed(
+      req_id: reqId,
+      file_id: fileId,
+      written: written,
+      failed: (if failed: Opt.some(true) else: Opt.none(bool)),
+    ),
   )
 
 func uvFileOpened*(reqId, fileId, size: uint64): LcnUvServerMsg =

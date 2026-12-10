@@ -27,14 +27,19 @@
 ##   next call opens a new one. Route handles and tickets never cross the socket.
 ## - **Files.** The shell's connection on a view instance passes the descriptor of a
 ##   file the user picked (`file`, SCM_RIGHTS); the view connection reads it by id
-##   (`read`). Every id ends with the view connection.
+##   (`read`), or, for a new file the shell made to save to, appends to it (`write`,
+##   G1051). Every id ends with either connection, and every close of a file to
+##   write waits for a write in progress on it.
+## - **Marked methods (G1052).** A call to a method marked sensitive must come
+##   flagged; one that does not is refused before any call is made.
 ## - **Wiping.** A frame is wiped after decoding, a call's parameters right after
 ##   `prepare_call`, and a sensitive call's answer after it is sent (G967).
 ##
 ## Threads: one accept thread, and one worker per connection slot. Only the worker of
 ## the connection that makes calls touches routes and their handles, so a handle's
 ## operations are serialized (IF l.1935); the file table is shared, under the
-## server's lock. No callback takes a lock a worker holds while calling the binding.
+## server's lock, and a close waits on `fileCond` for a write in progress. No
+## callback takes a lock a worker holds while calling the binding.
 
 {.push raises: [], gcsafe.}
 
@@ -84,6 +89,8 @@ const
   MaxCalls = 1024 ## [IMPL] calls in flight on one connection
   MaxTargets* = 16 ## [IMPL] a shell instance's targets
   MaxFiles* = 64 ## [IMPL] files a view instance holds (`ui_view.cddl`)
+  MaxWriteBytes* = 64'u64 * 1024 * 1024 * 1024
+    ## [G1051; IMPL] the most a file to write takes, and its `max_bytes` when absent
   DefaultCallTimeoutMs = 30_000'u64
   MaxCallTimeoutMs = 300_000'u64
   RcCallTimeoutMs = 60_000
@@ -585,10 +592,23 @@ type
     uid: uint32
     pid: int32
 
+  ClosedWrite = object
+    ## [G1051; Fable's W2] what a closed file to write ended as, for a later
+    ## `close_file` of its id
+    id: uint64
+    written: uint64
+    failed: bool
+
   FileSlot = object
     used: bool
     id: uint64
     fd: cint
+    write: bool ## [G1051] a file to append to; otherwise one to read
+    maxBytes: uint64 ## a file to write: the most it takes
+    pos: uint64 ## a file to write: its length as the instance wrote it
+    failed: bool ## a file to write: a write failed; no later one lands
+    busy: bool ## a file to write: a write is in progress, outside the lock
+    closing: bool ## a close waits for the write in progress; no new one starts
 
   Server = object
     lock: Lock
@@ -619,6 +639,10 @@ type
     quiet: int
     viewOpen, shellOpen: bool ## a connection of the role is being served
     files: array[MaxFiles, FileSlot]
+    fileCond: Cond ## [G1051] signalled when a write in progress ends
+    closedWrites: array[MaxFiles, ClosedWrite]
+      ## [G1051; Fable's W2] the last files to write closed, in a ring
+    closedNext: int
     nextFileId: uint64 ## never reused within the instance's life (G974)
     selfId: SharedBuf ## the instance's own id, from get_self at the first hello
 
@@ -733,23 +757,54 @@ proc decodedTargets(s: ptr Server): seq[Target] =
 
 # Files (a view instance's) ----------------------------------------------------------
 
+proc keepClosed(s: ptr Server, f: FileSlot) =
+  ## [G1051; Fable's W2] Under the lock: what a file to write ended as.
+  if f.write:
+    s.closedWrites[s.closedNext mod MaxFiles] =
+      ClosedWrite(id: f.id, written: f.pos, failed: f.failed)
+    inc s.closedNext
+
 proc closeAllFiles(s: ptr Server) =
   ## [G974] Every file id ends with either connection of a view instance.
+  ## [G1051] Each close is a barrier: no write lands after it.
   var fds: seq[cint]
   withLock s.lock:
     for f in s.files.mitems:
       if f.used:
+        f.closing = true
+    var busy = true
+    while busy:
+      busy = false
+      for f in s.files:
+        if f.used and f.busy:
+          busy = true
+      if busy:
+        wait(s.fileCond, s.lock)
+    for f in s.files.mitems:
+      if f.used:
         fds.add(f.fd)
-        f = FileSlot()
+        keepClosed(s, f)
+        f = FileSlot(fd: -1)
+    # A close_file of one of these ids waits for this close to end.
+    broadcast(s.fileCond)
   for fd in fds:
     closeFd(fd)
 
-proc addFile(s: ptr Server, fd: cint): Result[(uint64, uint64), (ErrorCode, string)] =
-  ## Takes `fd`: on any error it is closed.
+proc addFile(
+    s: ptr Server, fd: cint, write: Opt[uint64]
+): Result[(uint64, uint64), (ErrorCode, string)] =
+  ## Takes `fd`: on any error it is closed. `write`: a file to append to, with
+  ## the most it takes (G1051); none: a file to read.
   when defined(posix):
-    let size = readableFileSize(fd).valueOr:
-      closeFd(fd)
-      return err((ecInvalidParams, "the descriptor is " & error))
+    var size = 0'u64
+    if write.isSome:
+      writableFileCheck(fd).isOkOr:
+        closeFd(fd)
+        return err((ecInvalidParams, "the descriptor is " & error))
+    else:
+      size = readableFileSize(fd).valueOr:
+        closeFd(fd)
+        return err((ecInvalidParams, "the descriptor is " & error))
     var id = 0'u64
     var why = ""
     withLock s.lock:
@@ -760,7 +815,13 @@ proc addFile(s: ptr Server, fd: cint): Result[(uint64, uint64), (ErrorCode, stri
           if not f.used:
             inc s.nextFileId
             id = s.nextFileId
-            f = FileSlot(used: true, id: id, fd: fd)
+            f = FileSlot(
+              used: true,
+              id: id,
+              fd: fd,
+              write: write.isSome,
+              maxBytes: write.get(0'u64),
+            )
             break
         if id == 0:
           why = "the instance holds " & $MaxFiles & " files already"
@@ -772,19 +833,42 @@ proc addFile(s: ptr Server, fd: cint): Result[(uint64, uint64), (ErrorCode, stri
     closeFd(fd)
     err((ecInvalidParams, "files are passed on POSIX only"))
 
-proc closeFile(s: ptr Server, id: uint64): bool =
+type CloseResult = object
+  known: bool ## handed out: open now, or closed before (ids are never reused)
+  written: Opt[uint64] ## [G1051; Fable's W2] a file to write: its final length
+  failed: bool ## a file to write: a write on it failed
+
+proc closeFile(s: ptr Server, id: uint64): CloseResult =
+  ## [G1051] Waits for a write in progress on the file, so none lands after.
+  ## A file to write's end (closed now or before) is in the answer.
   var fd = cint(-1)
   withLock s.lock:
-    for f in s.files.mitems:
+    var i = -1
+    for j, f in s.files:
       if f.used and f.id == id:
-        fd = f.fd
-        f = FileSlot()
+        i = j
         break
+    if i >= 0 and s.files[i].closing:
+      # Another close of it (the end of a connection, the instance's stop)
+      # waits for a write in progress: so does this answer.
+      while s.files[i].used and s.files[i].id == id:
+        wait(s.fileCond, s.lock)
+    elif i >= 0:
+      s.files[i].closing = true
+      while s.files[i].used and s.files[i].id == id and s.files[i].busy:
+        wait(s.fileCond, s.lock)
+      if s.files[i].used and s.files[i].id == id:
+        fd = s.files[i].fd
+        keepClosed(s, s.files[i])
+        s.files[i] = FileSlot(fd: -1)
+        broadcast(s.fileCond)
+    result.known = id >= 1 and id <= s.nextFileId
+    for w in s.closedWrites:
+      if w.id == id and id != 0:
+        result.written = Opt.some(w.written)
+        result.failed = w.failed
   if fd >= 0:
     closeFd(fd)
-    true
-  else:
-    false
 
 proc readFileAt(
     s: ptr Server, id: uint64, offset: uint64, length: int
@@ -794,14 +878,19 @@ proc readFileAt(
   when defined(posix):
     var dup = cint(-1)
     var known = false
+    var toWrite = false
     withLock s.lock:
       for f in s.files:
-        if f.used and f.id == id:
+        if f.used and f.id == id and not f.closing:
           known = true
-          dup = dupFd(f.fd)
+          toWrite = f.write
+          if not toWrite:
+            dup = dupFd(f.fd)
           break
     if not known:
       return err((ecInvalidParams, "unknown file_id"))
+    if toWrite:
+      return err((ecInvalidParams, "file_id is a file to write, never read"))
     if dup < 0:
       return err((ecModule, "dup: " & errText(cint(-dup))))
     defer:
@@ -811,6 +900,114 @@ proc readFileAt(
     ok(data)
   else:
     err((ecInvalidParams, "unknown file_id"))
+
+when defined(lcnTestHooks):
+  import std/os
+
+  proc holdWriteForTests() =
+    ## [G1051] A test build's write waits, once it is in progress, while the
+    ## file `LCN_TEST_UV_WRITE_HOLD_FILE` names exists (a minute at most), so
+    ## a test can close the file meanwhile. Inert unless the Module Host was
+    ## given the name (`module_host_env`).
+    let hold = getEnv("LCN_TEST_UV_WRITE_HOLD_FILE")
+    if hold.len == 0:
+      return
+    let until = getMonoTime() + initDuration(seconds = 60)
+    var told = false
+    while fileExists(hold) and getMonoTime() < until:
+      if not told:
+        logInfo("test hook: a write is held while " & hold & " exists")
+        told = true
+      sleep(20)
+
+when defined(lcnTestHooks) and defined(posix):
+  var RlimitFsize {.importc: "RLIMIT_FSIZE", header: "<sys/resource.h>".}: cint
+
+  proc limitFileSizeForTests() =
+    ## [G1051] A test build's view instance limits the files it writes to
+    ## `LCN_TEST_UV_FSIZE_LIMIT` bytes (RLIMIT_FSIZE), so a test reaches
+    ## EFBIG. Inert unless the Module Host was given the name.
+    let given = getEnv("LCN_TEST_UV_FSIZE_LIMIT")
+    if given.len == 0:
+      return
+    try:
+      let n = parseBiggestUInt(given)
+      var lim = RLimit(rlim_cur: int(n), rlim_max: int(n))
+      if setrlimit(RlimitFsize, lim) == 0:
+        logInfo(
+          "test hook: files this instance writes are limited to " & given & " bytes"
+        )
+      else:
+        logError("test hook: setrlimit: " & $strerror(errno))
+    except ValueError:
+      logError("test hook: LCN_TEST_UV_FSIZE_LIMIT is no number: " & given)
+
+type WriteOutcome = object
+  code: ErrorCode
+  ok: bool
+  written: Opt[uint64] ## [G1051] on every answer for a known file to write
+  message: string
+
+proc writeFileAt(s: ptr Server, id: uint64, data: openArray[byte]): WriteOutcome =
+  ## [G1051] Appends `data` at the file's own position. Outside the lock, with
+  ## the slot marked busy: a close waits for it.
+  when defined(posix):
+    var fd = cint(-1)
+    var at = 0'u64
+    withLock s.lock:
+      var i = -1
+      for j, f in s.files:
+        if f.used and f.id == id and not f.closing:
+          i = j
+          break
+      if i < 0:
+        return WriteOutcome(code: ecInvalidParams, message: "unknown file_id")
+      template f(): untyped =
+        s.files[i]
+
+      if not f.write:
+        return WriteOutcome(
+          code: ecInvalidParams, message: "file_id is a file to read, never written"
+        )
+      if f.failed:
+        return WriteOutcome(
+          code: ecInvalidParams,
+          written: Opt.some(f.pos),
+          message: "an earlier write on this file failed; no later one lands",
+        )
+      if uint64(data.len) > f.maxBytes - f.pos:
+        f.failed = true
+        return WriteOutcome(
+          code: ecInvalidParams,
+          written: Opt.some(f.pos),
+          message:
+            "the write would pass max_bytes (" & $f.maxBytes &
+            "); nothing of it was written, and the file failed",
+        )
+      f.busy = true
+      fd = f.fd
+      at = f.pos
+    when defined(lcnTestHooks):
+      holdWriteForTests()
+    let (done, why) = appendAt(fd, at, data)
+    let pos = at + uint64(done)
+    withLock s.lock:
+      for f in s.files.mitems:
+        if f.used and f.id == id:
+          f.pos = pos
+          f.busy = false
+          if why.len > 0:
+            f.failed = true
+          break
+      broadcast(s.fileCond)
+    if why.len > 0:
+      WriteOutcome(
+        code: ecModule, written: Opt.some(pos), message: why & "; the file failed"
+      )
+    else:
+      WriteOutcome(ok: true, written: Opt.some(pos))
+  else:
+    WriteOutcome(code: ecInvalidParams, message: "unknown file_id")
 
 # Routes -----------------------------------------------------------------------------
 
@@ -1253,7 +1450,15 @@ proc handleCall(cs: var ConnState, req: var LcnUvCall): Result[void, string] =
       ecInvalidParams,
       "method " & req.`method` & " is not in " & cs.targets[ti].name & "'s contract",
     )
-  let sensitive = req.sensitive.get(false) or marked
+  # [G1052; Fable's QML design addendum, F14] A call to a marked method must
+  # come flagged: one that does not is refused, and nothing is called.
+  if marked and not req.sensitive.get(false):
+    return cs.refuse(
+      req.req_id,
+      ecInvalidParams,
+      "method " & req.`method` & " is marked sensitive; its call must come flagged",
+    )
+  let sensitive = req.sensitive.get(false)
   var scopedSubs: seq[ScopedSubRecord]
   if req.scoped_events.isSome:
     # [Fable's Stage 2 review, fix 2] At most 16 names, none twice, counted
@@ -1450,23 +1655,54 @@ proc handleFile(
     return cs.refuse(req.req_id, ecInvalidParams, "a file frame carries one descriptor")
   let fd = fds[0]
   fds.setLen(0)
-  let (id, size) = addFile(cs.server, fd).valueOr:
+  var write = Opt.none(uint64)
+  if req.write.isSome:
+    # [G1051; Fable's F11 condition 4] 1 to 64 GiB, absent the most.
+    let most = req.write.get.max_bytes.get(MaxWriteBytes)
+    if most == 0 or most > MaxWriteBytes:
+      closeFd(fd)
+      return
+        cs.refuse(req.req_id, ecInvalidParams, "max_bytes is 1 to " & $MaxWriteBytes)
+    write = Opt.some(most)
+  let (id, size) = addFile(cs.server, fd, write).valueOr:
     return cs.refuse(req.req_id, error[0], error[1])
   cs.sendMsg(uvFileOpened(req.req_id, id, size))
+
+proc handleWrite(cs: var ConnState, req: LcnUvWrite): Result[void, string] =
+  ## [G1051] Appends to a file to write; `wipeClientMsg` wipes a flagged
+  ## write's data after it.
+  if not cs.server.viewShape or cs.role != roView:
+    return cs.refuse(req.req_id, ecNotAuthorised, "write is a view connection's")
+  if req.data.len == 0 or req.data.len > MaxReadBytes:
+    return cs.sendMsg(
+      uvWriteResult(
+        req.req_id,
+        code8(ecInvalidParams),
+        message = Opt.some("data is 1 to " & $MaxReadBytes & " bytes"),
+      )
+    )
+  let w = writeFileAt(cs.server, req.file_id, req.data)
+  cs.sendMsg(
+    uvWriteResult(
+      req.req_id,
+      (if w.ok: 0'u8 else: code8(w.code)),
+      w.written,
+      (if w.ok: Opt.none(string) else: Opt.some(w.message)),
+    )
+  )
 
 proc handleCloseFile(cs: var ConnState, req: LcnUvCloseFile): Result[void, string] =
   if not cs.server.viewShape or cs.role != roShell:
     return cs.refuse(
       req.req_id, ecNotAuthorised, "close_file is a view instance's shell connection's"
     )
-  if not closeFile(cs.server, req.file_id):
+  # [G1051] An id closed before answers file_closed too, so the shell is never
+  # left unsure; only an id never handed out is unknown. [Fable's W2] For a
+  # file to write, the answer says its length and whether it failed.
+  let r = closeFile(cs.server, req.file_id)
+  if not r.known:
     return cs.refuse(req.req_id, ecInvalidParams, "unknown file_id")
-  cs.sendMsg(
-    LcnUvServerMsg(
-      kind: LcnUvServerMsgKind.lcn_Uv_file_closed,
-      arm_lcn_Uv_file_closed: LcnUvFileClosed(req_id: req.req_id, file_id: req.file_id),
-    )
-  )
+  cs.sendMsg(uvFileClosed(req.req_id, req.file_id, r.written, r.failed))
 
 proc selfIdOf(s: ptr Server): Result[string, string] =
   ## [G975] The instance's own id, from get_self (asked once, then kept).
@@ -1543,6 +1779,8 @@ proc dispatch(
     handleUnsubscribe(cs, msg.arm_lcn_Uv_unsubscribe)
   of LcnUvClientMsgKind.lcn_Uv_read:
     handleRead(cs, msg.arm_lcn_Uv_read)
+  of LcnUvClientMsgKind.lcn_Uv_write:
+    handleWrite(cs, msg.arm_lcn_Uv_write)
   of LcnUvClientMsgKind.lcn_Uv_file:
     handleFile(cs, msg.arm_lcn_Uv_file, fds)
   of LcnUvClientMsgKind.lcn_Uv_close_file:
@@ -1925,6 +2163,7 @@ proc freeServer(s: ptr Server) =
     deallocShared(s.active)
   if s.workerThreads != nil:
     deallocShared(s.workerThreads)
+  deinitCond(s.fileCond)
   deinitCond(s.cond)
   deinitLock(s.lock)
   deallocShared(s)
@@ -2033,6 +2272,14 @@ proc initModule(
   let config = settingsOf(init.stateDir).valueOr:
     return fail(error)
   let view = config.shape.kind == BasecampViewSettingsShapeChoiceKind.View
+  when defined(posix):
+    if view:
+      # [G1051; IMPL] A write past RLIMIT_FSIZE answers EFBIG instead of ending
+      # the process. The instance is alone in its Module Host (placement
+      # `process`), so the disposition is its own.
+      discard signal(SIGXFSZ, SIG_IGN)
+      when defined(lcnTestHooks):
+        limitFileSizeForTests()
   let bound = bindSocket(config.socket).valueOr:
     return fail(error)
   let fd = bound.fd
@@ -2054,6 +2301,7 @@ proc initModule(
   let s = cast[ptr Server](allocShared0(sizeof(Server)))
   initLock(s.lock)
   initCond(s.cond)
+  initCond(s.fileCond)
   s.rc = init.services.runtimeControl
   s.listenFd = fd
   when defined(windows):

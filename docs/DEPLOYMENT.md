@@ -917,6 +917,12 @@ Item 15.
   Module Loader: a view is presentation, outside the participant model (RUNTIME l.133), and what it does on
   the node it does through its application's view instance, under that instance's identity. This surface
   promises no confinement of views yet.
+  - **Files.** The shell passes a file the person picked to read, by descriptor (G974). It also passes a
+    new file the person chose to save to (G1051): created owner-only by the shell, empty, with one name,
+    opened write-only. Through it the view host can append up to `max_bytes` bytes to that one file, and
+    nothing else; the relay never sees a path. The cost is disk: up to `max_bytes` for each file chosen,
+    64 GiB when absent, so one save dialog lets a view fill the disk.
+  - **Marked methods.** A call to a method marked sensitive must come flagged, or it is refused (G1052).
 - **Built-in applications** (G984; Fable's ruling of 2026-12-09, option (a) as configured pairs). An
   application that is part of the deployment, not a package: Basecamp's Package Manager and App Manager
   screens. `ui_views.builtin_apps` (protected, offline) states each as `{app, backend, contract_root}`;
