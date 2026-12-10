@@ -3659,31 +3659,41 @@ fields); --provider names an export of that listener."""
       c.timeoutMs = int(?durationMs("timeout", t.get, 3_600_000'u64))
     ok(c)
 
+  # [IMPL] Every result and failure line through `terminalSafe`, as lcn_call's
+  # (`cli/present.nim`): JSON and diagnostic notation leave DEL and C1 raw.
   proc emit(c: Cli, d: Done) =
     if d.raw:
       return
     if c.json:
       show(
-        $envelope(d.deployment, d.command, true, requestKey = d.requestKey).withResult(
-          d.result
+        terminalSafe(
+          $envelope(d.deployment, d.command, true, requestKey = d.requestKey).withResult(
+            d.result
+          )
         )
       )
     else:
       if d.deployment == "non-production":
         show("NON-PRODUCTION deployment: the development switch is on")
       if d.text.len > 0:
-        show(d.text)
+        show(terminalSafe(d.text))
 
   proc emitFail(c: Cli, command, deployment: string, f: Fail) =
     if c.json:
       show(
-        $envelope(deployment, command, false, f.code, f.message, f.requestKey)
-          .withResult(f.result)
+        terminalSafe(
+          $envelope(deployment, command, false, f.code, f.message, f.requestKey)
+            .withResult(f.result)
+        )
       )
     else:
       if deployment == "non-production":
         say("NON-PRODUCTION deployment: the development switch is on")
-      say("logosctl: " & (if f.code.len > 0: f.code & ": " else: "") & f.message)
+      say(
+        terminalSafe(
+          "logosctl: " & (if f.code.len > 0: f.code & ": " else: "") & f.message
+        )
+      )
 
   proc main(): int =
     # [G795] Off before anything else. Only `daemon start` keeps the hard limit,

@@ -20,11 +20,11 @@
 
 {.push raises: [], gcsafe.}
 
-import std/[json, strutils]
+import std/json
 import results
 import logos_sdk_common/cbor
 import logos_sdk_common/base/wipe
-import ../render
+import ../render # its `terminalSafe` escapes every line
 import ./markedout
 
 export results, json
@@ -83,24 +83,6 @@ when defined(windows):
       winTag: tag,
       abortEv: 0,
     )
-
-func terminalSafe*(s: string): string =
-  ## DEL and the C1 controls (U+0080 to U+009F) as `\u` escapes. They occur in
-  ## JSON and diagnostic notation only inside strings, where the escape means
-  ## the same character.
-  result = newStringOfCap(s.len)
-  var i = 0
-  while i < s.len:
-    let c = s[i]
-    if c == '\x7F':
-      result.add("\\u007f")
-      inc i
-    elif c == '\xC2' and i + 1 < s.len and s[i + 1] in {'\x80' .. '\x9F'}:
-      result.add("\\u" & toHex(ord(s[i + 1]), 4).toLowerAscii)
-      i += 2
-    else:
-      result.add(c)
-      inc i
 
 when defined(windows):
   func sinkError(e: int): SinkError =

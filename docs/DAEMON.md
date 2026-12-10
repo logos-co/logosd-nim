@@ -2502,7 +2502,9 @@ data puts it in logosd's log.
 | 4 | the Runtime Control call failed (code and message on stderr); `daemon start --wait-ready`: an instance of the start list failed, logosd still runs (§13) |
 
 `--json` prints one envelope per command: `deployment`, `command`, `status` (`ok` or `error`), and
-`result`, or `code` and `message`. Bytes are hex; integers beyond 2^53 are strings.
+`result`, or `code` and `message`. Bytes are hex; integers beyond 2^53 are strings. In JSON and in text,
+DEL and the C1 controls (U+0080 to U+009F) are written as `\u` escapes, as `lcn_call` writes them (§7a),
+so no text from the daemon, a provider or a file reaches a terminal as a control sequence [IMPL].
 
 ## 13. Signals and service managers
 

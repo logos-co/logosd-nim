@@ -1080,6 +1080,71 @@ when defined(posix) or defined(windows):
       check "logosctl init" in again.errText
       check not fileExists(c.s.storeDir / "runtime-state.cbor")
 
+    test "[IMPL] logosctl's own output escapes DEL and the C1 controls, in JSON and in text, results and failures, as lcn_call's does; the JSON still reads back to the same text":
+      # DEL, CSI "2J" (U+009B, erase the screen), U+0080 and U+009F, planted in a policy source
+      # that `daemon config get` prints through `emit`, as every command's result is. `init`
+      # refuses such a source, so it is written into the stored daemon-config.
+      const Planted = "src\x7F\xC2\x9B2J\xC2\x80\xC2\x9Fend"
+      const Escaped = "src\\u007f\\u009b2J\\u0080\\u009fend"
+      func rawControls(s: string): bool =
+        for i, ch in s:
+          if ch == '\x7F' or
+              (ch == '\xC2' and i < s.high and s[i + 1] in {'\x80' .. '\x9F'}):
+            return true
+      let c = newCase()
+      check c.initDefault().code == 0
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          dc.policy.arm_Capability_authority.source = Planted
+      )
+      let j = runOnce(
+        ctlExe,
+        @["--session-dir", c.s.dir, "--json", "daemon", "config", "get"],
+        c.dir,
+        timeoutMs = 120_000 * Slow,
+      )
+      check j.code == 0
+      check not rawControls(j.stdout)
+      for e in ["\\u007f", "\\u009b", "\\u0080", "\\u009f"]:
+        check e in j.stdout
+      let diag =
+        try:
+          parseJson(j.stdout){"result", "config", "diag"}.getStr
+        except CatchableError:
+          ""
+      check Planted in diag
+      let t = c.ctl("daemon", "config", "get")
+      check t.code == 0
+      check not rawControls(t.stdout)
+      check Escaped in t.stdout
+      # A failure line goes through `emitFail`: a session directory named with the same
+      # characters, which does not exist, is named in the message.
+      let missing = c.dir / Planted
+      let fj = runOnce(
+        ctlExe,
+        @["--session-dir", missing, "--json", "daemon", "config", "get"],
+        c.dir,
+        timeoutMs = 120_000 * Slow,
+      )
+      check fj.code != 0
+      check not rawControls(fj.stdout)
+      check Escaped in fj.stdout
+      let message =
+        try:
+          parseJson(fj.stdout){"message"}.getStr
+        except CatchableError:
+          ""
+      check Planted in message
+      let ft = runOnce(
+        ctlExe,
+        @["--session-dir", missing, "--text", "daemon", "config", "get"],
+        c.dir,
+        timeoutMs = 120_000 * Slow,
+      )
+      check ft.code != 0
+      check not rawControls(ft.stderr)
+      check Escaped in ft.stderr
+
     test "offline writers are refused while logosd runs (exit 1); read-only offline commands work":
       let c = newCase()
       check c.initDefault().code == 0

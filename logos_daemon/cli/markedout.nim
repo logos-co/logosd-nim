@@ -75,7 +75,7 @@ proc putHexChars(o: var Out, s: openArray[char]) =
     o.put(Lower[ord(c) and 15])
 
 proc safeAt(o: var Out, s: openArray[char], i: var int): bool =
-  ## [present.terminalSafe] DEL and a C1 control (UTF-8 C2 80 to C2 9F) as a
+  ## [render.terminalSafe] DEL and a C1 control (UTF-8 C2 80 to C2 9F) as a
   ## `\u` escape; true when `s[i]` began one.
   let c = s[i]
   if c == '\x7F':

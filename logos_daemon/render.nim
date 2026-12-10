@@ -12,6 +12,12 @@
 ## Text is tables and diagnostic notation. Anything a publisher supplied (a
 ## `reason`) is quoted and labelled "(declared)", never shown as an
 ## identifier (BOOTSTRAP l.386).
+##
+## Every line logosctl and lcn_call print goes through `terminalSafe`: JSON and
+## diagnostic notation escape the C0 controls but leave DEL and the C1 controls
+## raw, and a terminal acts on C1 (U+009B is CSI), so text a provider, the
+## daemon or a file supplied could otherwise move the cursor or rewrite the
+## screen.
 
 {.push raises: [].}
 
@@ -121,6 +127,24 @@ proc withResult*(env: JsonNode, r: JsonNode): JsonNode =
   if not r.isNil:
     env["result"] = r
   env
+
+func terminalSafe*(s: string): string =
+  ## [IMPL] DEL and the C1 controls (U+0080 to U+009F) as `\u` escapes. They
+  ## occur in JSON and diagnostic notation only inside strings, where the escape
+  ## means the same character.
+  result = newStringOfCap(s.len)
+  var i = 0
+  while i < s.len:
+    let c = s[i]
+    if c == '\x7F':
+      result.add("\\u007f")
+      inc i
+    elif c == '\xC2' and i + 1 < s.len and s[i + 1] in {'\x80' .. '\x9F'}:
+      result.add("\\u" & toHex(ord(s[i + 1]), 4).toLowerAscii)
+      i += 2
+    else:
+      result.add(c)
+      inc i
 
 # Text ---------------------------------------------------------------------------------
 

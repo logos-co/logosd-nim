@@ -450,7 +450,7 @@ Supported `lcn.ctl_command` operations:
 
 ### Complete `logosctl` Command Taxonomy
 
-Output defaults to JSON (`{"deployment", "command", "status", "result" | ("code", "message")}`, rendered by [logos_daemon/render.nim](../logos_daemon/render.nim) with hex byte strings and stringified integers outside `±2^53`) when stdout is not a TTY or `--json` is passed, and human tables/diagnostic notation on a TTY or `--text`. Provider-supplied strings are quoted, and C0 control characters in them are escaped as `\u00XX`; only a publisher-supplied `reason` is labelled `(declared)`. In `logosctl`'s own online output, DEL and C1 characters currently pass unescaped (JSON escaping covers C0 only); `lcn_call`'s output escapes them ([logos_daemon/cli/present.nim](../logos_daemon/cli/present.nim)).
+Output defaults to JSON (`{"deployment", "command", "status", "result" | ("code", "message")}`, rendered by [logos_daemon/render.nim](../logos_daemon/render.nim) with hex byte strings and stringified integers outside `±2^53`) when stdout is not a TTY or `--json` is passed, and human tables/diagnostic notation on a TTY or `--text`. Provider-supplied strings are quoted, and C0 control characters in them are escaped as `\u00XX`; only a publisher-supplied `reason` is labelled `(declared)`. JSON and diagnostic notation leave DEL and the C1 controls raw, so every line `logosctl` prints for a result or a failure (`emit`, `emitFail`, online and offline, JSON and text) and every line `lcn_call` writes ([logos_daemon/cli/present.nim](../logos_daemon/cli/present.nim)) goes through `render.terminalSafe`, which writes them as `\u007f` and `\u0080`–`\u009f`; inside a string the escape means the same character.
 
 | Category | Transport / Lock | Commands |
 |---|---|---|

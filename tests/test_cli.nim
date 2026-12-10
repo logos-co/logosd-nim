@@ -1038,6 +1038,18 @@ cliargs.multi_response = {}
       check terminalSafe("é\xC2\xA0x") == "é\xC2\xA0x"
       check terminalSafe("") == ""
 
+    test "an envelope's line, escaped, reads back as the same JSON (logosctl's own lines too)":
+      var all = "\x7F"
+      for b in 0x80 .. 0x9F:
+        all.add("\xC2" & char(b))
+      let env = envelope("production", "daemon config get", false, "MODULE_ERROR", all)
+        .withResult(%*{"t": "a" & all & "é\xC2\xA0z"})
+      let line = terminalSafe($env)
+      check '\x7F' notin line
+      for b in 0x80 .. 0x9F:
+        check ("\xC2" & char(b)) notin line
+      check parseJson(line) == env
+
     when defined(posix):
       test "a pipe receives everything":
         let p = mkpipe()
