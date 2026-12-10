@@ -24,7 +24,8 @@ lcn.ctl_message = {
 ; logos-module-host children. reload-package-trust / reload-package-catalog:
 ; owner-only online refresh of package_manager's protected input via
 ; SideTable.replaceProtected while leaving sibling modules running (G965,
-; G966; the owner's O-BC1).
+; G966; the owner's O-BC1). held-packages: the installed versions a durable
+; package pin or an instance's retained selection names (G1034).
 lcn.ctl_command =
   lcn.ctl_info_command /
   lcn.ctl_rc_command /
@@ -33,6 +34,7 @@ lcn.ctl_command =
   lcn.ctl_revoke_auto_grants_command /
   lcn.ctl_host_stats_command /
   lcn.ctl_view_pairs_command /
+  lcn.ctl_held_packages_command /
   lcn.ctl_reload_trust_command /
   lcn.ctl_reload_catalog_command
 
@@ -67,6 +69,10 @@ lcn.ctl_host_stats_command = { op: "host-stats" }
 ; [G975] The UI apps' view pairs (state/view-pairs.cbor) as this run sees them:
 ; what the shell needs to open an app's view, and nothing a client chooses.
 lcn.ctl_view_pairs_command = { op: "view-pairs" }
+
+; [G1034; Fable, basecamp-app-upgrade.md, "The logosctl refusal"] What
+; `logosctl package remove|update` refuses to take away unless told to.
+lcn.ctl_held_packages_command = { op: "held-packages" }
 
 lcn.ctl_reload_trust_command = {
   op: "reload-package-trust",
@@ -136,6 +142,8 @@ lcn.ctl_daemon_info = {
 ; Each pair: socket, the absolute path its view binds; usable, whether its view
 ; may start in this run (its input set), and reason when it may not;
 ; configured, a built-in app's pair, stated by ui_views.builtin_apps (G984).
+; [G1034] A ready pair whose backend's package version is not installed is
+; not usable, and its reason says so.
 lcn.ctl_view_pairs_result = {
   revision: uint64,
   in_process: [* tstr .size (1..128)],
@@ -152,6 +160,23 @@ lcn.ctl_view_pair = {
   usable: bool,
   ? reason: tstr .size (1..512),
   ? configured: true,
+}
+
+; [G1034] Each installed version something would start from, by package
+; then version: pins, the modules whose durable package pins name it (read
+; whether or not this run replays them); instances, the Runtime's instances
+; whose retained selection it is, in any state (each can start again). Both
+; sorted. Never a partial answer: a pin or an instance that cannot be read
+; fails the command.
+lcn.ctl_held_packages_result = {
+  packages: [* lcn.ctl_held_package],
+}
+
+lcn.ctl_held_package = {
+  package: tstr .size (1..128),
+  version: tstr .size (1..128),
+  pins: [* tstr .size (1..64)],
+  instances: [* tstr .size (1..128)],
 }
 
 lcn.ctl_clear_pin_result = {

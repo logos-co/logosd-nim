@@ -143,15 +143,8 @@ func hasPluginLine*(qmldir: openArray[byte]): bool =
   false
 
 when defined(posix) or defined(windows):
-  proc readUiApp*(
-      pmStateDir, package, version, module: string, approved: Opt[seq[byte]]
-  ): Result[Opt[UiApp], string] =
-    ## [G977] `package@version` as installed under the Package Manager's state
-    ## directory, checked against the approved manifest root `approved`. None
-    ## when it carries no UI resource. A UI app needs an approved root (Fable's
-    ## §5.1 condition 5): without one, a package that carries the resource is
-    ## refused. Any failure refuses (the caller creates nothing).
-    let root = pmStateDir / InstallDir
+  proc indexEntryOf(root, package, version: string): Result[Opt[IndexEntry], string] =
+    ## `package@version`'s entry in the installed index under `root`.
     let indexBytes = block:
       let d = openDir(root).valueOr:
         return err("the Package Manager's installed store: " & error)
@@ -161,10 +154,27 @@ when defined(posix) or defined(windows):
         return err("the installed index: " & error.detail)
     let index = decodeIndex(indexBytes).valueOr:
       return err("the installed index: " & error)
-    var entry = Opt.none(IndexEntry)
     for e in index.records:
       if e.identity.package == package and e.identity.version == version:
-        entry = Opt.some(e)
+        return ok(Opt.some(e))
+    ok(Opt.none(IndexEntry))
+
+  proc isInstalled*(pmStateDir, package, version: string): Result[bool, string] =
+    ## [G1034] Whether the Package Manager's installed index has
+    ## `package@version`. A store or an index that cannot be read is an error,
+    ## not an answer.
+    ok((?indexEntryOf(pmStateDir / InstallDir, package, version)).isSome)
+
+  proc readUiApp*(
+      pmStateDir, package, version, module: string, approved: Opt[seq[byte]]
+  ): Result[Opt[UiApp], string] =
+    ## [G977] `package@version` as installed under the Package Manager's state
+    ## directory, checked against the approved manifest root `approved`. None
+    ## when it carries no UI resource. A UI app needs an approved root (Fable's
+    ## §5.1 condition 5): without one, a package that carries the resource is
+    ## refused. Any failure refuses (the caller creates nothing).
+    let root = pmStateDir / InstallDir
+    let entry = ?indexEntryOf(root, package, version)
     if entry.isNone:
       return err(package & "@" & version & " is not installed")
     let (m, f) = readRecordFiles(root, entry.get).valueOr:

@@ -630,7 +630,7 @@ proc setRuntimePin*(
     )
   ok()
 
-const NotPackageBacked = ["unknown module instance", "instance is not package-backed"]
+const NotPackageBacked* = ["unknown module instance", "instance is not package-backed"]
   ## The two handoff errors that leave a request to the Runtime (G969, G970).
 
 proc expectedRootOf(mgr: PinManager, module: string): Result[Opt[seq[byte]], string] =
@@ -1054,6 +1054,24 @@ proc pinOf*(mgr: PinManager, module: string): Result[Opt[LcnPackagePinEntry], st
       if p.module == module:
         return ok(Opt.some(p))
   ok(Opt.none(LcnPackagePinEntry))
+
+proc pinsOf*(mgr: PinManager): Result[seq[LcnPackagePinEntry], string] =
+  ## [G1034] Every durable pin, whether or not this run replays them.
+  withLock mgr.lock:
+    let doc = ?readPackagePins(Session(dir: $mgr.sessionDir))
+    return ok(doc.pins)
+
+proc packageInstalled*(
+    mgr: PinManager, package, version: string
+): Result[bool, string] =
+  ## [G1034] Whether `package@version` is in the Package Manager's installed
+  ## store (`setViews` named its state directory).
+  var dir: string
+  withLock mgr.lock:
+    dir = $mgr.pmStateDir
+  if dir.len == 0:
+    return err("no Package Manager state directory in this run")
+  isInstalled(dir, package, version)
 
 proc uiAppOf*(
     mgr: PinManager, module: string, pin: LcnPackagePinEntry

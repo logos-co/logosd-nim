@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; logos-core-nim.ctl.v1: the protocol between the logosctl shell and the\x0A; logosctl instance\'s socket (Tier 4b step 4b-6; DECISIONS G296; BOOTSTRAP\x0A; l.389-395). BOOTSTRAP assigns no interoperable encoding, so this one is the\x0A; implementation\'s own; docs/DAEMON.md \xC2\xA77 documents it.\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; value of at most 33554432 bytes. One connection carries any number of\x0A; request and response pairs, in sequence: an lcn.ctl_message from the shell,\x0A; then an lcn.ctl_reply from the module. (Names ending in _request or\x0A; _response are callable rules, INTERFACE \xC2\xA71.3, so these are not.)\x0A\x0Alcn.ctl_message = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  command: lcn.ctl_command,\x0A}\x0A\x0A; daemon-info: the presentation logosd handed to the module, and the Runtime\'s\x0A; id. rc: one Runtime Control call by the logosctl instance, with these\x0A; request bytes; the response bytes come back verbatim. set-package-pin:\x0A; records a durable runtime package pin before a subsequent create_module\x0A; (Step 5-8; RUNTIME l.3483-3490). clear-package-pin / revoke-auto-grants:\x0A; uninstall cleanup for runtime package pins and Option 2 protected grants\x0A; (G979; CAP-0155). host-stats: OS PID, RSS and CPU time of live supervised\x0A; logos-module-host children. reload-package-trust / reload-package-catalog:\x0A; owner-only online refresh of package_manager\'s protected input via\x0A; SideTable.replaceProtected while leaving sibling modules running (G965,\x0A; G966; the owner\'s O-BC1).\x0Alcn.ctl_command =\x0A  lcn.ctl_info_command /\x0A  lcn.ctl_rc_command /\x0A  lcn.ctl_pin_command /\x0A  lcn.ctl_clear_pin_command /\x0A  lcn.ctl_revoke_auto_grants_command /\x0A  lcn.ctl_host_stats_command /\x0A  lcn.ctl_view_pairs_command /\x0A  lcn.ctl_reload_trust_command /\x0A  lcn.ctl_reload_catalog_command\x0A\x0Alcn.ctl_info_command = { op: \"daemon-info\" }\x0A\x0A; [G967 on; plan \xC2\xA72.6] expected_manifest_root: the value_root of the manifest\x0A; commitment the owner approved (inspect_package\'s manifest_commitment). With\x0A; it, a create_module of this module whose verified handoff carries another\x0A; commitment is refused: logosd retires the instance it made and issues none of\x0A; its automatic grants.\x0Alcn.ctl_pin_command = {\x0A  op: \"set-package-pin\",\x0A  module: tstr .size (1..64),\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A  ? expected_manifest_root: bstr .size 32,\x0A}\x0A\x0Alcn.ctl_clear_pin_command = {\x0A  op: \"clear-package-pin\",\x0A  module: tstr .size (1..64),\x0A}\x0A\x0Alcn.ctl_revoke_auto_grants_command = {\x0A  op: \"revoke-auto-grants\",\x0A  ? instance: tstr .size (1..128),\x0A  ? package: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_host_stats_command = { op: \"host-stats\" }\x0A\x0A; [G975] The UI apps\' view pairs (state/view-pairs.cbor) as this run sees them:\x0A; what the shell needs to open an app\'s view, and nothing a client chooses.\x0Alcn.ctl_view_pairs_command = { op: \"view-pairs\" }\x0A\x0Alcn.ctl_reload_trust_command = {\x0A  op: \"reload-package-trust\",\x0A  trust_cbor: bstr .size (1..1048576),\x0A}\x0A\x0Alcn.ctl_reload_catalog_command = {\x0A  op: \"reload-package-catalog\",\x0A  storage: tstr .size (1..128),\x0A  object: bstr .size (1..4096),\x0A  digest: bstr .size 32,\x0A}\x0A\x0Alcn.ctl_rc_command = {\x0A  op: \"rc\",\x0A  method: lcn.ctl_method,\x0A  params: bstr .size (0..33554432),\x0A  ? deadline_ms: uint32,\x0A}\x0A\x0Alcn.ctl_method = \"get_self\" / \"list_modules\" / \"list_routes\" / \"get_readiness\" /\x0A  \"get_execution_summary\" / \"get_permission_settings\" /\x0A  \"update_permission_settings\" / \"get_configuration_schema\" /\x0A  \"get_configuration_summary\" / \"get_configuration\" / \"update_configuration\" /\x0A  \"apply_configuration\" / \"create_module\" / \"start_module\" / \"stop_module\" /\x0A  \"recover_module\" / \"retire_module\" / \"shutdown_runtime\"\x0A\x0Alcn.ctl_reply = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  deployment: lcn.ctl_deployment,\x0A  outcome: lcn.ctl_outcome,\x0A}\x0A\x0Alcn.ctl_deployment = \"production\" / \"non-production\"\x0A\x0Alcn.ctl_outcome = lcn.ctl_ok / lcn.ctl_rc_error / lcn.ctl_refused\x0A\x0A; result: the Runtime Control response, or for daemon-info an\x0A; lcn.ctl_daemon_info value.\x0Alcn.ctl_ok = { status: \"ok\", ? result: bstr }\x0A\x0A; The shared error channel\'s values (INTERFACE \xC2\xA75.1, \xC2\xA75.2): the code, and\x0A; the message and detail the Runtime forwarded.\x0Alcn.ctl_rc_error = {\x0A  status: \"rc-error\",\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A  ? detail: bstr .size (0..4096),\x0A}\x0A\x0A; A frame or a command the module refuses; the connection is closed after it.\x0Alcn.ctl_refused = {\x0A  status: \"refused\",\x0A  reason: \"protocol\" / \"command\" / \"too-large\" / \"busy\" / \"closing\",\x0A  ? message: tstr,\x0A}\x0A\x0Alcn.ctl_daemon_info = {\x0A  version: tstr,\x0A  runtime_instance_id: tstr,\x0A  trust_revision: uint64,\x0A  started_at_ms: uint64,\x0A  socket: tstr,\x0A}\x0A\x0A; [G975] revision: view-pairs.cbor\'s. in_process: ui_views.in_process (G972).\x0A; Each pair: socket, the absolute path its view binds; usable, whether its view\x0A; may start in this run (its input set), and reason when it may not;\x0A; configured, a built-in app\'s pair, stated by ui_views.builtin_apps (G984).\x0Alcn.ctl_view_pairs_result = {\x0A  revision: uint64,\x0A  in_process: [* tstr .size (1..128)],\x0A  pairs: [* lcn.ctl_view_pair],\x0A}\x0A\x0Alcn.ctl_view_pair = {\x0A  pair: tstr .size (8),\x0A  app: tstr .size (1..128),\x0A  ? backend: tstr .size (1..128),\x0A  ? view: tstr .size (1..128),\x0A  socket: tstr .size (1..1024),\x0A  state: \"creating\" / \"ready\" / \"removing\",\x0A  usable: bool,\x0A  ? reason: tstr .size (1..512),\x0A  ? configured: true,\x0A}\x0A\x0Alcn.ctl_clear_pin_result = {\x0A  module: tstr .size (1..64),\x0A  cleared: bool,\x0A}\x0A\x0Alcn.ctl_revoke_auto_grants_result = {\x0A  revoked_grants: uint32,\x0A  instances: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ctl_host_stat_entry = {\x0A  pid: uint32,\x0A  ? instance: tstr .size (1..128),\x0A  ? module: tstr .size (1..64),\x0A  rss_bytes: uint64,\x0A  cpu_time_ms: uint64,\x0A}\x0A\x0Alcn.ctl_host_stats_result = {\x0A  daemon_pid: uint32,\x0A  hosts: [* lcn.ctl_host_stat_entry],\x0A}\x0A\x0Alcn.ctl_reload_trust_result = {\x0A  previous_revision: uint64,\x0A  revision: uint64,\x0A  anchors: uint32,\x0A}\x0A\x0Alcn.ctl_reload_catalog_result = {\x0A  storage: tstr .size (1..128),\x0A  object: bstr .size (1..4096),\x0A  digest: bstr .size 32,\x0A}\x0A"
+  primaryDocument = "; logos-core-nim.ctl.v1: the protocol between the logosctl shell and the\x0A; logosctl instance\'s socket (Tier 4b step 4b-6; DECISIONS G296; BOOTSTRAP\x0A; l.389-395). BOOTSTRAP assigns no interoperable encoding, so this one is the\x0A; implementation\'s own; docs/DAEMON.md \xC2\xA77 documents it.\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; value of at most 33554432 bytes. One connection carries any number of\x0A; request and response pairs, in sequence: an lcn.ctl_message from the shell,\x0A; then an lcn.ctl_reply from the module. (Names ending in _request or\x0A; _response are callable rules, INTERFACE \xC2\xA71.3, so these are not.)\x0A\x0Alcn.ctl_message = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  command: lcn.ctl_command,\x0A}\x0A\x0A; daemon-info: the presentation logosd handed to the module, and the Runtime\'s\x0A; id. rc: one Runtime Control call by the logosctl instance, with these\x0A; request bytes; the response bytes come back verbatim. set-package-pin:\x0A; records a durable runtime package pin before a subsequent create_module\x0A; (Step 5-8; RUNTIME l.3483-3490). clear-package-pin / revoke-auto-grants:\x0A; uninstall cleanup for runtime package pins and Option 2 protected grants\x0A; (G979; CAP-0155). host-stats: OS PID, RSS and CPU time of live supervised\x0A; logos-module-host children. reload-package-trust / reload-package-catalog:\x0A; owner-only online refresh of package_manager\'s protected input via\x0A; SideTable.replaceProtected while leaving sibling modules running (G965,\x0A; G966; the owner\'s O-BC1). held-packages: the installed versions a durable\x0A; package pin or an instance\'s retained selection names (G1034).\x0Alcn.ctl_command =\x0A  lcn.ctl_info_command /\x0A  lcn.ctl_rc_command /\x0A  lcn.ctl_pin_command /\x0A  lcn.ctl_clear_pin_command /\x0A  lcn.ctl_revoke_auto_grants_command /\x0A  lcn.ctl_host_stats_command /\x0A  lcn.ctl_view_pairs_command /\x0A  lcn.ctl_held_packages_command /\x0A  lcn.ctl_reload_trust_command /\x0A  lcn.ctl_reload_catalog_command\x0A\x0Alcn.ctl_info_command = { op: \"daemon-info\" }\x0A\x0A; [G967 on; plan \xC2\xA72.6] expected_manifest_root: the value_root of the manifest\x0A; commitment the owner approved (inspect_package\'s manifest_commitment). With\x0A; it, a create_module of this module whose verified handoff carries another\x0A; commitment is refused: logosd retires the instance it made and issues none of\x0A; its automatic grants.\x0Alcn.ctl_pin_command = {\x0A  op: \"set-package-pin\",\x0A  module: tstr .size (1..64),\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A  ? expected_manifest_root: bstr .size 32,\x0A}\x0A\x0Alcn.ctl_clear_pin_command = {\x0A  op: \"clear-package-pin\",\x0A  module: tstr .size (1..64),\x0A}\x0A\x0Alcn.ctl_revoke_auto_grants_command = {\x0A  op: \"revoke-auto-grants\",\x0A  ? instance: tstr .size (1..128),\x0A  ? package: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_host_stats_command = { op: \"host-stats\" }\x0A\x0A; [G975] The UI apps\' view pairs (state/view-pairs.cbor) as this run sees them:\x0A; what the shell needs to open an app\'s view, and nothing a client chooses.\x0Alcn.ctl_view_pairs_command = { op: \"view-pairs\" }\x0A\x0A; [G1034; Fable, basecamp-app-upgrade.md, \"The logosctl refusal\"] What\x0A; `logosctl package remove|update` refuses to take away unless told to.\x0Alcn.ctl_held_packages_command = { op: \"held-packages\" }\x0A\x0Alcn.ctl_reload_trust_command = {\x0A  op: \"reload-package-trust\",\x0A  trust_cbor: bstr .size (1..1048576),\x0A}\x0A\x0Alcn.ctl_reload_catalog_command = {\x0A  op: \"reload-package-catalog\",\x0A  storage: tstr .size (1..128),\x0A  object: bstr .size (1..4096),\x0A  digest: bstr .size 32,\x0A}\x0A\x0Alcn.ctl_rc_command = {\x0A  op: \"rc\",\x0A  method: lcn.ctl_method,\x0A  params: bstr .size (0..33554432),\x0A  ? deadline_ms: uint32,\x0A}\x0A\x0Alcn.ctl_method = \"get_self\" / \"list_modules\" / \"list_routes\" / \"get_readiness\" /\x0A  \"get_execution_summary\" / \"get_permission_settings\" /\x0A  \"update_permission_settings\" / \"get_configuration_schema\" /\x0A  \"get_configuration_summary\" / \"get_configuration\" / \"update_configuration\" /\x0A  \"apply_configuration\" / \"create_module\" / \"start_module\" / \"stop_module\" /\x0A  \"recover_module\" / \"retire_module\" / \"shutdown_runtime\"\x0A\x0Alcn.ctl_reply = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  deployment: lcn.ctl_deployment,\x0A  outcome: lcn.ctl_outcome,\x0A}\x0A\x0Alcn.ctl_deployment = \"production\" / \"non-production\"\x0A\x0Alcn.ctl_outcome = lcn.ctl_ok / lcn.ctl_rc_error / lcn.ctl_refused\x0A\x0A; result: the Runtime Control response, or for daemon-info an\x0A; lcn.ctl_daemon_info value.\x0Alcn.ctl_ok = { status: \"ok\", ? result: bstr }\x0A\x0A; The shared error channel\'s values (INTERFACE \xC2\xA75.1, \xC2\xA75.2): the code, and\x0A; the message and detail the Runtime forwarded.\x0Alcn.ctl_rc_error = {\x0A  status: \"rc-error\",\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A  ? detail: bstr .size (0..4096),\x0A}\x0A\x0A; A frame or a command the module refuses; the connection is closed after it.\x0Alcn.ctl_refused = {\x0A  status: \"refused\",\x0A  reason: \"protocol\" / \"command\" / \"too-large\" / \"busy\" / \"closing\",\x0A  ? message: tstr,\x0A}\x0A\x0Alcn.ctl_daemon_info = {\x0A  version: tstr,\x0A  runtime_instance_id: tstr,\x0A  trust_revision: uint64,\x0A  started_at_ms: uint64,\x0A  socket: tstr,\x0A}\x0A\x0A; [G975] revision: view-pairs.cbor\'s. in_process: ui_views.in_process (G972).\x0A; Each pair: socket, the absolute path its view binds; usable, whether its view\x0A; may start in this run (its input set), and reason when it may not;\x0A; configured, a built-in app\'s pair, stated by ui_views.builtin_apps (G984).\x0A; [G1034] A ready pair whose backend\'s package version is not installed is\x0A; not usable, and its reason says so.\x0Alcn.ctl_view_pairs_result = {\x0A  revision: uint64,\x0A  in_process: [* tstr .size (1..128)],\x0A  pairs: [* lcn.ctl_view_pair],\x0A}\x0A\x0Alcn.ctl_view_pair = {\x0A  pair: tstr .size (8),\x0A  app: tstr .size (1..128),\x0A  ? backend: tstr .size (1..128),\x0A  ? view: tstr .size (1..128),\x0A  socket: tstr .size (1..1024),\x0A  state: \"creating\" / \"ready\" / \"removing\",\x0A  usable: bool,\x0A  ? reason: tstr .size (1..512),\x0A  ? configured: true,\x0A}\x0A\x0A; [G1034] Each installed version something would start from, by package\x0A; then version: pins, the modules whose durable package pins name it (read\x0A; whether or not this run replays them); instances, the Runtime\'s instances\x0A; whose retained selection it is, in any state (each can start again). Both\x0A; sorted. Never a partial answer: a pin or an instance that cannot be read\x0A; fails the command.\x0Alcn.ctl_held_packages_result = {\x0A  packages: [* lcn.ctl_held_package],\x0A}\x0A\x0Alcn.ctl_held_package = {\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A  pins: [* tstr .size (1..64)],\x0A  instances: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ctl_clear_pin_result = {\x0A  module: tstr .size (1..64),\x0A  cleared: bool,\x0A}\x0A\x0Alcn.ctl_revoke_auto_grants_result = {\x0A  revoked_grants: uint32,\x0A  instances: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ctl_host_stat_entry = {\x0A  pid: uint32,\x0A  ? instance: tstr .size (1..128),\x0A  ? module: tstr .size (1..64),\x0A  rss_bytes: uint64,\x0A  cpu_time_ms: uint64,\x0A}\x0A\x0Alcn.ctl_host_stats_result = {\x0A  daemon_pid: uint32,\x0A  hosts: [* lcn.ctl_host_stat_entry],\x0A}\x0A\x0Alcn.ctl_reload_trust_result = {\x0A  previous_revision: uint64,\x0A  revision: uint64,\x0A  anchors: uint32,\x0A}\x0A\x0Alcn.ctl_reload_catalog_result = {\x0A  storage: tstr .size (1..128),\x0A  object: bstr .size (1..4096),\x0A  digest: bstr .size 32,\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -41,6 +41,7 @@ type
 
   LcnCtlCommandKind* {.pure.} = enum
     lcn_Ctl_clear_pin_command
+    lcn_Ctl_held_packages_command
     lcn_Ctl_host_stats_command
     lcn_Ctl_info_command
     lcn_Ctl_pin_command
@@ -54,6 +55,8 @@ type
     case kind*: LcnCtlCommandKind
     of LcnCtlCommandKind.lcn_Ctl_clear_pin_command:
       arm_lcn_Ctl_clear_pin_command*: LcnCtlClearPinCommand
+    of LcnCtlCommandKind.lcn_Ctl_held_packages_command:
+      arm_lcn_Ctl_held_packages_command*: LcnCtlHeldPackagesCommand
     of LcnCtlCommandKind.lcn_Ctl_host_stats_command:
       arm_lcn_Ctl_host_stats_command*: LcnCtlHostStatsCommand
     of LcnCtlCommandKind.lcn_Ctl_info_command:
@@ -88,6 +91,18 @@ type
       discard
     of LcnCtlDeploymentKind.Production:
       discard
+
+  LcnCtlHeldPackage* = object
+    instances*: seq[string]
+    package*: string
+    pins*: seq[string]
+    version*: string
+
+  LcnCtlHeldPackagesCommand* = object
+    op*: string = "held-packages"
+
+  LcnCtlHeldPackagesResult* = object
+    packages*: seq[LcnCtlHeldPackage]
 
   LcnCtlHostStatEntry* = object
     cpu_time_ms*: uint64
@@ -318,6 +333,18 @@ proc toCbor*(x: LcnCtlDeployment): CborValue
 proc fromChecked*(T: type LcnCtlDeployment, v: CborValue): LcnCtlDeployment
 proc stepEncLcnCtlDeployment*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnCtlDeployment*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnCtlHeldPackage): CborValue
+proc fromChecked*(T: type LcnCtlHeldPackage, v: CborValue): LcnCtlHeldPackage
+proc stepEncLcnCtlHeldPackage*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCtlHeldPackage*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnCtlHeldPackagesCommand): CborValue
+proc fromChecked*(T: type LcnCtlHeldPackagesCommand, v: CborValue): LcnCtlHeldPackagesCommand
+proc stepEncLcnCtlHeldPackagesCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCtlHeldPackagesCommand*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnCtlHeldPackagesResult): CborValue
+proc fromChecked*(T: type LcnCtlHeldPackagesResult, v: CborValue): LcnCtlHeldPackagesResult
+proc stepEncLcnCtlHeldPackagesResult*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCtlHeldPackagesResult*(w: var DecWork, v: CborValue, dst: pointer)
 proc toCbor*(x: LcnCtlHostStatEntry): CborValue
 proc fromChecked*(T: type LcnCtlHostStatEntry, v: CborValue): LcnCtlHostStatEntry
 proc stepEncLcnCtlHostStatEntry*(w: var EncWork, src: pointer, dst: ptr CborValue)
@@ -471,6 +498,8 @@ proc stepEncLcnCtlCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   case x.kind
   of LcnCtlCommandKind.lcn_Ctl_clear_pin_command:
     w.later(stepEncLcnCtlClearPinCommand, addr x.arm_lcn_Ctl_clear_pin_command, addr dst[])
+  of LcnCtlCommandKind.lcn_Ctl_held_packages_command:
+    w.later(stepEncLcnCtlHeldPackagesCommand, addr x.arm_lcn_Ctl_held_packages_command, addr dst[])
   of LcnCtlCommandKind.lcn_Ctl_host_stats_command:
     w.later(stepEncLcnCtlHostStatsCommand, addr x.arm_lcn_Ctl_host_stats_command, addr dst[])
   of LcnCtlCommandKind.lcn_Ctl_info_command:
@@ -513,9 +542,12 @@ proc stepDecLcnCtlCommand*(w: var DecWork, v: CborValue, dst: pointer) =
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_reload_trust_command)
     w.later(stepDecLcnCtlReloadTrustCommand, v, addr r.arm_lcn_Ctl_reload_trust_command)
   of 7:
+    r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_held_packages_command)
+    w.later(stepDecLcnCtlHeldPackagesCommand, v, addr r.arm_lcn_Ctl_held_packages_command)
+  of 8:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_reload_catalog_command)
     w.later(stepDecLcnCtlReloadCatalogCommand, v, addr r.arm_lcn_Ctl_reload_catalog_command)
-  of 8:
+  of 9:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_revoke_auto_grants_command)
     w.later(stepDecLcnCtlRevokeAutoGrantsCommand, v, addr r.arm_lcn_Ctl_revoke_auto_grants_command)
   else:
@@ -593,6 +625,101 @@ proc fromChecked*(T: type LcnCtlDeployment, v: CborValue): LcnCtlDeployment =
   runDec(stepDecLcnCtlDeployment, v, addr r)
   r
 
+proc stepEncLcnCtlHeldPackage*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCtlHeldPackage](src)
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](4))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("instances")
+  let a1 = newCborArray(x.instances.len)
+  node.entries[k].value = a1
+  for i2 in 0 ..< x.instances.len:
+    a1.items[i2] = cbor(x.instances[i2])
+  inc k
+  node.entries[k].key = cbor("package")
+  node.entries[k].value = cbor(x.package)
+  inc k
+  node.entries[k].key = cbor("pins")
+  let a5 = newCborArray(x.pins.len)
+  node.entries[k].value = a5
+  for i6 in 0 ..< x.pins.len:
+    a5.items[i6] = cbor(x.pins[i6])
+  inc k
+  node.entries[k].key = cbor("version")
+  node.entries[k].value = cbor(x.version)
+  inc k
+
+proc stepDecLcnCtlHeldPackage*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCtlHeldPackage](dst)
+  r[] = LcnCtlHeldPackage()
+  let f3 = v.lookup("instances").get
+  r.instances.setLen(f3.items.len)
+  for i4 in 0 ..< f3.items.len:
+    r.instances[i4] = f3.items[i4].text
+  r.package = v.lookup("package").get.text
+  let f7 = v.lookup("pins").get
+  r.pins.setLen(f7.items.len)
+  for i8 in 0 ..< f7.items.len:
+    r.pins[i8] = f7.items[i8].text
+  r.version = v.lookup("version").get.text
+
+proc toCbor*(x: LcnCtlHeldPackage): CborValue =
+  runEnc(stepEncLcnCtlHeldPackage, addr x)
+
+proc fromChecked*(T: type LcnCtlHeldPackage, v: CborValue): LcnCtlHeldPackage =
+  var r: LcnCtlHeldPackage
+  runDec(stepDecLcnCtlHeldPackage, v, addr r)
+  r
+
+proc stepEncLcnCtlHeldPackagesCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCtlHeldPackagesCommand](src)
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](1))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("op")
+  node.entries[k].value = cbor("held-packages")
+  inc k
+
+proc stepDecLcnCtlHeldPackagesCommand*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCtlHeldPackagesCommand](dst)
+  r[] = LcnCtlHeldPackagesCommand()
+
+proc toCbor*(x: LcnCtlHeldPackagesCommand): CborValue =
+  runEnc(stepEncLcnCtlHeldPackagesCommand, addr x)
+
+proc fromChecked*(T: type LcnCtlHeldPackagesCommand, v: CborValue): LcnCtlHeldPackagesCommand =
+  var r: LcnCtlHeldPackagesCommand
+  runDec(stepDecLcnCtlHeldPackagesCommand, v, addr r)
+  r
+
+proc stepEncLcnCtlHeldPackagesResult*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCtlHeldPackagesResult](src)
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](1))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("packages")
+  let a9 = newCborArray(x.packages.len)
+  node.entries[k].value = a9
+  for i10 in 0 ..< x.packages.len:
+    w.later(stepEncLcnCtlHeldPackage, addr x.packages[i10], addr a9.items[i10])
+  inc k
+
+proc stepDecLcnCtlHeldPackagesResult*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCtlHeldPackagesResult](dst)
+  r[] = LcnCtlHeldPackagesResult()
+  let f11 = v.lookup("packages").get
+  r.packages.setLen(f11.items.len)
+  for i12 in 0 ..< f11.items.len:
+    w.later(stepDecLcnCtlHeldPackage, f11.items[i12], addr r.packages[i12])
+
+proc toCbor*(x: LcnCtlHeldPackagesResult): CborValue =
+  runEnc(stepEncLcnCtlHeldPackagesResult, addr x)
+
+proc fromChecked*(T: type LcnCtlHeldPackagesResult, v: CborValue): LcnCtlHeldPackagesResult =
+  var r: LcnCtlHeldPackagesResult
+  runDec(stepDecLcnCtlHeldPackagesResult, v, addr r)
+  r
+
 proc stepEncLcnCtlHostStatEntry*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnCtlHostStatEntry](src)
   var n = 3
@@ -625,12 +752,12 @@ proc stepDecLcnCtlHostStatEntry*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlHostStatEntry](dst)
   r[] = LcnCtlHostStatEntry()
   r.cpu_time_ms = uint64(v.lookup("cpu_time_ms").get.uint)
-  let f1 = v.lookup("instance")
-  if f1.isSome:
-    r.instance = Opt.some(f1.get.text)
-  let f2 = v.lookup("module")
-  if f2.isSome:
-    r.module = Opt.some(f2.get.text)
+  let f13 = v.lookup("instance")
+  if f13.isSome:
+    r.instance = Opt.some(f13.get.text)
+  let f14 = v.lookup("module")
+  if f14.isSome:
+    r.module = Opt.some(f14.get.text)
   r.pid = uint32(v.lookup("pid").get.uint)
   r.rss_bytes = uint64(v.lookup("rss_bytes").get.uint)
 
@@ -672,20 +799,20 @@ proc stepEncLcnCtlHostStatsResult*(w: var EncWork, src: pointer, dst: ptr CborVa
   node.entries[k].value = cbor(uint64(x.daemon_pid))
   inc k
   node.entries[k].key = cbor("hosts")
-  let a3 = newCborArray(x.hosts.len)
-  node.entries[k].value = a3
-  for i4 in 0 ..< x.hosts.len:
-    w.later(stepEncLcnCtlHostStatEntry, addr x.hosts[i4], addr a3.items[i4])
+  let a15 = newCborArray(x.hosts.len)
+  node.entries[k].value = a15
+  for i16 in 0 ..< x.hosts.len:
+    w.later(stepEncLcnCtlHostStatEntry, addr x.hosts[i16], addr a15.items[i16])
   inc k
 
 proc stepDecLcnCtlHostStatsResult*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlHostStatsResult](dst)
   r[] = LcnCtlHostStatsResult()
   r.daemon_pid = uint32(v.lookup("daemon_pid").get.uint)
-  let f5 = v.lookup("hosts").get
-  r.hosts.setLen(f5.items.len)
-  for i6 in 0 ..< f5.items.len:
-    w.later(stepDecLcnCtlHostStatEntry, f5.items[i6], addr r.hosts[i6])
+  let f17 = v.lookup("hosts").get
+  r.hosts.setLen(f17.items.len)
+  for i18 in 0 ..< f17.items.len:
+    w.later(stepDecLcnCtlHostStatEntry, f17.items[i18], addr r.hosts[i18])
 
 proc toCbor*(x: LcnCtlHostStatsResult): CborValue =
   runEnc(stepEncLcnCtlHostStatsResult, addr x)
@@ -731,8 +858,8 @@ proc stepEncLcnCtlMessage*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnCtlMessage*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlMessage](dst)
   r[] = LcnCtlMessage()
-  let f7 = v.lookup("command").get
-  w.later(stepDecLcnCtlCommand, f7, addr r.command)
+  let f19 = v.lookup("command").get
+  w.later(stepDecLcnCtlCommand, f19, addr r.command)
 
 proc toCbor*(x: LcnCtlMessage): CborValue =
   runEnc(stepEncLcnCtlMessage, addr x)
@@ -851,9 +978,9 @@ proc stepEncLcnCtlOk*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnCtlOk*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlOk](dst)
   r[] = LcnCtlOk()
-  let f8 = v.lookup("result")
-  if f8.isSome:
-    r.result = Opt.some(f8.get.bytes)
+  let f20 = v.lookup("result")
+  if f20.isSome:
+    r.result = Opt.some(f20.get.bytes)
 
 proc toCbor*(x: LcnCtlOk): CborValue =
   runEnc(stepEncLcnCtlOk, addr x)
@@ -924,9 +1051,9 @@ proc stepEncLcnCtlPinCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) 
 proc stepDecLcnCtlPinCommand*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlPinCommand](dst)
   r[] = LcnCtlPinCommand()
-  let f9 = v.lookup("expected_manifest_root")
-  if f9.isSome:
-    r.expected_manifest_root = Opt.some(f9.get.bytes)
+  let f21 = v.lookup("expected_manifest_root")
+  if f21.isSome:
+    r.expected_manifest_root = Opt.some(f21.get.bytes)
   r.module = v.lookup("module").get.text
   r.package = v.lookup("package").get.text
   r.version = v.lookup("version").get.text
@@ -964,11 +1091,11 @@ proc stepEncLcnCtlRcCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnCtlRcCommand*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlRcCommand](dst)
   r[] = LcnCtlRcCommand()
-  let f10 = v.lookup("deadline_ms")
-  if f10.isSome:
-    r.deadline_ms = Opt.some(uint32(f10.get.uint))
-  let f11 = v.lookup("method").get
-  w.later(stepDecLcnCtlMethod, f11, addr r.`method`)
+  let f22 = v.lookup("deadline_ms")
+  if f22.isSome:
+    r.deadline_ms = Opt.some(uint32(f22.get.uint))
+  let f23 = v.lookup("method").get
+  w.later(stepDecLcnCtlMethod, f23, addr r.`method`)
   r.params = v.lookup("params").get.bytes
 
 proc toCbor*(x: LcnCtlRcCommand): CborValue =
@@ -1008,12 +1135,12 @@ proc stepDecLcnCtlRcError*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlRcError](dst)
   r[] = LcnCtlRcError()
   r.code = uint8(v.lookup("code").get.uint)
-  let f12 = v.lookup("detail")
-  if f12.isSome:
-    r.detail = Opt.some(f12.get.bytes)
-  let f13 = v.lookup("message")
-  if f13.isSome:
-    r.message = Opt.some(f13.get.text)
+  let f24 = v.lookup("detail")
+  if f24.isSome:
+    r.detail = Opt.some(f24.get.bytes)
+  let f25 = v.lookup("message")
+  if f25.isSome:
+    r.message = Opt.some(f25.get.text)
 
 proc toCbor*(x: LcnCtlRcError): CborValue =
   runEnc(stepEncLcnCtlRcError, addr x)
@@ -1083,11 +1210,11 @@ proc stepEncLcnCtlRefused*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnCtlRefused*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlRefused](dst)
   r[] = LcnCtlRefused()
-  let f14 = v.lookup("message")
-  if f14.isSome:
-    r.message = Opt.some(f14.get.text)
-  let f15 = v.lookup("reason").get
-  w.later(stepDecLcnCtlRefusedReasonChoice, f15, addr r.reason)
+  let f26 = v.lookup("message")
+  if f26.isSome:
+    r.message = Opt.some(f26.get.text)
+  let f27 = v.lookup("reason").get
+  w.later(stepDecLcnCtlRefusedReasonChoice, f27, addr r.reason)
 
 proc toCbor*(x: LcnCtlRefused): CborValue =
   runEnc(stepEncLcnCtlRefused, addr x)
@@ -1233,10 +1360,10 @@ proc stepEncLcnCtlReply*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnCtlReply*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlReply](dst)
   r[] = LcnCtlReply()
-  let f16 = v.lookup("deployment").get
-  w.later(stepDecLcnCtlDeployment, f16, addr r.deployment)
-  let f17 = v.lookup("outcome").get
-  w.later(stepDecLcnCtlOutcome, f17, addr r.outcome)
+  let f28 = v.lookup("deployment").get
+  w.later(stepDecLcnCtlDeployment, f28, addr r.deployment)
+  let f29 = v.lookup("outcome").get
+  w.later(stepDecLcnCtlOutcome, f29, addr r.outcome)
 
 proc toCbor*(x: LcnCtlReply): CborValue =
   runEnc(stepEncLcnCtlReply, addr x)
@@ -1271,12 +1398,12 @@ proc stepEncLcnCtlRevokeAutoGrantsCommand*(w: var EncWork, src: pointer, dst: pt
 proc stepDecLcnCtlRevokeAutoGrantsCommand*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlRevokeAutoGrantsCommand](dst)
   r[] = LcnCtlRevokeAutoGrantsCommand()
-  let f18 = v.lookup("instance")
-  if f18.isSome:
-    r.instance = Opt.some(f18.get.text)
-  let f19 = v.lookup("package")
-  if f19.isSome:
-    r.package = Opt.some(f19.get.text)
+  let f30 = v.lookup("instance")
+  if f30.isSome:
+    r.instance = Opt.some(f30.get.text)
+  let f31 = v.lookup("package")
+  if f31.isSome:
+    r.package = Opt.some(f31.get.text)
 
 proc toCbor*(x: LcnCtlRevokeAutoGrantsCommand): CborValue =
   runEnc(stepEncLcnCtlRevokeAutoGrantsCommand, addr x)
@@ -1292,10 +1419,10 @@ proc stepEncLcnCtlRevokeAutoGrantsResult*(w: var EncWork, src: pointer, dst: ptr
   dst[] = node
   var k = 0
   node.entries[k].key = cbor("instances")
-  let a20 = newCborArray(x.instances.len)
-  node.entries[k].value = a20
-  for i21 in 0 ..< x.instances.len:
-    a20.items[i21] = cbor(x.instances[i21])
+  let a32 = newCborArray(x.instances.len)
+  node.entries[k].value = a32
+  for i33 in 0 ..< x.instances.len:
+    a32.items[i33] = cbor(x.instances[i33])
   inc k
   node.entries[k].key = cbor("revoked_grants")
   node.entries[k].value = cbor(uint64(x.revoked_grants))
@@ -1304,10 +1431,10 @@ proc stepEncLcnCtlRevokeAutoGrantsResult*(w: var EncWork, src: pointer, dst: ptr
 proc stepDecLcnCtlRevokeAutoGrantsResult*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlRevokeAutoGrantsResult](dst)
   r[] = LcnCtlRevokeAutoGrantsResult()
-  let f22 = v.lookup("instances").get
-  r.instances.setLen(f22.items.len)
-  for i23 in 0 ..< f22.items.len:
-    r.instances[i23] = f22.items[i23].text
+  let f34 = v.lookup("instances").get
+  r.instances.setLen(f34.items.len)
+  for i35 in 0 ..< f34.items.len:
+    r.instances[i35] = f34.items[i35].text
   r.revoked_grants = uint32(v.lookup("revoked_grants").get.uint)
 
 proc toCbor*(x: LcnCtlRevokeAutoGrantsResult): CborValue =
@@ -1398,23 +1525,23 @@ proc stepDecLcnCtlViewPair*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlViewPair](dst)
   r[] = LcnCtlViewPair()
   r.app = v.lookup("app").get.text
-  let f24 = v.lookup("backend")
-  if f24.isSome:
-    r.backend = Opt.some(f24.get.text)
-  let f25 = v.lookup("configured")
-  if f25.isSome:
+  let f36 = v.lookup("backend")
+  if f36.isSome:
+    r.backend = Opt.some(f36.get.text)
+  let f37 = v.lookup("configured")
+  if f37.isSome:
     r.configured = Opt.some(true)
   r.pair = v.lookup("pair").get.text
-  let f26 = v.lookup("reason")
-  if f26.isSome:
-    r.reason = Opt.some(f26.get.text)
+  let f38 = v.lookup("reason")
+  if f38.isSome:
+    r.reason = Opt.some(f38.get.text)
   r.socket = v.lookup("socket").get.text
-  let f27 = v.lookup("state").get
-  w.later(stepDecLcnCtlViewPairStateChoice, f27, addr r.state)
+  let f39 = v.lookup("state").get
+  w.later(stepDecLcnCtlViewPairStateChoice, f39, addr r.state)
   r.usable = asBool(v.lookup("usable").get)
-  let f28 = v.lookup("view")
-  if f28.isSome:
-    r.view = Opt.some(f28.get.text)
+  let f40 = v.lookup("view")
+  if f40.isSome:
+    r.view = Opt.some(f40.get.text)
 
 proc toCbor*(x: LcnCtlViewPair): CborValue =
   runEnc(stepEncLcnCtlViewPair, addr x)
@@ -1451,16 +1578,16 @@ proc stepEncLcnCtlViewPairsResult*(w: var EncWork, src: pointer, dst: ptr CborVa
   dst[] = node
   var k = 0
   node.entries[k].key = cbor("in_process")
-  let a29 = newCborArray(x.in_process.len)
-  node.entries[k].value = a29
-  for i30 in 0 ..< x.in_process.len:
-    a29.items[i30] = cbor(x.in_process[i30])
+  let a41 = newCborArray(x.in_process.len)
+  node.entries[k].value = a41
+  for i42 in 0 ..< x.in_process.len:
+    a41.items[i42] = cbor(x.in_process[i42])
   inc k
   node.entries[k].key = cbor("pairs")
-  let a33 = newCborArray(x.pairs.len)
-  node.entries[k].value = a33
-  for i34 in 0 ..< x.pairs.len:
-    w.later(stepEncLcnCtlViewPair, addr x.pairs[i34], addr a33.items[i34])
+  let a45 = newCborArray(x.pairs.len)
+  node.entries[k].value = a45
+  for i46 in 0 ..< x.pairs.len:
+    w.later(stepEncLcnCtlViewPair, addr x.pairs[i46], addr a45.items[i46])
   inc k
   node.entries[k].key = cbor("revision")
   node.entries[k].value = cbor(uint64(x.revision))
@@ -1469,14 +1596,14 @@ proc stepEncLcnCtlViewPairsResult*(w: var EncWork, src: pointer, dst: ptr CborVa
 proc stepDecLcnCtlViewPairsResult*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlViewPairsResult](dst)
   r[] = LcnCtlViewPairsResult()
-  let f31 = v.lookup("in_process").get
-  r.in_process.setLen(f31.items.len)
-  for i32 in 0 ..< f31.items.len:
-    r.in_process[i32] = f31.items[i32].text
-  let f35 = v.lookup("pairs").get
-  r.pairs.setLen(f35.items.len)
-  for i36 in 0 ..< f35.items.len:
-    w.later(stepDecLcnCtlViewPair, f35.items[i36], addr r.pairs[i36])
+  let f43 = v.lookup("in_process").get
+  r.in_process.setLen(f43.items.len)
+  for i44 in 0 ..< f43.items.len:
+    r.in_process[i44] = f43.items[i44].text
+  let f47 = v.lookup("pairs").get
+  r.pairs.setLen(f47.items.len)
+  for i48 in 0 ..< f47.items.len:
+    w.later(stepDecLcnCtlViewPair, f47.items[i48], addr r.pairs[i48])
   r.revision = uint64(v.lookup("revision").get.uint)
 
 proc toCbor*(x: LcnCtlViewPairsResult): CborValue =
@@ -1555,6 +1682,48 @@ proc encode*(x: LcnCtlDeployment): Result[seq[byte], string] =
 proc decode*(T: type LcnCtlDeployment, data: openArray[byte]): Result[LcnCtlDeployment, string] =
   ## One deterministic-CBOR `lcn.ctl_deployment` value.
   let v = ?generatedSchema().decodeChecked("lcn.ctl_deployment", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnCtlHeldPackage, v: CborValue): Result[LcnCtlHeldPackage, string] =
+  ## A value checked against `lcn.ctl_held_package`.
+  ?generatedSchema().check("lcn.ctl_held_package", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnCtlHeldPackage): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.ctl_held_package`.
+  generatedSchema().encodeChecked("lcn.ctl_held_package", toCbor(x))
+
+proc decode*(T: type LcnCtlHeldPackage, data: openArray[byte]): Result[LcnCtlHeldPackage, string] =
+  ## One deterministic-CBOR `lcn.ctl_held_package` value.
+  let v = ?generatedSchema().decodeChecked("lcn.ctl_held_package", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnCtlHeldPackagesCommand, v: CborValue): Result[LcnCtlHeldPackagesCommand, string] =
+  ## A value checked against `lcn.ctl_held_packages_command`.
+  ?generatedSchema().check("lcn.ctl_held_packages_command", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnCtlHeldPackagesCommand): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.ctl_held_packages_command`.
+  generatedSchema().encodeChecked("lcn.ctl_held_packages_command", toCbor(x))
+
+proc decode*(T: type LcnCtlHeldPackagesCommand, data: openArray[byte]): Result[LcnCtlHeldPackagesCommand, string] =
+  ## One deterministic-CBOR `lcn.ctl_held_packages_command` value.
+  let v = ?generatedSchema().decodeChecked("lcn.ctl_held_packages_command", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnCtlHeldPackagesResult, v: CborValue): Result[LcnCtlHeldPackagesResult, string] =
+  ## A value checked against `lcn.ctl_held_packages_result`.
+  ?generatedSchema().check("lcn.ctl_held_packages_result", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnCtlHeldPackagesResult): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.ctl_held_packages_result`.
+  generatedSchema().encodeChecked("lcn.ctl_held_packages_result", toCbor(x))
+
+proc decode*(T: type LcnCtlHeldPackagesResult, data: openArray[byte]): Result[LcnCtlHeldPackagesResult, string] =
+  ## One deterministic-CBOR `lcn.ctl_held_packages_result` value.
+  let v = ?generatedSchema().decodeChecked("lcn.ctl_held_packages_result", data)
   ok(fromChecked(T, v))
 
 proc fromCbor*(T: type LcnCtlHostStatEntry, v: CborValue): Result[LcnCtlHostStatEntry, string] =

@@ -287,6 +287,15 @@ func viewPairsMessage*(): LcnCtlMessage =
     )
   )
 
+func heldPackagesMessage*(): LcnCtlMessage =
+  ## [G1034] `held-packages`: the installed versions a pin or an instance names.
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_held_packages_command,
+      arm_lcn_Ctl_held_packages_command: LcnCtlHeldPackagesCommand(),
+    )
+  )
+
 func reloadTrustMessage*(trustCbor: seq[byte]): LcnCtlMessage =
   ## [IMPL-DECISION G966] `reload-package-trust`: monotonically additive online trust
   ## reload across `package_manager` stop -> replaceProtected -> start.

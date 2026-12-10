@@ -48,7 +48,7 @@
 
 {.push raises: [], gcsafe.}
 
-import std/[atomics, locks, monotimes, os, strutils, times]
+import std/[algorithm, atomics, locks, monotimes, os, strutils, times]
 import results
 import logos_sdk_common/abi/[checks, types]
 import logos_sdk_common/base/[entry, perthread, testhooks]
@@ -595,6 +595,25 @@ proc instancesOf(
       return ok(found)
     cursor = r.next_cursor
 
+proc allInstances(s: ptr Server): Result[seq[string], string] =
+  ## [G1034] Every instance the Runtime lists, through `list_modules`' pages.
+  var cursor = Opt.none(LogosNSRuntimeControlCursor)
+  var found: seq[string]
+  while true:
+    let req = LogosNSRuntimeControlListModulesRequest(cursor: cursor).encode.valueOr:
+      return err(error)
+    let o = rcCall(s, "list_modules", req, MaxDeadlineMs)
+    if o.code != ecOk:
+      return err("list_modules: " & o.message.get($o.code))
+    let r = LogosNSRuntimeControlListModulesResponse.decode(o.response).valueOr:
+      return err("list_modules does not decode: " & error)
+    for m in r.modules:
+      if m.instance.isSome:
+        found.add(m.instance.get)
+    if r.next_cursor.isNone:
+      return ok(found)
+    cursor = r.next_cursor
+
 proc stateOf(
     s: ptr Server, module, instance: string
 ): Result[LogosNSRuntimeControlStateKind, string] =
@@ -1132,8 +1151,25 @@ proc viewPairsOf(mgr: PinManager): Result[LcnCtlViewPairsResult, (ErrorCode, str
       )
     )
   for p in doc.pairs:
-    let (usable, reason) = mgr.pairStatusOf(p.pair)
+    var (usable, reason) = mgr.pairStatusOf(p.pair)
     let ready = p.state.kind == LcnViewPairStateKind.Ready
+    if ready and usable and p.backend.isSome:
+      # [G1034; Fable, basecamp-app-upgrade.md, condition 3] A raw
+      # remove_package, or `--even-if-held`, can take the backend's version
+      # away: its next start would fail, so the app is not usable.
+      let h = mgr.handoffOf(p.backend.get)
+      if h.isErr:
+        (usable, reason) = (false, "its backend's handoff cannot be read: " & h.error)
+      else:
+        let inst = mgr.packageInstalled(h.get.package, h.get.version)
+        if inst.isErr:
+          (usable, reason) = (false, inst.error)
+        elif not inst.get:
+          (usable, reason) = (
+            false,
+            "its backend's package " & h.get.package & "@" & h.get.version &
+              " is not installed; installing that version again makes the app usable",
+          )
     res.pairs.add(
       LcnCtlViewPair(
         pair: p.pair,
@@ -1155,6 +1191,52 @@ proc viewPairsOf(mgr: PinManager): Result[LcnCtlViewPairsResult, (ErrorCode, str
         ),
       )
     )
+  ok(res)
+
+func cmpHeld(a, b: LcnCtlHeldPackage): int =
+  cmp((a.package, a.version), (b.package, b.version))
+
+proc heldPackagesOf(
+    s: ptr Server, mgr: PinManager
+): Result[LcnCtlHeldPackagesResult, (ErrorCode, string)] =
+  ## [G1034; Fable, basecamp-app-upgrade.md, "The logosctl refusal",
+  ## condition 1] Each installed version something would start from: the
+  ## modules whose durable pins name it, read whether or not this run replays
+  ## them, and the Runtime's instances whose retained selection it is, in any
+  ## state (each can start again). Never a partial answer.
+  if mgr == nil:
+    return err((ecNotReady, "no package pins in this run"))
+  var res = LcnCtlHeldPackagesResult()
+  proc entryOf(res: var LcnCtlHeldPackagesResult, package, version: string): int =
+    for i, h in res.packages:
+      if h.package == package and h.version == version:
+        return i
+    res.packages.add(LcnCtlHeldPackage(package: package, version: version))
+    res.packages.high
+
+  let pins = mgr.pinsOf.valueOr:
+    return err((ecModule, clipped("the package pins cannot be read: " & error)))
+  for p in pins:
+    let i = res.entryOf(p.package, p.version)
+    if p.module notin res.packages[i].pins:
+      res.packages[i].pins.add(p.module)
+  let insts = allInstances(s).valueOr:
+    return err((ecModule, clipped(error)))
+  for inst in insts:
+    let h = mgr.handoffOf(inst)
+    if h.isErr:
+      if h.error in NotPackageBacked:
+        continue
+      return err((ecModule, clipped(inst & "'s handoff cannot be read: " & h.error)))
+    if h.get.package.len == 0 or h.get.version.len == 0:
+      continue
+    let i = res.entryOf(h.get.package, h.get.version)
+    if inst notin res.packages[i].instances:
+      res.packages[i].instances.add(inst)
+  for h in res.packages.mitems:
+    h.pins.sort()
+    h.instances.sort()
+  res.packages.sort(cmpHeld)
   ok(res)
 
 proc appOfModule(mgr: PinManager, module: string): Opt[string] =
@@ -1501,6 +1583,25 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
         )
       else:
         Result[seq[byte], (ErrorCode, string)].err(vp.error)
+    if enc.isOk:
+      result = okReply(s.production, Opt.some(enc.get))
+      outcome = "ok"
+    else:
+      let (code, msg) = enc.error
+      result =
+        rcErrorReply(s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte]))
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_held_packages_command:
+    what = "held-packages"
+    let hp = heldPackagesOf(s, currentPinManager())
+    let enc =
+      if hp.isOk:
+        hp.get.encode.mapErr(
+          proc(e: string): (ErrorCode, string) =
+            (ecModule, e)
+        )
+      else:
+        Result[seq[byte], (ErrorCode, string)].err(hp.error)
     if enc.isOk:
       result = okReply(s.production, Opt.some(enc.get))
       outcome = "ok"

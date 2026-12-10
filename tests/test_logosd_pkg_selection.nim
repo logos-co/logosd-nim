@@ -1973,6 +1973,128 @@ when defined(posix) or defined(windows):
       check bc != 0 and "has the name of a built-in app" in braw
       check stopDaemonProc(d) == 0
 
+    test "[G1034; Fable, basecamp-app-upgrade.md, the logosctl refusal] package remove and update refuse a version a pin or an instance names; held-packages lists them; --even-if-held removes it, and view-pairs then marks its app not usable":
+      let c = newCase()
+      var dc = baseConfig(allowPins = true, catalogDoc = uiCatalog)
+      dc.ui_views = Opt.some(LcnDcUiViews(artifact: Opt.some(viewArt)))
+      check c.initWith(dc).code == 0
+      c.stock(catalogDoc = uiCatalog, objs = uiObjects)
+      c.addAnchor("org1", orgPub1, "logos.meter", "logos.uimeter", "logos.uiplug")
+      var d = c.readyWithCatalog(pkgCheck = "logos.uimeter")
+      for p in ["logos.meter", "logos.uimeter"]:
+        c.installPackage(d, p, "1.0.0")
+      let uiRoot = c.rootOf("logos.uimeter")
+      proc heldNow(): seq[JsonNode] =
+        let (hc, hj, hraw) = c.ctlJson("held-packages")
+        checkpoint hraw
+        check hc == 0
+        hj{"result"}{"packages"}.getElems
+
+      proc texts(j: JsonNode): seq[string] =
+        for x in j.getElems:
+          result.add(x.getStr)
+
+      proc installed(pkg: string): bool =
+        let l = c.ctl("package", "list", pkg)
+        checkpoint l.stdout & l.stderr
+        (pkg & " 1.0.0") in l.stdout.splitLines
+
+      proc pairsNow(): seq[JsonNode] =
+        let (_, j, _) = c.ctlJson("view-pairs")
+        j{"result"}{"pairs"}.getElems
+
+      # Nothing selects a package yet.
+      check heldNow().len == 0
+      check "no package is held" in c.ctl("held-packages").stdout
+
+      # A pin and an instance select logos.meter@1.0.0.
+      let (pc, pj, praw) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+        "--request-key", "h-k1",
+      )
+      checkpoint praw
+      must pc == 0
+      let plain = pj{"result"}{"instance"}.getStr
+      let h1 = heldNow()
+      must h1.len == 1
+      check h1[0]{"package"}.getStr == "logos.meter"
+      check h1[0]{"version"}.getStr == "1.0.0"
+      check h1[0]{"pins"}.texts == @["meter_module"]
+      check h1[0]{"instances"}.texts == @[plain]
+
+      # remove and update refuse it, naming both; it stays installed.
+      for action in ["remove", "update"]:
+        let r = c.ctl("package", action, "logos.meter", "1.0.0")
+        checkpoint action & ": " & r.stdout & r.stderr
+        check r.code == 4
+        check "held: logos.meter 1.0.0 is held by the pin of meter_module, instance " &
+          plain in r.stderr
+        check "--even-if-held" in r.stderr
+      check installed("logos.meter")
+      # The flag is for remove and update alone.
+      let wrong = c.ctl("package", "list", "--even-if-held")
+      checkpoint wrong.stderr
+      check wrong.code == 1 and
+        "--even-if-held is for package remove and update" in wrong.stderr
+
+      # [condition 1] With its pin cleared, the instance still holds it.
+      check c.ctl("clear-package-pin", "meter_module").code == 0
+      let h2 = heldNow()
+      must h2.len == 1
+      check h2[0]{"pins"}.texts.len == 0
+      check h2[0]{"instances"}.texts == @[plain]
+      let r2 = c.ctl("package", "remove", "logos.meter", "1.0.0")
+      checkpoint r2.stderr
+      check r2.code == 4 and "is held by instance " & plain in r2.stderr
+
+      # The control: retired, nothing holds it, and the remove goes through.
+      let ret = c.ctl("module", "retire", plain)
+      checkpoint ret.stdout & ret.stderr
+      check ret.code == 0
+      check heldNow().len == 0
+      let r3 = c.ctl("package", "remove", "logos.meter", "1.0.0")
+      checkpoint r3.stdout & r3.stderr
+      check r3.code == 0
+      check not installed("logos.meter")
+
+      # [condition 3] A UI app's backend version taken away with
+      # --even-if-held: view-pairs marks the app not usable, and says why;
+      # installing that version again makes it usable.
+      let (gc, gj, graw) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.uimeter@1.0.0",
+        "--expect-commitment", uiRoot, "--request-key", "h-k2",
+      )
+      checkpoint graw
+      must gc == 0
+      let backend = gj{"result"}{"instance"}.getStr
+      check eventually(
+        "the pair is usable",
+        d,
+        proc(): bool =
+          let ps = pairsNow()
+          ps.len == 1 and ps[0]{"usable"}.getBool,
+      )
+      let h3 = heldNow()
+      must h3.len == 1
+      check h3[0]{"package"}.getStr == "logos.uimeter"
+      check h3[0]{"instances"}.texts == @[backend]
+      let forced =
+        c.ctl("package", "remove", "logos.uimeter", "1.0.0", "--even-if-held")
+      checkpoint forced.stdout & forced.stderr
+      check forced.code == 0
+      check not installed("logos.uimeter")
+      let ps = pairsNow()
+      must ps.len == 1
+      checkpoint $ps[0]
+      check not ps[0]{"usable"}.getBool
+      check "its backend's package logos.uimeter@1.0.0 is not installed" in
+        ps[0]{"reason"}.getStr
+      c.installPackage(d, "logos.uimeter", "1.0.0")
+      let ps2 = pairsNow()
+      must ps2.len == 1
+      check ps2[0]{"usable"}.getBool
+      check stopDaemonProc(d) == 0
+
     test "[G967 on; plan §2.5] permissions set on a package instance: only what its verified manifest requests":
       let c = newCase()
       let permRule = LcnApRule(
@@ -2214,7 +2336,9 @@ when defined(posix) or defined(windows):
       # Remove logos.meter@1.0.0 from PM, stop meter-1, and verify start fails (removal refusal).
       check c.ctl("module", "stop", "meter_module", "--instance", "meter-1").code == 0
       check c.reaches(d, "meter-1", "unloaded")
-      let (remRc, _, remRaw) = c.ctlJson("package", "remove", "logos.meter", "1.0.0")
+      # [G1034] meter-1's retained selection holds it: removed on purpose.
+      let (remRc, _, remRaw) =
+        c.ctlJson("package", "remove", "logos.meter", "1.0.0", "--even-if-held")
       checkpoint remRaw
       check remRc == 0
       let badStart = c.ctl("module", "start", "meter_module", "--instance", "meter-1")
@@ -2678,7 +2802,9 @@ when defined(posix) or defined(windows):
       # and start meter-1 (updates selection.signer orgPub1 -> orgPub2 with cache drop).
       d = c.readyWithCatalog("logos.meter", "1.0.0")
       check c.reaches(d, "watch-1", "ready")
-      let (rmRc, _, rmRaw) = c.ctlJson("package", "remove", "logos.meter", "1.0.0")
+      # [G1034] meter-1 holds it: replaced on purpose, the same version.
+      let (rmRc, _, rmRaw) =
+        c.ctlJson("package", "remove", "logos.meter", "1.0.0", "--even-if-held")
       checkpoint rmRaw
       check rmRc == 0
       c.installPackage(d, "logos.meter", "1.0.0")

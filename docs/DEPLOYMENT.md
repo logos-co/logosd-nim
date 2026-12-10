@@ -1006,7 +1006,12 @@ Items 18a–18c and 19.
     package-backed instance its protected auto-grants (source `logosd.runtime-package-grants`), which stay
     when the instance retires (RUNTIME l.3453; DECISIONS G728, G729); with `--expect-commitment` a create
     whose package does not carry the approved manifest commitment is retired at once and gets none.
-    `revoke-auto-grants` and `clear-package-pin` undo them at an uninstall. `reload-package-trust` and `reload-package-catalog` replace the Package Manager's protected
+    `revoke-auto-grants` and `clear-package-pin` undo them at an uninstall. [G1034] `logosctl package
+    remove|update` refuses an installed version that a durable package pin or an instance's retained
+    selection names (`held-packages`), unless given `--even-if-held`. That is the shell's guard, not a
+    boundary: a raw `logosctl call package_manager remove_package` still removes the version. Then the
+    instance's next start fails, and a UI app's pair shows not usable in `view-pairs`; installing the same
+    version again (the approved build) recovers both. `reload-package-trust` and `reload-package-catalog` replace the Package Manager's protected
     input (§2, "Online replacement").
   - **The `lcn_call` socket** ([DAEMON.md](DAEMON.md) §7a): provider calls under `lcn_call`'s grants only.
   - **The `ui_views` sockets administer nothing.** `basecamp_shell` has the route methods of Runtime
@@ -1030,7 +1035,8 @@ Items 18a–18c and 19.
   - **The `logosctl` socket** and instance, with BCP l.389's five items, are documented in
     [DAEMON.md](DAEMON.md) §7, "Activation": mechanism, admission (peer uid), selection (one instance; the
     eighteen methods; logosd's own commands `daemon-info`, `set-package-pin`, `clear-package-pin`,
-    `revoke-auto-grants`, `host-stats`, `reload-package-trust` and `reload-package-catalog` (§7b there);
+    `revoke-auto-grants`, `host-stats`, `reload-package-trust` and `reload-package-catalog` (§7b there),
+    `view-pairs` and `held-packages` (§7c there);
     live operator permission updates via `logosctl permissions set` only under an operator rule; system
     instances denied by S4, S5, S8 and S12), presentation handoff (socket path, worker count, idle timeout,
     deployment, trust revision, version, start time; nothing that authenticates), failure behaviour.

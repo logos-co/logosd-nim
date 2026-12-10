@@ -1258,7 +1258,8 @@ The socket is external application activation, documented by the five items BCP 
    Loader. No command chooses an instance id or bypasses a realization constraint (BCP l.391-392): the
    commands are the eighteen methods below, with the Runtime's own checks, and nine of logosd's own:
    `daemon-info` and `set-package-pin`, the five of §7b (`clear-package-pin`, `revoke-auto-grants`,
-   `host-stats`, `reload-package-trust`, `reload-package-catalog`), and `view-pairs` (§7c). `set-package-pin` selects the package of a module name, within
+   `host-stats`, `reload-package-trust`, `reload-package-catalog`), and `view-pairs` and
+   `held-packages` (§7c). `set-package-pin` selects the package of a module name, within
    the checks under "Runtime package pins" and only with `package_manager.allow_runtime_pins`. Two
    commands change what a module may do: `update_permission_settings`, only under an operator rule (§5),
    and `create_module`, after which logosd issues the instance's automatic grants ("Option 2 protected
@@ -1483,7 +1484,8 @@ lcn.ctl_message = {
 ; logos-module-host children. reload-package-trust / reload-package-catalog:
 ; owner-only online refresh of package_manager's protected input via
 ; SideTable.replaceProtected while leaving sibling modules running (G965,
-; G966; the owner's O-BC1).
+; G966; the owner's O-BC1). held-packages: the installed versions a durable
+; package pin or an instance's retained selection names (G1034).
 lcn.ctl_command =
   lcn.ctl_info_command /
   lcn.ctl_rc_command /
@@ -1492,6 +1494,7 @@ lcn.ctl_command =
   lcn.ctl_revoke_auto_grants_command /
   lcn.ctl_host_stats_command /
   lcn.ctl_view_pairs_command /
+  lcn.ctl_held_packages_command /
   lcn.ctl_reload_trust_command /
   lcn.ctl_reload_catalog_command
 
@@ -1526,6 +1529,10 @@ lcn.ctl_host_stats_command = { op: "host-stats" }
 ; [G975] The UI apps' view pairs (state/view-pairs.cbor) as this run sees them:
 ; what the shell needs to open an app's view, and nothing a client chooses.
 lcn.ctl_view_pairs_command = { op: "view-pairs" }
+
+; [G1034; Fable, basecamp-app-upgrade.md, "The logosctl refusal"] What
+; `logosctl package remove|update` refuses to take away unless told to.
+lcn.ctl_held_packages_command = { op: "held-packages" }
 
 lcn.ctl_reload_trust_command = {
   op: "reload-package-trust",
@@ -1595,6 +1602,8 @@ lcn.ctl_daemon_info = {
 ; Each pair: socket, the absolute path its view binds; usable, whether its view
 ; may start in this run (its input set), and reason when it may not;
 ; configured, a built-in app's pair, stated by ui_views.builtin_apps (G984).
+; [G1034] A ready pair whose backend's package version is not installed is
+; not usable, and its reason says so.
 lcn.ctl_view_pairs_result = {
   revision: uint64,
   in_process: [* tstr .size (1..128)],
@@ -1611,6 +1620,23 @@ lcn.ctl_view_pair = {
   usable: bool,
   ? reason: tstr .size (1..512),
   ? configured: true,
+}
+
+; [G1034] Each installed version something would start from, by package
+; then version: pins, the modules whose durable package pins name it (read
+; whether or not this run replays them); instances, the Runtime's instances
+; whose retained selection it is, in any state (each can start again). Both
+; sorted. Never a partial answer: a pin or an instance that cannot be read
+; fails the command.
+lcn.ctl_held_packages_result = {
+  packages: [* lcn.ctl_held_package],
+}
+
+lcn.ctl_held_package = {
+  package: tstr .size (1..128),
+  version: tstr .size (1..128),
+  pins: [* tstr .size (1..64)],
+  instances: [* tstr .size (1..128)],
 }
 
 lcn.ctl_clear_pin_result = {
@@ -2165,14 +2191,19 @@ sending: a value past a bound or a missing name is refused (1) with the request'
 | `package list [PACKAGE]` | `list_installed_packages`, every page | `NAME VERSION` per record, or `no packages installed` |
 | `package inspect PACKAGE [VERSION]` | `inspect_package` | the inspection, in diagnostic notation |
 | `package install PACKAGE [VERSION] [--progress]` | `install_package` | `installed NAME VERSION` |
-| `package remove PACKAGE VERSION [--progress]` | `remove_package` | `NAME VERSION is not installed` |
-| `package update PACKAGE VERSION [--to VERSION] [--progress]` | `update_package` | `installed NAME VERSION` |
+| `package remove PACKAGE VERSION [--progress] [--even-if-held]` | `remove_package` | `NAME VERSION is not installed` |
+| `package update PACKAGE VERSION [--to VERSION] [--progress] [--even-if-held]` | `update_package` | `installed NAME VERSION` |
 | `package handoff PACKAGE VERSION MODULE` | `get_runtime_handoff` | the handoff, in diagnostic notation |
 | `package watch [--count N] [--for DURATION]` | `watch_installed_packages`, with lists | a line at its start and at each change |
 
 In JSON the envelope's `result` is the response; a list's is `{"packages": [...]}` with every page's
 items. `package watch` writes `{"installed": [{"package": NAME, "version": VERSION}, ...]}` per line,
 `installed: NAME VERSION, ...` in text.
+
+[G1034] Before `package remove` and `package update`, the shell asks logosd's `held-packages` (§7c) and
+refuses a version a durable package pin or an instance's retained selection names (exit 4, code
+`held`), since what selects it would fail at its next start; `--even-if-held` skips the check, and
+logosd must be running for it. The flag is refused on any other command.
 
 - **Pages.** A list reads every page, in order. When the Package Manager no longer holds the listing
   (`invalid-request` for its cursor: a commit or a catalog change between two pages), the listing starts
@@ -2296,6 +2327,8 @@ Besides one Runtime Control call per command (§7), the `logosctl` instance serv
     children.
   - `view-pairs` (with `ui_views`; G975): the UI apps' view pairs as this run sees them, each with its
     view's socket path and whether that view may start (§7c).
+  - `held-packages` (G1034): the installed versions a durable package pin or an instance's retained
+    selection names, which `logosctl package remove|update` refuses to take away (§7c).
   - `reload-package-trust`: owner-only **monotonically additive** trust update (`revision > cur`, the
     development switch and the catalog and provenance selections unchanged, zero anchor/key/package
     withdrawals — withdrawals require a full `logosd` restart per `[I179]`), refreshing
@@ -2421,7 +2454,19 @@ it. The pair record does not hold it.
 pair its id, app, instances, socket path, state, and whether its view may start in this run (with the
 reason when not); the built-in apps' pairs come first, `ready`, usable, with `configured: true`.
 Without `ui_views`, or without a composed Package Manager and with no built-in app, it answers
-`not-ready`.
+`not-ready`. [G1034] A `ready` pair whose backend's package version is no longer installed is not
+usable, with the reason "its backend's package P@V is not installed; installing that version again
+makes the app usable": the backend's next start would fail.
+
+`logosctl held-packages` (op `held-packages`; G1034, Fable's `basecamp-app-upgrade.md`, "The logosctl
+refusal") answers, by package then version, each installed version something would start from: `pins`,
+the modules whose durable package pins name it (read from `state/package-pins.cbor` whether or not
+this run replays them), and `instances`, the Runtime's instances whose retained selection it is, in any
+state (each can start again; a retired instance is not listed). A pin or an instance that cannot be
+read fails the command (`module-error`); it never answers in part. `logosctl package remove` and
+`package update PACKAGE VERSION` ask it first and refuse a held version (exit 4, code `held`), naming
+the pins and instances; `--even-if-held` skips that check. It is a guard, not a boundary: a raw
+`logosctl call package_manager remove_package` never meets it (DEPLOYMENT.md §15).
 
 The pair record, `<session>/state/view-pairs.cbor` (0600, beside `package-auto-grants.cbor`), one entry
 per UI application:

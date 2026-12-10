@@ -126,6 +126,7 @@ online (through logosd's socket):
   clear-package-pin MODULE
   host-stats
   view-pairs
+  held-packages
   reload-package-trust FILE
   reload-package-catalog --storage BINDING --object LOCATOR --digest HEX
   daemon stop [--wait]
@@ -140,8 +141,8 @@ online, through the lcn_call instance (it writes the result itself):
   package list [PACKAGE]
   package inspect PACKAGE [VERSION]
   package install PACKAGE [VERSION] [--progress]
-  package remove PACKAGE VERSION [--progress]
-  package update PACKAGE VERSION [--to VERSION] [--progress]
+  package remove PACKAGE VERSION [--progress] [--even-if-held]
+  package update PACKAGE VERSION [--to VERSION] [--progress] [--even-if-held]
   package handoff PACKAGE VERSION MODULE
   package watch [--count N] [--for DURATION]
   catalog list [PACKAGE]
@@ -219,7 +220,7 @@ fields); --provider names an export of that listener."""
     MaxFileArgs = 14 ## [G344] 16 descriptors, stdout and stderr included
     NoValue = [
       "json", "text", "wait", "development", "remove", "print-template", "help",
-      "version", "yes", "all", "progress", "wait-ready", "clear",
+      "version", "yes", "all", "progress", "wait-ready", "clear", "even-if-held",
     ]
 
   type
@@ -1343,6 +1344,35 @@ fields); --provider names an export of that listener."""
         table(["PAIR", "APP", "BACKEND", "VIEW", "STATE", "USABLE"], rows)
     ok(cl.done("view-pairs", jsonOf(res.toCbor), text))
 
+  proc heldPackages(cl: var Client): Result[LcnCtlHeldPackagesResult, Fail] =
+    let r = cl.exchange(heldPackagesMessage()).valueOr:
+      return err(error[0])
+    let bytes = ?outcomeOf(r)
+    LcnCtlHeldPackagesResult.decode(bytes).mapErr(
+      proc(e: string): Fail =
+        fail(ExitRc, "held-packages does not decode: " & e, $ecModule)
+    )
+
+  proc cmdHeldPackages(cl: var Client): Result[Done, Fail] =
+    ## [G1034] The installed versions a package pin or an instance names.
+    let res = ?cl.heldPackages()
+    var rows: seq[seq[string]]
+    for h in res.packages:
+      rows.add(
+        @[
+          h.package,
+          h.version,
+          (if h.pins.len == 0: "-" else: h.pins.join(",")),
+          (if h.instances.len == 0: "-" else: h.instances.join(",")),
+        ]
+      )
+    let text =
+      if rows.len == 0:
+        "no package is held"
+      else:
+        table(["PACKAGE", "VERSION", "PINNED-BY", "INSTANCES"], rows)
+    ok(cl.done("held-packages", jsonOf(res.toCbor), text))
+
   proc cmdReloadPackageTrust(cl: var Client, c: Cli): Result[Done, Fail] =
     ## [IMPL-DECISION G966] Monotonically additive online trust reload.
     var path = ?c.arg(1, "FILE")
@@ -1431,6 +1461,8 @@ fields); --provider names an export of that listener."""
       cl.cmdHostStats()
     of "view-pairs":
       cl.cmdViewPairs()
+    of "held-packages":
+      cl.cmdHeldPackages()
     of "reload-package-trust":
       cl.cmdReloadPackageTrust(c)
     of "reload-package-catalog":
@@ -1984,6 +2016,8 @@ fields); --provider names an export of that listener."""
       return err(usage("--progress is for package install, remove and update"))
     if c.opt("to").isSome and action != "update":
       return err(usage("--to is for package update"))
+    if "even-if-held" in c.flags and action notin ["remove", "update"]:
+      return err(usage("--even-if-held is for package remove and update"))
     case action
     of "list":
       cmd.action = LcnCliPackageAction(kind: LcnCliPackageActionKind.List)
@@ -3750,6 +3784,41 @@ fields); --provider names an export of that listener."""
         say("NON-PRODUCTION deployment: the development switch is on")
       say(ctlFailureLine(f.code, f.message, f.external))
 
+  proc guardHeld(c: Cli, s: Session): Result[void, Fail] =
+    ## [G1034; Fable, basecamp-app-upgrade.md, "The logosctl refusal"]
+    ## `package remove|update PACKAGE VERSION` refuses a version a durable
+    ## package pin or an instance's retained selection names: what selects it
+    ## would fail at its next start. A guard, not a boundary: `--even-if-held`
+    ## skips it, and a raw `call package_manager remove_package` never meets it
+    ## (DEPLOYMENT.md §15).
+    let (package, version) = (c.args[2], c.args[3])
+    var cl = ?connect(s, c)
+    defer:
+      cl.close()
+    let res = ?cl.heldPackages()
+    for h in res.packages:
+      if h.package == package and h.version == version:
+        var by: seq[string]
+        for m in h.pins:
+          by.add("the pin of " & m)
+        for i in h.instances:
+          by.add("instance " & i)
+        let shown =
+          if by.len > 6:
+            by[0 ..< 6].join(", ") & " and " & $(by.len - 6) & " more"
+          else:
+            by.join(", ")
+        return err(
+          fail(
+            ExitRc,
+            package & " " & version & " is held by " & shown &
+              ": what it selects would fail at its next start. Retire the " &
+              "instances and clear the pins first, or pass --even-if-held",
+            "held",
+          )
+        )
+    ok()
+
   proc main(): int =
     # [G795] Off before anything else. Only `daemon start` keeps the hard limit,
     # for the logosd it starts (`cmdDaemonStart`).
@@ -3773,6 +3842,13 @@ fields); --provider names an export of that listener."""
     let command = c.args.join(" ")
     if c.args[0] in
         ["call", "describe", "subscribe", "events", "package", "catalog", "grant"]:
+      if c.args[0] == "package" and c.args.len == 4 and c.args[1] in [
+        "remove", "update"
+      ] and "even-if-held" notin c.flags:
+        let g = guardHeld(c, s)
+        if g.isErr:
+          c.emitFail(command, "unknown", g.error)
+          return g.error.exit
       let r = cmdLaunch(c, s)
       if r.isErr:
         if r.error.exit != ExitInterrupted:
