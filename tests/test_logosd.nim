@@ -32,7 +32,11 @@ when defined(posix) or defined(windows):
   from logos_core/authority/scopes import encode, sortSet
   from ../logos_daemon/supervise import heldLocks
   from logos_core/runtime/plumbing import MaxDiagnostics
-  from logos_core/transport/io/sock import sunPathMax
+  from logos_core/transport/io/sock import
+    fdClose, sockAccept, sockBind, sockListen, sunPathMax, unixSocket
+  from logos_sdk_common/iface/outcome import ErrorCode
+  from ../logos_daemon/ctlwire import rcErrorReply, readFrame, writeFrame
+  from ../logos_daemon/ctl_types import encode
   from logos_sdk_common/iface/accept import acceptContractSet
   from logos_core/durable import
     acquire, ensurePrivateDir, release, removeIfPresent, writeAtomic
@@ -1150,6 +1154,69 @@ when defined(posix) or defined(windows):
       # logosctl's own message (the path is the person's argument) keeps its newline.
       check not rawControls(ft.stderr)
       check Head & "\\u001b[2J\nend" in ft.stderr
+
+    test "[IMPL] a Runtime Control error's message keeps no newline of its own in a text failure line, from the reply and through the launcher; the JSON keeps the text":
+      when defined(posix):
+        # A stand-in logosd: its socket answers every request with a Runtime Control
+        # error whose message holds a newline and a forged logosctl line.
+        const Planted = "bad\nlogosctl: forged\x1B[2J"
+        const Line = "logosctl: MODULE_ERROR: bad\\u000alogosctl: forged\\u001b[2J"
+        let c = newCase()
+        check c.initDefault().code == 0
+        let path = c.socketOf
+        createDir(parentDir(path))
+        let lfd = unixSocket()
+        check lfd >= 0
+        check sockBind(lfd, cstring(path)) == 0
+        check sockListen(lfd, 4) == 0
+        defer:
+          discard fdClose(lfd)
+        let reply = rcErrorReply(
+          false, uint8(ord(ecModule)), Opt.some(Planted), Opt.none(seq[byte])
+        ).encode.get
+
+        proc answered(name: string, args: openArray[string]): (int, string, string) =
+          ## logosctl's exit code, stdout and stderr, every request answered with `reply`.
+          let child =
+            spawnChild(ctlExe, @["--session-dir", c.s.dir] & @args, c.dir, name)
+          let until = getMonoTime() + initDuration(milliseconds = 120_000 * Slow)
+          var code = -1
+          while code == -1 and getMonoTime() < until:
+            let fd = sockAccept(lfd)
+            if fd >= 0:
+              while readFrame(fd, 1_000).isOk and writeFrame(fd, reply, 1_000).isOk:
+                discard
+              discard fdClose(fd)
+            else:
+              code = child.waitExit(0)
+              if code == -1:
+                sleep(5)
+          if code == -1:
+            child.killChild()
+          (code, child.outText, child.errText)
+
+        # From the reply: `outcomeOf`.
+        let (rc, _, rcErr) = answered("ctl-rc", ["--text", "host-stats"])
+        check rc == 4
+        check Line in rcErr
+        check "\nlogosctl: forged" notin rcErr
+        check '\x1B' notin rcErr
+        let (jc, jOut, _) = answered("ctl-rc-json", ["--json", "host-stats"])
+        check jc == 4
+        let message =
+          try:
+            parseJson(jOut){"message"}.getStr
+          except CatchableError:
+            ""
+        check message == Planted
+        # Through the launcher: `call` asks the socket for lcn_call's record first.
+        let (lc, _, lErr) =
+          answered("ctl-launch", ["--text", "call", "sensor_module", "read"])
+        check lc == 4
+        check Line in lErr
+        check "\nlogosctl: forged" notin lErr
+      else:
+        skip()
 
     test "offline writers are refused while logosd runs (exit 1); read-only offline commands work":
       let c = newCase()

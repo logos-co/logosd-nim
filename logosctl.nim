@@ -1611,12 +1611,15 @@ fields); --provider names an export of that listener."""
         return err(endedFail("during its start", ended.get))
       let left = inMilliseconds(deadline - getMonoTime()).int
       if left <= 0:
+        # [IMPL] `last` may be a Runtime Control error's message, inside one of
+        # logosctl's own: its newlines are escaped there, so it stays in its line.
         var f = startFail(
           s,
           ExitUnreachable,
           "start-timeout",
           "logosd (pid " & $pid & ") did not answer status within " & msText(ms) &
-            " (last: " & last & "); it still runs: " & stopHint,
+            " (last: " & textSafe(last, newlines = false) & "); it still runs: " &
+            stopHint,
           pid,
         )
         f.result["phase"] = %"socket"
@@ -2200,7 +2203,12 @@ fields); --provider names an export of that listener."""
     let r = launch(l)
     wipeTyped(l.message) # [N-2d] the arguments' values
     if r.isErr:
-      return err(fail(r.error.exit, r.error.message, r.error.code))
+      # [IMPL] The launcher's messages carry a Runtime Control error's, logosd's
+      # or lcn_call's text as it came, each in one line: in text, the newlines a
+      # message brings are escaped too (`render.ctlFailureLine`).
+      var f = fail(r.error.exit, r.error.message, r.error.code)
+      f.external = true
+      return err(f)
     ok(r.get)
 
   # Offline commands -----------------------------------------------------------------

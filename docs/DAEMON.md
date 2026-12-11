@@ -2505,9 +2505,12 @@ data puts it in logosd's log.
 `result`, or `code` and `message`. Bytes are hex; integers beyond 2^53 are strings. In every result and
 failure line, JSON and text, DEL and the C1 controls (U+0080 to U+009F) are written as `\u` escapes, as
 `lcn_call` writes them (§7a). In text, so is every other C0 control (ESC among them) but the newline, and
-a failure message from the Runtime or logosd has its newlines escaped too. So no text from the daemon, a
-provider or a file reaches a terminal as a control sequence, and no such message begins a line of its own
-[IMPL]. Bytes that are not UTF-8 (a lone 0x9B) are left as they are: a UTF-8 terminal does not act on them.
+a failure message from the Runtime, logosd or `lcn_call` (through `call` and the other commands `lcn_call`
+runs) has its newlines escaped too, also where logosctl quotes one in its own message (a start's last
+status error). So no text from the daemon, a provider or a file reaches a terminal as a control sequence,
+and no such message begins a line of its own [IMPL]. A start that fails prints the log's last lines as
+lines of their own, under a line naming the log, by design (G560). Bytes that are not UTF-8 (a lone 0x9B)
+are left as they are: a UTF-8 terminal does not act on them.
 
 ## 13. Signals and service managers
 
