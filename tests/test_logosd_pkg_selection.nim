@@ -520,6 +520,10 @@ when defined(posix) or defined(windows):
     result = defaultDaemonConfig("assigned-by-init")
     result.runtime.module_host = Opt.some(hostExe)
     result.runtime.module_host_env = Opt.some(@SanitizerEnv)
+    # [G951] A route's Hello waits core's unscaled 10 s unless configured: the views'
+    # routes, as the shared bridge's live case found under TSan (daemon CI, 2026-12-11).
+    result.transport =
+      Opt.some(LcnAppTransport(hello_timeout_ms: Opt.some(uint32(10_000 * Slow))))
     when Slow > 1:
       result.runtime.stop_deadline_ms = Opt.some(uint32(StopDeadlineMs))
       result.runtime.shutdown_grace_ms = Opt.some(uint32(StopDeadlineMs))
