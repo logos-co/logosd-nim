@@ -452,6 +452,10 @@ when defined(posix) or defined(windows):
       dc.runtime.module_host_env = Opt.some(@SanitizerEnv)
       dc.runtime.stop_deadline_ms = Opt.some(uint32(5_000 * Slow))
       dc.runtime.shutdown_grace_ms = Opt.some(uint32(5_000 * Slow))
+      # [G951] A route's Hello waits core's unscaled 10 s unless configured, and
+      # under TSan the first session's went past it (lcncall_live's `HelloMs`).
+      dc.transport =
+        Opt.some(LcnAppTransport(hello_timeout_ms: Opt.some(uint32(10_000 * Slow))))
 
       var mods = @[
         hostedEntry("meter-1", "meter_module", meterRoot, meterLib, "meter-1"),
