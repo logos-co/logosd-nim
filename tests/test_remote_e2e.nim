@@ -827,19 +827,25 @@ when defined(posix) or defined(windows):
     ## MSan: the instrumented suites ran 3 to 3.5 times their usual time, and the second
     ## call passed). There, and only on exactly that answer, the call is tried again:
     ## `HelloTries` in all, within `Patience`, each failed try printed. A plain build
-    ## tries once.
+    ## tries once. Each try's time is printed too: a try that passes quickly right
+    ## after one that waited the full 10 s points at a lost Hello, not a slow one.
     let chan = "channel=" & $channel
     let until = getMonoTime() + initDuration(seconds = Patience)
     var tries = 0
+    var took: seq[int64] ## each try's milliseconds
     while true:
+      let started = getMonoTime()
       result =
         ctlJson(p.sA, p.base, "call", "meter_module", "read", chan, "--node", "b")
+      took.add (getMonoTime() - started).inMilliseconds
       inc tries
       if result[0] == 0 or tries >= HelloTries or getMonoTime() >= until or
           result[1]{"message"}.getStr != HelloTimedOut:
         break
-      echo "  ", what, ", try ", tries, " (exit ", result[0], "): ", result[2]
-    echo "  ", what, ": ", tries, " tr", (if tries == 1: "y" else: "ies")
+      let failed = "try " & $tries & " (exit " & $result[0] & ", " & $took[^1] & " ms)"
+      echo "  ", what, ", ", failed, ": ", result[2]
+    let count = $tries & (if tries == 1: " try" else: " tries")
+    echo "  ", what, ": ", count, ", ", took.join(" + "), " ms"
 
   suite "remote.e2e: two logosd sessions, lcn_call --node, rc op, hops, crash recovery, payload path":
     teardown:
