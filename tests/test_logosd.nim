@@ -2004,6 +2004,10 @@ when defined(posix) or defined(windows):
         0
       let b = c.lcn("call", "meter_module", "read", "channel=9")
       checkpoint b.stdout & b.stderr
+      if b.code != 0:
+        # A refusal here is decided during recovery, and CI keeps no kept
+        # directory: the restarted logosd's log shows the order it took.
+        checkpoint("logosd2 stderr:\n" & d.errText)
       check b.code == 0
       if b.code == 0:
         check parseJson(b.stdout){"result", "label"}.getStr == "ch9"
