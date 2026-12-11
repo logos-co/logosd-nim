@@ -1612,14 +1612,15 @@ fields); --provider names an export of that listener."""
       let left = inMilliseconds(deadline - getMonoTime()).int
       if left <= 0:
         # [IMPL] `last` may be a Runtime Control error's message, inside one of
-        # logosctl's own: its newlines are escaped there, so it stays in its line.
+        # logosctl's own: in text its newlines are escaped there, so it stays in its
+        # line; JSON keeps it as it came, as every JSON value reads back to its text.
+        let quoted = (if c.json: last else: textSafe(last, newlines = false))
         var f = startFail(
           s,
           ExitUnreachable,
           "start-timeout",
           "logosd (pid " & $pid & ") did not answer status within " & msText(ms) &
-            " (last: " & textSafe(last, newlines = false) & "); it still runs: " &
-            stopHint,
+            " (last: " & quoted & "); it still runs: " & stopHint,
           pid,
         )
         f.result["phase"] = %"socket"
