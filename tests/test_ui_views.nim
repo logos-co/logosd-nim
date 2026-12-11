@@ -2029,6 +2029,9 @@ when defined(posix) or defined(windows):
         dc.runtime.module_host_env = Opt.some(@SanitizerEnv)
         dc.runtime.stop_deadline_ms = Opt.some(uint32(5_000 * Slow))
         dc.runtime.shutdown_grace_ms = Opt.some(uint32(5_000 * Slow))
+        # [G951] A route's Hello waits 10 s x Slow, as in the views' other live case.
+        dc.transport =
+          Opt.some(LcnAppTransport(hello_timeout_ms: Opt.some(uint32(10_000 * Slow))))
         dc.modules =
           Opt.some(@[hostedEntry("ledger-1", "ledger_module", ledgerRoot, ledgerLib)])
         var orch = dc.orchestration.get(LcnDcOrchestration())
