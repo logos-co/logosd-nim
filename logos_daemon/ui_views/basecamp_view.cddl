@@ -1,0 +1,17 @@
+; -- metadata --
+_module = "basecamp_view"
+
+; The Logos Basecamp presentation relay (DECISIONS G967 on;
+; tier5-plans/basecamp-per-app-plan.md section 2): a consumer-only
+; hosted_dynamic module with no method and no event. logosd runs it as each UI
+; app's view instance (its id the Runtime's; one target, that app's backend)
+; and as the shell's instance basecamp_shell (whose targets are the Package
+; Manager and the intents module). Each instance runs in its own Module Host
+; (placement "process", compiled with --mm:orc for marked contracts [G277]),
+; serves one owner-only socket (ui_view.cddl), and makes calls and event
+; subscriptions on its targets through its own Runtime Control binding and
+; routes, under its own grants. Route handles and route tickets never cross the
+; socket. Its startup-only configuration is settings.cddl, provisioned by logosd
+; at every start.
+
+basecamp_view.name = "basecamp_view"

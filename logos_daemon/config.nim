@@ -13,6 +13,8 @@
 import std/[os, sets, strutils, tables]
 import results
 import logos_sdk_common/cbor
+import logos_sdk_common/base/hex
+import logos_sdk_common/crypto/blake3
 import logos_core/loader/contract
 from logos_core/pm/input import
   decodePmInput, PmInputFormat, PmInput, ResolverLimits, names, depth, candidates,
@@ -24,7 +26,7 @@ from logos_core/orchestration/prepare import
   validatePrepareGrace
 from logos_core/runtime/host_config import checkProgramFile, PackageManagerModule
 from ./cli/callsettings import LcnCallArtifactId
-from ./ui_bridge/bridgesettings import BasecampBridgeArtifactId
+from ./ui_views/viewsettings import BasecampViewArtifactId
 import ./[daemon_config_types, evkey, session, trustfile]
 # [IMPL-DECISION G399, G443] logosd's preset of the resolver limits: core's constants, beside the
 # maxima, since core's suites measure it (stepW2-X-plan §4 X0.3).
@@ -52,18 +54,18 @@ const
   CtlBinding* = "logosctl"
   CliInstance* = "lcn_call" ## [G343] the CLI module's instance id and name
   CliModule* = "lcn_call"
-  UiBridgeInstance* = "basecamp_bridge" ## [BC-C1/BC-C2] Basecamp bridge instance
-  UiInspectorInstance* = "basecamp_inspector" ## [BC-C2] Basecamp inspector instance
-  UiBridgeModule* = "basecamp_bridge"
+  ShellInstance* = "basecamp_shell"
+    ## [G967 on] the shell's own consumer instance of basecamp_view (`ui_views`)
+  ViewModule* = "basecamp_view" ## [G967 on] Basecamp's presentation relay
   PmInstance* = "package_manager"
     ## [G491] the Package Manager's reserved instance id, which logosd composes
   PmModule* = PackageManagerModule ## [SPEC RUNTIME l.293; PM App A]
   ReservedInstances* = [
-    OrchestratorInstance, AuthorityInstance, CtlInstance, CliInstance, UiBridgeInstance,
-    UiInspectorInstance, LoaderInstanceId, PmInstance,
+    OrchestratorInstance, AuthorityInstance, CtlInstance, CliInstance, ShellInstance,
+    LoaderInstanceId, PmInstance,
   ]
   ReservedModules* = [
-    LoaderModuleName, AuthorityModule, CtlModule, CliModule, UiBridgeModule,
+    LoaderModuleName, AuthorityModule, CtlModule, CliModule, ViewModule,
     OrchestratorModule, PmModule,
   ]
   SystemPrefix* = "logos_"
@@ -85,10 +87,14 @@ const
   DefaultCliWorkers* = 8 ## [G344] `cli`
   MaxCliStreams* = 64
   DefaultCliStreams* = 8
-  DefaultUiBridgeConnections* = 16
-  MaxUiBridgeConnections* = 64
-  DefaultUiBridgeSessions* = 32
-  MaxUiBridgeSessions* = 128
+  MaxViewsPackages* = 256
+    ## [IMPL] `ui_views.system_packages`, `ui_views.in_process`, and
+    ## `ui_views.in_process_packages`, each
+  PackageSignerKeyLen* = 48 ## [G1050] PKG's `package_signer.public_key`
+  MaxIntentsRoots* = 64 ## [IMPL] `ui_views.intents`'s presenter roots
+  MaxBuiltinApps* = 16 ## [IMPL] `ui_views.builtin_apps`
+  BuiltinPairDomain* = "logos-core-nim.builtin-view-pair.v1"
+    ## [G984] the domain of a built-in app's pair id
   DefaultRouteIdleMs* = 600_000 ## [G348] ten minutes
   MinRouteIdleMs* = 1_000
   MaxRouteIdleMs* = 86_400_000
@@ -117,16 +123,37 @@ type
     socketDir*: string ## empty: `run/`
     workers*, streams*, idleTimeoutMs*, routeIdleMs*: int
 
-  UiBridgeSettings* = object
-    ## [BC-C1/BC-C2] the basecamp_bridge / basecamp_inspector instances
+  IntentsTarget* = object ## [G967 on] `ui_views.intents`
+    instance*: string
+    root*: seq[byte]
+    methods*, events*: seq[seq[byte]] ## the presenter's declaration roots
+    requester*: seq[seq[byte]]
+      ## the requester methods basecamp_shell may call too (`requester_methods`)
+    module*: Opt[string]
+      ## [G985] its `modules` entry's module, when it is one: S21 names it
+
+  BuiltinApp* = object ## [G984] one `ui_views.builtin_apps` entry, checked
+    app*, backend*: string
+    module*: string ## the backend's module, from its `modules` entry
+    root*: seq[byte] ## the backend's primary contract root, the view's one target
+    pair*: string ## logosd's, from the app's name: stable across starts
+    view*: string ## logosd's id of the app's view instance
+
+  InProcessPackage* = object
+    ## [G1050] one `ui_views.in_process_packages` entry: the mark holds while
+    ## the package's backend runs under this signer's key.
+    package*: string
+    signer*: seq[byte] ## the package signer's public key, 48 bytes
+
+  UiViewsSettings* = object ## [G967 on] the `ui_views` section, checked
     artifact*: Opt[LcnAppArtifact] ## none: the library installed with logosd
     socketDir*: string ## empty: `run/`
-    inspectorSocketDir*: string ## empty: `run/`
-    maxConnections*, maxSessionsPerConn*, idleTimeoutMs*: int
-    allowAdminOps*: bool
-    inspector*: bool
+    idleTimeoutMs*: int
     autoStart*: bool
-    allowedTargets*: seq[LcnDcUiBridgeTarget]
+    systemPackages*, inProcess*: seq[string]
+    inProcessPackages*: seq[InProcessPackage] ## [G1050]
+    intents*: Opt[IntentsTarget]
+    builtinApps*: seq[BuiltinApp] ## [G984]
 
   StoreSettings* = object ## [G301] the call-evidence store
     maxRecords*: int
@@ -186,6 +213,12 @@ type
     limitsOrigin*: LimitsOrigin
     allowRuntimePins*: bool
       ## [5-8] offline opt-in for runtime package pins (`package_manager.allow_runtime_pins`)
+    catalogProvider*: string
+      ## [G988] the provider instance of the catalog's binding
+      ## (`package_manager.catalog.storage`): S22's one storage provider
+    readers*: seq[string]
+      ## [G988] `package_manager.readers` as written; empty when absent (the
+      ## defaults are never a built-in app's backend, so S22 reads this list)
 
   PrepSettings* = object
     ## [IMPL-DECISION G568] The checked preparations (DECISIONS G562): P7's
@@ -199,7 +232,7 @@ type
     prep*: PrepSettings ## [G568] `orchestration.preparations`, `prepare_grace_ms`
     ctl*: CtlSettings
     cli*: CliSettings
-    uiBridge*: Opt[UiBridgeSettings] ## [BC-C1/BC-C2] the `ui_bridge` section, checked
+    uiViews*: Opt[UiViewsSettings] ## [G967 on] the `ui_views` section, checked
     pm*: Opt[PmSettings] ## [G399] the `package_manager` section, checked
     production*: bool ## the trust file's development switch is off
     store*: Opt[StoreSettings]
@@ -207,10 +240,28 @@ type
     remote*: RemoteSettings
 
 func isReservedInstance*(id: string): bool =
+  ## [G975] No prefix: a view instance's id is the Runtime's (RUNTIME l.3492),
+  ## and which app it serves comes from the pair record alone.
   id in ReservedInstances
 
 func isReservedModule*(name: string): bool =
   name in ReservedModules
+
+func builtinPairOf*(app: string): string =
+  ## [G984] A built-in app's pair id: the first 4 bytes of BLAKE3 over the
+  ## domain, a zero byte and the app's name, as 8 lowercase hex digits.
+  var b: seq[byte]
+  for ch in BuiltinPairDomain:
+    b.add(byte(ch))
+  b.add(0'u8)
+  for ch in app:
+    b.add(byte(ch))
+  let d = blake3(b)
+  toHex(d[0 ..< 4])
+
+func builtinViewOf*(pair: string): string =
+  ## [G984] A built-in app's view instance: logosd's id, no app name in it.
+  ViewModule & "_" & pair
 
 proc decodeDaemonConfig*(bytes: openArray[byte]): Result[LcnDaemonConfig, string] =
   ## Check 1: one deterministic-CBOR value, nothing after it, matching the
@@ -619,6 +670,7 @@ proc checkPackageManager(
     return err("package_manager.storage holds no binding")
   var names = initHashSet[string]()
   var providers: seq[string]
+  var catalogProvider = ""
   for b in p.storage:
     let w = "package_manager.storage: binding " & b.binding
     if names.containsOrIncl(b.binding):
@@ -632,6 +684,8 @@ proc checkPackageManager(
     if not byId.getOrDefault(b.instance).isHosted:
       return err(w & ": " & b.instance & " is not hosted_dynamic")
     providers.add(b.instance)
+    if b.binding == p.catalog.storage:
+      catalogProvider = b.instance
   if p.catalog.storage notin names:
     return
       err("package_manager.catalog.storage: " & p.catalog.storage & " is not a binding")
@@ -658,6 +712,8 @@ proc checkPackageManager(
         resolverLimits: checked.resolverLimits,
         limitsOrigin: origin,
         allowRuntimePins: p.allow_runtime_pins.get(false),
+        catalogProvider: catalogProvider,
+        readers: p.readers.get(@[]),
       )
     )
   )
@@ -757,50 +813,230 @@ proc checkCli(dc: LcnDaemonConfig): Result[CliSettings, string] =
       return err("cli.route_idle_ms must be 1000 to 86400000")
   ok(c)
 
-proc checkUiBridge(dc: LcnDaemonConfig): Result[Opt[UiBridgeSettings], string] =
-  ## [BC-C1/BC-C2/BC-C10] Validates the optional `ui_bridge` section.
-  if dc.ui_bridge.isNone:
-    return ok(Opt.none(UiBridgeSettings))
-  let x = dc.ui_bridge.get
-  var c = UiBridgeSettings(
-    maxConnections: DefaultUiBridgeConnections,
-    maxSessionsPerConn: DefaultUiBridgeSessions,
-    idleTimeoutMs: DefaultIdleTimeoutMs,
-    allowAdminOps: x.allow_admin_ops.get(true),
-    inspector: x.inspector.get(false),
-    autoStart: x.auto_start.get(false),
+proc checkPackageNames(
+    names: Opt[seq[string]], what: string
+): Result[seq[string], string] =
+  var seen = initHashSet[string]()
+  for n in names.get(@[]):
+    if seen.containsOrIncl(n):
+      return err(what & " names " & n & " twice")
+  if seen.len > MaxViewsPackages:
+    return err(what & " names more than " & $MaxViewsPackages & " packages")
+  ok(names.get(@[]))
+
+proc checkInProcess(x: LcnDcUiViews, c: var UiViewsSettings): Result[void, string] =
+  ## [G1050; Fable's ruling on the QML write hole, point 5] A view in the
+  ## shell's process is not confined: it can do what the person can, such as
+  ## read and write their files, start programs and reach the network. A
+  ## built-in app is marked by its name, which no package may take (G984). A
+  ## package is marked with its signer's key, so another publisher's package of
+  ## the same name is never marked.
+  var builtin = initHashSet[string]()
+  for b in c.builtinApps:
+    builtin.incl(b.app)
+  for n in c.inProcess:
+    if n notin builtin:
+      return err(
+        "ui_views.in_process names " & n &
+          ", which is no built-in app; a package is marked in " &
+          "ui_views.in_process_packages, with its signer's key"
+      )
+  let xs = x.in_process_packages.get(@[])
+  if xs.len > MaxViewsPackages:
+    return err(
+      "ui_views.in_process_packages names more than " & $MaxViewsPackages & " packages"
+    )
+  var seen = initHashSet[string]()
+  for e in xs:
+    if seen.containsOrIncl(e.package):
+      return err("ui_views.in_process_packages names " & e.package & " twice")
+    if e.package in builtin:
+      return err(
+        "ui_views.in_process_packages names " & e.package &
+          ", a built-in app's name; ui_views.in_process marks a built-in app"
+      )
+    if e.signer.len != PackageSignerKeyLen:
+      return err(
+        "ui_views.in_process_packages: " & e.package & "'s signer is not a " &
+          $PackageSignerKeyLen & "-byte public key"
+      )
+    c.inProcessPackages.add(InProcessPackage(package: e.package, signer: e.signer))
+  ok()
+
+proc checkRoots(xs: seq[seq[byte]], what: string): Result[void, string] =
+  if xs.len > MaxIntentsRoots:
+    return err(what & " holds more than " & $MaxIntentsRoots & " roots")
+  var seen = initHashSet[seq[byte]]()
+  for x in xs:
+    if x.len != 32:
+      return err(what & " holds a root that is not 32 bytes")
+    if seen.containsOrIncl(x):
+      return err(what & " holds a root twice")
+  ok()
+
+proc checkBuiltinApps(
+    dc: LcnDaemonConfig, xs: seq[LcnDcBuiltinApp], c: var UiViewsSettings
+): Result[void, string] =
+  ## [G984; Fable's basecamp-builtin-backends ruling, item 2] Each built-in
+  ## app's backend is a hosted_dynamic `modules` entry, not package-backed and
+  ## not reserved; each app and each backend appears once; its view's id is
+  ## logosd's and no `modules` entry takes it.
+  if xs.len > MaxBuiltinApps:
+    return err("ui_views.builtin_apps names more than " & $MaxBuiltinApps & " apps")
+  var apps, backends, pairs = initHashSet[string]()
+  for b in xs:
+    let what = "ui_views.builtin_apps: " & b.app
+    if apps.containsOrIncl(b.app):
+      return err("ui_views.builtin_apps names the app " & b.app & " twice")
+    if backends.containsOrIncl(b.backend):
+      return err("ui_views.builtin_apps names the backend " & b.backend & " twice")
+    if b.backend.isReservedInstance:
+      return err(what & ": its backend " & b.backend & " is a reserved instance id")
+    # [Fable's Stage 2 review] S20 gives a built-in app's view its backend's
+    # whole contract: never the intents module's, whose presenter methods are
+    # basecamp_shell's alone.
+    if c.intents.isSome and b.backend == c.intents.get.instance:
+      return
+        err(what & ": its backend " & b.backend & " is ui_views.intents's instance")
+    if b.contract_root.len != 32:
+      return err(what & ": contract_root must be 32 bytes")
+    var entry = Opt.none(LcnAppModule)
+    for m in dc.modules.get(@[]):
+      if m.instance == b.backend:
+        entry = Opt.some(m)
+    if entry.isNone:
+      return err(what & ": its backend " & b.backend & " is not a modules entry")
+    case entry.get.implementation.kind
+    of LcnAppImplementationKind.Process_hosted_dynamic,
+        LcnAppImplementationKind.Sandbox_hosted_dynamic:
+      discard
+    of LcnAppImplementationKind.Process_package,
+        LcnAppImplementationKind.Sandbox_package:
+      return err(
+        what & ": its backend " & b.backend &
+          " is package-backed; a built-in app's backend is a deployment module"
+      )
+    else:
+      return err(what & ": its backend " & b.backend & " is not hosted_dynamic")
+    # [G1038; Fable's basecamp-ui review, question 4] Absent or different: the
+    # Runtime's record of the backend expects only what its entry states, so
+    # with no primary_contract there S20's route by contract_root has no
+    # candidate.
+    if entry.get.primary_contract.isNone:
+      return err(
+        what & ": its backend's modules entry states no primary_contract; " &
+          "contract_root is not its backend's primary contract"
+      )
+    if entry.get.primary_contract.get.schema_root != b.contract_root:
+      return err(what & ": contract_root is not its backend's primary contract")
+    let pair = builtinPairOf(b.app)
+    if pairs.containsOrIncl(pair):
+      return err(what & ": its pair id is another built-in app's; rename one")
+    let view = builtinViewOf(pair)
+    for m in dc.modules.get(@[]):
+      if m.instance == view:
+        return err(what & ": the modules entry " & view & " takes its view's id")
+    c.builtinApps.add(
+      BuiltinApp(
+        app: b.app,
+        backend: b.backend,
+        module: entry.get.module,
+        root: b.contract_root,
+        pair: pair,
+        view: view,
+      )
+    )
+  ok()
+
+proc checkUiViews(dc: LcnDaemonConfig): Result[Opt[UiViewsSettings], string] =
+  ## [G967 on] The optional `ui_views` section.
+  if dc.ui_views.isNone:
+    return ok(Opt.none(UiViewsSettings))
+  let x = dc.ui_views.get
+  var c = UiViewsSettings(
+    idleTimeoutMs: DefaultIdleTimeoutMs, autoStart: x.auto_start.get(false)
   )
   if x.artifact.isSome:
     if not isAbsolute(x.artifact.get.local_path):
-      return err("ui_bridge.artifact.local_path must be an absolute path")
-    if x.artifact.get.id != BasecampBridgeArtifactId:
+      return err("ui_views.artifact.local_path must be an absolute path")
+    if x.artifact.get.id != BasecampViewArtifactId:
       return err(
-        "ui_bridge.artifact.id must be " & BasecampBridgeArtifactId &
+        "ui_views.artifact.id must be " & BasecampViewArtifactId &
           ", the companion library's id"
       )
     c.artifact = x.artifact
   if x.socket_dir.isSome:
     if not isAbsolute(x.socket_dir.get):
-      return err("ui_bridge.socket_dir must be an absolute path")
+      return err("ui_views.socket_dir must be an absolute path")
     c.socketDir = x.socket_dir.get
-  if x.inspector_socket_dir.isSome:
-    if not isAbsolute(x.inspector_socket_dir.get):
-      return err("ui_bridge.inspector_socket_dir must be an absolute path")
-    c.inspectorSocketDir = x.inspector_socket_dir.get
-  if x.max_connections.isSome:
-    c.maxConnections = int(x.max_connections.get)
-    if c.maxConnections < 1 or c.maxConnections > MaxUiBridgeConnections:
-      return err("ui_bridge.max_connections must be 1 to 64")
-  if x.max_sessions_per_conn.isSome:
-    c.maxSessionsPerConn = int(x.max_sessions_per_conn.get)
-    if c.maxSessionsPerConn < 1 or c.maxSessionsPerConn > MaxUiBridgeSessions:
-      return err("ui_bridge.max_sessions_per_conn must be 1 to 128")
   if x.idle_timeout_ms.isSome:
     c.idleTimeoutMs = int(x.idle_timeout_ms.get)
     if c.idleTimeoutMs < MinIdleTimeoutMs or c.idleTimeoutMs > MaxIdleTimeoutMs:
-      return err("ui_bridge.idle_timeout_ms must be 100 to 600000")
-  if x.allowed_targets.isSome:
-    c.allowedTargets = x.allowed_targets.get
+      return err("ui_views.idle_timeout_ms must be 100 to 600000")
+  c.systemPackages = ?checkPackageNames(x.system_packages, "ui_views.system_packages")
+  c.inProcess = ?checkPackageNames(x.in_process, "ui_views.in_process")
+  if x.intents.isSome:
+    let i = x.intents.get
+    if i.instance.isReservedInstance:
+      return
+        err("ui_views.intents.instance " & i.instance & " is a reserved instance id")
+    if i.contract_root.len != 32:
+      return err("ui_views.intents.contract_root must be 32 bytes")
+    if i.presenter_methods.len == 0:
+      return err("ui_views.intents.presenter_methods names no method")
+    ?checkRoots(i.presenter_methods, "ui_views.intents.presenter_methods")
+    ?checkRoots(i.presenter_events.get(@[]), "ui_views.intents.presenter_events")
+    # [Fable's ruling on the shell's own intents, (D)] Present, it names at least
+    # one method, and none the presenter list already holds.
+    if i.requester_methods.isSome:
+      if i.requester_methods.get.len == 0:
+        return err("ui_views.intents.requester_methods names no method")
+      ?checkRoots(i.requester_methods.get, "ui_views.intents.requester_methods")
+      for r in i.requester_methods.get:
+        if r in i.presenter_methods:
+          return err(
+            "ui_views.intents.requester_methods names a root presenter_methods holds"
+          )
+    var module = Opt.none(string)
+    var states = false
+    for m in dc.modules.get(@[]):
+      if m.instance == i.instance:
+        module = Opt.some(m.module)
+        if m.primary_contract.isSome and
+            m.primary_contract.get.schema_root == i.contract_root:
+          states = true
+        for c in m.implements.get(@[]):
+          if c.schema_root == i.contract_root:
+            states = true
+    # [Fable's Stage 2 review, fix 8] The instance is a `modules` entry: S21,
+    # which keeps its configuration the deployment's, exists only then (G985,
+    # condition 1). Managed mode writes the entry.
+    if module.isNone:
+      return err(
+        "ui_views.intents.instance " & i.instance & " is not a modules entry; " &
+          "its presenter and requesters are configured there"
+      )
+    # [IMPL; basecamp-ui's finding] The entry states contract_root, as its
+    # primary contract or one it implements: the Runtime's record of the
+    # instance expects only what the entry states, so a route by that root
+    # would have no candidate and the shell's first call would fail.
+    if not states:
+      return err(
+        "ui_views.intents.contract_root is not a contract the modules entry " &
+          i.instance & " states (its primary_contract or implements)"
+      )
+    c.intents = Opt.some(
+      IntentsTarget(
+        instance: i.instance,
+        root: i.contract_root,
+        methods: i.presenter_methods,
+        events: i.presenter_events.get(@[]),
+        requester: i.requester_methods.get(@[]),
+        module: module,
+      )
+    )
+  ?checkBuiltinApps(dc, x.builtin_apps.get(@[]), c)
+  ?checkInProcess(x, c)
   ok(Opt.some(c))
 
 proc checkAudit(
@@ -1103,7 +1339,7 @@ proc checkDaemonConfig*(
   let hooks = ?checkGates(dc, trust, hooksBuild)
   let ctl = ?checkCtl(dc)
   let cli = ?checkCli(dc)
-  let uiBridge = ?checkUiBridge(dc)
+  let uiViews = ?checkUiViews(dc)
   let store = ?checkAudit(dc, checkKey)
   let remote = ?checkRemote(dc)
   let prep = ?checkPreparations(dc)
@@ -1113,7 +1349,7 @@ proc checkDaemonConfig*(
       prep: prep,
       ctl: ctl,
       cli: cli,
-      uiBridge: uiBridge,
+      uiViews: uiViews,
       pm: pm,
       production: not trust.file.development,
       store: store,

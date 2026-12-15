@@ -48,7 +48,7 @@
 
 {.push raises: [], gcsafe.}
 
-import std/[atomics, locks, monotimes, os, times]
+import std/[algorithm, atomics, locks, monotimes, os, strutils, times]
 import results
 import logos_sdk_common/abi/[checks, types]
 import logos_sdk_common/base/[entry, perthread, testhooks]
@@ -62,6 +62,8 @@ import
   ./[
     config, ctlwire, hoststats, logging, logosctl_kit, packagepins, pmreload, preparing
   ]
+import ./ui_views/[pairs, uiresource, viewsettings]
+from logos_core/runtime/plumbing import InstanceHandoffInfo
 
 when defined(posix):
   import std/posix except Stat
@@ -155,7 +157,7 @@ proc currentPinManager(): PinManager =
   cast[PinManager](pinManagerRef.load)
 
 proc setPmReloader*(rel: PmReloader) =
-  ## [O-BC1; BC-C7/BC-C9] logosd's online PM reloader handoff, before `runtimeStart`.
+  ## [IMPL-DECISION G966] logosd's online PM reloader handoff, before `runtimeStart`.
   pmReloaderRef.store(cast[pointer](rel))
 
 proc clearPmReloader*() =
@@ -222,6 +224,19 @@ when defined(lcnTestHooks):
     ## before its call.
     commandDelayMs.store(ms)
 
+  proc holdCreateForTests() =
+    ## [G1038] A test build's `create_module` through this socket waits
+    ## `LCN_TEST_CTL_CREATE_HOLD_MS` once it is in flight, before its call,
+    ## so that a test can send a pin meanwhile.
+    let ms =
+      try:
+        parseInt(getEnv("LCN_TEST_CTL_CREATE_HOLD_MS", "0"))
+      except ValueError:
+        0
+    if ms > 0:
+      logInfo("test hook: a create_module is held " & $ms & " ms in flight")
+      sleep(ms)
+
   proc holdInitForTests*(held: bool) =
     ## Holds `_MODULE_init` after its threads started and before `serving`.
     initHeld.store(held)
@@ -272,8 +287,19 @@ type
     workerThreads: ptr UncheckedArray[Thread[(ptr Server, int)]]
     started: int ## worker threads started
     acceptStarted: bool
+    checksThread: Thread[ptr Server] ## [G969] the start's checks
+    checksStarted: bool
     lastRefusal: MonoTime
     quiet: int ## refusals not logged since the last line
+    pinGate: Lock
+      ## [G1038] held by `set-package-pin` from its instance check to its
+      ## write, and briefly by a create entering or leaving `creating`
+    creating: ptr UncheckedArray[SharedBuf]
+      ## [G1038] per slot: the module of a `create_module` in flight through
+      ## this socket, or empty; `workers` slots, as a create holds a worker
+    creatingLost: int
+      ## [G1038] creates in flight with no slot (none expected): while any
+      ## is, every pin is refused
 
   CtlServer* = ref object ## The module instance.
     s: ptr Server
@@ -525,6 +551,39 @@ proc stopTarget(s: ptr Server, params: seq[byte]): Opt[(string, string)] =
     return Opt.none((string, string))
   Opt.some((q.module, r.modules[0].instance.get))
 
+proc retireCreated(s: ptr Server, instance: string): Result[void, string] =
+  ## [G967 on] Retires an instance this server's `create_module` just made and
+  ## nobody started: its execution revision from `list_modules`, its address
+  ## from `get_self`'s Runtime.
+  let selfReq = LogosNSRuntimeControlGetSelfRequest().encode.valueOr:
+    return err(error)
+  let me = rcCall(s, "get_self", selfReq, MaxDeadlineMs)
+  if me.code != ecOk:
+    return err("get_self: " & $me.code)
+  let self = LogosNSRuntimeControlGetSelfResponse.decode(me.response).valueOr:
+    return err("get_self does not decode: " & error)
+  let list = LogosNSRuntimeControlListModulesRequest(instance: Opt.some(instance)).encode.valueOr:
+    return err(error)
+  let lo = rcCall(s, "list_modules", list, MaxDeadlineMs)
+  if lo.code != ecOk:
+    return err("list_modules: " & $lo.code)
+  let r = LogosNSRuntimeControlListModulesResponse.decode(lo.response).valueOr:
+    return err("list_modules does not decode: " & error)
+  if r.modules.len != 1 or r.modules[0].execution.isNone:
+    return err("list_modules does not name " & instance & " with an execution revision")
+  let req = LogosNSRuntimeControlRetireModuleRequest(
+    target: LogosNSRuntimeModuleInstanceAddress(
+      module_instance_id: instance,
+      runtime_instance_id: self.consumer.runtime_instance_id,
+    ),
+    expected_execution_revision: r.modules[0].execution.get.revision,
+  ).encode.valueOr:
+    return err(error)
+  let ro = rcCall(s, "retire_module", req, MaxDeadlineMs)
+  if ro.code != ecOk:
+    return err("retire_module: " & $ro.code)
+  ok()
+
 proc stopAccepted(o: Outcome): bool =
   ## The Runtime took the stop: an answer carrying the module's state. An
   ## error, an error map or no answer is not (G564: an unknown outcome is
@@ -535,11 +594,839 @@ proc stopAccepted(o: Outcome): bool =
     return false
   r.kind == LogosNSRuntimeControlStopModuleResponseKind.Map_module_state
 
+proc instancesOf(
+    s: ptr Server, module: string
+): Result[seq[(string, LogosNSRuntimeControlStateKind)], string] =
+  ## Every instance of `module` with its state, through `list_modules`' pages.
+  var cursor = Opt.none(LogosNSRuntimeControlCursor)
+  var found: seq[(string, LogosNSRuntimeControlStateKind)]
+  while true:
+    let req = LogosNSRuntimeControlListModulesRequest(
+      module: Opt.some(module), cursor: cursor
+    ).encode.valueOr:
+      return err(error)
+    let o = rcCall(s, "list_modules", req, MaxDeadlineMs)
+    if o.code != ecOk:
+      return err("list_modules: " & o.message.get($o.code))
+    let r = LogosNSRuntimeControlListModulesResponse.decode(o.response).valueOr:
+      return err("list_modules does not decode: " & error)
+    for m in r.modules:
+      if m.module == module and m.instance.isSome:
+        found.add((m.instance.get, m.state.kind))
+    if r.next_cursor.isNone:
+      return ok(found)
+    cursor = r.next_cursor
+
+proc allInstances(s: ptr Server): Result[seq[string], string] =
+  ## [G1034] Every instance the Runtime lists, through `list_modules`' pages.
+  var cursor = Opt.none(LogosNSRuntimeControlCursor)
+  var found: seq[string]
+  while true:
+    let req = LogosNSRuntimeControlListModulesRequest(cursor: cursor).encode.valueOr:
+      return err(error)
+    let o = rcCall(s, "list_modules", req, MaxDeadlineMs)
+    if o.code != ecOk:
+      return err("list_modules: " & o.message.get($o.code))
+    let r = LogosNSRuntimeControlListModulesResponse.decode(o.response).valueOr:
+      return err("list_modules does not decode: " & error)
+    for m in r.modules:
+      if m.instance.isSome:
+        found.add(m.instance.get)
+    if r.next_cursor.isNone:
+      return ok(found)
+    cursor = r.next_cursor
+
+proc stateOf(
+    s: ptr Server, module, instance: string
+): Result[LogosNSRuntimeControlStateKind, string] =
+  for (i, st) in ?instancesOf(s, module):
+    if i == instance:
+      return ok(st)
+  err(instance & " is not an instance of " & module)
+
+proc stopToUnloaded(
+    s: ptr Server, module, instance: string, timeoutMs: int
+): Result[void, string] =
+  ## Stops `instance` unless it is `unloaded`, and waits for `unloaded` at most
+  ## `timeoutMs` (a stop completes once its Module Host lets go).
+  let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
+  var asked = false
+  while true:
+    let st = ?stateOf(s, module, instance)
+    if st == LogosNSRuntimeControlStateKind.Unloaded:
+      return ok()
+    if not asked and st != LogosNSRuntimeControlStateKind.Stopping:
+      let req = LogosNSRuntimeControlStopModuleRequest(
+        module: module, instance: Opt.some(instance)
+      ).encode.valueOr:
+        return err(error)
+      let o = rcCall(s, "stop_module", req, MaxDeadlineMs)
+      if not stopAccepted(o):
+        return err("stop_module: " & o.message.get($o.code))
+      asked = true
+    if s.isClosing:
+      return err("logosd is shutting down")
+    if getMonoTime() >= deadline:
+      return err(instance & " did not reach unloaded in " & $timeoutMs & " ms")
+    sleep(50)
+
 func shutdownRefused(o: Outcome): bool =
   ## The Runtime answered and did not take the shutdown; a timeout, a cancel or
   ## a transport error leaves it unknown, and the orchestrator's own limit ends
   ## the phase then (G563).
   o.code notin {ecOk, ecTimeout, ecCancelled, ecTransport}
+
+func clipped(m: string): string =
+  ## A reply's message holds at most 512 bytes (`ctl.cddl`): a longer one would
+  ## not encode, and the reply would never be sent. Cut on a UTF-8 boundary.
+  const Max = 512
+  if m.len <= Max:
+    return m
+  var n = Max - 3
+  while n > 0 and (uint8(m[n]) and 0xC0'u8) == 0x80'u8:
+    dec n
+  m[0 ..< n] & "..."
+
+# UI apps' view pairs (G975; plan §2.2; Fable's basecamp-stage2-points §4) ------------
+
+const
+  ViewStopMs = 30_000
+    ## [IMPL; Fable's §4 condition 1] how long a start waits for a view's host
+    ## to let go before that pair is left unusable, to be retried at its start
+  ViewRequestKeyPrefix = "logosd-view-"
+
+proc createsView(params: seq[byte]): bool =
+  ## A `create_module` of `basecamp_view`: logosd's own, never a client's.
+  let q = LogosNSRuntimeControlCreateModuleRequest.decode(params).valueOr:
+    return false
+  q.module == ViewModule
+
+proc builtinRefusal(
+    mgr: PinManager, instance = "", package = "", module = ""
+): Opt[string] =
+  ## [G984; Fable's ruling, item 9] A built-in app is a deployment module: no
+  ## online command retires, unpins or revokes it. It changes offline, with
+  ## `ui_views.builtin_apps`.
+  for b in mgr.builtinsOf:
+    if (instance.len > 0 and instance in [b.backend, b.view]) or
+        (package.len > 0 and package == b.app) or
+        (module.len > 0 and module in [b.module, b.app]):
+      return Opt.some(
+        "the built-in app " & b.app & " is a deployment module; it changes offline, " &
+          "with ui_views.builtin_apps"
+      )
+  Opt.none(string)
+
+func builtinNameRefusal(package: string): string =
+  "the package " & package & " has the name of a built-in app " &
+    "(ui_views.builtin_apps); nothing was created"
+
+proc builtinOfApp(mgr: PinManager, app: string): Opt[BuiltinApp] =
+  for b in mgr.builtinsOf:
+    if b.app == app:
+      return Opt.some(b)
+  Opt.none(BuiltinApp)
+
+proc retiresBuiltin(mgr: PinManager, params: seq[byte]): Opt[string] =
+  ## [G984] A client's `retire_module` of a built-in app's backend or view.
+  let q = LogosNSRuntimeControlRetireModuleRequest.decode(params).valueOr:
+    return Opt.none(string)
+  builtinRefusal(mgr, instance = q.target.module_instance_id)
+
+proc retiresView(s: ptr Server, params: seq[byte]): Result[bool, string] =
+  ## [G975] A `retire_module` whose target is a `basecamp_view` instance, by
+  ## the Runtime's record of it (never its name). Bytes that do not decode are
+  ## the Runtime's to refuse.
+  let q = LogosNSRuntimeControlRetireModuleRequest.decode(params).valueOr:
+    return ok(false)
+  let id = q.target.module_instance_id
+  if id == ShellInstance:
+    return ok(true)
+  let list = LogosNSRuntimeControlListModulesRequest(instance: Opt.some(id)).encode.valueOr:
+    return err(error)
+  let lo = rcCall(s, "list_modules", list, MaxDeadlineMs)
+  if lo.code != ecOk:
+    return err("list_modules: " & lo.message.get($lo.code))
+  let r = LogosNSRuntimeControlListModulesResponse.decode(lo.response).valueOr:
+    return err("list_modules does not decode: " & error)
+  for m in r.modules:
+    if m.instance == Opt.some(id) and m.module == ViewModule:
+      return ok(true)
+  ok(false)
+
+proc createView(s: ptr Server, pair: string): Result[string, string] =
+  ## logosd's own `create_module` of `basecamp_view`, through the composed
+  ## declaration: the Runtime gives the id (RUNTIME l.3492).
+  let req = LogosNSRuntimeControlCreateModuleRequest(
+    module: ViewModule, request_key: ViewRequestKeyPrefix & pair
+  ).encode.valueOr:
+    return err(error)
+  let o = rcCall(s, "create_module", req, MaxDeadlineMs)
+  if o.code != ecOk:
+    return err("create_module of " & ViewModule & ": " & o.message.get($o.code))
+  let r = LogosNSRuntimeControlCreateModuleResponse.decode(o.response).valueOr:
+    return err("create_module's answer does not decode: " & error)
+  if r.kind != LogosNSRuntimeControlCreateModuleResponseKind.Map_instance_module:
+    return err(
+      "create_module of " & ViewModule & " was refused: " &
+        $r.arm_Map_error.error.code.kind
+    )
+  ok(r.arm_Map_instance_module.instance)
+
+proc viewSettings(
+    s: ptr Server, mgr: PinManager, pair: string, backend: InstanceHandoffInfo
+): Result[seq[byte], string] =
+  ## [G975, G976] A view's settings, from its pair and its backend's verified
+  ## handoff: one target, the backend, by its primary contract root, with the
+  ## whole contract (its grant decides what passes). They select; the grant
+  ## authorizes (Fable's §4 condition 3).
+  if backend.primaryContract.isNone:
+    return err(backend.instance & " has no primary contract")
+  encodeSettings(
+    BasecampViewSettings(
+      socket: viewSocketPath(mgr.sessionOf, pair),
+      shape:
+        BasecampViewSettingsShapeChoice(kind: BasecampViewSettingsShapeChoiceKind.View),
+      deployment: BasecampViewSettingsDeploymentChoice(
+        kind:
+          if s.production:
+            BasecampViewSettingsDeploymentChoiceKind.Production
+          else:
+            BasecampViewSettingsDeploymentChoiceKind.Non_production
+      ),
+      targets: @[
+        BasecampViewTarget(
+          name: "backend",
+          instance: backend.instance,
+          contract_root: @(backend.primaryContract.get),
+        )
+      ],
+      idle_timeout_ms: uint32(mgr.viewIdleMsOf),
+    )
+  )
+
+proc retireView(s: ptr Server, view: string): Result[void, string] =
+  ## Stops (bounded) and retires a view instance; one the Runtime no longer
+  ## has is gone already.
+  var found = false
+  for (i, _) in ?instancesOf(s, ViewModule):
+    if i == view:
+      found = true
+  if not found:
+    return ok()
+  ?stopToUnloaded(s, ViewModule, view, ViewStopMs)
+  retireCreated(s, view)
+
+proc writePair(mgr: PinManager, pair: LcnViewPair): Result[void, string] =
+  let sess = mgr.sessionOf
+  var doc = ?readViewPairs(sess)
+  let i = doc.find(pair.pair)
+  if i < 0:
+    doc.pairs.add(pair)
+  else:
+    doc.pairs[i] = pair
+  writeViewPairs(sess, doc)
+
+proc dropPair(s: ptr Server, mgr: PinManager, pair: string, view: Opt[string]): string =
+  ## Takes away what a pairing made, in the crash table's order: the view,
+  ## its grant, then the pair. Returns what failed, "" when nothing did.
+  var failed: seq[string]
+  if view.isSome:
+    retireView(s, view.get).isOkOr:
+      failed.add("retiring " & view.get & ": " & error)
+    mgr.revokeGrantsOf(view.get).isOkOr:
+      failed.add("revoking " & view.get & "'s grant: " & error)
+  if failed.len == 0:
+    let sess = mgr.sessionOf
+    let read = readViewPairs(sess)
+    if read.isErr:
+      failed.add("view-pairs.cbor: " & read.error)
+    else:
+      var doc = read.get
+      let i = doc.find(pair)
+      if i >= 0:
+        doc.pairs.delete(i)
+        writeViewPairs(sess, doc).isOkOr:
+          failed.add("view-pairs.cbor: " & error)
+    mgr.dropPairStatus(pair)
+  failed.join("; ")
+
+type PairPlan = object
+  app: Opt[UiApp]
+  pair: string ## the `creating` pair this create wrote; "" when none
+  existing: Opt[LcnViewPair] ## the app's pair before this create
+
+proc planPairing(mgr: PinManager, params: seq[byte]): Result[PairPlan, string] =
+  ## [G977; plan §2.2 steps 1-2] Under `lockPairs`, before a `create_module`
+  ## reaches the Runtime. A pinned package's UI resource is read verified
+  ## (nothing written); for a UI app the pair is written `creating`.
+  let q = LogosNSRuntimeControlCreateModuleRequest.decode(params).valueOr:
+    return ok(PairPlan()) # the Runtime refuses it
+  let pin = ?mgr.pinOf(q.module)
+  if pin.isNone:
+    return ok(PairPlan())
+  if mgr.builtinOfApp(pin.get.package).isSome:
+    # [G984; Fable's ruling, item 5] a pin set before the app was configured
+    return err(builtinNameRefusal(pin.get.package))
+  let app = ?mgr.uiAppOf(q.module, pin.get)
+  if app.isNone:
+    return ok(PairPlan())
+  let sess = mgr.sessionOf
+  var doc = ?readViewPairs(sess)
+  let existing = doc.pairOfApp(app.get.package)
+  if existing.isSome:
+    return ok(PairPlan(app: app, existing: existing))
+  var configured: seq[string]
+  for b in mgr.builtinsOf:
+    configured.add(b.pair)
+  let id = ?newPairId(doc, configured)
+  doc.pairs.add(
+    LcnViewPair(
+      pair: id,
+      app: app.get.package,
+      socket: socketOf(id),
+      commitment: pin.get.expected_manifest_root.get,
+      state: stateOf(LcnViewPairStateKind.Creating),
+    )
+  )
+  ?writeViewPairs(sess, doc)
+  ok(PairPlan(app: app, pair: id))
+
+proc completePairing(
+    s: ptr Server,
+    mgr: PinManager,
+    plan: PairPlan,
+    backend: string,
+    view: var Opt[string],
+): Result[void, string] =
+  ## [plan §2.2 steps 3-6; Fable's §4 condition 4] After the backend's create
+  ## and its check: the pair names the backend; the view is created and its
+  ## id written; its input set; its grant issued and recorded; the pair
+  ## `ready`. A crash anywhere before `ready` leaves a `creating` pair, which
+  ## the next start removes with its view.
+  let sess = mgr.sessionOf
+  let doc = ?readViewPairs(sess)
+  let i = doc.find(plan.pair)
+  if i < 0:
+    return err("the pair " & plan.pair & " is gone from view-pairs.cbor")
+  var pair = doc.pairs[i]
+  let h = ?mgr.handoffOf(backend)
+  # [Fable's Stage 2 review, fix 6] The backend carries the commitment whose UI
+  # resource the plan read: a pin set in between (`set-package-pin` does not
+  # take the pairs lock) gives another, and no view is made for it.
+  if @(h.manifestCommitment.valueRoot) != pair.commitment:
+    return err(
+      "its backend " & backend & " carries another manifest commitment than the " &
+        "one whose UI resource was read; the pin changed during the create"
+    )
+  pair.backend = Opt.some(backend)
+  ?mgr.writePair(pair)
+  let settings = ?viewSettings(s, mgr, pair.pair, h)
+  ?ensureViewsDir(sess)
+  view = Opt.some(?createView(s, pair.pair))
+  pair.view = view
+  ?mgr.writePair(pair)
+  ?mgr.setViewInput(view.get, settings)
+  ?mgr.issueViewGrant(view.get, h)
+  pair.state = stateOf(LcnViewPairStateKind.Ready)
+  ?mgr.writePair(pair)
+  mgr.setPairStatus(pair.pair, true)
+  logInfo(
+    "view pair " & pair.pair & ": " & pair.app & " paired, backend " & backend &
+      ", view " & view.get
+  )
+  ok()
+
+proc provisionView(
+    s: ptr Server, mgr: PinManager, pair: LcnViewPair, waitMs: int
+): Result[void, string] =
+  ## [G975; Fable's §4 conditions 1 and 4] A `ready` pair checked, then its
+  ## view's input set: both instances exist, the view is an instance of
+  ## `basecamp_view`, its grant is recorded, the backend's verified handoff
+  ## carries the pair's commitment. An `error` view is stopped first; a view
+  ## whose host still holds its lock is waited for `waitMs` at most.
+  let view = pair.view.get
+  let backend = pair.backend.get
+  var viewState = Opt.none(LogosNSRuntimeControlStateKind)
+  for (i, st) in ?instancesOf(s, ViewModule):
+    if i == view:
+      viewState = Opt.some(st)
+  if viewState.isNone:
+    return err("its view " & view & " is not an instance of " & ViewModule)
+  let h = mgr.handoffOf(backend).valueOr:
+    return err("its backend " & backend & ": " & error)
+  if @(h.manifestCommitment.valueRoot) != pair.commitment:
+    return err("its backend " & backend & " no longer carries the approved commitment")
+  if mgr.grantsOn and (?mgr.viewGrantsOf(view)).len == 0:
+    return err("its view " & view & " has no recorded grant")
+  let settings = ?viewSettings(s, mgr, pair.pair, h)
+  if viewState.get != LogosNSRuntimeControlStateKind.Unloaded:
+    ?stopToUnloaded(s, ViewModule, view, waitMs)
+  ?ensureViewsDir(mgr.sessionOf)
+  ?mgr.setViewInput(view, settings)
+  ok()
+
+proc sweepPairs(s: ptr Server, mgr: PinManager) =
+  ## [G975; plan §2.2; Fable's §4 conditions 1 and 4] At each logosd start,
+  ## off the start's path: `creating` pairs are removed with their views,
+  ## `removing` ones finished; each `ready` pair is checked and its view's
+  ## input set (unusable, with the reason, when that fails); then every
+  ## instance of `basecamp_view` other than `basecamp_shell` that no `ready`
+  ## pair names is retired. The module is read from the Runtime's record,
+  ## never from an id.
+  var found = instancesOf(s, ViewModule)
+  var tries = 0
+  while found.isErr and tries < 600 and not s.isClosing:
+    sleep(100)
+    inc tries
+    found = instancesOf(s, ViewModule)
+  if found.isErr:
+    logWarn("view pairs: start check: " & found.error)
+    return
+  mgr.lockPairs()
+  defer:
+    mgr.unlockPairs()
+  let sess = mgr.sessionOf
+  let read = readViewPairs(sess)
+  if read.isErr:
+    logWarn("view pairs: start check: " & read.error & "; no pair is usable")
+    return
+  for p in read.get.pairs:
+    if s.isClosing:
+      return
+    case p.state.kind
+    of LcnViewPairStateKind.Creating, LcnViewPairStateKind.Removing:
+      let failed = dropPair(s, mgr, p.pair, p.view)
+      if failed.len == 0:
+        logInfo(
+          "view pairs: start check: removed the " & $p.state.kind & " pair " & p.pair &
+            " of " & p.app
+        )
+      else:
+        logWarn(
+          "view pairs: start check: the " & $p.state.kind & " pair " & p.pair & " of " &
+            p.app & ": " & failed
+        )
+    of LcnViewPairStateKind.Ready:
+      let done = provisionView(s, mgr, p, ViewStopMs)
+      if done.isOk:
+        mgr.setPairStatus(p.pair, true)
+      else:
+        mgr.setPairStatus(p.pair, false, done.error)
+        logWarn(
+          "view pairs: start check: pair " & p.pair & " of " & p.app & " is not usable: " &
+            done.error
+        )
+  let after = readViewPairs(sess).valueOr:
+    logWarn("view pairs: start check: " & error)
+    return
+  var named: seq[string]
+  for p in after.pairs:
+    if p.state.kind == LcnViewPairStateKind.Ready and p.view.isSome:
+      named.add(p.view.get)
+  for b in mgr.builtinsOf:
+    named.add(b.view) # [G984] a built-in app's view is composed, never swept
+  let now = instancesOf(s, ViewModule).valueOr:
+    logWarn("view pairs: start check: " & error)
+    return
+  for (i, _) in now:
+    if i == ShellInstance or i in named:
+      continue
+    let gone = retireView(s, i)
+    if gone.isOk:
+      discard mgr.revokeGrantsOf(i)
+      logWarn(
+        "view pairs: start check: retired " & i & ", a " & ViewModule &
+          " instance no pair names"
+      )
+    else:
+      logWarn("view pairs: start check: " & i & ", which no pair names: " & gone.error)
+
+proc checkViewStart(
+    s: ptr Server, mgr: PinManager, instance: string
+): Result[void, string] =
+  ## [G975] A view starts through `logosctl` only as a `ready` pair's view,
+  ## with its input set in this run; one the start left unusable is checked
+  ## and provisioned again here. `basecamp_shell` is composition's.
+  if instance == ShellInstance:
+    return ok()
+  for b in mgr.builtinsOf:
+    if b.view == instance:
+      # [G984] a built-in app's view: composed, its settings its protected input
+      ?ensureViewsDir(mgr.sessionOf)
+      return ok()
+  if not mgr.viewsOn:
+    return err("no pair names " & instance)
+  mgr.lockPairs()
+  defer:
+    mgr.unlockPairs()
+  let doc = ?readViewPairs(mgr.sessionOf)
+  let pair = doc.pairOfInstance(instance)
+  if pair.isNone or pair.get.view != Opt.some(instance) or
+      pair.get.state.kind != LcnViewPairStateKind.Ready:
+    return err("no ready pair names " & instance & " as its view")
+  let (usable, _) = mgr.pairStatusOf(pair.get.pair)
+  if usable:
+    return ok()
+  provisionView(s, mgr, pair.get, ViewStopMs).isOkOr:
+    mgr.setPairStatus(pair.get.pair, false, error)
+    return err(error)
+  mgr.setPairStatus(pair.get.pair, true)
+  ok()
+
+proc beginRemoval(
+    s: ptr Server, mgr: PinManager, app: string
+): Result[Opt[string], string] =
+  ## [G975; plan §2.2 uninstall] Under `lockPairs`: `app`'s pair to
+  ## `removing`, its view stopped and retired, its grant revoked. The pair
+  ## itself goes after the backend's own steps (`endRemoval`); a start that
+  ## finds `removing` finishes it.
+  let doc = ?readViewPairs(mgr.sessionOf)
+  let found = doc.pairOfApp(app)
+  if found.isNone:
+    return ok(Opt.none(string))
+  var pair = found.get
+  pair.state = stateOf(LcnViewPairStateKind.Removing)
+  ?mgr.writePair(pair)
+  mgr.setPairStatus(pair.pair, false, "being removed")
+  if pair.view.isSome:
+    ?retireView(s, pair.view.get)
+    ?mgr.revokeGrantsOf(pair.view.get)
+  logInfo("view pair " & pair.pair & " of " & app & ": removing")
+  ok(Opt.some(pair.pair))
+
+proc endRemoval(mgr: PinManager, pair: string): Result[void, string] =
+  let sess = mgr.sessionOf
+  var doc = ?readViewPairs(sess)
+  let i = doc.find(pair)
+  if i >= 0:
+    doc.pairs.delete(i)
+    ?writeViewPairs(sess, doc)
+  mgr.dropPairStatus(pair)
+  logInfo("view pair " & pair & ": removed")
+  ok()
+
+type Removal = object
+  held: bool ## `lockPairs` is held until `endAppRemoval`
+  pair: Opt[string]
+
+proc beginAppRemoval(
+    s: ptr Server, mgr: PinManager, app: Opt[string]
+): Result[Removal, string] =
+  ## [G975; plan §2.2 uninstall] Before an uninstall command's own steps
+  ## (`revoke-auto-grants`, `clear-package-pin`): `app`'s pair, if any, to
+  ## `removing`, its view retired and its grant revoked. A failure stops the
+  ## command before the backend's steps; the next start finishes the removal.
+  if app.isNone or not mgr.viewsOn:
+    return ok(Removal())
+  mgr.lockPairs()
+  let pair = beginRemoval(s, mgr, app.get).valueOr:
+    mgr.unlockPairs()
+    return err("the view pair of " & app.get & " could not be removed: " & error)
+  ok(Removal(held: true, pair: pair))
+
+proc endAppRemoval(mgr: PinManager, r: Result[Removal, string], backendOk: bool) =
+  ## After the backend's steps: the pair goes, last (plan §2.2). [Fable's
+  ## Stage 2 review, fix 5] Only when those steps succeeded (G975): after a
+  ## failure the pair stays `removing`, `view-pairs` shows it, and a retry of
+  ## the command or the next start finishes it.
+  if r.isErr or not r.get.held:
+    return
+  if r.get.pair.isSome:
+    if backendOk:
+      endRemoval(mgr, r.get.pair.get).isOkOr:
+        logWarn(
+          "view pair " & r.get.pair.get & ": " & error & "; the next start removes it"
+        )
+    else:
+      logWarn(
+        "view pair " & r.get.pair.get & ": left removing, as the backend's step " &
+          "failed; a retry or the next start finishes it"
+      )
+  mgr.unlockPairs()
+
+proc viewPairsOf(mgr: PinManager): Result[LcnCtlViewPairsResult, (ErrorCode, string)] =
+  ## [G975] `view-pairs`: the pair record as this run sees it; [G984] then
+  ## the built-in apps' configured pairs, always `ready` and usable.
+  let builtins = mgr.builtinsOf
+  if not mgr.viewsOn and builtins.len == 0:
+    return err(
+      (ecNotReady, "no view pairs: ui_views and a composed package_manager are needed")
+    )
+  let sess = mgr.sessionOf
+  var doc = LcnViewPairs()
+  if mgr.viewsOn:
+    doc = readViewPairs(sess).valueOr:
+      return err((ecModule, clipped("view-pairs.cbor: " & error)))
+  var res = LcnCtlViewPairsResult(revision: doc.revision, in_process: mgr.inProcessOf)
+  let marks = mgr.inProcessPackagesOf
+  for b in builtins:
+    res.pairs.add(
+      LcnCtlViewPair(
+        pair: b.pair,
+        app: b.app,
+        backend: Opt.some(b.backend),
+        view: Opt.some(b.view),
+        socket: viewSocketPath(sess, b.pair),
+        state: LcnCtlViewPairStateChoice(kind: LcnCtlViewPairStateChoiceKind.Ready),
+        usable: true,
+        configured: Opt.some(true),
+      )
+    )
+  for p in doc.pairs:
+    var (usable, reason) = mgr.pairStatusOf(p.pair)
+    let ready = p.state.kind == LcnViewPairStateKind.Ready
+    var mark = Opt.none(InProcessPackage)
+    for m in marks:
+      if m.package == p.app:
+        mark = Opt.some(m)
+    var h = Result[InstanceHandoffInfo, string].err("not read")
+    if ready and usable and p.backend.isSome:
+      # [G1034; Fable, basecamp-app-upgrade.md, condition 3] A raw
+      # remove_package, or `--even-if-held`, can take the backend's version
+      # away: its next start would fail, so the app is not usable.
+      # [G1050; Fable's Stage 2 recheck, addendum 2] Installed means the
+      # package the backend runs: after such a removal, another package of
+      # the same name and version (another publisher's, or other bytes) can
+      # be installed, and the app's files on disk are then not the ones its
+      # backend's handoff verified.
+      h = mgr.handoffOf(p.backend.get)
+      if h.isErr:
+        (usable, reason) = (false, "its backend's handoff cannot be read: " & h.error)
+      else:
+        let named = h.get.package & "@" & h.get.version
+        let rec = mgr.installedRecord(h.get.package, h.get.version)
+        if rec.isErr:
+          (usable, reason) = (false, rec.error)
+        elif rec.get.isNone:
+          (usable, reason) = (
+            false,
+            "its backend's package " & named &
+              " is not installed; installing that version again makes the app usable",
+          )
+        elif not runsInstalled(h.get, rec.get.get):
+          (usable, reason) = (
+            false,
+            "the installed " & named & " is not the package its backend runs " &
+              "(another manifest commitment or signer); installing the package " &
+              "it runs again makes the app usable",
+          )
+    if ready and usable and mark.isSome and markHolds(h.get, mark.get):
+      # [G1050; Fable's ruling on the QML write hole, point 5] The mark holds
+      # while the pair is ready and its backend runs the marked package under
+      # the mark's signer key: another publisher's package of the same name
+      # is not marked. [Fable's Stage 2 recheck, addendum 2] Only for a usable
+      # pair, so only while the installed record is the one the backend runs.
+      res.in_process.add(p.app)
+    res.pairs.add(
+      LcnCtlViewPair(
+        pair: p.pair,
+        app: p.app,
+        backend: p.backend,
+        view: p.view,
+        socket: viewSocketPath(sess, p.pair),
+        state: LcnCtlViewPairStateChoice(
+          kind:
+            case p.state.kind
+            of LcnViewPairStateKind.Creating: LcnCtlViewPairStateChoiceKind.Creating
+            of LcnViewPairStateKind.Ready: LcnCtlViewPairStateChoiceKind.Ready
+            of LcnViewPairStateKind.Removing: LcnCtlViewPairStateChoiceKind.Removing
+        ),
+        usable: ready and usable,
+        reason: (
+          if ready and usable or reason.len == 0: Opt.none(string)
+          else: Opt.some(clipped(reason))
+        ),
+      )
+    )
+  ok(res)
+
+func cmpHeld(a, b: LcnCtlHeldPackage): int =
+  cmp((a.package, a.version), (b.package, b.version))
+
+proc heldPackagesOf(
+    s: ptr Server, mgr: PinManager
+): Result[LcnCtlHeldPackagesResult, (ErrorCode, string)] =
+  ## [G1034; Fable, basecamp-app-upgrade.md, "The logosctl refusal",
+  ## condition 1] Each installed version something would start from: the
+  ## modules whose durable pins name it, read whether or not this run replays
+  ## them, and the Runtime's instances whose retained selection it is, in any
+  ## state (each can start again). Never a partial answer.
+  if mgr == nil:
+    return err((ecNotReady, "no package pins in this run"))
+  var res = LcnCtlHeldPackagesResult()
+  proc entryOf(res: var LcnCtlHeldPackagesResult, package, version: string): int =
+    for i, h in res.packages:
+      if h.package == package and h.version == version:
+        return i
+    res.packages.add(LcnCtlHeldPackage(package: package, version: version))
+    res.packages.high
+
+  let pins = mgr.pinsOf.valueOr:
+    return err((ecModule, clipped("the package pins cannot be read: " & error)))
+  for p in pins:
+    let i = res.entryOf(p.package, p.version)
+    if p.module notin res.packages[i].pins:
+      res.packages[i].pins.add(p.module)
+  let insts = allInstances(s).valueOr:
+    return err((ecModule, clipped(error)))
+  for inst in insts:
+    let h = mgr.handoffOf(inst)
+    if h.isErr:
+      if h.error in NotPackageBacked:
+        continue
+      return err((ecModule, clipped(inst & "'s handoff cannot be read: " & h.error)))
+    if h.get.package.len == 0 or h.get.version.len == 0:
+      continue
+    let i = res.entryOf(h.get.package, h.get.version)
+    if inst notin res.packages[i].instances:
+      res.packages[i].instances.add(inst)
+  for h in res.packages.mitems:
+    h.pins.sort()
+    h.instances.sort()
+  res.packages.sort(cmpHeld)
+  ok(res)
+
+proc appOfModule(mgr: PinManager, module: string): Opt[string] =
+  ## The app whose backend's module `module` is, by its pin's package.
+  ## [Fable's Stage 2 review] Only the backend's: another module pinned to the
+  ## same package leaves the pair alone. The module is the Runtime's record of
+  ## the pair's backend; a backend the Runtime no longer has is no app's, and
+  ## its pair goes with the package's.
+  if not mgr.viewsOn:
+    return Opt.none(string)
+  let pin = mgr.pinOf(module)
+  if pin.isErr or pin.get.isNone:
+    return Opt.none(string)
+  let app = pin.get.get.package
+  let doc = readViewPairs(mgr.sessionOf).valueOr:
+    return Opt.some(app)
+  let pair = doc.pairOfApp(app)
+  if pair.isNone or pair.get.backend.isNone:
+    return Opt.some(app)
+  let h = mgr.handoffOf(pair.get.backend.get)
+  if h.isOk and h.get.module != module:
+    return Opt.none(string)
+  Opt.some(app)
+
+proc appOfInstance(mgr: PinManager, instance: string): Opt[string] =
+  ## The app whose pair names `instance`, as its backend or its view.
+  if not mgr.viewsOn:
+    return Opt.none(string)
+  let doc = readViewPairs(mgr.sessionOf)
+  if doc.isOk:
+    let p = doc.get.pairOfInstance(instance)
+    if p.isSome:
+      return Opt.some(p.get.app)
+  Opt.none(string)
+
+proc checkStartTarget(
+    s: ptr Server, kind: LcnCtlMethodKind, params: seq[byte]
+): Result[void, string] =
+  ## [G969] A start or a recovery through `logosctl` of an instance whose
+  ## module's pin carries an approved root: its verified handoff must carry
+  ## that commitment. Bytes that do not decode are the Runtime's to refuse.
+  ##
+  ## The gate reads the module the request names, not the Runtime's record of
+  ## the instance (Fable's Stage 2 review). That is enough: the Runtime refuses
+  ## a start or a recovery whose module is not the instance's (core
+  ## `engine.nim`, `lookup`: "the module name does not match"), and the schema
+  ## allows no empty module name, the one case `lookup` does not compare. So a request that names another
+  ## module to pass the gate never reaches the instance (test_ui_views).
+  let mgr = currentPinManager()
+  if mgr == nil:
+    return ok()
+  var module: string
+  var instance = Opt.none(string)
+  if kind == LcnCtlMethodKind.Start_module:
+    let q = LogosNSRuntimeControlStartModuleRequest.decode(params).valueOr:
+      return ok()
+    module = q.module
+    instance = q.instance
+  else:
+    let q = LogosNSRuntimeControlRecoverModuleRequest.decode(params).valueOr:
+      return ok()
+    module = q.module
+    instance = Opt.some(q.instance)
+  if module == ViewModule:
+    # [G975] a view starts only as a ready pair's, provisioned in this run
+    var views: seq[string]
+    if instance.isSome:
+      views.add(instance.get)
+    else:
+      for (i, _) in ?instancesOf(s, ViewModule):
+        views.add(i)
+    for v in views:
+      checkViewStart(s, mgr, v).isOkOr:
+        return err(v & ": " & error)
+    return ok()
+  if module notin ?mgr.rootedModules():
+    return ok()
+  var targets: seq[string]
+  if instance.isSome:
+    targets.add(instance.get)
+  else:
+    for (i, _) in ?instancesOf(s, module):
+      targets.add(i)
+  for i in targets:
+    checkStartable(mgr, module, i).isOkOr:
+      return err(i & ": " & error)
+  ok()
+
+proc retireUnapproved(s: ptr Server, module, instance: string): Result[void, string] =
+  ## [G969] Stops (at most 30 s) and retires an instance nobody approved.
+  ?stopToUnloaded(s, module, instance, 30_000)
+  retireCreated(s, instance)
+
+proc checkRooted(s: ptr Server, mgr: PinManager) =
+  ## [G969; Fable's basecamp-stage2-points §5.4 finding 1] At each logosd
+  ## start, every instance of a module whose pin carries an approved root and
+  ## whose verified handoff carries another commitment is stopped and retired:
+  ## a refused create whose retirement failed, or a crash between a create and
+  ## its check, leaves one.
+  let modules = mgr.rootedModules().valueOr:
+    logWarn("logosctl: start check: " & error)
+    return
+  for module in modules:
+    if s.isClosing:
+      return
+    var found = instancesOf(s, module)
+    var tries = 0
+    while found.isErr and tries < 600 and not s.isClosing:
+      # the Runtime may still be starting
+      sleep(100)
+      inc tries
+      found = instancesOf(s, module)
+    if found.isErr:
+      logWarn("logosctl: start check of " & module & ": " & found.error)
+      continue
+    for (instance, _) in found.get:
+      let checked = checkStartable(mgr, module, instance)
+      if checked.isOk:
+        continue
+      let gone = retireUnapproved(s, module, instance)
+      if gone.isOk:
+        logWarn(
+          "logosctl: start check: " & instance & " of " & module & " retired: " &
+            checked.error
+        )
+      else:
+        logWarn(
+          "logosctl: start check: " & instance & " of " & module & ": " & checked.error &
+            "; retiring it failed (" & gone.error & "); logosctl refuses to start it"
+        )
+
+proc startChecksMain(s: ptr Server) {.thread.} =
+  ## The start's checks, off its path: a stuck host delays only these. The
+  ## approved commitments first, then the view pairs, whose check reads the
+  ## backends the first may have retired.
+  {.cast(gcsafe).}:
+    let mgr = currentPinManager()
+    if mgr == nil:
+      return
+    checkRooted(s, mgr)
+    if mgr.viewsOn and not s.isClosing:
+      sweepPairs(s, mgr)
 
 proc pmState(
     s: ptr Server
@@ -576,7 +1463,7 @@ proc waitPmState(
     sleep(25)
 
 proc stopPmToUnloaded(s: ptr Server): Result[void, (ErrorCode, string)] =
-  ## [O-BC1; BC-C7; BC-C9] Stops `package_manager` (if not already unloaded) and
+  ## [IMPL-DECISION G966] Stops `package_manager` (if not already unloaded) and
   ## waits for it to reach `unloaded` while leaving sibling modules untouched.
   let curSt = ?pmState(s)
   if curSt != LogosNSRuntimeControlStateKind.Unloaded:
@@ -593,7 +1480,7 @@ proc stopPmToUnloaded(s: ptr Server): Result[void, (ErrorCode, string)] =
   ok()
 
 proc startPmToReady(s: ptr Server): Result[void, (ErrorCode, string)] =
-  ## [O-BC1; BC-C7; BC-C9] Starts `package_manager` and waits for `ready`.
+  ## [IMPL-DECISION G966] Starts `package_manager` and waits for `ready`.
   let startReq = LogosNSRuntimeControlStartModuleRequest(
     module: PmModule, instance: Opt.some(PmInstance)
   ).encode.valueOr:
@@ -604,6 +1491,119 @@ proc startPmToReady(s: ptr Server): Result[void, (ErrorCode, string)] =
       err((startOut.code, startOut.message.get("start_module package_manager failed")))
   ?waitPmState(s, LogosNSRuntimeControlStateKind.Ready)
   ok()
+
+proc failedReload(s: ptr Server, cause: string): string =
+  ## [IMPL-DECISION G966] Fable's replaceProtected review, finding 3: after a
+  ## failed write or a refused swap the previous input is still in force.
+  ## Start the Package Manager again with it, best effort, and say first in
+  ## the reply which state it was left in.
+  let started = startPmToReady(s)
+  # A start by someone else between the stop and the swap is what makes the
+  # swap refused: then this start fails, and the instance runs anyway.
+  let now = pmState(s)
+  let state =
+    if started.isOk or (now.isOk and now.get == LogosNSRuntimeControlStateKind.Ready):
+      "package_manager is running again with its previous input"
+    else:
+      "package_manager is left stopped (" & started.error[1] &
+        "); `logosctl module start " & PmModule & " --instance " & PmInstance &
+        "` starts it with its previous input"
+  clipped(state & ". The reload failed: " & cause)
+
+proc enterCreate(s: ptr Server, params: seq[byte]): int =
+  ## [G1038] Records a `create_module` through this socket as in flight, by
+  ## its module, before it reaches the Runtime; `leaveCreate` takes the slot
+  ## back once the Runtime answered. A request that does not decode is not
+  ## recorded: the Runtime refuses it too (its own generated type).
+  let q = LogosNSRuntimeControlCreateModuleRequest.decode(params).valueOr:
+    return -1
+  withLock s.pinGate:
+    for i in 0 ..< s.workers:
+      if s.creating[i].data == nil:
+        s.creating[i] = share(q.module)
+        return i
+    inc s.creatingLost
+    return s.workers
+
+proc leaveCreate(s: ptr Server, slot: int) =
+  if slot < 0:
+    return
+  withLock s.pinGate:
+    if slot < s.workers:
+      free(s.creating[slot])
+    else:
+      dec s.creatingLost
+
+proc pinRefusal(
+    s: ptr Server, mgr: PinManager, pin: LcnCtlPinCommand
+): Opt[(ErrorCode, string)] =
+  ## [G1038; Fable's basecamp-ui review, F4; basecamp-fixes' Stage 2
+  ## proposal] Called under `pinGate`, which a create takes to enter or leave
+  ## `creating`: no pin comes to name another package version than a live
+  ## instance of its module runs. Refused while a
+  ## create of the module through this socket is in flight (what it makes is
+  ## not known yet), and while any instance of the module, in any state, does
+  ## not agree with the new pin (`pinFitsInstance`): retire it first. A pin
+  ## every instance agrees with passes: a second instance of the same
+  ## version, or the same pin set again after it was cleared. A create by a
+  ## subject an operator rule allows, not through this socket, is not
+  ## tracked here (DAEMON.md §7).
+  ## [Fable's Stage 2 recheck, addendum 2] `pinGate` is held across a call to
+  ## the Runtime, `instancesOf` below: a slow answer holds every create's
+  ## entry into and exit from `creating` for that long. Fine at this size.
+  if s.creatingLost > 0:
+    return Opt.some(
+      (
+        ecNotReady,
+        "a create_module through logosctl is in flight; retry when it answers",
+      )
+    )
+  for i in 0 ..< s.workers:
+    if s.creating[i].data != nil and textOf(s.creating[i]) == pin.module:
+      return Opt.some(
+        (
+          ecNotReady,
+          "a create_module of " & pin.module & " is in flight; retry when it answers",
+        )
+      )
+  let instances = instancesOf(s, pin.module).valueOr:
+    return Opt.some(
+      (ecModule, "the instances of " & pin.module & " cannot be listed: " & error)
+    )
+  for (instance, _) in instances:
+    pinFitsInstance(mgr, instance, pin.package, pin.version).isOkOr:
+      return Opt.some(
+        (
+          ecInvalidParams,
+          "the pin would name another package version than a live instance of " &
+            pin.module & " runs (" & error & "); retire it first",
+        )
+      )
+  Opt.none((ErrorCode, string))
+
+proc setPinGuarded(
+    s: ptr Server, mgr: PinManager, pin: LcnCtlPinCommand, uid: uint32, pid: int32
+): Result[void, (ErrorCode, string)] =
+  ## [G1038] `setRuntimePin` behind `pinRefusal`, both under `pinGate`, after
+  ## the pin's own safety rules, so that theirs is the refusal a client reads
+  ## for a configured module or another package.
+  if mgr == nil:
+    return setRuntimePin(
+      mgr, pin.module, pin.package, pin.version, uid, pid, pin.expected_manifest_root
+    )
+  ?checkRuntimePin(
+    mgr, pin.module, pin.package, pin.version, pin.expected_manifest_root
+  )
+  withLock s.pinGate:
+    let refused = pinRefusal(s, mgr, pin)
+    if refused.isSome:
+      logWarn(
+        "logosctl: set-package-pin of " & pin.module & " refused: " & refused.get[1]
+      )
+      return err((refused.get[0], clipped(refused.get[1])))
+    return setRuntimePin(
+      mgr, pin.module, pin.package, pin.version, uid, pid, pin.expected_manifest_root
+    )
 
 proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
   ## [G296; BCP l.397] One command, one call; the request bytes are the
@@ -619,7 +1619,15 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
     let pin = m.command.arm_lcn_Ctl_pin_command
     what = "set-package-pin"
     let mgr = currentPinManager()
-    let pr = setRuntimePin(mgr, pin.module, pin.package, pin.version, c.uid, c.pid)
+    let pr =
+      if mgr.builtinOfApp(pin.package).isSome:
+        # [G984; Fable's ruling, item 5] nothing installs under a built-in
+        # app's name: no pin, so `module create --package` creates nothing
+        Result[void, (ErrorCode, string)].err(
+          (ecNotAuthorised, builtinNameRefusal(pin.package))
+        )
+      else:
+        setPinGuarded(s, mgr, pin, c.uid, c.pid)
     if pr.isOk:
       result = okReply(s.production, Opt.none(seq[byte]))
       outcome = "ok"
@@ -631,7 +1639,19 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
   of LcnCtlCommandKind.lcn_Ctl_clear_pin_command:
     let cp = m.command.arm_lcn_Ctl_clear_pin_command
     what = "clear-package-pin"
-    let cr = clearRuntimePin(currentPinManager(), cp.module, c.uid, c.pid)
+    let mgr = currentPinManager()
+    var cr: Result[bool, (ErrorCode, string)]
+    let refused = builtinRefusal(mgr, module = cp.module)
+    if refused.isSome:
+      cr = Result[bool, (ErrorCode, string)].err((ecNotAuthorised, refused.get))
+    else:
+      let removal = beginAppRemoval(s, mgr, mgr.appOfModule(cp.module))
+      cr =
+        if removal.isErr:
+          Result[bool, (ErrorCode, string)].err((ecModule, removal.error))
+        else:
+          clearRuntimePin(mgr, cp.module, c.uid, c.pid)
+      endAppRemoval(mgr, removal, cr.isOk)
     if cr.isOk:
       let res = LcnCtlClearPinResult(module: cp.module, cleared: cr.get).encode
       if res.isOk:
@@ -650,9 +1670,31 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
   of LcnCtlCommandKind.lcn_Ctl_revoke_auto_grants_command:
     let rg = m.command.arm_lcn_Ctl_revoke_auto_grants_command
     what = "revoke-auto-grants"
-    let rr = revokeAutoGrants(
-      currentPinManager(), rg.instance.get(""), rg.package.get(""), c.uid, c.pid
-    )
+    let mgr = currentPinManager()
+    let app =
+      if rg.package.isSome:
+        rg.package
+      elif rg.instance.isSome:
+        mgr.appOfInstance(rg.instance.get)
+      else:
+        Opt.none(string)
+    var rr: Result[(uint32, seq[string]), (ErrorCode, string)]
+    let refused =
+      builtinRefusal(mgr, instance = rg.instance.get(""), package = rg.package.get(""))
+    if refused.isSome:
+      rr = Result[(uint32, seq[string]), (ErrorCode, string)].err(
+        (ecNotAuthorised, refused.get)
+      )
+    else:
+      let removal = beginAppRemoval(s, mgr, app)
+      rr =
+        if removal.isErr:
+          Result[(uint32, seq[string]), (ErrorCode, string)].err(
+            (ecModule, removal.error)
+          )
+        else:
+          revokeAutoGrants(mgr, rg.instance.get(""), rg.package.get(""), c.uid, c.pid)
+      endAppRemoval(mgr, removal, rr.isOk)
     if rr.isOk:
       let (count, insts) = rr.get
       let res =
@@ -667,6 +1709,44 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
         outcome = $ecModule
     else:
       let (code, msg) = rr.error
+      result =
+        rcErrorReply(s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte]))
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_view_pairs_command:
+    what = "view-pairs"
+    let vp = viewPairsOf(currentPinManager())
+    let enc =
+      if vp.isOk:
+        vp.get.encode.mapErr(
+          proc(e: string): (ErrorCode, string) =
+            (ecModule, e)
+        )
+      else:
+        Result[seq[byte], (ErrorCode, string)].err(vp.error)
+    if enc.isOk:
+      result = okReply(s.production, Opt.some(enc.get))
+      outcome = "ok"
+    else:
+      let (code, msg) = enc.error
+      result =
+        rcErrorReply(s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte]))
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_held_packages_command:
+    what = "held-packages"
+    let hp = heldPackagesOf(s, currentPinManager())
+    let enc =
+      if hp.isOk:
+        hp.get.encode.mapErr(
+          proc(e: string): (ErrorCode, string) =
+            (ecModule, e)
+        )
+      else:
+        Result[seq[byte], (ErrorCode, string)].err(hp.error)
+    if enc.isOk:
+      result = okReply(s.production, Opt.some(enc.get))
+      outcome = "ok"
+    else:
+      let (code, msg) = enc.error
       result =
         rcErrorReply(s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte]))
       outcome = $code
@@ -716,22 +1796,34 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
           )
           outcome = $code
         else:
-          # 2. Persist trust.cbor + trust-mark.cbor only after unloaded.
+          # 2. Persist trust.cbor only after unloaded; the mark comes after the
+          #    swap (Fable's replaceProtected review, finding 4).
           let persisted = persistTrustPlan(rel, p)
           if persisted.isErr:
             let (code, msg) = persisted.error
             result = rcErrorReply(
-              s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+              s.production,
+              uint8(ord(code)),
+              Opt.some(failedReload(s, msg)),
+              Opt.none(seq[byte]),
             )
             outcome = $code
           else:
-            # 3. Swap protected input; roll back persisted trust state if swap fails.
+            # 3. Swap protected input; put the previous trust.cbor back if the swap fails.
             let applied = applyProtectedInput(rel, p.pmInputBytes)
             if applied.isErr:
-              rollbackTrustPlan(rel, p)
+              var note = ""
+              rollbackTrustPlan(rel, p).isOkOr:
+                note =
+                  "; trust.cbor could not be put back (" & error &
+                  "): the file on disk is revision " & $p.revision &
+                  ", which the next start applies, and online reloads are refused until then"
               let (code, msg) = applied.error
               result = rcErrorReply(
-                s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+                s.production,
+                uint8(ord(code)),
+                Opt.some(failedReload(s, msg & note)),
+                Opt.none(seq[byte]),
               )
               outcome = $code
             else:
@@ -740,6 +1832,14 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
               commitTrustReload(rel, p.trustBytes, p.pmInputBytes)
               withLock s.lock:
                 s.trustRevision = p.revision
+              # 5. Advance the mark. A failure leaves a newer file with an older
+              #    mark, which the next start accepts as an advance.
+              markTrustPlan(rel, p).isOkOr:
+                logInfo(
+                  "logosctl: reload-package-trust: revision " & $p.revision &
+                    " is in force, but trust-mark.cbor was not advanced (" & error &
+                    "); the next start advances it"
+                )
               let started = startPmToReady(s)
               if started.isErr:
                 let (code, msg) = started.error
@@ -804,17 +1904,27 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
           if persisted.isErr:
             let (code, msg) = persisted.error
             result = rcErrorReply(
-              s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+              s.production,
+              uint8(ord(code)),
+              Opt.some(failedReload(s, msg)),
+              Opt.none(seq[byte]),
             )
             outcome = $code
           else:
             # 3. Swap protected input; roll back daemon-config.cbor if swap fails.
             let applied = applyProtectedInput(rel, p.pmInputBytes)
             if applied.isErr:
-              rollbackCatalogPlan(rel, p)
+              var note = ""
+              rollbackCatalogPlan(rel, p).isOkOr:
+                note =
+                  "; daemon-config.cbor could not be put back (" & error &
+                  "): it names the new catalog pin, which the next start applies"
               let (code, msg) = applied.error
               result = rcErrorReply(
-                s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+                s.production,
+                uint8(ord(code)),
+                Opt.some(failedReload(s, msg & note)),
+                Opt.none(seq[byte]),
               )
               outcome = $code
             else:
@@ -849,66 +1959,284 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
     let rc = m.command.arm_lcn_Ctl_rc_command
     let kind = rc.`method`.kind
     what = methodName(kind)
-    let deadline =
-      clamp(int(rc.deadline_ms.get(uint32(MaxDeadlineMs))), 1, MaxDeadlineMs)
-    if kind == LcnCtlMethodKind.Create_module:
-      ensureReplayed(currentPinManager())
-    let prep = preparing()
-    var target = Opt.none((string, string))
-    var report = PreparationReport()
-    if prep.isSome and kind == LcnCtlMethodKind.Stop_module:
-      target = stopTarget(s, rc.params)
-      if target.isSome:
-        let (module, instance) = target.get
-        report = prepareForStop(prep.get.runtimeId, module, instance, prep.get.entries)
-        logInfo(
-          "logosctl: stop_module of " & instance & ": preparation: " & report.summary
-        )
-    elif prep.isSome and kind == LcnCtlMethodKind.Shutdown_runtime:
-      report =
-        prepareForShutdown(prep.get.runtimeId, prep.get.entries, prep.get.graceMs)
-      logInfo("logosctl: shutdown_runtime: preparation: " & report.summary)
-    # [IMPL; I97] The Runtime answers `shutdown_runtime` and then begins the
-    # shutdown that closes this instance: that closing must not overtake the
-    # answer on its way here (DAEMON.md §7).
-    let o = rcCall(
-      s,
-      what,
-      rc.params,
-      deadline,
-      cancelAtClose = kind != LcnCtlMethodKind.Shutdown_runtime,
-    )
-    if kind == LcnCtlMethodKind.Create_module and o.code == ecOk:
-      let made = LogosNSRuntimeControlCreateModuleResponse.decode(o.response)
-      if made.isOk and
-          made.get.kind ==
-          LogosNSRuntimeControlCreateModuleResponseKind.Map_instance_module:
-        onInstanceCreated(
-          currentPinManager(), made.get.arm_Map_instance_module.instance
-        )
-    if target.isSome and report.undoable and not stopAccepted(o):
-      # [IMPL-DECISION G564] Refused or unanswered after a preparation.
-      let (module, instance) = target.get
-      let u = undoPreparation(prep.get.runtimeId, module, instance)
-      let why =
-        if o.code == ecOk:
-          "refused"
+    # [G967 on; plan §2.5] A package instance's permission settings are limited
+    # to what its verified manifest requests.
+    let permChecked =
+      if kind == LcnCtlMethodKind.Update_permission_settings:
+        checkPermissionUpdate(currentPinManager(), rc.params)
+      else:
+        Result[void, string].ok()
+    # [G969] An instance nobody approved is never started through logosctl.
+    let startChecked =
+      if kind in {LcnCtlMethodKind.Start_module, LcnCtlMethodKind.Recover_module}:
+        checkStartTarget(s, kind, rc.params)
+      else:
+        Result[void, string].ok()
+    # [G975; Fable's §4 question 3] basecamp_view instances are logosd's own:
+    # a client neither creates nor retires one (a lookup that fails refuses).
+    let clientView = kind == LcnCtlMethodKind.Create_module and createsView(rc.params)
+    let builtinRetire =
+      if kind == LcnCtlMethodKind.Retire_module:
+        retiresBuiltin(currentPinManager(), rc.params)
+      else:
+        Opt.none(string)
+    let clientRetire =
+      if builtinRetire.isSome:
+        builtinRetire
+      elif kind == LcnCtlMethodKind.Retire_module and currentPinManager().uiViewsOn:
+        # [Fable's Stage 2 review] Keyed on `ui_views`, not on a composed
+        # Package Manager: basecamp_shell is there without one.
+        let v = retiresView(s, rc.params)
+        if v.isErr:
+          Opt.some("its target could not be looked up: " & v.error)
+        elif v.get:
+          Opt.some(
+            ViewModule & " instances are logosd's own; `logosctl revoke-auto-grants " &
+              "--package` removes an app's view"
+          )
         else:
-          $o.code
-      logInfo(
-        "logosctl: stop_module of " & instance & " was not accepted (" & why &
-          "): undo: " & u.summary
+          Opt.none(string)
+      else:
+        Opt.none(string)
+    # [G977; plan §2.2 steps 1-2] A UI app's create is checked, and its pair
+    # written `creating`, before the create reaches the Runtime; one pairing
+    # at a time, until its pair is `ready` or gone.
+    let pinMgr = currentPinManager()
+    let pairing =
+      kind == LcnCtlMethodKind.Create_module and not clientView and pinMgr.viewsOn
+    if pairing:
+      pinMgr.lockPairs()
+    let planned =
+      if pairing:
+        planPairing(pinMgr, rc.params)
+      else:
+        Result[PairPlan, string].ok(PairPlan())
+    if permChecked.isErr:
+      let msg = clipped("update_permission_settings refused: " & permChecked.error)
+      logWarn("logosctl: " & msg)
+      result = rcErrorReply(
+        s.production, uint8(ord(ecNotAuthorised)), Opt.some(msg), Opt.none(seq[byte])
       )
-    elif prep.isSome and kind == LcnCtlMethodKind.Shutdown_runtime and report.available and
-        shutdownRefused(o):
-      # [IMPL-DECISION G563] No shutdown follows this phase.
-      let e = endPreparation(prep.get.runtimeId, prep.get.graceMs)
-      logInfo(
-        "logosctl: shutdown_runtime was refused (" & $o.code &
-          "): the preparation ends: " & e.summary
+      outcome = $ecNotAuthorised
+    elif startChecked.isErr:
+      let msg = clipped(what & " refused: " & startChecked.error)
+      logWarn("logosctl: " & msg)
+      result = rcErrorReply(
+        s.production, uint8(ord(ecInvalidParams)), Opt.some(msg), Opt.none(seq[byte])
       )
-    result = replyOf(s, o)
-    outcome = $o.code
+      outcome = $ecInvalidParams
+    elif clientRetire.isSome:
+      let msg = clipped("retire_module refused: " & clientRetire.get)
+      logWarn("logosctl: " & msg)
+      result = rcErrorReply(
+        s.production, uint8(ord(ecNotAuthorised)), Opt.some(msg), Opt.none(seq[byte])
+      )
+      outcome = $ecNotAuthorised
+    elif clientView:
+      let msg =
+        "create_module refused: " & ViewModule & " instances are logosd's own; " &
+        "module create --package of a UI app makes its view"
+      logWarn("logosctl: " & msg)
+      result = rcErrorReply(
+        s.production, uint8(ord(ecNotAuthorised)), Opt.some(msg), Opt.none(seq[byte])
+      )
+      outcome = $ecNotAuthorised
+    elif planned.isErr:
+      let msg = clipped("create_module refused: " & planned.error)
+      logWarn("logosctl: " & msg)
+      result = rcErrorReply(
+        s.production, uint8(ord(ecInvalidParams)), Opt.some(msg), Opt.none(seq[byte])
+      )
+      outcome = $ecInvalidParams
+    else:
+      let deadline =
+        clamp(int(rc.deadline_ms.get(uint32(MaxDeadlineMs))), 1, MaxDeadlineMs)
+      if kind == LcnCtlMethodKind.Create_module:
+        ensureReplayed(currentPinManager())
+      let prep = preparing()
+      var target = Opt.none((string, string))
+      var report = PreparationReport()
+      if prep.isSome and kind == LcnCtlMethodKind.Stop_module:
+        target = stopTarget(s, rc.params)
+        if target.isSome:
+          let (module, instance) = target.get
+          report =
+            prepareForStop(prep.get.runtimeId, module, instance, prep.get.entries)
+          logInfo(
+            "logosctl: stop_module of " & instance & ": preparation: " & report.summary
+          )
+      elif prep.isSome and kind == LcnCtlMethodKind.Shutdown_runtime:
+        report =
+          prepareForShutdown(prep.get.runtimeId, prep.get.entries, prep.get.graceMs)
+        logInfo("logosctl: shutdown_runtime: preparation: " & report.summary)
+      # [IMPL; I97] The Runtime answers `shutdown_runtime` and then begins the
+      # shutdown that closes this instance: that closing must not overtake the
+      # answer on its way here (DAEMON.md §7).
+      # [G1038] A create is in flight, for `set-package-pin`'s guard, until
+      # the Runtime answers: its instance is listed from then on.
+      let inFlight =
+        if kind == LcnCtlMethodKind.Create_module:
+          enterCreate(s, rc.params)
+        else:
+          -1
+      when defined(lcnTestHooks):
+        if inFlight >= 0:
+          holdCreateForTests()
+      let o =
+        try:
+          rcCall(
+            s,
+            what,
+            rc.params,
+            deadline,
+            cancelAtClose = kind != LcnCtlMethodKind.Shutdown_runtime,
+          )
+        finally:
+          leaveCreate(s, inFlight)
+      var refusedCreate = Opt.none(string)
+      var pairFailed = Opt.none(string)
+      if kind == LcnCtlMethodKind.Create_module and o.code == ecOk:
+        let made = LogosNSRuntimeControlCreateModuleResponse.decode(o.response)
+        if made.isOk and
+            made.get.kind ==
+            LogosNSRuntimeControlCreateModuleResponseKind.Map_instance_module:
+          let x = made.get.arm_Map_instance_module
+          # [G969; plan §2.6, F4] An approved commitment binds the create: on a
+          # mismatch the instance is retired before logosd answers the create,
+          # and gets no automatic grant.
+          let checked = checkCreated(currentPinManager(), x.module, x.instance)
+          if checked.isErr and not instanceKnown(currentPinManager(), x.instance):
+            # A replayed create whose answer names an instance an earlier
+            # refusal retired. This Runtime drops a retired instance's create
+            # keys (RUN-1028), so a replay makes a fresh instance, refused and
+            # retired as the first; this answer is for a Runtime that kept the
+            # key.
+            refusedCreate = Opt.some(
+              clipped(
+                "create_module refused: an earlier create with this request key " &
+                  "made " & x.instance & ", which was refused and retired; use a " &
+                  "new request key"
+              )
+            )
+          elif checked.isErr:
+            let retired = retireCreated(s, x.instance)
+            let tail =
+              if retired.isOk:
+                "; " & x.instance & " was retired"
+              else:
+                "; retiring " & x.instance & " failed (" & retired.error & ")"
+            logWarn(
+              "logosctl: create_module of " & x.module & " refused: " & checked.error &
+                tail
+            )
+            refusedCreate =
+              Opt.some(clipped("create_module refused: " & checked.error & tail))
+          else:
+            let plan = planned.get
+            if plan.existing.isSome and plan.existing.get.backend != Opt.some(
+              x.instance
+            ):
+              # [plan §2.2] One package, one app, one pair. [Fable's Stage 2
+              # review, fix 4] Checked before any automatic grant is issued:
+              # the instance is retired with none recorded for it.
+              let retired = retireCreated(s, x.instance)
+              let tail =
+                if retired.isOk:
+                  "; " & x.instance & " was retired"
+                else:
+                  "; retiring " & x.instance & " failed (" & retired.error & ")"
+              refusedCreate = Opt.some(
+                clipped(
+                  "create_module refused: " & plan.app.get.package &
+                    " already has its app's pair " & plan.existing.get.pair &
+                    "; remove it first" & tail
+                )
+              )
+            else:
+              onInstanceCreated(currentPinManager(), x.instance)
+              if plan.existing.isSome and
+                  plan.existing.get.state.kind != LcnViewPairStateKind.Ready:
+                # [Fable's Stage 2 review] A replay whose pair a failed pairing
+                # (its undo failed too) or an unfinished removal left: the
+                # answer says the view is not there.
+                pairFailed = Opt.some(
+                  clipped(
+                    "create_module: " & x.instance & " was created and kept, but " &
+                      "its view was not made: its app's pair " & plan.existing.get.pair &
+                      " is " & (
+                      if plan.existing.get.state.kind == LcnViewPairStateKind.Creating:
+                        "left from a failed pairing; the next start removes it"
+                      else:
+                        "being removed; remove the app again, or the next start does"
+                    )
+                  )
+                )
+            if refusedCreate.isNone and plan.pair.len > 0:
+              var view = Opt.none(string)
+              let paired = completePairing(s, pinMgr, plan, x.instance, view)
+              if paired.isErr:
+                let undone = dropPair(s, pinMgr, plan.pair, view)
+                let tail =
+                  if undone.len == 0:
+                    "; its view, grant and pair were undone"
+                  else:
+                    "; undoing them failed (" & undone & "), the next start finishes it"
+                logWarn(
+                  "logosctl: create_module of " & x.module & ": " & x.instance &
+                    " is kept, but its view was not made: " & paired.error & tail
+                )
+                pairFailed = Opt.some(
+                  clipped(
+                    "create_module: " & x.instance & " was created and kept, but " &
+                      "its view was not made: " & paired.error & tail
+                  )
+                )
+      if pairing and planned.isOk and planned.get.pair.len > 0:
+        # [plan §2.2 step 2] A create that made nothing, or was refused, leaves
+        # no `creating` pair behind.
+        let p = readViewPairs(pinMgr.sessionOf)
+        if p.isOk:
+          let i = p.get.find(planned.get.pair)
+          if i >= 0 and p.get.pairs[i].state.kind == LcnViewPairStateKind.Creating:
+            let undone = dropPair(s, pinMgr, planned.get.pair, p.get.pairs[i].view)
+            if undone.len > 0:
+              logWarn("logosctl: the creating pair " & planned.get.pair & ": " & undone)
+      if target.isSome and report.undoable and not stopAccepted(o):
+        # [IMPL-DECISION G564] Refused or unanswered after a preparation.
+        let (module, instance) = target.get
+        let u = undoPreparation(prep.get.runtimeId, module, instance)
+        let why =
+          if o.code == ecOk:
+            "refused"
+          else:
+            $o.code
+        logInfo(
+          "logosctl: stop_module of " & instance & " was not accepted (" & why &
+            "): undo: " & u.summary
+        )
+      elif prep.isSome and kind == LcnCtlMethodKind.Shutdown_runtime and report.available and
+          shutdownRefused(o):
+        # [IMPL-DECISION G563] No shutdown follows this phase.
+        let e = endPreparation(prep.get.runtimeId, prep.get.graceMs)
+        logInfo(
+          "logosctl: shutdown_runtime was refused (" & $o.code &
+            "): the preparation ends: " & e.summary
+        )
+      if refusedCreate.isSome:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecInvalidParams)), refusedCreate, Opt.none(seq[byte])
+        )
+        outcome = $ecInvalidParams
+      elif pairFailed.isSome:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), pairFailed, Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+      else:
+        result = replyOf(s, o)
+        outcome = $o.code
+    if pairing:
+      pinMgr.unlockPairs()
   logInfo(
     "logosctl: " & what & " from uid " & $c.uid & " pid " & pidText(c.pid) & ": " &
       outcome
@@ -1165,6 +2493,11 @@ proc freeServer(s: ptr Server) =
     deallocShared(s.reading)
   if s.workerThreads != nil:
     deallocShared(s.workerThreads)
+  if s.creating != nil:
+    for i in 0 ..< s.workers:
+      free(s.creating[i])
+    deallocShared(s.creating)
+  deinitLock(s.pinGate)
   deinitCond(s.cond)
   deinitLock(s.lock)
   deallocShared(s)
@@ -1191,6 +2524,8 @@ proc stop(s: ptr Server) =
     joinThread(s.acceptThread)
   for i in 0 ..< s.started:
     joinThread(s.workerThreads[i])
+  if s.checksStarted:
+    joinThread(s.checksThread)
   withLock s.lock:
     while s.qLen > 0:
       discard fdClose(s.queue[s.qHead].fd)
@@ -1237,6 +2572,7 @@ proc initModule(
   let s = cast[ptr Server](allocShared0(sizeof(Server)))
   initLock(s.lock)
   initCond(s.cond)
+  initLock(s.pinGate)
   s.rc = init.services.runtimeControl
   s.listenFd = fd
   when defined(posix):
@@ -1261,6 +2597,8 @@ proc initModule(
   s.reading = cast[ptr UncheckedArray[cint]](allocShared0(sizeof(cint) * p.workers))
   for i in 0 ..< p.workers:
     s.reading[i] = -1
+  s.creating =
+    cast[ptr UncheckedArray[SharedBuf]](allocShared0(sizeof(SharedBuf) * p.workers))
   s.workerThreads = cast[ptr UncheckedArray[Thread[(ptr Server, int)]]](allocShared0(
     sizeof(Thread[(ptr Server, int)]) * p.workers
   ))
@@ -1280,6 +2618,11 @@ proc initModule(
       initWaiting.store(true)
       sleep(5)
     initWaiting.store(false)
+  try:
+    createThread(s.checksThread, startChecksMain, s)
+    s.checksStarted = true
+  except ResourceExhaustedError as e:
+    logWarn("logosctl: the start's checks did not run: " & e.msg)
   withLock s.lock:
     s.serving = true # [BCP l.393] init's last step
     broadcast(s.cond)

@@ -104,27 +104,27 @@ let
         '';
       };
 
-      # The Logos Basecamp presentation bridge module library (Phase 0B; BC-C1, BC-C2,
-      # BC-C10; [G277]): an orc release library with its own NimMain prefix, no signal
-      # handlers, and its export list.
-      basecampBridgeLib = nimDerivation {
-        pname = "libbasecamp_bridge";
+      # Logos Basecamp's presentation relay module library (DECISIONS G967 on; [G277]):
+      # basecamp_shell's and every UI app's view instance's. An orc release library
+      # with its own NimMain prefix, no signal handlers, and its export list.
+      basecampViewLib = nimDerivation {
+        pname = "libbasecamp_view";
         version = daemonVersion;
         src = tree.nimSources;
         buildPhase = ''
           runHook preBuild
           nim c --mm:orc -d:release -d:noSignalHandler --app:lib \
-            --nimMainPrefix:libbasecamp_bridge ${
+            --nimMainPrefix:libbasecamp_view ${
               if pkgs.stdenv.hostPlatform.isDarwin then
-                "--passL:-Wl,-exported_symbols_list,${tree.src}/logos_daemon/ui_bridge/basecamp_bridge_kit.exports"
-                + " --passL:-Wl,-install_name,@rpath/libbasecamp_bridge${sharedLib}"
+                "--passL:-Wl,-exported_symbols_list,${tree.src}/logos_daemon/ui_views/basecamp_view_kit.exports"
+                + " --passL:-Wl,-install_name,@rpath/libbasecamp_view${sharedLib}"
               else
-                "--passL:-Wl,--version-script=${tree.src}/logos_daemon/ui_bridge/basecamp_bridge_kit.map"
-            } -o:build/lib/libbasecamp_bridge${sharedLib} ${tree.src}/basecamp_bridge.nim
+                "--passL:-Wl,--version-script=${tree.src}/logos_daemon/ui_views/basecamp_view_kit.map"
+            } -o:build/lib/libbasecamp_view${sharedLib} ${tree.src}/basecamp_view.nim
           runHook postBuild
         '';
         installPhase = ''
-          install -Dm444 build/lib/libbasecamp_bridge${sharedLib} $out/lib/logos-core/libbasecamp_bridge${sharedLib}
+          install -Dm444 build/lib/libbasecamp_view${sharedLib} $out/lib/logos-core/libbasecamp_view${sharedLib}
         '';
       };
 
@@ -231,10 +231,10 @@ let
           runHook preBuild
           nim c -d:release --outdir:build/bin ${tree.tools}/artifact_hash.nim
           cliHash=$(build/bin/artifact_hash ${lcnCallLib}/lib/logos-core/liblcn_call${sharedLib})
-          bridgeHash=$(build/bin/artifact_hash ${basecampBridgeLib}/lib/logos-core/libbasecamp_bridge${sharedLib})
+          viewHash=$(build/bin/artifact_hash ${basecampViewLib}/lib/logos-core/libbasecamp_view${sharedLib})
           pmHash=$(build/bin/artifact_hash ${pmLib}/lib/logos-core/liblogos_package_manager${sharedLib})
           nim c ${logosdSwitches} -d:lcnVersion=${daemonVersion} \
-            -d:lcnCallArtifactHash=$cliHash -d:basecampBridgeArtifactHash=$bridgeHash -d:pmArtifactHash=$pmHash \
+            -d:lcnCallArtifactHash=$cliHash -d:basecampViewArtifactHash=$viewHash -d:pmArtifactHash=$pmHash \
             --outdir:build/bin ${tree.src}/logosd.nim
           runHook postBuild
         '';
@@ -247,8 +247,8 @@ let
         postFixup = ''
           install -Dm444 ${lcnCallLib}/lib/logos-core/liblcn_call${sharedLib} \
             $out/lib/logos-core/liblcn_call${sharedLib}
-          install -Dm444 ${basecampBridgeLib}/lib/logos-core/libbasecamp_bridge${sharedLib} \
-            $out/lib/logos-core/libbasecamp_bridge${sharedLib}
+          install -Dm444 ${basecampViewLib}/lib/logos-core/libbasecamp_view${sharedLib} \
+            $out/lib/logos-core/libbasecamp_view${sharedLib}
           install -Dm444 ${pmLib}/lib/logos-core/liblogos_package_manager${sharedLib} \
             $out/lib/logos-core/liblogos_package_manager${sharedLib}
           install -Dm444 ${lcnLocalStoreLib}/lib/logos-core/liblcn_local_store${sharedLib} \
@@ -332,7 +332,7 @@ let
             # first CLI command; the build sandbox's store ownership does not matter
             # to an artifact, only its digest does.
             test -f ${logosd}/lib/logos-core/liblcn_call${sharedLib}
-            test -f ${logosd}/lib/logos-core/libbasecamp_bridge${sharedLib}
+            test -f ${logosd}/lib/logos-core/libbasecamp_view${sharedLib}
             # [G491] The companion Package Manager library, composed only with a
             # `package_manager` section (none here).
             test -f ${logosd}/lib/logos-core/liblogos_package_manager${sharedLib}
@@ -422,7 +422,7 @@ let
       # own unless its link gives one, so the check is macOS's alone.
       logosdInstallNames = pkgs.runCommandCC "logosd-install-names" { } ''
         set -eu
-        for f in liblcn_call libbasecamp_bridge liblogos_package_manager liblcn_local_store; do
+        for f in liblcn_call libbasecamp_view liblogos_package_manager liblcn_local_store; do
           p=${logosd}/lib/logos-core/$f${sharedLib}
           id=$(otool -D "$p" | sed -n 2p)
           if [ "$id" != "@rpath/$f${sharedLib}" ]; then
@@ -455,7 +455,7 @@ let
       # repository needs only the SDK and the daemon as inputs.
       packages = {
         logos-keyholder = logosKeyholder;
-        basecamp_bridge = basecampBridgeLib;
+        basecamp_view = basecampViewLib;
         inherit logosd logosctl;
         inherit (corePackages) logos-module-host;
       };

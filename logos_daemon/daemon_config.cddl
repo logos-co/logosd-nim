@@ -30,7 +30,7 @@ lcn.daemon_config = {
   ? state_transfers: [* lcn.app_state_transfer],
   ? ctl: lcn.dc_ctl,
   ? cli: lcn.dc_cli,
-  ? ui_bridge: lcn.dc_ui_bridge,
+  ? ui_views: lcn.dc_ui_views,
   ? package_manager: lcn.dc_package_manager,
   ? test_hooks: lcn.dc_test_hooks,
 }
@@ -182,29 +182,83 @@ lcn.dc_cli = {
   ? route_idle_ms: uint32,
 }
 
-; The Logos Basecamp presentation bridge (Basecamp Migration Phase 0B; BC-C1,
-; BC-C2, BC-C10): logosd composes basecamp_bridge (and optional
-; basecamp_inspector) as hosted_dynamic(placement: "process") consumer-only
-; instances from artifact if given, else the companion library installed with
-; logosd. socket_dir and inspector_socket_dir must be owner-only, as
-; ctl.socket_dir; max_connections 1-64 (default 16), max_sessions_per_conn
-; 1-128 (default 32), idle_timeout_ms 100-600000 (default 30000).
-lcn.dc_ui_bridge = {
+; Logos Basecamp's per-app views (DECISIONS G967 on; DAEMON.md section 7b;
+; tier5-plans/basecamp-per-app-plan.md): logosd composes basecamp_shell, the
+; shell's own consumer instance of the module basecamp_view, as
+; hosted_dynamic(placement: "process"), from artifact if given, else the
+; companion library installed with logosd, whose BLAKE3-256 is compiled in. Its
+; targets are the composed Package Manager (its read methods) and, with intents,
+; the intents module's instance (its presenter methods). Each UI app's view
+; instance (its id the Runtime's, named only by the pair record) is created
+; with the app's backend by logosctl module create --package, never from this
+; section.
+; - socket_dir: where basecamp_shell binds basecamp-shell.sock; owner-only, as
+;   ctl.socket_dir; absent: run/.
+; - idle_timeout_ms: 100 to 600000 (default 30000), every instance's.
+; - auto_start: the orchestrator starts basecamp_shell (default false: the shell
+;   starts it through logosctl.sock).
+; - system_packages: the package names whose backends keep the placement their
+;   manifest asks; any other package's backend runs in sandbox (Windows: is
+;   refused unless the development switch is on). Changed offline only.
+; - in_process: the built-in apps (builtin_apps) whose views may open with no
+;   confined view host, which no system has yet: in the shell's own process
+;   where there is no view host (macOS, Windows), in an unconfined one where
+;   there is (Linux). A name that is no built-in app is refused [G1050].
+;   Changed offline only.
+; - in_process_packages [G1050]: the packages whose views may open so, each
+;   with its signer's public key (the 48-byte key logosctl prints as the
+;   verified signer). The mark holds only while the package's backend runs
+;   under that key, so another publisher's package of the same name is never
+;   marked, and only while its pair is usable: the installed package is the
+;   one that backend runs (its manifest commitment and signer). After the
+;   publisher rotates its key, the mark holds again only once the new key is
+;   written here. No package twice, none with a built-in app's name. Changed
+;   offline only.
+;   A marked view has the shell's whole authority in its process, and the
+;   person's in an unconfined view host (G972). Its screens are not confined:
+;   they can do what you can, such as read and write your files, start
+;   programs and reach the network.
+; - Basecamp opens no other package's view until a view host is confined.
+; - intents: the intents module's instance (a modules entry, whose configuration
+;   binds its presenter and requesters), its contract root (which that entry
+;   states, as primary_contract or in implements), and the
+;   declaration roots of its presenter methods and events, which only
+;   basecamp_shell is granted; requester_methods, the roots of the requester
+;   methods basecamp_shell may call as well (invoke_intent, get_intent_result,
+;   cancel_intent: the shell's own intents), none in presenter_methods; absent,
+;   the shell asks no intent of its own.
+; - builtin_apps [G984]: the built-in apps, each a configured pair: `backend`
+;   is a hosted_dynamic `modules` entry, not package-backed; logosd composes
+;   its view instance, with that one target by `contract_root`. Each app and
+;   each backend appears once; no package may take an app's name. Changed
+;   offline only.
+lcn.dc_ui_views = {
   ? artifact: lcn.app_artifact,
   ? socket_dir: lcn.app_path,
-  ? max_connections: uint8,
-  ? max_sessions_per_conn: uint8,
   ? idle_timeout_ms: uint32,
-  ? allow_admin_ops: bool,
-  ? inspector: bool,
-  ? inspector_socket_dir: lcn.app_path,
   ? auto_start: bool,
-  ? allowed_targets: [* lcn.dc_ui_bridge_target],
+  ? system_packages: [* tstr .size (1..128)],
+  ? in_process: [* tstr .size (1..128)],
+  ? in_process_packages: [* lcn.dc_in_process_package],
+  ? intents: lcn.dc_ui_views_intents,
+  ? builtin_apps: [* lcn.dc_builtin_app],
+}
+lcn.dc_in_process_package = {
+  package: tstr .size (1..128),
+  signer: bstr .size 48,
+}
+lcn.dc_builtin_app = {
+  app: tstr .size (1..128),
+  backend: tstr .size (1..128),
+  contract_root: bstr .size 32,
 }
 
-lcn.dc_ui_bridge_target = {
-  app_id: tstr .size (1..128),
-  target_module: tstr .size (1..64),
+lcn.dc_ui_views_intents = {
+  instance: tstr .size (1..128),
+  contract_root: bstr .size 32,
+  presenter_methods: [* bstr .size 32],
+  ? presenter_events: [* bstr .size 32],
+  ? requester_methods: [* bstr .size 32],
 }
 
 ; The Package Manager (DECISIONS G399, G491; DAEMON.md §3;

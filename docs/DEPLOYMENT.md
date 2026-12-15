@@ -15,10 +15,20 @@ CONFORMANCE and `conformance/`.
 ## 0. This document
 
 - **What logosd claims.** A logosd session on Linux or macOS whose daemon-config has a `package_manager`
-  section claims conformance as a **complete Logos module system** (Tier 5 Step 5-13; Batch E decision E1 /
-  TF-43; BCP §5.1 l.283-296; CONFORMANCE, "Claims"). The section is optional ([DAEMON.md](DAEMON.md) §3) and
-  `logosctl init` without `--config` writes none. A session without it deploys no Package Manager, so it
-  makes no complete-system claim: it claims the individual specifications only (BCP l.283-284).
+  section and no `ui_views` section claims conformance as a **complete Logos module system** (Tier 5 Step
+  5-13; Batch E decision E1 / TF-43; BCP §5.1 l.283-296; CONFORMANCE, "Claims"). The section is optional
+  ([DAEMON.md](DAEMON.md) §3) and `logosctl init` without `--config` writes none. A session without it
+  deploys no Package Manager, so it makes no complete-system claim: it claims the individual specifications
+  only (BCP l.283-284).
+- **A session with `ui_views` makes no complete-system claim.** With that section logosd serves the Logos
+  Basecamp presentation surface (§15, §17): the `basecamp_shell` instance and, one per UI application
+  (an installed package's, or a built-in one that `ui_views.builtin_apps` states, G984), a view instance
+  whose only target is that application's backend (the owner's choice of 2026-12-09; DECISIONS G967 on). The surface does not yet meet BCP l.386: Basecamp's approval sheets still show
+  requester-supplied descriptions as if they were authenticated facts (§17), and an installed
+  application's backend does not yet run in `sandbox` as the owner chose (§15; DECISIONS G973). Until both
+  are done, such a session claims the
+  individual specifications only, and this document describes what it does without claiming it. The
+  claim, once restored, is joint: logosd at one version with Logos Basecamp at another as presenter.
   The claiming session follows BCP §5.1's bootstrap: it binds a Module Loader first (`direct_static`) and
   realizes every other instance through it (BCP l.292-296), including the hosted Package Manager and
   its Storage providers. Its member set is: the Runtime (`logos-core-nim` engine with the reference
@@ -38,7 +48,8 @@ CONFORMANCE and `conformance/`.
   other Windows 11 releases included, the local transport is refused (T l.1152) and logosd does not start. On the qualified
   builds, hosted modules (`logos-module-host.exe`), the hosted CLI module (`lcn_call.dll`), the hosted
   Package Manager (`logos_package_manager.dll`), remote processes (`logos_remote.exe`), and the key holder
-  (`logos_keyholder.exe`) run under the same OS user with kill-on-close Job Objects, protected self-only
+  (`logos_keyholder.exe`) run under the same OS user with kill-on-close Job Objects (no `sandbox` placement
+  is claimed on Windows, §8), protected self-only
   DACLs on session files and AF_UNIX sockets, SID-based peer authentication, and framed `cli.v1` I/O over
   `lcn_call.sock` (wiping marked payload buffers immediately on both ends). What these builds rest on: this
   repository's suites, debug orc builds, run by CI on Windows Server 2025 and by hand on Windows 11 25H2. On
@@ -77,21 +88,21 @@ CONFORMANCE and `conformance/`.
 | 0 | l.360-361 | this document, its two tables, every applicable choice indexed | Supported | — | this page; the second table sweeps the other specifications | [§0](#0-this-document) | BCP-0038, BCP-0039 |
 | 1a | l.363 | Package Manager source kinds | Supported | — | the packaged Package Manager (`logos_package_manager`, composed hosted with a `package_manager` section) realizes `lgx` sources (including package-backed selection, Step 5-8) and answers `nix` `unsupported-source` (dropped 5-10 under E2) | [§1](#1-package-manager) | BCP-0040 |
 | 1b | l.363 | package-provenance profiles | None | — | none selected; baseline package-signature verification is claimed, and a provenance profile selection is refused (dropped 5-11 under E2) | [§1](#1-package-manager) | BCP-0040 |
-| 2 | l.364 | protected inputs: representations, provisioning, validation, replacement, revocation | Supported | — | owner-only session files, checked at start, replaced offline for the next start | [§2](#2-protected-inputs) | BCP-0074 |
+| 2 | l.364 | protected inputs: representations, provisioning, validation, replacement, revocation | Supported | — | owner-only session files, checked at start, replaced offline for the next start; two are also replaced online through the owner-only `logosctl` socket: the package trust file, additively only (`reload-package-trust`), and the Package Manager's catalog reference (`reload-package-catalog`) | [§2](#2-protected-inputs) | BCP-0074 |
 | 3 | l.365 | authority-policy format, administration, permissions of bootstrap and system instances | Supported | — | `authority-policy.v1` in daemon-config; system rules S1–S5, S6–S8 & S15 with the CLI module, S9–S14 with `package_manager`; Option 2 auto-grants for runtime package creations; host-ambient for system instances and `default_package_permissions` | [§3](#3-authority-policy) | BCP-0075 |
 | 4a | l.366 | local transport profile | Supported | — | `logos.local.unix-stream` | [§4](#4-transport) | BCP-0041 |
 | 4b | l.366 | remote transport profile, this Runtime's providers served to enrolled Runtimes (the target side) | Supported | — | `logos.remote.tls-tcp` with `remote.enabled`; listeners and exports disabled by default; remote RC calls and event subscriptions (`G413` lifted) for exported providers and exported facades (emitting continuations) | [§4](#4-transport) | BCP-0041 |
 | 4c | l.366 | remote transport profile, this Runtime's consumers routed to another Runtime's providers (the source side) | Supported | — | `logos.remote.tls-tcp` with `remote.enabled`, `runtime.remote_program` (`logos_remote target`), active target enrollment, and a `runtime-control` policy rule naming `runtimes`; remote-module facades (`remote.facades`), reflected-state freshness TTL (`remote.facade_freshness_ms`) and transparent continuation resolution (`remote.max_continuation_hops`); `lcn_call` nodes in `remote.nodes` and `--provider` facade support; payloads stay off logosd | [§4](#4-transport) | BCP-0041 |
 | 4d | l.366 | remote transport profile: QUIC | Not supported | — | `logos.remote.quic` is not enabled; enabling a `quic` listener is refused with `MODULE_ERROR` (dropped 5-12 under E2) | [§4](#4-transport) | BCP-0041 |
 | 5a | l.367 | call-evidence signing trust | Supported | — | one evidence key per session, bound to the Runtime, rotated offline | [§5](#5-trust-inputs) | BCP-0042 |
-| 5b | l.367 | package-signing trust | Supported | — | the package trust file: anchors with exact names under one revision, administered offline by `logosctl trust` | [§5](#5-trust-inputs) | BCP-0042 |
+| 5b | l.367 | package-signing trust | Supported | — | the package trust file: anchors with exact names under one revision, administered offline by `logosctl trust`, and extended online, additively only, by `logosctl reload-package-trust`; withdrawals and the development switch change only offline, at the next start | [§5](#5-trust-inputs) | BCP-0042 |
 | 5c | l.367 | package-provenance and source-evidence requirements | None | — | none selected; baseline package-signature verification is claimed, and a provenance profile selection is refused (dropped 5-11 under E2) | [§5](#5-trust-inputs) | BCP-0042 |
 | 5d | l.367 | remote Runtime enrollment | Supported | — | the remote trust input: anchors and enrollment records under one revision with its mark, administered offline by `logosctl remote trust`, applied at the next start | [§5](#5-trust-inputs) | BCP-0042 |
 | 6a | l.368 | Module Loader mappings; the `process` and `sandbox` mechanisms | Supported | — | `direct_static`, `direct_dynamic`, `hosted_dynamic` with placement `process` or `sandbox` (advertised when the startup OS sandbox probe succeeds; omitted and refused `unsupported-strategy` when unavailable); the CLI module `lcn_call` hosted (`process`) | [§6](#6-module-loader-mappings) | BCP-0043 |
 | 6b | l.368 | `container` mechanism | Not supported | — | not advertised; a request for `container` is `unsupported-strategy`; outside Tier 5 (D16) | [§6](#6-module-loader-mappings) | BCP-0043 |
 | 7 | l.369 | permission definitions, constraint mappings, enforcers | Supported | — | default `logos-core-nim.permission-profile.v1` (`host-ambient`, Runtime admission); opt-in `logos-core-nim.permission-profile.v2` adds six OS-enforced sandbox permissions (`fs-read`, `fs-write`, `net-outbound`, `net-listen`, `process-spawn`, `resources`) for `placement: "sandbox"` (`CAP-0084`) | [§7](#7-permission-definitions) | BCP-0044 |
-| 8a | l.370 | isolation and process behaviour | Supported | — | separate address spaces for hosted modules, the CLI module included; one OS user, a process group per host; `placement: "sandbox"` confines the Module Host at the OS kernel boundary before `dlopen()` | [§8](#8-isolation-and-the-data-path) | BCP-0045 |
-| 8b | l.370 | filesystem, network, process and resource controls under `placement: "sandbox"` | Supported | — | under `placement: "sandbox"` with `permission-profile.v2`, OS confinement (Linux Landlock+seccomp+rlimits, macOS Seatbelt+rlimits, Windows AppContainer+Job Object) enforces `fs-read`, `fs-write`, `net-outbound`, `net-listen`, `process-spawn` and `resources` fail-closed | [§8](#8-isolation-and-the-data-path) | BCP-0045 |
+| 8a | l.370 | isolation and process behaviour | Supported | — | separate address spaces for hosted modules, the CLI module included; one OS user, a process group per host; under `placement: "sandbox"` the Module Host confines itself before it loads the module's library (core's tests show the order; logosd's do not) | [§8](#8-isolation-and-the-data-path) | BCP-0045 |
+| 8b | l.370 | filesystem, network, process and resource controls under `placement: "sandbox"` | Supported | — | on Linux and macOS, under `placement: "sandbox"` with `permission-profile.v2`, the Module Host's OS confinement (Landlock, seccomp and rlimits; Seatbelt and rlimits) denies by default; logosd's suite tests default deny for reading, writing and a Unix connect, and one `fs-read` grant; a v2 grant also needs an authority rule the operator writes; not confined on Linux at this revision: signals below Landlock ABI 6, metadata changes by path, terminal input injection; no `sandbox` on Windows | [§8](#8-isolation-and-the-data-path) | BCP-0045 |
 | 8c | l.370 | device and credential controls; OS controls under `placement: "process"` | Not supported | — | no per-module device or credential controls, and `placement: "process"` has its OS user's access; outside Tier 5 (D16) | [§8](#8-isolation-and-the-data-path) | BCP-0045 |
 | 9 | l.371 | directories, state, retention, cleanup, recovery, migration | Supported | — | the session tree (`run/lcn_call.sock` included); state kept after retirement; restart lock; `state_transfers` | [§9](#9-directories-and-state) | BCP-0046 |
 | 10a | l.372 | accepted-declaration selection | Supported | — | daemon-config `modules` and `declarations`, one declaration per module name | [§10](#10-declaration-selection) | BCP-0076 |
@@ -102,16 +113,17 @@ CONFORMANCE and `conformance/`.
 | 12b | l.375 | Package Manager bounds, dependency resolution | Supported | — | the packaged Package Manager (`logos_package_manager`, composed hosted with a `package_manager` section) enforces finite bounds, resolver limits, queues, cursor/snapshot retention limits, operation deadline and budget | [§12](#12-resource-bounds) | BCP-0047 |
 | 13 | l.376 | deadlines: start points, phases, effects, escalation, shared-process limits | Supported | — | five deadlines; a Module Host may be ended by force; a direct realization never | [§13](#13-deadlines) | BCP-0078 |
 | 14 | l.377 | configuration-preserving upgrade; verified defaults | Supported | — | the operator carries configuration; defaults come from accepted declarations | [§14](#14-upgrade-and-verified-defaults) | BCP-0079 |
-| 15 | l.378 | presentation profile | None | — | none selected (BCP l.346); the CLI writes to the launcher's terminal, which is not a presentation profile | [§15](#15-presentation) | BCP-0048 |
+| 15a | l.378 | presentation profile | None | — | none selected, and Core assigns none (BCP l.346); the CLI writes to the launcher's terminal, which is not a presentation profile | [§15](#15-presentation) | BCP-0048 |
+| 15b | l.378 | platform integration of a presentation surface (with `ui_views`) | Supported | — | the consumer-only module `basecamp_view` serves Logos Basecamp as `basecamp_shell` over `run/basecamp-shell.sock` and, per UI application (installed or built-in, G984), as its view instance over `run/views/v<pair>.sock`, with the `logos-core-nim.ui-view.v1` wire; Basecamp's view hosts are its own processes, not Loader realizations | [§15](#15-presentation) | BCP-0048 |
 | 16a | l.380 | Package Manager installation, inventory, shared state | Supported | — | the packaged Package Manager (`logos_package_manager`, composed hosted with a `package_manager` section) installs into its own instance's `install/` state directory, one inventory per instance, never shared | [§1](#1-package-manager) | BCP-0080 |
 | 16b | l.380 | operating-system integration material | Supported | — | a systemd user unit and a launchd agent, owner-installed | [§16](#16-facilities-that-cannot-be-supplied) | BCP-0080 |
 | 17 | l.380-382 | a facility or constraint that cannot be supplied fails | Supported | — | the dependent realization fails; nothing falls back | [§16](#16-facilities-that-cannot-be-supplied) | BCP-0081 |
 | 25 | l.383 | each finite admission pool shared by consumers or providers: whether a per-consumer or per-provider limit applies | Supported | — | each pool with its total and its per-consumer or per-provider limit, or none | [§12](#admission-pools) | BCP-0102 |
-| 18a | l.385 | the administrative path and its authentication | Supported | — | offline edits of owner-only files; the OS authenticates | [§17](#17-approval-and-activation) | BCP-0082 |
-| 18b | l.385-386 | approval presentation | None | — | no user-facing approval | [§17](#17-approval-and-activation) | BCP-0083 |
-| 18c | l.387 | requester provenance kept apart | Supported | — | peer uid and pid logged, never the consumer, on both sockets | [§17](#17-approval-and-activation) | BCP-0084 |
-| 19 | l.389-395 | activation: mechanism, admission, selection, presentation handoff, failure | Supported | — | the `logosctl` socket and its instance; the `lcn_call` socket and its instance, started through the first | [§17](#17-approval-and-activation) | BCP-0085, BCP-0086, BCP-0087, BCP-0088, BCP-0089 |
-| 20 | l.397 | deployment representations keep Core meaning | Supported | — | the ctl wire, the CLI wire and the CLI carry Core values unchanged | [§18](#18-deployment-representations) | BCP-0090 |
+| 18a | l.385 | the administrative path and its authentication | Supported | — | offline edits of owner-only files; online, the owner-only `logosctl` and `lcn_call` sockets' commands; the `ui_views` sockets administer nothing; the OS authenticates the session's user, and nothing finer | [§17](#17-approval-and-activation) | BCP-0082 |
+| 18b | l.385-386 | approval presentation | None | — | logosd presents no approval; with `ui_views`, Logos Basecamp's consent sheets, intent chooser and password prompt do, and they do not yet meet l.386, so such a session makes no complete-system claim (§0) | [§17](#17-approval-and-activation) | BCP-0083 |
+| 18c | l.387 | requester provenance kept apart | Supported | — | peer uid and pid logged, never the consumer, on the `logosctl` and `lcn_call` sockets; the `ui_views` sockets record no requester, and every call there is its instance's own, as consumer | [§17](#17-approval-and-activation) | BCP-0084 |
+| 19 | l.389-395 | activation: mechanism, admission, selection, presentation handoff, failure | Supported | — | the `logosctl` socket and its instance; the `lcn_call` socket and its instance, started through the first; with `ui_views`, `basecamp-shell.sock` and each view instance's socket, and Logos Basecamp's `basecamp://` links | [§17](#17-approval-and-activation) | BCP-0085, BCP-0086, BCP-0087, BCP-0088, BCP-0089 |
+| 20 | l.397 | deployment representations keep Core meaning | Supported | — | the ctl wire, the CLI wire, the CLI and, with `ui_views`, the `logos-core-nim.ui-view.v1` wire carry Core values unchanged | [§18](#18-deployment-representations) | BCP-0090 |
 | 21 | l.399-401 | state at rest, principals, secrets, backup, restore and rollback, retention and deletion | Supported | — | file modes only; no secret store; `state purge` is the deletion | [§19](#19-state-at-rest) | BCP-0091, BCP-0092 |
 | 22 | l.403-406 | non-production mechanisms: development trust anchors, relaxed debugging entitlements, Transport test hooks, unknown-artifact analysis | Supported | — | development anchors are in force only with the trust file's development switch on, and the other three are not in a deployed logosd; what the switch gates is announced everywhere | [§20](#20-non-production) | BCP-0103, BCP-0094, BCP-0095, BCP-0096 |
 | 23 | l.408-410 | fail closed, no weaker mechanism | Supported | — | every refusal below; no fallback anywhere | [§21](#21-failing-closed) | BCP-0049, BCP-0050 |
@@ -149,15 +161,17 @@ over the lines the revision changed: it added IF l.1473 and PM l.1727, the Crede
 | PM | l.1252 | the maximum value supported for each resolver limit | [CONFORMANCE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/CONFORMANCE.md), "Resolver limits" | PKG-0597 |
 | CFG | l.266 | the configuration-preserving upgrade workflow | [§14](#14-upgrade-and-verified-defaults) | CFG-0134, CFG-0135 |
 | PM | l.408 | whether continued execution depends on current package-signing trust | running realizations: no; subsequent starts/restarts/recoveries of package-backed instances: yes, via fresh PM handoff ([§1](#1-package-manager)) | PKG-0422 |
+| PM | l.857 | the retrieval API and locator encoding of each Storage binding | every binding is an `lcn.storage_fetch` provider instance; the locators of `lcn_local_store`, `storage_module` and `https_fetch_module` ([§1](#1-package-manager), "Storage bindings and their locators") | PKG-0474 |
 | PM | l.926-931 | the installation and inventory scope, shared state, and the root's path-comparison rules | the instance's own `install/`, never shared, its rules found at each start ([§1](#1-package-manager)) | PKG-0487, PKG-0488, PKG-0489 |
 | PM | l.950 | the supported `os`, `architecture` and `abi` values and their matching rules | the host's platform, G73's values and rules ([§1](#1-package-manager)) | PKG-0493 |
-| PM | l.1181-1183 | how a module reaches its packaged resources and data | through its schema-typed configuration only ([§1](#1-package-manager)) | PKG-0498 |
+| PM | l.1181-1183 | how a module reaches its packaged resources and data | through its schema-typed configuration only ([§1](#1-package-manager)); with `ui_views`, logosd itself reads a UI app's `basecamp-app-meta` and `resource` artifacts from the installed store, read-only and verified, for its pairing (G977; [§15](#15-presentation)) | PKG-0498 |
 | PM | l.1721-1727 | the storage failure model under which installed state is committed | a write is complete once synced; the index replaced atomically ([§19](#19-state-at-rest)) | PKG-0610 |
 | PM | l.1731 | the retention policy, reclamation and overload behaviour of installed-state snapshots and cursors | 8 cursors per origin, 256 aggregate; idle 60 s / max 10 min; per-origin LRU eviction; aggregate overload `MODULE_ERROR`; superseded snapshots not retained ([PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md) §15; [§12](#12-resource-bounds)) | PKG-0538, PKG-0539, PKG-0540, PKG-0541 |
 
 The Package Manager's catalogs (PM l.834) and its bindings' retrieval and locators (PM l.854-857) are
 documented in [PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md) §3 and §4, with the locator encodings in
-`sdk/docs/STORAGE-FETCH.md` §5. Its duties of l.926-931 (installation scope), l.950 (the platform profile),
+`sdk/docs/STORAGE-FETCH.md` §5; the providers logosd's sessions bind, and their locators, are in §1
+below (the duty row PM l.857). Its duties of l.926-931 (installation scope), l.950 (the platform profile),
 l.1183 (resource access), l.1727 (the storage failure model) and l.1731 (the retention policy of
 installed-state snapshots and cursors, built in step 5-6b) are rows of this table. The Credential
 Store's (CS l.319, l.370, l.476) belong to a Credential Store, which it does not deploy (§25).
@@ -207,6 +221,23 @@ Items 1, 5b, 5c, 10b, 12b and 16a.
 - **Source kinds** (BCP l.343-349): `lgx` is realized, from a Storage binding's object (PM §7.1, §13);
   `nix` is not, and a request that selects it is answered `unsupported-source` (PKG-0190). No
   provenance profile is selected (below).
+- **Storage bindings and their locators** (PM l.857). A binding in `package_manager.storage` is a name and
+  an operator `hosted_dynamic` instance that provides `lcn.storage_fetch`; the retrieval API is that
+  contract's `stat_object`, `read_object` and `fetch_readiness`, over one route per binding
+  ([PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md) §4). The Package Manager fetches only through these routes: it embeds no storage
+  library and no HTTP client. A locator (a source's `object`) means what its provider says:
+  - **`lcn_local_store`**, installed with logosd (`lib/logos-core/liblcn_local_store`): a read-only
+    directory of content-addressed files, its `root` set in the instance's configuration. A locator is the
+    32-byte BLAKE3-256 digest of the object, naming the file `<root>/<64 lowercase hex digits>`; any other
+    length is `invalid-locator`. It reads no network and writes nothing.
+  - **`storage_module`** (Logos Storage), a module package of its own: the binary form of a manifest CID
+    (`sdk/docs/STORAGE-FETCH.md` §5).
+  - **`https_fetch_module`**, a module of its own: the bytes of an `https://` URL (at most 4096, no
+    fragment, no user information); it refuses other schemes and addresses that resolve to loopback,
+    private or link-local ranges, at the first lookup and at every redirect. The owner decided on
+    2026-12-09 that logosd ships it beside `lcn_local_store`; this logosd does not yet, so a binding to it
+    names an instance with its own `artifact`. A host allowlist and method-narrowed routes for it are still
+    open.
 - **The target platform** (PM l.950; DECISIONS G453, G73). The Package Manager installs for the host it
   runs on, since the Loader that uses the artifacts runs there too. The values: `os` `linux`,
   `darwin` or `windows`, `architecture` `x86_64` or `aarch64` (`x86_64` only on Windows), `abi` `gnu` or
@@ -245,11 +276,13 @@ Items 1, 5b, 5c, 10b, 12b and 16a.
   provenance ([PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md) §6).
 - **Does continued execution depend on current package-signing trust acceptance** (PM l.408; re-read at Step 5-8)?
   1. **Already-running realizations: no.** Trust-file changes (`<session>/trust.cbor`, [DAEMON.md](DAEMON.md) §6)
-     take effect only at the next start of logosd, and no running realization is re-verified while it runs.
+     take effect at the next start of logosd, except an addition by `reload-package-trust`, which the
+     Package Manager holds at once (§2, "Online replacement"); no running realization is re-verified while
+     it runs.
   2. **Subsequent starts, restarts, and recoveries of package-backed instances: yes.** Every start, restart,
      or recovery of a package-backed instance requests a fresh authenticated Package Manager handoff
-     (`get_runtime_handoff`, D2 / TF-44), which verifies the installed package against the current start's
-     accepted trust. Removing the package or revoking its trust anchor (without a currently trusted
+     (`get_runtime_handoff`, D2 / TF-44), which verifies the installed package against the trust the
+     Package Manager holds: the start's, with any addition made since. Removing the package or revoking its trust anchor (without a currently trusted
      replacement signer under an equal `manifest_commitment`) refuses the next start, restart, or recovery.
      Under signer rotation with an equal `manifest_commitment` signed by a currently trusted anchor, recovery
      succeeds and retains the originally accepted signer in the execution summary.
@@ -270,11 +303,26 @@ Item 2. Each is a file of the session, owned by its user, mode 0600 in 0700 dire
 
 | Input | Representation | Written by | Validated | Replaced |
 |---|---|---|---|---|
-| daemon-config, the authority policy in it, module configuration values, `state_transfers` | one deterministic-CBOR `lcn.daemon_config` ([DAEMON.md](DAEMON.md) §3) | `logosctl init`, `daemon config set` | the five checks of DAEMON.md §3, at `set` and at every start | at the next start |
-| the package trust file and its mark | `lcn.package_trust` (a Tier 4b `lcn.trust_file` is still read), `lcn.trust_mark` (§6 there) | `init`, `trust anchor …`, `trust development`, `trust reestablish` | at every start, and by every writer before it writes: the schema and its 1 MiB bound, the rules (canonical order, exact names, nothing selected), key separation from the evidence keys; at start, revision continuity: rollback and changed contents refused | at the next start |
+| daemon-config, the authority policy in it, module configuration values, `state_transfers` | one deterministic-CBOR `lcn.daemon_config` ([DAEMON.md](DAEMON.md) §3) | `logosctl init`, `daemon config set`; the catalog reference also `reload-package-catalog` | the five checks of DAEMON.md §3, at `set` and at every start | at the next start; `package_manager.catalog` also online, by `reload-package-catalog` |
+| the package trust file and its mark | `lcn.package_trust` (a Tier 4b `lcn.trust_file` is still read), `lcn.trust_mark` (§6 there) | `init`, `trust anchor …`, `trust development`, `trust reestablish`; while logosd runs, `reload-package-trust` | at every start, and by every writer before it writes: the schema and its 1 MiB bound, the rules (canonical order, exact names, nothing selected), key separation from the evidence keys; at start, revision continuity: rollback and changed contents refused; `reload-package-trust` checks the same, and that the change only adds | at the next start; an addition also online, by `reload-package-trust` |
 | the evidence key and its binding | `lcn.ev_key_binding` (§6 there) | `init`, `trust evidence-keys rotate` | the binding names this Runtime (§3 check 4) | at the next start |
 | the remote trust input and its mark (with `remote.enabled`) | `lcn.remote_trust`, its records RUNTIME's `logos.runtime_enrollment` unchanged; `lcn.remote_trust_mark` (§6a there) | `remote trust init`, `reestablish`, `anchor …`, `enroll …`, `import` | at every start, and by every writer before it writes: the schema and its 16 MiB bound, the rules, the loader report; at start, revision continuity (rollback and changed contents refused) and the enrollment rules per key (a stale or omitted record refused) | at the next start |
 | the TLS credential (with `remote.enabled`) | `key.p8` (PKCS#8 P-256), `cert.der`, `peer.cbor` (§6b there) | `remote credential new`, `rotate` | at every start: present, the key the certificate's, the peer file naming both; a pending rotation taken up | at the next start (a rotation is a cutover) |
+
+**Online replacement** (DECISIONS G966; the owner's O-BC1 of 2026-12-06). Two commands of the owner-only
+`logosctl` socket ([DAEMON.md](DAEMON.md) §7b) replace a protected input while logosd runs, and only the
+Package Manager's copy of it: `reload-package-trust <file>` and `reload-package-catalog --storage --object
+--digest`. Each validates the new value as a start would, stops the `package_manager` instance, writes the
+file (`trust.cbor` or `daemon-config.cbor`), swaps the instance's protected input, and starts it again;
+other instances keep running. A trust reload then advances the trust mark: file, swap, mark, so a failed
+swap never lowers the mark. A trust reload must raise the revision and only add: an anchor, its key or
+development marker, a package name, the development switch, or a catalog or provenance profile selection
+that it would withdraw or change is refused, naming the restart that applies it (DECISIONS I179). It is
+also refused while `trust.cbor` on disk is not the trust in force, an offline edit waiting for a restart.
+When the write fails or the swap is refused, the previous input stays in force, logosd starts the Package
+Manager again with it, and the reply says which state it was left in. The Package Manager's own check of
+a package's signer uses the new file at once; everything else that reads the trust file reads it at the
+next start.
 
 **Revocation.** A grant's end, its expiry and a policy decision that no longer allows an execution or
 route take effect at once, while logosd runs (CA §8; [HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "Under
@@ -352,8 +400,11 @@ Items 5a–5d.
   `logos.package-signing.cose-sign1-slh-dsa-sha2-192s` and each anchor's kid, 48-byte key, exact package
   names and development marker, all under one revision with its continuity mark. It is written offline
   by `logosctl trust anchor …`, checked at every start and by every writer, and replaced at the next
-  start. No anchor may use a call-evidence key. The Package Manager receives a copy at every start (§1;
-  [DAEMON.md](DAEMON.md) §6), so a change applies to it at the next start.
+  start. While logosd runs, `logosctl reload-package-trust` may extend it: a higher revision that only
+  adds anchors or package names, written with its mark and handed to the Package Manager at once (§2,
+  "Online replacement"); a withdrawal, a changed key and the development switch wait for the next start.
+  No anchor may use a call-evidence key. The Package Manager receives a copy at every start (§1;
+  [DAEMON.md](DAEMON.md) §6).
 - **Package provenance and source evidence** (5c): none selected. The trust file's `provenance` section
   is empty, baseline package-signature verification is claimed, and a file that selects a provenance
   profile is refused (DECISIONS G398; dropped 5-11 under E2).
@@ -381,10 +432,10 @@ Items 6a and 6b. The Loader is built in, `direct_static`, bound first, never con
 | `direct_static` | in logosd | logosd's own two bindings, `lcn_orchestrator` and `logosctl`, and the library's `logos_capability_authority`; an operator `direct_static` module is refused |
 | `direct_dynamic` | in logosd: a verified copy of the artifact under `work/`, mapped | a `modules` or `declarations` entry |
 | `hosted_dynamic`, placement `process` | in a `logos-module-host` process of its own, under logosd's user | the same, with `runtime.module_host` set (logosd's default sets it); the CLI module `lcn_call`, from the library installed with logosd or `cli.artifact` ([DAEMON.md](DAEMON.md) §7a); `package_manager` by default |
-| `hosted_dynamic`, placement `sandbox` | in a `logos-module-host` process confined at the OS kernel boundary before `dlopen()` | a `modules` or `declarations` entry (including `strategy: "package"`), or opt-in `package_manager.placement: "sandbox"`, when the startup OS sandbox probe succeeds |
+| `hosted_dynamic`, placement `sandbox` | on Linux and macOS, in a `logos-module-host` process that confines itself at the OS kernel boundary before it loads the module's library (§8; none on Windows) | a `modules` or `declarations` entry (including `strategy: "package"`), or opt-in `package_manager.placement: "sandbox"`, when the startup OS sandbox probe succeeds |
 
 - `sandbox` is advertised only when the startup platform probe succeeds (Linux Landlock+seccomp,
-  macOS Seatbelt outside an outer Seatbelt sandbox, Windows AppContainer+Job Object); when
+  macOS Seatbelt outside an outer Seatbelt sandbox; no `sandbox` is claimed on Windows, §8); when
   unavailable (for example, Linux kernels without Landlock, or macOS inside an outer Seatbelt
   sandbox such as Nix builds), the Loader omits `sandbox` and fails closed with
   `unsupported-strategy` (`LDR-0067`) without loading module code.
@@ -430,15 +481,30 @@ The Package Manager and its Storage providers are such modules too: logosd compo
 and refuses a `package_manager` section whose Storage instances are not `hosted_dynamic` (DECISIONS
 G399, G491), so no archive enters logosd's process.
 
-**Sandbox controls (8b).** Under `placement: "sandbox"` (with `permission-profile.v2`), the Module Host
-installs OS kernel confinement on its single-threaded main thread before spawning worker threads or
-calling `dlopen()`: Landlock LSM + `NO_NEW_PRIVS` + seccomp-bpf + `setrlimit` on Linux, Seatbelt
-(`sandbox_init`) + `setrlimit` on macOS, and AppContainer + extended Job Object + child-process
-mitigation + scoped DACLs on Windows. Sandboxed hosts default to deny-all outside their own
-`state_dir` (RW/noexec) and Runtime-brokered local-transport route connections (no `AF_UNIX` socket
-access to `endpoint_dir`), and enforce the six `v2` permissions fail-closed (unforceable constraints
-refuse start without loading module code; see
-[PERMISSIONS.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PERMISSIONS.md)).
+**Sandbox controls (8b).** On Linux and macOS, under `placement: "sandbox"` with
+`permission-profile.v2`, the Module Host confines itself on its main thread before it starts worker
+threads or loads the module's library: Landlock, `NO_NEW_PRIVS`, a seccomp filter and `setrlimit` on
+Linux; Seatbelt (`sandbox_init`) and `setrlimit` on macOS
+([PERMISSIONS.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PERMISSIONS.md)). Core's
+tests show that order; logosd's do not.
+
+- **Default.** A sandboxed host is denied everything outside its own `state_dir` (read and write, no
+  execute) and the route connections the Runtime brokers; it has no `AF_UNIX` access to
+  `endpoint_dir`. A constraint the platform cannot enforce refuses the start before module code loads.
+- **Grants.** A `v2` permission on a sandboxed instance needs two things: the instance's permission
+  settings, and an authority rule the operator writes that lets the start carry it. logosd's bootstrap
+  rules carry only the ambient scope (`logos_daemon/compose.nim`, the orchestrator's start rule).
+- **What logosd's suite tests** (`tests/test_daemon_sandbox.nim`): default deny for reading, for writing
+  and for a Unix connect, and one `fs-read` grant that reads its directory and nothing else. The other
+  permissions (`fs-write`, `net-outbound`, `net-listen`, `process-spawn`, `resources`) rest on core's
+  suite.
+- **Not confined on Linux at this revision** (Fable's Track B review, 2026-12-09, findings 2, 4 and 6):
+  signals, below Landlock ABI 6 (kernels before 6.12), so a sandboxed module can signal any process of
+  logosd's user; changes of file metadata by path (`chmod`, `chown`, extended attributes, times) and
+  `stat` of any path; and input injected into a terminal logosd was started on (`TIOCSTI`).
+- **Windows.** No `sandbox` placement is claimed there. Its confinement (AppContainer and a Job Object)
+  has no passing live test (logosd's `test_daemon_sandbox` has been red on Windows since `ca32ede`), and
+  the Track B fixes stop offering it until one passes.
 
 **Not supported (8c).** Placement `process` is a separate address space, **not a sandbox** (DECISIONS
 G265): a `process`-placed hosted module has the filesystem, network, device, process and credential
@@ -828,9 +894,107 @@ Item 14 (CFG l.134, l.266).
 
 ## 15. Presentation
 
-Item 15. No presentation profile is selected and none is assigned (BCP l.346). logosctl is a terminal
-command, not a presentation profile; neither is the CLI module, which writes a command's result to the
-terminal descriptors its launcher handed it ([DAEMON.md](DAEMON.md) §7a).
+Item 15.
+
+- **Profile** (15a). No presentation profile is selected and none is assigned (BCP l.346). logosctl is a
+  terminal command, not a presentation profile; neither is the CLI module, which writes a command's result
+  to the terminal descriptors its launcher handed it ([DAEMON.md](DAEMON.md) §7a).
+- **The Logos Basecamp surface** (15b), only with a `ui_views` section ([DAEMON.md](DAEMON.md) §7c).
+  logosd composes the consumer-only module `basecamp_view` (`hosted_dynamic`, placement `process`; DECISIONS
+  G967 on), a relay whose protected settings fix its targets. As the instance `basecamp_shell` it binds the
+  owner-only `run/basecamp-shell.sock` (or in `ui_views.socket_dir`) and reaches the Package Manager's
+  read methods and, with `ui_views.intents`, the presenter methods of the named `intents_module` instance.
+  As an application's view instance (one per UI application, created with the application by
+  `logosctl module create --package`; DECISIONS G975) it binds `run/views/v<pair>.sock` and reaches that
+  application's backend only. Its id is the Runtime's; the pair record `state/view-pairs.cbor` says which
+  application it serves, and `logosctl view-pairs` reports it. Its settings are its protected input,
+  set by logosd between the create and the first start and again at each start (G976; G400 as amended). Both speak the
+  `logos-core-nim.ui-view.v1` wire (`logos_daemon/ui_views/ui_view.cddl`): length-prefixed deterministic
+  CBOR frames of at most 16 MiB, a first `hello` naming the connection's role, then calls, cancels and
+  event subscriptions to a target named by its index. Route handles and tickets never cross it. Its client
+  is Logos Basecamp, a desktop application of the same OS user. Basecamp runs an application's view inside
+  its own process or, on Linux and when chosen, in a separate view-host process. Neither is realized by the
+  Module Loader: a view is presentation, outside the participant model (RUNTIME l.133), and what it does on
+  the node it does through its application's view instance, under that instance's identity. This surface
+  promises no confinement of views yet.
+  - **Files.** The shell passes a file the person picked to read, by descriptor (G974). It also passes a
+    new file the person chose to save to (G1051): created owner-only by the shell, empty, with one name,
+    opened write-only. Through it the view host can append up to `max_bytes` bytes to that one file, and
+    nothing else; the relay never sees a path. The cost is disk: up to `max_bytes` for each file chosen,
+    64 GiB when absent, so one save dialog lets a view fill the disk.
+  - **Marked methods.** A call to a method marked sensitive must come flagged, or it is refused (G1052).
+- **Built-in applications** (G984; Fable's ruling of 2026-12-09, option (a) as configured pairs). An
+  application that is part of the deployment, not a package: Basecamp's Package Manager and App Manager
+  screens. `ui_views.builtin_apps` (protected, offline) states each as `{app, backend, contract_root}`;
+  its backend is a `hosted_dynamic` `modules` entry (`process`, or `sandbox` where it runs), whose
+  library and BLAKE3-256 the deployment states like any configured module's. No package signature covers
+  either: their trust is the bundle's and the artifact hashes in protected configuration (BCP l.365,
+  l.372), as for the Package Manager and `intents_module`. For each, logosd composes a `basecamp_view`
+  instance `basecamp_view_<pair>`, its settings its protected input (one target, the backend, by its
+  root), binding `run/views/v<pair>.sock`; the pair id is the first four bytes of BLAKE3 over
+  `logos-core-nim.builtin-view-pair.v1`, a zero byte and the application's name, so it is the same at
+  every start, and neither the id nor the socket's name holds the name. The system rule S20
+  ([DAEMON.md](DAEMON.md) §5) gives the view what an installed application's view grant gives. A
+  built-in application's authority beyond its view comes from protected input too: for the Package
+  Manager's reads and the catalog's storage provider, S22 ([DAEMON.md](DAEMON.md) §5; DECISIONS G988)
+  composes the rules for a backend that `package_manager.readers` lists; for any other provider, operator
+  rules name its backend; and `intents_module`'s settings name it among the confirmation requesters
+  (G985). Nothing installs under its name: `set-package-pin` and
+  `module create --package` of a package with that name are refused. It changes offline only:
+  `revoke-auto-grants`, `clear-package-pin` and a client's `retire_module` are refused for it.
+  `logosctl view-pairs` reports it with `configured: true`. **A limit:** a storage-fetch object is "URL
+  bytes, CID bytes, or local store locator", and the HTTPS fetch module refuses loopback and private
+  targets but keeps no list of hosts; so a backend allowed `read_object` there, or `inspect_package`
+  with a source, can make the node fetch a public address it chooses, with no network permission of
+  its own. The UI catalog's locator is to come from protected configuration, and S22 (DAEMON.md §5;
+  DECISIONS G988) gives a built-in backend `stat_object` and `read_object` at the catalog binding's
+  provider alone. The limit holds where an operator binds the catalog to the HTTPS fetch module; Logos
+  Basecamp's managed mode binds it to the local store (binding `local`, instance `local_store`), where a
+  locator names an object the store already holds and nothing is fetched.
+- **Marked applications** (G972, owner's choice; G1050). No system has a confined view host yet (Basecamp's
+  `confinementAvailable()` is false), so Basecamp opens an application's view only when the operator marks
+  it:
+  - on macOS and Windows, in Basecamp's own process;
+  - on Linux, in an unconfined view host.
+
+  Both marks are protected and changed offline:
+  - a built-in application, by name, in `ui_views.in_process`;
+  - a package, by name and its signer's public key, in `ui_views.in_process_packages`. That mark holds
+    only while the package's backend runs under that key, so another publisher's package of the same
+    name is never marked. It also holds only while the application is usable: if its package is removed
+    under the running backend and another package of the same name and version is installed, that one
+    is not what the backend runs, and the mark stops. **After the publisher rotates its signing key, the
+    mark stops holding until you write the new key** in `in_process_packages`. That is the safe way
+    round.
+
+  `logosctl view-pairs` reports the applications marked now. In Basecamp's process such an application
+  holds the shell's whole authority, the owner's `logosctl.sock` included; in an unconfined view host it
+  holds the person's. Either way, **its screens are not confined: they can do what you can, such as read
+  and write your files, start programs and reach the network.** Its view instance gives attribution, not
+  isolation. (The field keeps its name, `in_process`, on Linux too.)
+- **Placement of package instances** (G973, owner's choice: "screens only"). In a `ui_views` session every
+  package instance that is not a system package (`ui_views.system_packages`) is to run in `sandbox`.
+  The policy part is built: under `permission-profile.v2` the system rule S19 ([DAEMON.md](DAEMON.md) §5)
+  lets the owner's `logosctl` instance start a `sandbox` instance with the OS permissions its settings
+  hold, and nothing more. **Not built yet:** the Runtime's run-time pins select `process`, so an installed
+  application's backend still runs there. Windows has no `sandbox`, so such a session there will run no
+  third-party package. **Linux 6.2 is the minimum for third-party applications** (the owner's "Kernel 6.2+
+  only", 2026-12-09; core G996): `sandbox` needs Landlock ABI 3, so on kernels 5.13-6.1, which do have
+  Landlock (Debian 12's 6.1, Ubuntu 22.04's first kernel 5.15), it is not offered and every third-party
+  backend's start is refused (`NOT_AUTHORISED`, `authority-evaluation-failed`). From core's G996 (Track B
+  fixes, not in the core this logosd pins yet) the Runtime writes the reason once per start as a
+  diagnostic ("the sandbox placement is not offered here: …"); `view-pairs` and the start's answer do not
+  carry it yet.
+- **A UI application's resource** (PM l.1182-1183, the access convention; G977). A package is a UI
+  application when its signed record has a `basecamp-app-meta` artifact (`lcn.basecamp_app_meta.v1`). At
+  `module create --package` logosd reads it from the Package Manager's installation root, read-only,
+  through core's decoders (`install/index`, then the record's `m/manifest.cbor`, `m/record.<g>`,
+  `a/<path>`; another `format` refuses): the owner's approved commitment must equal the one recomputed
+  over the installed manifest, the artifact's bytes must give its signed hash, and it must name the module
+  being created. Reading is below the record's directory by descriptor, no link followed, regular files
+  only, bounded. logosd holds nothing in the store and takes none of its locks; a read that fails refuses
+  the create. A `resource` artifact that is native code (a shared library by its bytes or its name), or
+  a `qmldir` with a `plugin` line, refuses it too.
 
 ## 16. Facilities that cannot be supplied
 
@@ -848,34 +1012,91 @@ Items 16b and 17.
 
 Items 18a–18c and 19.
 
-- **The administrative path** (18a): there is no approval path and no client command that changes
-  offline policy. The policy (its `issue` rules included), `package_manager.allow_runtime_pins`, the
-  trust file and the evidence key change only through the owner-only files, offline, applying at the next
-  start; the operating system authenticates the owner ([DAEMON.md](DAEMON.md) §8). Whoever can write the
-  session can change everything logosd does. Under an offline `issue` rule naming `lcn_call`,
-  `logosctl grant issue` invokes `logos_capability_authority.issue_grant` via S15 within what the rule
-  allows (Step 5-8 Option 2), and under an offline `revoke` rule `logosctl grant revoke` invokes
-  `revoke_grant`; under an operator rule for `update_permission_settings`, `logosctl permissions set`
-  changes an operator instance's permission settings live. Runtime-created package-backed instances also
-  receive protected auto-grants (source `logosd.runtime-package-grants`). They stay when the instance
-  retires (RUNTIME l.3453; DECISIONS G728, G729).
-- **Approval presentation** (18b): none; nothing asks a user to approve anything (`logosctl module create`
-  prints verified `package`, `version`, and `signer` key id/fingerprint from Runtime's execution summary
-  clearly apart from manifest metadata, BCP l.386).
-- **Requester provenance** (18c): the peer uid and pid of each socket command, on the logosctl socket
-  and on `lcn_call`'s, are logged with it (and recorded in `state/package-pins.cbor` for runtime pins) and
-  never reach a Runtime Control request or stand for the consumer.
-- **Activation** (19): the `logosctl` socket and instance, with BCP l.389's five items, are documented
-  in [DAEMON.md](DAEMON.md) §7, "Activation": mechanism, admission (peer uid), selection (one instance,
-  eighteen methods, live operator permission updates via `logosctl permissions set` only under an
-  operator rule, and system instances denied by S4, S5, S8 and S12), presentation handoff (socket path, worker count,
-  idle timeout, deployment, trust
-  revision, version, start time; nothing that authenticates), failure behaviour. The CLI module's socket
-  is a second activation surface, documented with the same five items in [DAEMON.md](DAEMON.md) §7a:
-  `lcn_call`'s socket, which the launcher activates through the logosctl instance (`start_module` or
-  `recover_module` under that instance's authority, never the launcher's), admission by peer uid,
-  selection of one instance fixed by composition, a handoff of settings at initialization and terminal
-  descriptors per command, and its exit codes.
+- **The administrative path** (18a). The policy (its `issue` rules included),
+  `package_manager.allow_runtime_pins`, the evidence key and the trust file's withdrawals and switch change
+  only through the owner-only files, offline, applying at the next start ([DAEMON.md](DAEMON.md) §8).
+  Online, two surfaces act inside what those files allow, and the operating system is what authenticates
+  each: the peer must run as the session's user, and nothing finer is checked. Whoever runs as that user
+  can use both, and whoever can write the session can change everything logosd does.
+  - **The `logosctl` socket** ([DAEMON.md](DAEMON.md) §7, §7b). Under an offline `issue` rule naming
+    `lcn_call`, `logosctl grant issue` invokes `logos_capability_authority.issue_grant` via S15 within what
+    the rule allows (Step 5-8 Option 2), and under an offline `revoke` rule `logosctl grant revoke`
+    invokes `revoke_grant`; under an operator rule for `update_permission_settings`, `logosctl
+    permissions set` changes an operator instance's permission settings live; on a package-backed
+    instance only to permissions its verified manifest requests, with the requested constraints.
+    `set-package-pin` (with `allow_runtime_pins`) and `create_module` bring a runtime-created
+    package-backed instance its protected auto-grants (source `logosd.runtime-package-grants`), which stay
+    when the instance retires (RUNTIME l.3453; DECISIONS G728, G729); with `--expect-commitment` a create
+    whose package does not carry the approved manifest commitment is retired at once and gets none.
+    `revoke-auto-grants` and `clear-package-pin` undo them at an uninstall. [G1034] `logosctl package
+    remove|update` refuses an installed version that a durable package pin or an instance's retained
+    selection names (`held-packages`), unless given `--even-if-held`. That is the shell's guard, not a
+    boundary: a raw `logosctl call package_manager remove_package` still removes the version. Then the
+    instance's next start fails, and a UI app's pair shows not usable in `view-pairs`; installing the same
+    version again (the approved build) recovers both. `reload-package-trust` and `reload-package-catalog` replace the Package Manager's protected
+    input (§2, "Online replacement").
+  - **The `lcn_call` socket** ([DAEMON.md](DAEMON.md) §7a): provider calls under `lcn_call`'s grants only.
+  - **The `ui_views` sockets administer nothing.** `basecamp_shell` has the route methods of Runtime
+    Control only, no Runtime Control event and no execution authority (rule S16), and a view instance has
+    its application's backend as its only target; neither reaches the Capability Authority. Basecamp's
+    grants, Module Inspector, starts and stops go through the two sockets above.
+- **Approval presentation** (18b). logosd presents no approval: `logosctl module create` prints the
+  verified `package`, `version` and signer key id and fingerprint from the Runtime's execution summary,
+  apart from the manifest's descriptions (BCP l.386), and asks nothing. With `ui_views`, Logos Basecamp
+  presents approvals: consent sheets for what a package asks for, the intent chooser of `intents_module`,
+  and a password prompt. They do not meet BCP l.386 yet: the fields the intent chooser shows as
+  authenticated are fields of the request, and the first caller of the presenter's method becomes the
+  presenter. A session with `ui_views` therefore makes no complete-system claim (§0).
+- **Requester provenance** (18c). The peer uid and pid of each socket command, on the logosctl socket and
+  on `lcn_call`'s, are logged with it (and recorded in `state/package-pins.cbor` for runtime pins) and
+  never reach a Runtime Control request or stand for the consumer. The `ui_views` sockets log a refused
+  peer and record nothing about an admitted one: every call there is its instance's own, as consumer. No
+  client states an application: which application a view instance serves comes from the pair record
+  (`state/view-pairs.cbor`), never from a name or a frame.
+- **Activation** (19).
+  - **The `logosctl` socket** and instance, with BCP l.389's five items, are documented in
+    [DAEMON.md](DAEMON.md) §7, "Activation": mechanism, admission (peer uid), selection (one instance; the
+    eighteen methods; logosd's own commands `daemon-info`, `set-package-pin`, `clear-package-pin`,
+    `revoke-auto-grants`, `host-stats`, `reload-package-trust` and `reload-package-catalog` (§7b there),
+    `view-pairs` and `held-packages` (§7c there);
+    live operator permission updates via `logosctl permissions set` only under an operator rule; system
+    instances denied by S4, S5, S8 and S12), presentation handoff (socket path, worker count, idle timeout,
+    deployment, trust revision, version, start time; nothing that authenticates), failure behaviour.
+  - **The CLI module's socket** is a second activation surface, documented with the same five items in
+    [DAEMON.md](DAEMON.md) §7a: `lcn_call`'s socket, which the launcher activates through the logosctl
+    instance (`start_module` or `recover_module` under that instance's authority, never the launcher's),
+    admission by peer uid, selection of one instance fixed by composition, a handoff of settings at
+    initialization and terminal descriptors per command, and its exit codes.
+  - **The `ui_views` sockets** (with `ui_views`; [DAEMON.md](DAEMON.md) §7c). *Mechanism:* the instance
+    binds its socket, mode 0600, during its initialization and serves it after initialization returns.
+    *Admission:* the peer's uid, before a byte is read; `basecamp_shell` serves one connection at a time,
+    and a view instance one view connection and one shell connection; the first frame, `hello`, names the
+    role, and a second connection of a role is refused and logged. *Selection:* the instance's targets are
+    fixed by its protected settings (the Package Manager and the `intents_module` instance for
+    `basecamp_shell`; the application's backend for a view instance), each with its contract root and the
+    methods and events it may reach; a frame names a target by its index in `ready`, and the route goes by
+    that root to the granted provider. No frame names a module, an application or an instance, and no
+    request chooses an artifact or creates an instance. *Presentation handoff:* `ready` with the instance's
+    own id (the shell compares it with the pair's `view`) and the targets, and opaque request and
+    subscription numbers; never a route handle, a ticket or an address that authenticates. Files go by id
+    (DECISIONS G974): the shell passes one descriptor of a regular file opened read-only on a view
+    instance's shell connection and gets a `file_id`; only that instance's view connection reads it, at
+    an offset, at most 1 MiB a read; the id dies with `close_file`, either connection's end or the
+    instance's stop, and is never reused. A descriptor anywhere else ends the connection. *Failure:* an
+    `error` with the Core code; a frame that does not decode, an oversized header or a second `hello`
+    closes the connection, and a closed connection ends its calls, subscriptions and files.
+  - **Logos Basecamp's `basecamp://` links** (Basecamp's `app/links/`). *Mechanism:* Basecamp registers
+    the scheme with the operating system for its user (macOS: the bundle's `CFBundleURLTypes`; Linux: a
+    desktop entry in `~/.local/share/applications`; Windows: `HKCU\Software\Classes\basecamp`), and
+    a second launch hands its URL to the running Basecamp over a local socket. *Admission:* anything that
+    can open a URL, such as a web page, so the source is untrusted. *Selection:* `basecamp://` raises the
+    window; `basecamp://app/<name>` asks to launch an installed application; `basecamp://intent/<name>?p=<base64url JSON>`
+    submits an intent as Basecamp's link requester, which the intent broker resolves to an installed
+    provider application and presents in its chooser. Anything else is refused. *Presentation handoff:* the intent's name
+    and its JSON parameters, as application input only; a link never names an instance, an artifact or a
+    grant. *Failure:* one link at a time (others are dropped and logged); a link that waits too long for
+    the installed set is refused; failures are shown in Basecamp and logged, and nothing goes back to the
+    source.
 
 ## 18. Deployment representations
 
@@ -886,7 +1107,10 @@ them ([DAEMON.md](DAEMON.md) §7, §12; DECISIONS G89, D26). The CLI wire `logos
 a provider call's arguments as the user typed them; `lcn_call` types them from the method's request rule,
 refuses an ambiguous value rather than choose a reading (BCP l.397), and checks the assembled value
 against the rule before the call, which the provider's host checks again ([DAEMON.md](DAEMON.md) §7a,
-DECISIONS G349).
+DECISIONS G349). The `ui_views` wire `logos-core-nim.ui-view.v1` carries a call's parameters and its
+answer as the contract's deterministic-CBOR bytes, unchanged in both directions, with the Core result
+code as its number; the provider's host validates the parameters as for any consumer
+([DAEMON.md](DAEMON.md) §7c).
 
 ## 19. State at rest
 
@@ -1066,7 +1290,7 @@ SECURITY §13 (l.517-533) lists defaults a production deployment should begin fr
 | only what the consumer may see is exposed | the Runtime's visibility rules |
 | tickets, keys and credentials out of logs and messages | the logging rule (§23) |
 | a launch fails rather than weaken isolation | §16 |
-| cached results invalidated when their basis changes | grants and policy re-evaluated; the trust file, anchors included, read once per start |
+| cached results invalidated when their basis changes | grants and policy re-evaluated; the trust file, anchors included, read once per start, except the Package Manager's copy, which `reload-package-trust` replaces (§2) |
 | development trust and test hooks explicit non-production configuration | §20 |
 
 ## 25. Credential Store

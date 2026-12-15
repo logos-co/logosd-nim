@@ -228,19 +228,25 @@ func infoMessage*(): LcnCtlMessage =
     )
   )
 
-func pinMessage*(module, package, version: string): LcnCtlMessage =
+func pinMessage*(
+    module, package, version: string, expectedRoot = Opt.none(seq[byte])
+): LcnCtlMessage =
   ## [5-8] `set-package-pin`: records a durable runtime package pin before a
-  ## subsequent `create_module`.
+  ## subsequent `create_module`; [G967 on] with the approved manifest root.
   LcnCtlMessage(
     command: LcnCtlCommand(
       kind: LcnCtlCommandKind.lcn_Ctl_pin_command,
-      arm_lcn_Ctl_pin_command:
-        LcnCtlPinCommand(module: module, package: package, version: version),
+      arm_lcn_Ctl_pin_command: LcnCtlPinCommand(
+        module: module,
+        package: package,
+        version: version,
+        expected_manifest_root: expectedRoot,
+      ),
     )
   )
 
 func clearPinMessage*(module: string): LcnCtlMessage =
-  ## [BC-C5] `clear-package-pin`: clears a live runtime package pin and removes
+  ## [G979] `clear-package-pin`: clears a live runtime package pin and removes
   ## it from persisted `state/package-pins.cbor`.
   LcnCtlMessage(
     command: LcnCtlCommand(
@@ -252,7 +258,7 @@ func clearPinMessage*(module: string): LcnCtlMessage =
 func revokeAutoGrantsMessage*(
     instance = Opt.none(string), package = Opt.none(string)
 ): LcnCtlMessage =
-  ## [BC-C5] `revoke-auto-grants`: revokes persisted Option 2 protected grants
+  ## [G979] `revoke-auto-grants`: revokes persisted Option 2 protected grants
   ## for a package/instance during uninstall cleanup.
   LcnCtlMessage(
     command: LcnCtlCommand(
@@ -272,8 +278,26 @@ func hostStatsMessage*(): LcnCtlMessage =
     )
   )
 
+func viewPairsMessage*(): LcnCtlMessage =
+  ## [G975] `view-pairs`: the UI apps' view pairs as this run sees them.
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_view_pairs_command,
+      arm_lcn_Ctl_view_pairs_command: LcnCtlViewPairsCommand(),
+    )
+  )
+
+func heldPackagesMessage*(): LcnCtlMessage =
+  ## [G1034] `held-packages`: the installed versions a pin or an instance names.
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_held_packages_command,
+      arm_lcn_Ctl_held_packages_command: LcnCtlHeldPackagesCommand(),
+    )
+  )
+
 func reloadTrustMessage*(trustCbor: seq[byte]): LcnCtlMessage =
-  ## [O-BC1; BC-C7] `reload-package-trust`: monotonically additive online trust
+  ## [IMPL-DECISION G966] `reload-package-trust`: monotonically additive online trust
   ## reload across `package_manager` stop -> replaceProtected -> start.
   LcnCtlMessage(
     command: LcnCtlCommand(
@@ -283,7 +307,7 @@ func reloadTrustMessage*(trustCbor: seq[byte]): LcnCtlMessage =
   )
 
 func reloadCatalogMessage*(storage: string, obj, digest: seq[byte]): LcnCtlMessage =
-  ## [O-BC1; BC-C9] `reload-package-catalog`: online refresh of `pm_input.catalog`
+  ## [IMPL-DECISION G966] `reload-package-catalog`: online refresh of `pm_input.catalog`
   ## across `package_manager` stop -> replaceProtected -> start.
   LcnCtlMessage(
     command: LcnCtlCommand(

@@ -48,6 +48,8 @@
 import std/[algorithm, os, sequtils, sets, strutils, tables]
 import results
 import logos_sdk_common/cbor
+import logos_sdk_common/commitment
+import logos_sdk_common/iface/[accept, surface]
 from logos_sdk_common/cbor/encode import cmpBytes
 import logos_core/loader/contract
 from logos_sdk_common/base/hex import fromHex
@@ -55,14 +57,16 @@ from logos_sdk_common/abi/host import AppConfigFormat
 from logos_core/runtime/authscopes import AuthorityModule
 from logos_core/authority/scopes import rcContractInfo
 from logos_core/runtime/host_config import parseHostConfig
-from logos_core/permissions import HostAmbient, ProfileV1, ProfileV2
+from logos_core/permissions import
+  EnforcementPoint, HostAmbient, ProfileV1, ProfileV2, profileV2
 from logos_core/transport/tls/trustsnap import TrustSnapshot, newTrustSnapshot
 import logos_core/remote/carrier
 from logos_sdk_common/pins import CommitmentModelId, HashProfileId, HashSuiteId
 import logos_sdk_common/contracts/generated/lcn_storage_fetch_root
 import logos_core/orchestration/[settings, needs]
 import ./cli/callsettings
-import ./ui_bridge/bridgesettings
+import ./ui_views/viewsettings
+from ./ui_views/pairs import viewSocketPath
 from logos_core/pm/contractset import pmContractSet
 import ./[config, remoteexposure, session, trustfile]
 
@@ -81,6 +85,7 @@ const
   AmbientConstraints* = [0xA0'u8] ## host-ambient's constraints: the empty map
   OrchestratorState* = "orchestrator"
   AuthorityState* = "authority"
+  ShellState* = "basecamp_shell" ## [G976] basecamp_shell's, for its protected input
   ModuleHostName* =
     when defined(windows): "logos-module-host.exe" else: "logos-module-host" ## [G264]
   LibexecHost* = ".." / "libexec" / "logos-core" / ModuleHostName
@@ -89,7 +94,8 @@ const
   LibexecRemote* = ".." / "libexec" / "logos-core" / RemoteProgramName
   LibDir* = ".." / "lib" / "logos-core" ## [G343] the companion library's directory
   CliLibrary* = DynlibFormat.replace("$1", CliModule) ## `liblcn_call.so` or `.dylib`
-  UiBridgeLibrary* = DynlibFormat.replace("$1", UiBridgeModule)
+  ViewLibrary* = DynlibFormat.replace("$1", ViewModule)
+    ## [G967 on] `libbasecamp_view.so` or `.dylib`
   PmLibrary* = DynlibFormat.replace("$1", PmModule)
     ## [G491] `liblogos_package_manager.so` or `.dylib`
   PmArtifactId* = PmModule ## [G491] the composed artifact's id
@@ -97,18 +103,24 @@ const
   lcnCallArtifactHash* {.strdefine.} = ""
     ## [G343 Q3 (a)] BLAKE3-256 of the companion `liblcn_call`, in hex, compiled
     ## into a packaged logosd; empty: only `cli.artifact` composes lcn_call
-  basecampBridgeArtifactHash* {.strdefine.} = ""
-    ## [BC-C1] BLAKE3-256 of the companion `libbasecamp_bridge`, in hex, compiled
-    ## into a packaged logosd; empty: only `ui_bridge.artifact` composes basecamp_bridge
+  basecampViewArtifactHash* {.strdefine.} = ""
+    ## [G967 on] BLAKE3-256 of the companion `libbasecamp_view`, in hex, compiled
+    ## into a packaged logosd; empty: only `ui_views.artifact` composes basecamp_shell
   CliMethods* = [
     "get_self", "list_modules", "describe_provider", "establish_route", "renew_route",
     "close_route",
   ] ## [G345] S6: what the lcn_call instance may call
-  UiBridgeMethods* = [
-    "get_self", "list_modules", "list_routes", "get_readiness", "get_execution_summary",
-    "get_permission_settings", "describe_provider", "establish_route", "renew_route",
-    "close_route",
-  ] ## [BC-C1/BC-C2] what basecamp_bridge / basecamp_inspector may call on RC
+  ViewRcMethods* = ["get_self", "establish_route", "renew_route", "close_route"]
+    ## [G967 on, G975] what every basecamp_view instance calls on Runtime
+    ## Control: its own id and routes to its targets by their roots; no
+    ## `list_modules`. `describe_provider`: basecamp_shell by its own rule, a
+    ## view only on its backend, through its grant (Fable's §2)
+  PmReadMethods* = [
+    "inspect_package", "list_installed_packages", "list_packages",
+    "watch_installed_packages",
+  ] ## [G967 on; plan §2.4, §2.6] the Package Manager methods basecamp_shell reads
+  PmReadEvents* = ["installed_packages_changed_event"]
+    ## [G967 on] the Package Manager event basecamp_shell follows
   CliEvents* = ["module_state_changed", "execution_state_changed", "inventory_changed"]
     ## [G346] the events rule: the events `logosctl events` follows by default
 
@@ -121,13 +133,13 @@ const PmCompanion* = pmArtifactHash.len > 0
   ## [G491] This build composes the Package Manager from its companion library
   ## when `package_manager.artifact` is absent; a test logosd and logosctl never do
 
-const UiBridgeCompanion* = basecampBridgeArtifactHash.len > 0
+const ViewCompanion* = basecampViewArtifactHash.len > 0
 
 static:
   doAssert lcnCallArtifactHash.len in [0, 64],
     "lcnCallArtifactHash is 64 hex digits (BLAKE3-256)"
-  doAssert basecampBridgeArtifactHash.len in [0, 64],
-    "basecampBridgeArtifactHash is 64 hex digits (BLAKE3-256)"
+  doAssert basecampViewArtifactHash.len in [0, 64],
+    "basecampViewArtifactHash is 64 hex digits (BLAKE3-256)"
   doAssert pmArtifactHash.len in [0, 64], "pmArtifactHash is 64 hex digits (BLAKE3-256)"
 
 type
@@ -227,6 +239,25 @@ func execScope(targets: CborValue, actions: openArray[string]): CborValue =
     (t("actions"), texts(actions)),
   )
 
+func sandboxStartScope(): CborValue =
+  ## [G973] A start of any local instance, by a Module Host, into `sandbox`.
+  cborMap(
+    (t("kind"), t("module-execution")),
+    (t("targets"), cborMap()),
+    (t("actions"), texts(["start"])),
+    (t("modes"), texts(["local-transport"])),
+    (t("placements"), texts(["sandbox"])),
+  )
+
+proc sandboxPermissionNames*(): seq[string] =
+  ## [G973; Fable's stage-2 points §6 condition 3] Profile v2's OS-enforced
+  ## permissions, read from the profile when the policy is written: a name the
+  ## profile gains later is covered only once `daemon config set` writes the
+  ## policy again, and a start that carries it is denied until then.
+  for d in profileV2().definitions:
+    if d.enforcement == EnforcementPoint.epOperatingSystem:
+      result.add(d.name)
+
 func ambientScope(): CborValue =
   ## [G207; G110] host-ambient, with any conforming constraints.
   cborMap((t("kind"), t("permission")), (t("permission"), t(HostAmbient)))
@@ -286,6 +317,46 @@ proc preparationGrants*(c: DaemonConfig): seq[PrepGrant] =
         )
       )
 
+func byteOrder(a, b: seq[byte]): int =
+  cmpBytes(a, b)
+
+proc memberRoots*(
+    cs: ContractSet, methods, events: openArray[string]
+): Result[(seq[seq[byte]], seq[seq[byte]]), string] =
+  ## [SPEC COMMITMENT §9.2] The declaration roots a route's access, and a rule's,
+  ## name for these methods (bare names) and events (`<namespace>.<event>`
+  ## suffixes), each list in ascending order.
+  let surf = callSurface(cs)
+  var ms, es: seq[seq[byte]]
+  for m in methods:
+    let sm = surf.findMethod(m).valueOr:
+      return err("the contract declares no method " & m)
+    let model = cs.documents[sm.doc].model
+    let d = model.find(sm.name).valueOr:
+      return err(sm.name & " is not declared")
+    ms.add(@(declarationRoot(model, d)))
+  for e in events:
+    var found = false
+    for se in surf.events:
+      if se.id == e or se.id.endsWith("." & e):
+        let model = cs.documents[se.doc].model
+        let d = model.find(se.id).valueOr:
+          return err(se.id & " is not declared")
+        es.add(@(declarationRoot(model, d)))
+        found = true
+        break
+    if not found:
+      return err("the contract declares no event " & e)
+  ms.sort(byteOrder)
+  es.sort(byteOrder)
+  ok((ms, es))
+
+proc pmReadAccess*(): Result[(seq[seq[byte]], seq[seq[byte]]), string] =
+  ## [G967 on] basecamp_shell's access to the composed Package Manager.
+  let cs = pmContractSet().valueOr:
+    return err("package_manager: the pinned Package Manager contract: " & error)
+  memberRoots(cs, PmReadMethods, PmReadEvents)
+
 proc pmContract(): Result[CborValue, string] =
   ## [G503] The composed Package Manager's primary contract, as a policy names it.
   let cs = pmContractSet().valueOr:
@@ -311,13 +382,22 @@ func roots(xs: openArray[array[32, byte]]): CborValue =
     a.items.add(cbor(x))
   a
 
+func byteRoots(xs: openArray[seq[byte]]): CborValue =
+  ## Declaration roots as a policy set: strictly ascending.
+  var sorted = @xs
+  sorted.sort(byteOrder)
+  var a = newCborArray(0)
+  for x in sorted:
+    a.items.add(cbor(x))
+  a
+
 proc systemRules*(
     orch: OrchestratorSettings,
     cli = false,
     pm = Opt.none(PmSettings),
     prep: openArray[PrepGrant] = [],
-    uiBridge = false,
-    uiInspector = false,
+    views = Opt.none(UiViewsSettings),
+    sandboxStarts = false,
 ): Result[seq[CborValue], string] =
   ## [G295] S1 to S5 (DAEMON.md §5), and S6 to S8 when the lcn_call instance
   ## is composed (`cli`; G345, G346). Every start rule holds its execution scope and
@@ -326,6 +406,11 @@ proc systemRules*(
   ## [G402] S9 to S11 with a `package_manager` section (`pm`); [G491] S12 too;
   ## [G503] S13 too, and S14 when lcn_call is composed as well.
   ## [G568] S2 also holds P5's preparations (`prep`).
+  ## [G967 on] S16 to S18 with a `ui_views` section (`views`); [G984] S20 for
+  ## its built-in apps, [G985] S21 with `ui_views.intents`, and [G988] S22 for a
+  ## built-in app's backend `package_manager.readers` lists (with `pm`).
+  ## [G973] S19 with `views` under profile v2 (`sandboxStarts`): its names are
+  ## v2's, and under v1 they would not load.
   ## The composed Package Manager's start is S2's: `orchestratorValue` puts it in
   ## the orchestrator's start list, so its needs include it.
   let n = ?orchestratorNeeds(orch)
@@ -502,8 +587,9 @@ proc systemRules*(
     )
     # S15 [5-8 Option 2; G728]: lcn_call discovers the Capability Authority, holds
     # a route to it, and calls `issue_grant` and `revoke_grant` (`logosctl grant
-    # issue|revoke`). The operator's offline `issue` and `revoke` policy rules
-    # decide both (CA §4, §7): without one neither does anything.
+    # issue|revoke`) and, for Basecamp's grant list (G978), `list_grants`. The
+    # operator's offline `issue`, `revoke` and `inspect` policy rules decide all
+    # three (CA §4, §7, l.806): without one, none does or shows anything.
     rules.add rule(
       "allow",
       cliSubject,
@@ -517,7 +603,10 @@ proc systemRules*(
         (t("contract"), t("capability-authority")),
         (t("actions"), texts(["call", "establish-route", "renew-route"])),
         (t("providers"), subjectOf("instances", [AuthorityInstance])),
-        (t("access"), cborMap((t("methods"), texts(["issue_grant", "revoke_grant"])))),
+        (
+          t("access"),
+          cborMap((t("methods"), texts(["issue_grant", "list_grants", "revoke_grant"]))),
+        ),
       ),
     )
   if pm.isSome:
@@ -655,83 +744,245 @@ proc systemRules*(
           (t("providers"), pmSubject),
         ),
       )
-  if uiBridge:
-    var ubInstances = @[UiBridgeInstance]
-    if uiInspector:
-      ubInstances.add(UiInspectorInstance)
-    for ubInst in ubInstances:
-      let ubSubject = subjectOf("instances", [ubInst])
-      rules.add rule(
-        "allow", ubSubject, rcScope(UiBridgeMethods, Opt.none(seq[string]))
-      )
-      var otherUbEvents: seq[string]
-      for name in rcContractInfo().events.keys:
-        if name notin CliEvents:
-          otherUbEvents.add(name)
-      otherUbEvents.sort()
-      if otherUbEvents.len > 0:
-        rules.add denyRule(
-          "consumer-denied",
-          ubSubject,
-          rcScope(newSeq[string](), Opt.some(otherUbEvents)),
-        )
-      rules.add denyRule(
-        "consumer-denied", ubSubject, execScope(cborMap(), ["start", "stop"])
-      )
+  if views.isSome:
+    # S16 [G967, G975]: every basecamp_view instance's Runtime Control
+    # (basecamp_shell and each view, module-wide: one of Fable's two module-wide
+    # rules): its own id (`get_self`, for `ready`), routes by root to its
+    # targets and their descriptions (no `list_modules`). A module-wide
+    # `establish_route` opens nothing by itself: each target's access is a
+    # grant naming the instance (S17, the view's grant). basecamp_shell: no
+    # Runtime Control event, no execution.
+    let shellSubject = subjectOf("instances", [ShellInstance])
+    rules.add rule(
+      "allow",
+      subjectOf("modules", [ViewModule]),
+      rcScope(ViewRcMethods, Opt.none(seq[string])),
+    )
+    rules.add rule(
+      "allow", shellSubject, rcScope(["describe_provider"], Opt.none(seq[string]))
+    )
+    rules.add denyRule(
+      "consumer-denied", shellSubject, rcScope(newSeq[string](), Opt.none(seq[string]))
+    )
+    rules.add denyRule(
+      "consumer-denied", shellSubject, execScope(cborMap(), ["start", "stop"])
+    )
+    # S17 [G967 on; plan §2.4]: its targets. The composed Package Manager's read
+    # methods and its installed_packages_changed event; the intents module's
+    # presenter methods and events, which no other consumer is granted, and the
+    # requester methods `requester_methods` names (the shell's own intents;
+    # Fable's ruling (D)). A
+    # pattern listing subscribe_events never covers a call (`listCovers`), so the
+    # calls and the subscriptions are two patterns, as S9 and S10.
+    if pm.isSome:
+      let pmSubject = subjectOf("instances", [pm.get.instance])
+      let contract = ?pmContract()
+      let (methods, events) = ?pmReadAccess()
       rules.add rule(
         "allow",
-        ubSubject,
+        shellSubject,
         cborMap(
           (t("kind"), t("provider-access")),
-          (t("contract"), t("capability-authority")),
+          (t("contract"), contract),
           (t("actions"), texts(["discover"])),
         ),
         cborMap(
           (t("kind"), t("provider-access")),
-          (t("contract"), t("capability-authority")),
+          (t("contract"), contract),
           (t("actions"), texts(["call", "establish-route", "renew-route"])),
-          (t("providers"), subjectOf("instances", [AuthorityInstance])),
-          (
-            t("access"),
-            cborMap(
-              (t("methods"), texts(["issue_grant", "revoke_grant", "list_grants"]))
-            ),
-          ),
+          (t("providers"), pmSubject),
+          (t("access"), cborMap((t("methods"), byteRoots(methods)))),
+        ),
+        cborMap(
+          (t("kind"), t("provider-access")),
+          (t("contract"), contract),
+          (t("actions"), texts(["subscribe-event"])),
+          (t("providers"), pmSubject),
+          (t("access"), cborMap((t("subscribe_events"), byteRoots(events)))),
         ),
       )
-      if pm.isSome:
-        let pmSubject = subjectOf("instances", [pm.get.instance])
-        let contract = ?pmContract()
+    if views.get.intents.isSome:
+      let i = views.get.intents.get
+      var root: array[32, byte]
+      for k in 0 ..< 32:
+        root[k] = i.root[k]
+      let contract = commitmentValue(root)
+      let providers = subjectOf("instances", [i.instance])
+      var patterns = @[
+        cborMap(
+          (t("kind"), t("provider-access")),
+          (t("contract"), contract),
+          (t("actions"), texts(["discover"])),
+        ),
+        cborMap(
+          (t("kind"), t("provider-access")),
+          (t("contract"), contract),
+          (t("actions"), texts(["call", "establish-route", "renew-route"])),
+          (t("providers"), providers),
+          (t("access"), cborMap((t("methods"), byteRoots(i.methods & i.requester)))),
+        ),
+      ]
+      if i.events.len > 0:
+        patterns.add(
+          cborMap(
+            (t("kind"), t("provider-access")),
+            (t("contract"), contract),
+            (t("actions"), texts(["subscribe-event"])),
+            (t("providers"), providers),
+            (t("access"), cborMap((t("subscribe_events"), byteRoots(i.events)))),
+          )
+        )
+      rules.add rule("allow", shellSubject, patterns)
+    # S20 [G984; Fable's basecamp-builtin-backends ruling, item 3]: a built-in
+    # app's view, which logosd composes, holds what a paired view's grant holds
+    # (G975): `discover` on its backend's primary contract, with no provider;
+    # `call`, `establish-route`, `renew-route` and `subscribe-event` on it, on
+    # that backend alone; and Runtime Control's `describe_provider` on that
+    # backend. S16 covers its other Runtime Control methods.
+    for b in views.get.builtinApps:
+      var root: array[32, byte]
+      for k in 0 ..< 32:
+        root[k] = b.root[k]
+      let contract = commitmentValue(root)
+      let backend = subjectOf("instances", [b.backend])
+      rules.add rule(
+        "allow",
+        subjectOf("instances", [b.view]),
+        cborMap(
+          (t("kind"), t("provider-access")),
+          (t("contract"), contract),
+          (t("actions"), texts(["discover"])),
+        ),
+        cborMap(
+          (t("kind"), t("provider-access")),
+          (t("contract"), contract),
+          (
+            t("actions"),
+            texts(["call", "establish-route", "renew-route", "subscribe-event"]),
+          ),
+          (t("providers"), backend),
+        ),
+        rcScope(["describe_provider"], Opt.none(seq[string]), Opt.some(backend)),
+      )
+    # S22 [G988; Fable's built-in-backends ruling (b), its rule table; planning
+    # 2026-12-09]: a built-in app's backend that `package_manager.readers` lists
+    # reads the composed Package Manager and the catalog's one storage provider,
+    # and nothing else of either. Basecamp holds no description of those two
+    # providers, so logosd composes their rules from the pinned contract data
+    # (managed mode writes the intents ones from intents_module's `.lcnbd`).
+    # - Runtime Control: the three methods a route needs. No `list_modules`
+    #   and no `describe_provider`: a `single` route request enumerates no
+    #   candidates and needs no `discover` decision (RUNTIME l.1423); the
+    #   Runtime takes the first candidate the authority allows, and the rules
+    #   below name one provider each. A module-wide `establish_route` opens nothing
+    #   by itself (as S16).
+    # - The Package Manager: basecamp_shell's reads (S17), the watch included,
+    #   since `installed_packages_changed` arrives only through a watch's own
+    #   call, never broadcast (PM l.1744-1745). No operation, no
+    #   handoff, no `operation_progress`: under (b) the shell executes.
+    # - Storage fetch: `stat_object` and `read_object`, at the catalog binding's
+    #   provider alone; no `fetch_readiness`, no other binding.
+    if pm.isSome:
+      let pmSubject = subjectOf("instances", [pm.get.instance])
+      let contract = ?pmContract()
+      let (methods, events) = ?pmReadAccess()
+      let catalog = subjectOf("instances", [pm.get.catalogProvider])
+      for b in views.get.builtinApps:
+        if b.backend notin pm.get.readers:
+          continue
+        let backend = subjectOf("instances", [b.backend])
         rules.add rule(
           "allow",
-          ubSubject,
-          cborMap(
-            (t("kind"), t("provider-access")),
-            (t("contract"), contract),
-            (t("actions"), texts(["discover"])),
-          ),
-          cborMap(
-            (t("kind"), t("provider-access")),
-            (t("contract"), contract),
-            (
-              t("actions"),
-              texts(["call", "establish-route", "renew-route", "subscribe-event"]),
-            ),
-            (t("providers"), pmSubject),
+          backend,
+          rcScope(
+            ["close_route", "establish_route", "renew_route"], Opt.none(seq[string])
           ),
         )
+        rules.add rule(
+          "allow",
+          backend,
+          cborMap(
+            (t("kind"), t("provider-access")),
+            (t("contract"), contract),
+            (t("actions"), texts(["call", "establish-route", "renew-route"])),
+            (t("providers"), pmSubject),
+            (t("access"), cborMap((t("methods"), byteRoots(methods)))),
+          ),
+          cborMap(
+            (t("kind"), t("provider-access")),
+            (t("contract"), contract),
+            (t("actions"), texts(["subscribe-event"])),
+            (t("providers"), pmSubject),
+            (t("access"), cborMap((t("subscribe_events"), byteRoots(events)))),
+          ),
+        )
+        rules.add rule(
+          "allow",
+          backend,
+          cborMap(
+            (t("kind"), t("provider-access")),
+            (t("contract"), storageFetchContract()),
+            (t("actions"), texts(["call", "establish-route", "renew-route"])),
+            (t("providers"), catalog),
+            (
+              t("access"),
+              cborMap(
+                (
+                  t("methods"),
+                  roots([LcnStorageFetchStatObjectRoot, LcnStorageFetchReadObjectRoot]),
+                )
+              ),
+            ),
+          ),
+        )
+    # S18 [G967 on; plan §2.2; G975]: as S8, the shell can start, stop and
+    # recover any basecamp_view instance, and cannot reconfigure or change the
+    # permissions of one: its settings come from protected state only. The
+    # retirement of a basecamp_view instance is logosd's own (the sweep, an
+    # undone pairing, uninstall) and goes out as this same instance, so policy
+    # cannot tell it from a client's (and a runtime-control deny names modules
+    # alone): the socket refuses a client's `retire_module` of any
+    # basecamp_view instance, basecamp_shell included, as it does a client's
+    # `create_module` of one (Fable's stage-2 points §4, question 3).
     rules.add denyRule(
       "target-denied",
       ctlSubject,
       rcScope(
-        [
-          "retire_module", "update_configuration", "apply_configuration",
-          "update_permission_settings",
-        ],
+        ["update_configuration", "apply_configuration", "update_permission_settings"],
         Opt.none(seq[string]),
-        Opt.some(subjectOf("modules", [UiBridgeModule])),
+        Opt.some(subjectOf("modules", [ViewModule])),
       ),
     )
+    # S21 [G985; Fable's built-in-backends ruling, intents settings, condition
+    # 1]: as S12 and S18, no online command changes the presenter and the
+    # confirmation requesters `intents_module`'s configuration binds. A
+    # runtime-control deny names modules, so S21 names the module of the
+    # `modules` entry `ui_views.intents` names; one that is not an entry has
+    # no configuration logosd provisions.
+    if views.get.intents.isSome and views.get.intents.get.module.isSome:
+      rules.add denyRule(
+        "target-denied",
+        ctlSubject,
+        rcScope(
+          ["update_configuration", "apply_configuration", "update_permission_settings"],
+          Opt.none(seq[string]),
+          Opt.some(subjectOf("modules", [views.get.intents.get.module.get])),
+        ),
+      )
+    # S19 [G973; Fable's stage-2 points §6]: S3's counterpart for `sandbox`.
+    # The logosctl instance may start any local instance into `sandbox` with
+    # any of profile v2's OS-enforced permissions: what an instance holds is
+    # its settings', which the owner's approval sets within its manifest's
+    # requests (G970). `start` only, `sandbox` only, never `host-ambient` (a
+    # sandbox refuses it, PERMISSIONS.md l.196); names no instance, module or
+    # signer, so an app installed later is covered; S3 covers the stop.
+    if sandboxStarts:
+      var sandboxPatterns = @[sandboxStartScope()]
+      for name in sandboxPermissionNames():
+        sandboxPatterns.add(
+          cborMap((t("kind"), t("permission")), (t("permission"), t(name)))
+        )
+      rules.add rule("allow", ctlSubject, sandboxPatterns)
   ok(rules)
 
 proc mergedPolicy*(
@@ -740,12 +991,12 @@ proc mergedPolicy*(
     cli = false,
     pm = Opt.none(PmSettings),
     prep: openArray[PrepGrant] = [],
-    uiBridge = false,
-    uiInspector = false,
+    views = Opt.none(UiViewsSettings),
+    sandboxStarts = false,
 ): Result[LcnAuthorityPolicy, string] =
   ## [G295] The operator's rules and options with the system rules, as one
   ## `lcn.authority_policy`, every array canonical.
-  var rules = ?systemRules(orch, cli, pm, prep, uiBridge, uiInspector)
+  var rules = ?systemRules(orch, cli, pm, prep, views, sandboxStarts)
   for r in p.rules:
     rules.add(toCbor(r))
   var entries: seq[CborEntry] = @[
@@ -816,14 +1067,9 @@ proc orchestratorValue*(dc: LcnDaemonConfig): Result[OrchestratorSettings, strin
     defaults.add(LcnOrchestratorDefault(module: PmModule, instance: PmInstance))
   for entry in pkgDefaults:
     defaults.add(entry)
-  if dc.ui_bridge.isSome and dc.ui_bridge.get.auto_start.get(false):
-    defaults.add(
-      LcnOrchestratorDefault(module: UiBridgeModule, instance: UiBridgeInstance)
-    )
-    if dc.ui_bridge.get.inspector.get(false):
-      defaults.add(
-        LcnOrchestratorDefault(module: UiBridgeModule, instance: UiInspectorInstance)
-      )
+  if dc.ui_views.isSome and dc.ui_views.get.auto_start.get(false):
+    # [G967 on] basecamp_shell, when the operator asks; else the shell starts it.
+    defaults.add(LcnOrchestratorDefault(module: ViewModule, instance: ShellInstance))
   s.defaults = Opt.some(defaults)
   let ord = effectiveOrdering(dc)
   if ord.isSome:
@@ -879,9 +1125,7 @@ func permissionProfileName*(p: LcnAppPermissionsProfileChoice): string =
 func ambient(): LcnAppPermissionSetting =
   LcnAppPermissionSetting(permission: HostAmbient, constraints: @AmbientConstraints)
 
-func permissionsOf(
-    dc: LcnDaemonConfig, cli: bool, uiBridge = false, uiInspector = false
-): LcnAppPermissions =
+func permissionsOf(dc: LcnDaemonConfig, cli: bool, shell = false): LcnAppPermissions =
   ## [G491] The composed Package Manager gets host-ambient for `process`
   ## placement, or empty default-deny `[]` when opted into `sandbox`.
   ## [G294; decision 3; G110, G284; Track B] The reference profile (`v1`) unless
@@ -917,22 +1161,15 @@ func permissionsOf(
         module: CliModule, instance: Opt.some(CliInstance), permissions: @[ambient()]
       )
     )
-  if uiBridge:
+  if shell:
+    # [G967 on] basecamp_shell runs in `process`, as lcn_call; [G975] so does
+    # each app's view instance, created at run time (module-wide).
     initial.add(
       LcnAppInitialSettings(
-        module: UiBridgeModule,
-        instance: Opt.some(UiBridgeInstance),
-        permissions: @[ambient()],
+        module: ViewModule, instance: Opt.some(ShellInstance), permissions: @[ambient()]
       )
     )
-    if uiInspector:
-      initial.add(
-        LcnAppInitialSettings(
-          module: UiBridgeModule,
-          instance: Opt.some(UiInspectorInstance),
-          permissions: @[ambient()],
-        )
-      )
+    initial.add(LcnAppInitialSettings(module: ViewModule, permissions: @[ambient()]))
   if dc.package_manager.isSome:
     let pmSandbox =
       dc.package_manager.get.placement.isSome and
@@ -1060,30 +1297,30 @@ proc cliArtifact*(c: DaemonConfig, exe: string): Opt[LcnAppArtifact] =
       return Opt.none(LcnAppArtifact)
     Opt.some(LcnAppArtifact(id: LcnCallArtifactId, local_path: path, hash: hash))
 
-proc uiBridgeArtifact*(c: DaemonConfig, exe: string): Opt[LcnAppArtifact] =
-  ## [BC-C1] `ui_bridge.artifact`, else the companion `libbasecamp_bridge` with
+proc viewArtifact*(c: DaemonConfig, exe: string): Opt[LcnAppArtifact] =
+  ## [G967 on] `ui_views.artifact`, else the companion `libbasecamp_view` with
   ## the compiled hash.
-  if c.uiBridge.isNone:
+  if c.uiViews.isNone:
     return Opt.none(LcnAppArtifact)
-  if c.uiBridge.get.artifact.isSome:
-    return c.uiBridge.get.artifact
-  when basecampBridgeArtifactHash.len == 0:
+  if c.uiViews.get.artifact.isSome:
+    return c.uiViews.get.artifact
+  when basecampViewArtifactHash.len == 0:
     Opt.none(LcnAppArtifact)
   else:
-    let path = companionLibrary(exe, UiBridgeLibrary).valueOr:
+    let path = companionLibrary(exe, ViewLibrary).valueOr:
       return Opt.none(LcnAppArtifact)
-    let hash = hex.fromHex(basecampBridgeArtifactHash).valueOr:
+    let hash = hex.fromHex(basecampViewArtifactHash).valueOr:
       return Opt.none(LcnAppArtifact)
-    Opt.some(LcnAppArtifact(id: BasecampBridgeArtifactId, local_path: path, hash: hash))
+    Opt.some(LcnAppArtifact(id: BasecampViewArtifactId, local_path: path, hash: hash))
 
-proc standInUiBridgeArtifact(exe: string): LcnAppArtifact =
+proc standInViewArtifact(exe: string): LcnAppArtifact =
   let fallback =
     when defined(windows):
-      "C:\\lib\\logos-core\\" & UiBridgeLibrary
+      "C:\\lib\\logos-core\\" & ViewLibrary
     else:
-      "/" & "lib" / "logos-core" / UiBridgeLibrary
-  let path = companionLibrary(exe, UiBridgeLibrary).get(fallback)
-  LcnAppArtifact(id: BasecampBridgeArtifactId, local_path: path, hash: newSeq[byte](32))
+      "/" & "lib" / "logos-core" / ViewLibrary
+  let path = companionLibrary(exe, ViewLibrary).get(fallback)
+  LcnAppArtifact(id: BasecampViewArtifactId, local_path: path, hash: newSeq[byte](32))
 
 proc pmArtifact*(c: DaemonConfig, exe: string): Opt[LcnAppArtifact] =
   ## [G491] `package_manager.artifact`, else the companion library with the
@@ -1151,78 +1388,146 @@ func cliSocketPath*(s: Session, socketDir: string): string =
 func cliSocketPath*(s: Session, c: DaemonConfig): string =
   cliSocketPath(s, c.cli.socketDir)
 
-func uiBridgeSocketPath*(s: Session, socketDir: string): string =
-  (if socketDir.len > 0: socketDir else: s.runDir) / BasecampSocketName
+func shellSocketPath*(s: Session, socketDir: string): string =
+  ## [G967 on] basecamp_shell's socket.
+  (if socketDir.len > 0: socketDir else: s.runDir) / ShellSocketName
 
-func uiBridgeSocketPath*(s: Session, c: DaemonConfig): string =
-  if c.uiBridge.isSome:
-    uiBridgeSocketPath(s, c.uiBridge.get.socketDir)
+func shellSocketPath*(s: Session, c: DaemonConfig): string =
+  if c.uiViews.isSome:
+    shellSocketPath(s, c.uiViews.get.socketDir)
   else:
-    uiBridgeSocketPath(s, "")
+    shellSocketPath(s, "")
 
-func uiInspectorSocketPath*(s: Session, socketDir: string): string =
-  (if socketDir.len > 0: socketDir else: s.runDir) / BasecampInspectorSocketName
+func viewsDir*(s: Session): string =
+  ## [G967 on; plan §2.2] The view instances' sockets, `v<pair>.sock`.
+  s.runDir / ViewsDirName
 
-func uiInspectorSocketPath*(s: Session, c: DaemonConfig): string =
-  if c.uiBridge.isSome:
-    let dir =
-      if c.uiBridge.get.inspectorSocketDir.len > 0:
-        c.uiBridge.get.inspectorSocketDir
+func deploymentOf(c: DaemonConfig): BasecampViewSettingsDeploymentChoice =
+  BasecampViewSettingsDeploymentChoice(
+    kind:
+      if c.production:
+        BasecampViewSettingsDeploymentChoiceKind.Production
       else:
-        c.uiBridge.get.socketDir
-    uiInspectorSocketPath(s, dir)
-  else:
-    uiInspectorSocketPath(s, "")
-
-proc uiBridgeRecord(
-    s: Session, c: DaemonConfig, artifact: LcnAppArtifact, inspector: bool
-): Result[LcnAppModule, string] =
-  let ub = c.uiBridge.get
-  var targets: seq[BasecampBridgeAppTarget]
-  for t in ub.allowedTargets:
-    targets.add(
-      BasecampBridgeAppTarget(app_id: t.app_id, target_module: t.target_module)
-    )
-  let settings = BasecampBridgeSettings(
-    socket: (if inspector: uiInspectorSocketPath(s, c)
-    else: uiBridgeSocketPath(s, c)),
-    mode: BasecampBridgeSettingsModeChoice(
-      kind:
-        if inspector:
-          BasecampBridgeSettingsModeChoiceKind.Inspector
-        else:
-          BasecampBridgeSettingsModeChoiceKind.Bridge
-    ),
-    deployment: BasecampBridgeSettingsDeploymentChoice(
-      kind:
-        if c.production:
-          BasecampBridgeSettingsDeploymentChoiceKind.Production
-        else:
-          BasecampBridgeSettingsDeploymentChoiceKind.Non_production
-    ),
-    max_connections: uint8(ub.maxConnections),
-    max_sessions_per_conn: uint8(ub.maxSessionsPerConn),
-    idle_timeout_ms: uint32(ub.idleTimeoutMs),
-    allow_admin_ops: ub.allowAdminOps,
-    allowed_targets: (
-      if targets.len > 0: Opt.some(targets)
-      else: Opt.none(seq[BasecampBridgeAppTarget])
-    ),
+        BasecampViewSettingsDeploymentChoiceKind.Non_production
   )
-  let declaration = ?basecampBridgeDeclaration()
-  let provisioned = ?encodeSettings(settings)
-  ok(
-    LcnAppModule(
-      instance: (if inspector: UiInspectorInstance else: UiBridgeInstance),
-      module: UiBridgeModule,
-      implementation: LcnAppImplementation(
-        kind: LcnAppImplementationKind.Process_hosted_dynamic,
-        arm_Process_hosted_dynamic:
-          LcnAppImplementationARProcessHostedDynamicMap(artifact: artifact),
-      ),
-      configuration: Opt.some(declaration),
-      provisioned_configuration: Opt.some(provisioned),
+
+proc shellTargets*(c: DaemonConfig): Result[seq[BasecampViewTarget], string] =
+  ## [G967 on; plan §2.4] basecamp_shell's targets, in the index order the wire
+  ## uses: the composed Package Manager, then the intents module; each route's
+  ## access is what S17 grants.
+  var targets: seq[BasecampViewTarget]
+  if c.pm.isSome:
+    let cs = pmContractSet().valueOr:
+      return err("package_manager: the pinned Package Manager contract: " & error)
+    let (methods, events) = ?pmReadAccess()
+    targets.add(
+      BasecampViewTarget(
+        name: "package_manager",
+        instance: c.pm.get.instance,
+        contract_root: @(cs.primary.root),
+        methods: Opt.some(methods),
+        subscribe_events: Opt.some(events),
+      )
     )
+  if c.uiViews.get.intents.isSome:
+    let i = c.uiViews.get.intents.get
+    var ms = i.methods & i.requester
+    ms.sort(byteOrder)
+    var es = i.events
+    es.sort(byteOrder)
+    targets.add(
+      BasecampViewTarget(
+        name: "intents",
+        instance: i.instance,
+        contract_root: i.root,
+        methods: Opt.some(ms),
+        subscribe_events: (if es.len > 0: Opt.some(es)
+        else: Opt.none(seq[seq[byte]])),
+      )
+    )
+  if targets.len == 0:
+    return err(
+      "ui_views: basecamp_shell would have no target: compose package_manager or " &
+        "name ui_views.intents"
+    )
+  ok(targets)
+
+proc shellSettings*(s: Session, c: DaemonConfig): Result[seq[byte], string] =
+  ## [G967 on, G976] basecamp_shell's settings: its protected input.
+  let targets = ?shellTargets(c)
+  encodeSettings(
+    BasecampViewSettings(
+      socket: shellSocketPath(s, c),
+      shape:
+        BasecampViewSettingsShapeChoice(kind: BasecampViewSettingsShapeChoiceKind.Shell),
+      deployment: deploymentOf(c),
+      targets: targets,
+      idle_timeout_ms: uint32(c.uiViews.get.idleTimeoutMs),
+    )
+  )
+
+func shellRecord(artifact: LcnAppArtifact): LcnAppModule =
+  ## [G967 on, G976] basecamp_shell: hosted, in `process`; its settings are its
+  ## protected input, so it has a state assignment and no configuration.
+  LcnAppModule(
+    instance: ShellInstance,
+    module: ViewModule,
+    implementation: LcnAppImplementation(
+      kind: LcnAppImplementationKind.Process_hosted_dynamic,
+      arm_Process_hosted_dynamic:
+        LcnAppImplementationARProcessHostedDynamicMap(artifact: artifact),
+    ),
+    state_assignment: Opt.some(ShellState),
+  )
+
+func builtinViewRecord(artifact: LcnAppArtifact, b: BuiltinApp): LcnAppModule =
+  ## [G984] A built-in app's view instance: composed like basecamp_shell, in
+  ## `process`, its settings its protected input (G976), under its own state
+  ## assignment.
+  LcnAppModule(
+    instance: b.view,
+    module: ViewModule,
+    implementation: LcnAppImplementation(
+      kind: LcnAppImplementationKind.Process_hosted_dynamic,
+      arm_Process_hosted_dynamic:
+        LcnAppImplementationARProcessHostedDynamicMap(artifact: artifact),
+    ),
+    state_assignment: Opt.some(b.view),
+  )
+
+proc builtinViewSettings*(
+    s: Session, c: DaemonConfig, b: BuiltinApp
+): Result[seq[byte], string] =
+  ## [G984] A built-in app's view settings: a paired view's (G975), from
+  ## protected configuration instead of a verified handoff. One target, the
+  ## backend, by `contract_root`, with the whole contract (S20 decides what
+  ## passes); its socket `<session>/run/views/v<pair>.sock`.
+  encodeSettings(
+    BasecampViewSettings(
+      socket: viewSocketPath(s, b.pair),
+      shape:
+        BasecampViewSettingsShapeChoice(kind: BasecampViewSettingsShapeChoiceKind.View),
+      deployment: deploymentOf(c),
+      targets: @[
+        BasecampViewTarget(name: "backend", instance: b.backend, contract_root: b.root)
+      ],
+      idle_timeout_ms: uint32(c.uiViews.get.idleTimeoutMs),
+    )
+  )
+
+func viewDeclaration(artifact: LcnAppArtifact): LcnAppDeclaration =
+  ## [G975, G976] An app's view instance: what logosd's own `create_module` of
+  ## `basecamp_view` makes (the pairing, `ctlmodule.nim`). The artifact is
+  ## basecamp_shell's, whose digest logosd composes; `persistent_state` gives
+  ## each instance the state directory its protected input needs (G400).
+  LcnAppDeclaration(
+    module: ViewModule,
+    implementation: LcnAppImplementation(
+      kind: LcnAppImplementationKind.Process_hosted_dynamic,
+      arm_Process_hosted_dynamic:
+        LcnAppImplementationARProcessHostedDynamicMap(artifact: artifact),
+    ),
+    persistent_state: Opt.some(true),
   )
 
 proc cliRecord(
@@ -1270,15 +1575,19 @@ proc cliRecord(
 
 proc pmInputOf(
     c: DaemonConfig,
-    cliComposed, uiBridgeComposed, uiInspectorComposed: bool,
+    cliComposed, shellComposed: bool,
     modules: openArray[LcnAppModule],
+    cliCompanion = false,
 ): Result[seq[byte], string] =
-  ## [IMPL-DECISION G399, G498; BC-C5] The composed `lcn.pm_input`: the checked
+  ## [IMPL-DECISION G399, G498; G967] The composed `lcn.pm_input`: the checked
   ## section's, with its readers (C4) and the Runtime their calls come from.
   ## Without `package_manager.readers` the default readers are every composed
-  ## daemon consumer (`lcn_call`, `basecamp_bridge`, `basecamp_inspector`), and
+  ## daemon consumer (`lcn_call`, `basecamp_shell` [G967 on]), and
   ## none when none is composed; a listed reader is an instance this start runs,
-  ## never the Package Manager itself.
+  ## never the Package Manager itself. [G491] `cliCompanion`: logosctl's check,
+  ## which cannot know whether the logosd that starts composes `lcn_call`; a
+  ## listed `lcn_call` is then the start's to decide, as the companion
+  ## libraries are (G491).
   let dc = c.value
   let given = dc.package_manager.get.readers
   var readers: seq[string]
@@ -1292,7 +1601,7 @@ proc pmInputOf(
         return err("package_manager.readers names " & r & " twice")
       if r == PmInstance:
         return err("package_manager.readers names the Package Manager's own instance")
-      if r notin running:
+      if r notin running and not (r == CliInstance and cliCompanion):
         return err(
           "package_manager.readers names " & r &
             ", which is not an instance this start runs"
@@ -1301,10 +1610,8 @@ proc pmInputOf(
   else:
     if cliComposed:
       readers.add(CliInstance)
-    if uiBridgeComposed:
-      readers.add(UiBridgeInstance)
-    if uiInspectorComposed:
-      readers.add(UiInspectorInstance)
+    if shellComposed:
+      readers.add(ShellInstance)
   let v = decodeCbor(c.pm.get.input).valueOr:
     return err("package_manager: the composed input does not decode: " & $error)
   var entries = v.entries
@@ -1318,15 +1625,27 @@ proc pmInputOf(
 
 proc protectedInputsOf(
     c: DaemonConfig,
-    cliComposed, uiBridgeComposed, uiInspectorComposed: bool,
+    cliComposed, shellComposed: bool,
     modules: openArray[LcnAppModule],
+    shellInput: Opt[seq[byte]],
+    builtinInputs: openArray[(string, seq[byte])] = [],
+    cliCompanion = false,
 ): Result[Opt[seq[LcnAppProtectedInput]], string] =
   ## [IMPL-DECISION G399, G400] With `package_manager`, its instance's
-  ## `lcn.pm_input`, the one protected realization input logosd writes.
-  if c.pm.isNone:
+  ## `lcn.pm_input`; [G976] with `ui_views`, basecamp_shell's settings. An app's
+  ## view instance gets its own at run time (`runtimeReplaceProtectedInput`).
+  var inputs: seq[LcnAppProtectedInput]
+  if c.pm.isSome:
+    let input = ?pmInputOf(c, cliComposed, shellComposed, modules, cliCompanion)
+    inputs.add(LcnAppProtectedInput(instance: c.pm.get.instance, input: input))
+  if shellInput.isSome:
+    inputs.add(LcnAppProtectedInput(instance: ShellInstance, input: shellInput.get))
+  for (instance, input) in builtinInputs:
+    # [G984] each built-in app's view
+    inputs.add(LcnAppProtectedInput(instance: instance, input: input))
+  if inputs.len == 0:
     return ok(Opt.none(seq[LcnAppProtectedInput]))
-  let input = ?pmInputOf(c, cliComposed, uiBridgeComposed, uiInspectorComposed, modules)
-  ok(Opt.some(@[LcnAppProtectedInput(instance: c.pm.get.instance, input: input)]))
+  ok(Opt.some(inputs))
 
 # Composition ------------------------------------------------------------------------
 
@@ -1383,13 +1702,16 @@ proc compose*(
     exe = "",
     remote = Opt.none(RemoteSeen),
     pmCompanion = PmCompanion,
-    uiBridgeCompanion = UiBridgeCompanion,
+    viewCompanion = ViewCompanion,
+    cliCompanion = false,
 ): Result[Composition, string] =
   ## [G294] The derived host configuration. `exe` is logosd's executable, for
   ## the default `module_host` and `remote_program`; empty: none. `remote` is
   ## what this start read of the remote inputs (G408), with `remote.enabled`.
   ## `pmCompanion` (G491): the logosd that will start has the companion Package
   ## Manager library; true from logosctl, which composes a stand-in for it.
+  ## `cliCompanion` [G491]: true from logosctl's check, where a `lcn_call` the
+  ## start may compose is not refused as a reader (`pmInputOf`).
   let dc = c.value
   let orch = ?orchestratorValue(dc)
   var orchRecord =
@@ -1401,21 +1723,28 @@ proc compose*(
   let cliArt = cliArtifact(c, exe)
   if cliArt.isSome:
     modules.add(?cliRecord(s, c, cliArt.get))
-  var uiBridgeComposed = false
-  var uiInspectorComposed = false
-  if c.uiBridge.isSome:
-    var art = uiBridgeArtifact(c, exe)
-    if art.isNone and uiBridgeCompanion:
-      art = Opt.some(standInUiBridgeArtifact(exe))
+  var shellComposed = false
+  var shellInput = Opt.none(seq[byte])
+  var builtinInputs: seq[(string, seq[byte])]
+  var declarations = dc.declarations
+  if c.uiViews.isSome:
+    var art = viewArtifact(c, exe)
+    if art.isNone and viewCompanion:
+      art = Opt.some(standInViewArtifact(exe))
     if art.isNone:
       return err(
-        "ui_bridge: this logosd has no basecamp_bridge library; give ui_bridge.artifact"
+        "ui_views: this logosd has no basecamp_view library; give ui_views.artifact"
       )
-    modules.add(?uiBridgeRecord(s, c, art.get, inspector = false))
-    uiBridgeComposed = true
-    if c.uiBridge.get.inspector:
-      modules.add(?uiBridgeRecord(s, c, art.get, inspector = true))
-      uiInspectorComposed = true
+    modules.add(shellRecord(art.get))
+    shellInput = Opt.some(?shellSettings(s, c))
+    for b in c.uiViews.get.builtinApps:
+      modules.add(builtinViewRecord(art.get, b))
+      let settings = ?builtinViewSettings(s, c, b)
+      builtinInputs.add((b.view, settings))
+    var decls = declarations.get(@[])
+    decls.add(viewDeclaration(art.get))
+    declarations = Opt.some(decls)
+    shellComposed = true
   var policy = LcnAppPolicy(kind: LcnAppPolicyKind.Allow_all)
   if dc.policy.kind == LcnDcPolicyKind.Capability_authority:
     let p = dc.policy.arm_Capability_authority
@@ -1428,8 +1757,10 @@ proc compose*(
       cliArt.isSome,
       c.pm,
       preparationGrants(c),
-      uiBridgeComposed,
-      uiInspectorComposed,
+      c.uiViews,
+      sandboxStarts =
+        c.uiViews.isSome and
+        permissionProfileName(permissionProfileChoice(dc)) == ProfileV2,
     )
     policy = LcnAppPolicy(
       kind: LcnAppPolicyKind.Capability_authority,
@@ -1466,10 +1797,10 @@ proc compose*(
   var adoption: seq[string]
   if cliArt.isSome:
     adoption.add(CliInstance)
-  if uiBridgeComposed:
-    adoption.add(UiBridgeInstance)
-  if uiInspectorComposed:
-    adoption.add(UiInspectorInstance)
+  if shellComposed:
+    adoption.add(ShellInstance)
+    for b in c.uiViews.get.builtinApps:
+      adoption.add(b.view) # [G984] composed like basecamp_shell
   if pmMark.isSome:
     adoption.add(PmInstance)
   var moduleHost = dc.runtime.module_host
@@ -1479,8 +1810,15 @@ proc compose*(
   var remoteProgram = r.remote_program
   if c.remote.enabled and remoteProgram.isNone:
     remoteProgram = defaultRemoteProgram(exe)
-  let protectedInputs =
-    ?protectedInputsOf(c, cliArt.isSome, uiBridgeComposed, uiInspectorComposed, modules)
+  let protectedInputs = ?protectedInputsOf(
+    c,
+    cliArt.isSome,
+    shellComposed,
+    modules,
+    shellInput,
+    builtinInputs,
+    cliCompanion = cliCompanion and cliArt.isNone,
+  )
   var app = LcnAppConfig(
     runtime: LcnAppRuntime(
       work_dir: s.workDir,
@@ -1506,11 +1844,10 @@ proc compose*(
     # [IMPL-DECISION G568] As the operator wrote them; the host checks them
     # (DECISIONS G561), and `checkDaemonConfig` refused system names.
     stop_deadlines: dc.stop_deadlines,
-    declarations: dc.declarations,
+    declarations: declarations,
     routing: dc.routing,
     transport: dc.transport,
-    permissions:
-      Opt.some(permissionsOf(dc, cliArt.isSome, uiBridgeComposed, uiInspectorComposed)),
+    permissions: Opt.some(permissionsOf(dc, cliArt.isSome, shellComposed)),
     # [I96; G306; decision 9] The operator's transfers as they are: protected
     # offline input, applied once at the next start (DAEMON.md §11).
     state_transfers: dc.state_transfers,
@@ -1547,8 +1884,18 @@ proc prepareDaemon*(
   ## processes. `pmCompanion` as for `compose`.
   let dc = ?decodeDaemonConfig(bytes)
   let c = ?checkDaemonConfig(dc, trust, hooksBuild, checkKey)
-  let ubComp = if pmCompanion and not PmCompanion: true else: UiBridgeCompanion
-  let comp = ?compose(s, c, exe, remote, pmCompanion, uiBridgeCompanion = ubComp)
+  let viewComp = if pmCompanion and not PmCompanion: true else: ViewCompanion
+  # [G491] logosctl's check (`pmCompanion` without the compiled hash) leaves a
+  # `lcn_call` reader to the start, as it does the companion libraries.
+  let comp = ?compose(
+    s,
+    c,
+    exe,
+    remote,
+    pmCompanion,
+    viewCompanion = viewComp,
+    cliCompanion = pmCompanion and not PmCompanion,
+  )
   let hc = parseHostConfig(AppConfigFormat, comp.bytes).valueOr:
     return err("the derived host configuration is refused: " & error.message)
   ok(Prepared(config: c, composition: comp, policyReport: hc.policyReport))

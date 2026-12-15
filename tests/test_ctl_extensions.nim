@@ -1,7 +1,7 @@
 ## Unit and end-to-end tests for Basecamp Migration Phase 0B `logosctl`
 ## extensions: `revoke-auto-grants`, `clear-package-pin`, `host-stats`,
-## additive `reload-package-trust` (O-BC1 / BC-C7), and
-## `reload-package-catalog` (O-BC1 / BC-C9).
+## additive `reload-package-trust` and `reload-package-catalog` (DECISIONS
+## G966, the owner's O-BC1).
 
 import std/[json, monotimes, os, strutils, tables, times]
 import unittest2
@@ -30,7 +30,7 @@ when defined(posix) or defined(windows):
   import logos_sdk/testing/kitbuild
   import ./support/[clibuild, daemonbuild, daemonproc]
 
-suite "ctl_extensions.unit: additive trust enforcement (O-BC1 / BC-C7 / I179)":
+suite "ctl_extensions.unit: additive trust enforcement (G966 / I179)":
   test "checkAdditiveTrust accepts strictly additive updates and rejects withdrawals, modifications, and non-monotonic revisions":
     var key1 = newSeq[byte](48)
     var key2 = newSeq[byte](48)
@@ -105,6 +105,25 @@ suite "ctl_extensions.unit: additive trust enforcement (O-BC1 / BC-C7 / I179)":
     additive.revision = 3'u64
     check checkAdditiveTrust(cur, additive).isOk
 
+    # Fable's replaceProtected review, finding 5: the catalog and provenance
+    # selections stay as they are; selecting, changing or dropping one is no
+    # addition.
+    var catSel = additive
+    catSel.catalog.selected = Opt.some("logos.catalog.example")
+    let rCat = checkAdditiveTrust(cur, catSel)
+    check rCat.isErr
+    check "catalog" in rCat.error
+    var provCur = cur
+    provCur.provenance.selected = Opt.some("logos.provenance.example")
+    var provDrop = additive
+    provDrop.provenance.selected = Opt.none(string)
+    let rProv = checkAdditiveTrust(provCur, provDrop)
+    check rProv.isErr
+    check "provenance" in rProv.error
+    var provKept = additive
+    provKept.provenance.selected = Opt.some("logos.provenance.example")
+    check checkAdditiveTrust(provCur, provKept).isOk
+
   test "C3: PmReloader stages without premature disk writes, rolls back cleanly on swap failure, and fails closed on missing daemon-config":
     let tmpRoot = getTempDir() / ("lcn-pmrel-unit-" & $getCurrentProcessId())
     if dirExists(tmpRoot):
@@ -175,17 +194,39 @@ suite "ctl_extensions.unit: additive trust enforcement (O-BC1 / BC-C7 / I179)":
     check readMark(s).expect("mark after prepare").get.revision == 2'u64
     check readTrust(s).expect("trust after prepare").file.revision == 2'u64
 
-    # 2. persistTrustPlan writes rev 3, and rollbackTrustPlan (on failed applyProtectedInput)
-    #    restores rev 2 so a subsequent retry of rev 3 is NOT wedged!
+    # 2. persistTrustPlan writes the file only: the mark comes after the swap,
+    #    so a failed swap never lowers it (Fable's replaceProtected review,
+    #    finding 4). rollbackTrustPlan restores rev 2, and a retry of rev 3 is
+    #    not wedged.
     persistTrustPlan(rel, plan1).expect("persistTrustPlan")
-    check readMark(s).expect("mark after persist").get.revision == 3'u64
+    check readMark(s).expect("mark after persist").get.revision == 2'u64
     check readTrust(s).expect("trust after persist").file.revision == 3'u64
-    rollbackTrustPlan(rel, plan1)
+    rollbackTrustPlan(rel, plan1).expect("rollbackTrustPlan")
     check readMark(s).expect("mark after rollback").get.revision == 2'u64
     check readTrust(s).expect("trust after rollback").file.revision == 2'u64
     # Retry succeeds cleanly with the exact same rev 3 payload!
     let planRetry = prepareTrustReload(rel, trustV3Bytes).expect("retry after rollback")
     check planRetry.revision == 3'u64
+
+    # 2b. An offline edit waiting for a restart is not overwritten in silence
+    #     (finding 6): with trust.cbor on disk other than the trust in force,
+    #     the reload is refused and names it; nothing on disk changes.
+    var offline = trustV2.withoutAnchor(a1.kid).expect("offline removal")
+    offline.revision = 4'u64
+    discard writeTrustFile(s, offline).expect("offline edit")
+    let pending = prepareTrustReload(rel, trustV3Bytes)
+    check pending.isErr
+    check "offline edit" in pending.error[1]
+    check readTrust(s).expect("trust after refusal").file.revision == 4'u64
+    check readMark(s).expect("mark after refusal").get.revision == 2'u64
+    discard writeTrustFile(s, trustV2).expect("undo the offline edit")
+
+    # 2c. After a good swap the mark advances (file, swap, mark).
+    let planMark = prepareTrustReload(rel, trustV3Bytes).expect("prepare for mark")
+    persistTrustPlan(rel, planMark).expect("persist for mark")
+    markTrustPlan(rel, planMark).expect("markTrustPlan")
+    check readMark(s).expect("mark after mark").get.revision == 3'u64
+    check readTrust(s).expect("trust after mark").file.revision == 3'u64
 
     # 3. prepareCatalogReload MUST fail closed when daemon-config.cbor is missing!
     let missingCfg = prepareCatalogReload(rel, "main", catObj2, catDig2)
@@ -215,7 +256,7 @@ suite "ctl_extensions.unit: additive trust enforcement (O-BC1 / BC-C7 / I179)":
     persistCatalogPlan(rel, catPlan).expect("persistCatalogPlan")
     check readDaemonConfig(s).expect("cfg after persist")[0].package_manager.get.catalog.digest ==
       catDig2
-    rollbackCatalogPlan(rel, catPlan)
+    rollbackCatalogPlan(rel, catPlan).expect("rollbackCatalogPlan")
     check readDaemonConfig(s).expect("cfg after rollback")[0].package_manager.get.catalog.digest ==
       catDig1
 
@@ -630,7 +671,7 @@ when defined(posix) or defined(windows):
       check readsBefore == 1
 
       # 2. Install logos.watch@1.0.0, create package-backed instance, then test
-      #    revoke-auto-grants & clear-package-pin (BC-C5)
+      #    revoke-auto-grants & clear-package-pin (G979)
       let (instRc, instOut, instErr) =
         runCtl(ctlExe, s.dir, ["package", "install", "logos.watch", "1.0.0"], root)
       checkpoint instOut & instErr
@@ -678,7 +719,7 @@ when defined(posix) or defined(windows):
       check cpRes["cleared"].getBool == true
       check readPackagePins(s).expect("pinsAfter").pins.len == 0
 
-      # 3. reload-package-trust (O-BC1 / BC-C7):
+      # 3. reload-package-trust (G966):
       # 3a. Reject non-monotonic revision (revision 2 <= 2)
       let badRevFile = root / "trust-same-rev.cbor"
       writeFile(badRevFile, cast[string](trustV2.encode.expect("enc")))
@@ -697,6 +738,30 @@ when defined(posix) or defined(windows):
       check wdRc != 0
       check "I179" in wdOut
       check "restart" in wdOut.toLowerAscii
+
+      # 3b2. A failed write (Fable's replaceProtected review, finding 3): the
+      #      Package Manager is started again with its previous input, the
+      #      reply says so, and neither the file nor the mark moved.
+      when defined(posix):
+        var early = trustV2
+          .withAnchor(
+            LcnTrustAnchor(
+              kid: bytesOf("pub-2"), public_key: @(pk2), packages: @["logos.shapes"]
+            )
+          )
+          .expect("early a2")
+        early.revision = 3'u64
+        let earlyFile = root / "trust-v3-early.cbor"
+        writeFile(earlyFile, cast[string](early.encode.expect("enc")))
+        setFilePermissions(s.dir, {fpUserRead, fpUserExec})
+        let (wfRc, wfOut, wfErr) =
+          runCtl(ctlExe, s.dir, ["reload-package-trust", earlyFile], root)
+        setFilePermissions(s.dir, {fpUserRead, fpUserWrite, fpUserExec})
+        checkpoint wfOut & wfErr
+        check wfRc != 0
+        check "running again with its previous input" in wfOut
+        check readTrust(s).expect("trust after failed write").file.revision == 2'u64
+        check readMark(s).expect("mark after failed write").get.revision == 2'u64
 
       # 3c. Accept strictly monotonically additive trust v3 adding pub-2 -> logos.shapes
       let a2 = LcnTrustAnchor(
@@ -731,7 +796,7 @@ when defined(posix) or defined(windows):
       must sib2Rc == 0
       check parseJson(sib2Out)["result"]["reading"]["value"].getInt == 2
 
-      # 4. reload-package-catalog (O-BC1 / BC-C9): update pinned catalog digest to catalog-v2
+      # 4. reload-package-catalog (G966): update pinned catalog digest to catalog-v2
       let (rcatRc, rcatOut, rcatErr) = runCtl(
         ctlExe,
         s.dir,

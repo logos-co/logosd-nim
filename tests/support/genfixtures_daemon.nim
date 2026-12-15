@@ -105,6 +105,8 @@ const
   remoteExposurePrimary* = "logos_daemon/remote_exposure.cddl"
   packagePinsTypesPath* = "logos_daemon/package_pins_types.nim"
   packagePinsPrimary* = "logos_daemon/package_pins.cddl"
+  viewPairsTypesPath* = "logos_daemon/ui_views/view_pairs_types.nim"
+  viewPairsPrimary* = "logos_daemon/ui_views/view_pairs.cddl"
 
 proc generatedRemoteExposureTypes*(): Result[string, string] =
   ## The durable remote disables (G412, Q4), for `logos_daemon/remoteexposure.nim`.
@@ -114,6 +116,18 @@ proc generatedRemoteExposureTypes*(): Result[string, string] =
     nimModule(
       set,
       NimOptions(importPrefix: CommonImportRoot, schemaAccessor: "remoteExposureSchema"),
+      false,
+    )
+  except IOError as e:
+    err(e.msg)
+
+proc generatedViewPairsTypes*(): Result[string, string] =
+  ## [G967 on] The per-app view pairs, for `logos_daemon/ui_views/pairs.nim`.
+  try:
+    let set = ?acceptContractSet(readFile(viewPairsPrimary), [], [], AcceptOptions())
+    nimModule(
+      set,
+      NimOptions(importPrefix: CommonImportRoot, schemaAccessor: "viewPairsSchema"),
       false,
     )
   except IOError as e:
@@ -324,74 +338,71 @@ proc generatedLocalStoreExports*(kind: ExportListKind): Result[string, string] =
   ok(exportList(name, ?kitSymbols(set, opts, false), kind))
 
 const
-  uiBridgeTypesPath* = "logos_daemon/ui_bridge/ui_bridge_types.nim"
-  uiBridgePrimary* = "logos_daemon/ui_bridge/ui_bridge.cddl"
-  basecampBridgePrimary* = "logos_daemon/ui_bridge/basecamp_bridge.cddl"
-  basecampBridgeConfig* = "logos_daemon/ui_bridge/settings.cddl"
-  basecampBridgeConfigRoot* = "basecamp_bridge.settings"
-  basecampBridgeTypesPath* = "logos_daemon/ui_bridge/basecamp_bridge_types.nim"
-  basecampBridgeKitPath* = "logos_daemon/ui_bridge/basecamp_bridge_kit.nim"
-  basecampBridgeConfigTypesPath* =
-    "logos_daemon/ui_bridge/basecamp_bridge_configuration_types.nim"
-  basecampBridgeExportsDir* = "logos_daemon/ui_bridge"
+  uiViewTypesPath* = "logos_daemon/ui_views/ui_view_types.nim"
+  uiViewPrimary* = "logos_daemon/ui_views/ui_view.cddl"
+  basecampViewPrimary* = "logos_daemon/ui_views/basecamp_view.cddl"
+  viewSettingsPrimary* = "logos_daemon/ui_views/settings.cddl"
+  basecampViewTypesPath* = "logos_daemon/ui_views/basecamp_view_types.nim"
+  basecampViewKitPath* = "logos_daemon/ui_views/basecamp_view_kit.nim"
+  viewSettingsTypesPath* = "logos_daemon/ui_views/view_settings_types.nim"
+  basecampViewExportsDir* = "logos_daemon/ui_views"
 
-proc generatedUiBridgeTypes*(): Result[string, string] =
-  ## The Logos Basecamp presentation socket protocol (`logos-core-nim.ui-bridge.v1`).
+proc generatedUiViewTypes*(): Result[string, string] =
+  ## The Logos Basecamp per-app presentation protocol (`logos-core-nim.ui-view.v1`).
   try:
-    let set = ?acceptContractSet(readFile(uiBridgePrimary), [], [], AcceptOptions())
+    let set = ?acceptContractSet(readFile(uiViewPrimary), [], [], AcceptOptions())
     nimModule(
       set,
       NimOptions(
         importPrefix: CommonImportRoot,
-        schemaAccessor: "uiBridgeSchema",
-        documentsAccessor: "uiBridgeDocuments",
+        schemaAccessor: "uiViewSchema",
+        documentsAccessor: "uiViewDocuments",
       ),
       false,
     )
   except IOError as e:
     err(e.msg)
 
-proc basecampBridgeKitParts(): Result[(ContractSet, KitOptions), string] =
+proc basecampViewKitParts(): Result[(ContractSet, KitOptions), string] =
+  ## [G976] No configuration: each instance's settings are its protected
+  ## realization input (G400), for basecamp_shell and each view alike.
   try:
-    let set =
-      ?acceptContractSet(readFile(basecampBridgePrimary), [], [], AcceptOptions())
-    let cfg = ?configurationSet(readFile(basecampBridgeConfig))
-    ok(
-      (
-        set,
-        KitOptions(
-          importPrefix: SdkImportRoot,
-          configuration: Opt.some(
-            KitConfiguration(set: cfg, root: basecampBridgeConfigRoot, live: false)
-          ),
-        ),
-      )
+    let set = ?acceptContractSet(readFile(basecampViewPrimary), [], [], AcceptOptions())
+    ok((set, KitOptions(importPrefix: SdkImportRoot)))
+  except IOError as e:
+    err(e.msg)
+
+proc generatedBasecampViewTypes*(): Result[string, string] =
+  let (set, _) = ?basecampViewKitParts()
+  nimModule(set, NimOptions(importPrefix: CommonImportRoot), false)
+
+proc generatedViewSettingsTypes*(): Result[string, string] =
+  ## [G976] basecamp_view's settings, its protected input's format, for
+  ## `logos_daemon/ui_views/viewsettings.nim`.
+  try:
+    let set = ?acceptContractSet(readFile(viewSettingsPrimary), [], [], AcceptOptions())
+    nimModule(
+      set,
+      NimOptions(importPrefix: CommonImportRoot, schemaAccessor: "viewSettingsSchema"),
+      false,
     )
   except IOError as e:
     err(e.msg)
 
-proc generatedBasecampBridgeTypes*(): Result[string, string] =
-  let (set, _) = ?basecampBridgeKitParts()
-  nimModule(set, NimOptions(importPrefix: CommonImportRoot), false)
-
-proc generatedBasecampBridgeConfigTypes*(): Result[string, string] =
-  let (set, opts) = ?basecampBridgeKitParts()
-  configurationTypesModule(set, opts.configuration.get, opts)
-
-proc generatedBasecampBridgeKit*(): Result[string, string] =
-  let (set, opts) = ?basecampBridgeKitParts()
+proc generatedBasecampViewKit*(): Result[string, string] =
+  let (set, opts) = ?basecampViewKitParts()
   kitModule(set, opts, false)
 
-func basecampBridgeExportsPath*(kind: ExportListKind): string =
-  basecampBridgeExportsDir & "/basecamp_bridge_kit." & (
+func basecampViewExportsPath*(kind: ExportListKind): string =
+  basecampViewExportsDir & "/basecamp_view_kit." & (
     case kind
     of elDarwin: "exports"
     of elGnu: "map"
   )
 
-proc generatedBasecampBridgeExports*(kind: ExportListKind): Result[string, string] =
-  let (set, opts) = ?basecampBridgeKitParts()
+proc generatedBasecampViewExports*(kind: ExportListKind): Result[string, string] =
+  let (set, opts) = ?basecampViewKitParts()
   let name = exportListName(set, kind)
-  if basecampBridgeExportsDir & "/" & name != basecampBridgeExportsPath(kind):
+  if basecampViewExportsDir & "/" & name != basecampViewExportsPath(kind):
     return err("lcn-gen names it " & name)
   ok(exportList(name, ?kitSymbols(set, opts, false), kind))

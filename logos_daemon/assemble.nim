@@ -96,7 +96,7 @@ type
     pinManager*: PinManager
       ## [5-8] durable runtime package pins and Option 2 auto-grants
     pmReloader*: PmReloader
-      ## [O-BC1; BC-C7/BC-C9] online package_manager trust & catalog reloader
+      ## [IMPL-DECISION G966] online package_manager trust & catalog reloader
 
 func startError(exit: int, message: string): StartError =
   StartError(exit: exit, message: message)
@@ -389,46 +389,29 @@ proc assembleDaemon*(
     )
   else:
     logInfo("lcn_call: no CLI module (no cli.artifact and no compiled library hash)")
-  if c.uiBridge.isSome:
-    let ub = c.uiBridge.get
-    if ub.socketDir.len > 0:
-      ensurePrivateDir(ub.socketDir).isOkOr:
-        return err(startError(ExitRefused, "ui_bridge.socket_dir: " & error))
-    let ubPath = uiBridgeSocketPath(s, c)
-    if not fitsSunPath(ubPath):
+  if c.uiViews.isSome:
+    # [G967 on] basecamp_shell's socket; the view instances' come with pairing.
+    let uv = c.uiViews.get
+    if uv.socketDir.len > 0:
+      ensurePrivateDir(uv.socketDir).isOkOr:
+        return err(startError(ExitRefused, "ui_views.socket_dir: " & error))
+    let shellPath = shellSocketPath(s, c)
+    if not fitsSunPath(shellPath):
       return err(
         startError(
           ExitRefused,
-          "the ui_bridge socket path " & ubPath & " is longer than sun_path (" &
-            $(sunPathMax() - 1) & " bytes): choose a shorter ui_bridge.socket_dir",
+          "the basecamp_shell socket path " & shellPath & " is longer than sun_path (" &
+            $(sunPathMax() - 1) & " bytes): choose a shorter ui_views.socket_dir",
         )
       )
     when defined(windows):
-      checkSocketParents(ubPath).isOkOr:
-        return err(startError(ExitRefused, "the ui_bridge socket: " & error))
-    if ub.inspector:
-      if ub.inspectorSocketDir.len > 0:
-        ensurePrivateDir(ub.inspectorSocketDir).isOkOr:
-          return
-            err(startError(ExitRefused, "ui_bridge.inspector_socket_dir: " & error))
-      let inspPath = uiInspectorSocketPath(s, c)
-      if not fitsSunPath(inspPath):
-        return err(
-          startError(
-            ExitRefused,
-            "the ui_bridge inspector socket path " & inspPath &
-              " is longer than sun_path (" & $(sunPathMax() - 1) & " bytes)",
-          )
-        )
-      when defined(windows):
-        checkSocketParents(inspPath).isOkOr:
-          return
-            err(startError(ExitRefused, "the ui_bridge inspector socket: " & error))
-    let ubArt = uiBridgeArtifact(c, opts.exe)
-    if ubArt.isSome:
+      checkSocketParents(shellPath).isOkOr:
+        return err(startError(ExitRefused, "the basecamp_shell socket: " & error))
+    let viewArt = viewArtifact(c, opts.exe)
+    if viewArt.isSome:
       logInfo(
-        "basecamp_bridge: library is " & ubArt.get.local_path & (
-          if ub.artifact.isSome: " (ui_bridge.artifact)" else: " (installed with logosd)"
+        "basecamp_view: library is " & viewArt.get.local_path & (
+          if uv.artifact.isSome: " (ui_views.artifact)" else: " (installed with logosd)"
         )
       )
   if c.pm.isSome:
@@ -521,6 +504,20 @@ proc assembleDaemon*(
     if signer != nil:
       signer.close()
     return err(startError(ExitRefused, "the package pins store: " & error))
+  if c.uiViews.isSome and c.pm.isSome:
+    # [G975, G977] the pairing reads the Package Manager's installed store
+    pinMgr.setViews(
+      s.modulesDir / c.pm.get.state,
+      c.uiViews.get.idleTimeoutMs,
+      c.uiViews.get.inProcess,
+    )
+  if c.uiViews.isSome:
+    # [G984] the configured pairs: the start gate, the sweep, view-pairs and
+    # the refusals read them
+    pinMgr.setBuiltins(
+      c.uiViews.get.builtinApps, c.uiViews.get.inProcess,
+      c.uiViews.get.inProcessPackages,
+    )
   setPinManager(pinMgr)
   var pmRel: PmReloader = nil
   if c.pm.isSome and comp.appConfig.protected_inputs.isSome:

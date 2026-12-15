@@ -17,6 +17,8 @@ proc main() =
   echo remoteExposureTypesPath
   writeFile(packagePinsTypesPath, generatedPackagePinsTypes().get)
   echo packagePinsTypesPath
+  writeFile(viewPairsTypesPath, generatedViewPairsTypes().get)
+  echo viewPairsTypesPath
   writeFile(evstoreTypesPath, generatedEvstoreTypes().get)
   echo evstoreTypesPath
   writeFile(ctlTypesPath, generatedCtlTypes().get)
@@ -45,16 +47,16 @@ proc main() =
   for kind in ExportListKind:
     writeFile(localStoreExportsPath(kind), generatedLocalStoreExports(kind).get)
     echo localStoreExportsPath(kind)
-  writeFile(uiBridgeTypesPath, generatedUiBridgeTypes().get)
-  echo uiBridgeTypesPath
-  writeFile(basecampBridgeTypesPath, generatedBasecampBridgeTypes().get)
-  echo basecampBridgeTypesPath
-  writeFile(basecampBridgeConfigTypesPath, generatedBasecampBridgeConfigTypes().get)
-  echo basecampBridgeConfigTypesPath
-  writeFile(basecampBridgeKitPath, generatedBasecampBridgeKit().get)
-  echo basecampBridgeKitPath
+  writeFile(uiViewTypesPath, generatedUiViewTypes().get)
+  echo uiViewTypesPath
+  writeFile(basecampViewTypesPath, generatedBasecampViewTypes().get)
+  echo basecampViewTypesPath
+  writeFile(viewSettingsTypesPath, generatedViewSettingsTypes().get)
+  echo viewSettingsTypesPath
+  writeFile(basecampViewKitPath, generatedBasecampViewKit().get)
+  echo basecampViewKitPath
   for kind in ExportListKind:
-    writeFile(basecampBridgeExportsPath(kind), generatedBasecampBridgeExports(kind).get)
-    echo basecampBridgeExportsPath(kind)
+    writeFile(basecampViewExportsPath(kind), generatedBasecampViewExports(kind).get)
+    echo basecampViewExportsPath(kind)
 
 main()

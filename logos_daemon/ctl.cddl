@@ -20,11 +20,12 @@ lcn.ctl_message = {
 ; records a durable runtime package pin before a subsequent create_module
 ; (Step 5-8; RUNTIME l.3483-3490). clear-package-pin / revoke-auto-grants:
 ; uninstall cleanup for runtime package pins and Option 2 protected grants
-; (BC-C5; CAP-0155). host-stats: OS PID, RSS and CPU time of live supervised
+; (G979; CAP-0155). host-stats: OS PID, RSS and CPU time of live supervised
 ; logos-module-host children. reload-package-trust / reload-package-catalog:
 ; owner-only online refresh of package_manager's protected input via
-; SideTable.replaceProtected while leaving sibling modules running (O-BC1;
-; BC-C7; BC-C9).
+; SideTable.replaceProtected while leaving sibling modules running (G965,
+; G966; the owner's O-BC1). held-packages: the installed versions a durable
+; package pin or an instance's retained selection names (G1034).
 lcn.ctl_command =
   lcn.ctl_info_command /
   lcn.ctl_rc_command /
@@ -32,16 +33,24 @@ lcn.ctl_command =
   lcn.ctl_clear_pin_command /
   lcn.ctl_revoke_auto_grants_command /
   lcn.ctl_host_stats_command /
+  lcn.ctl_view_pairs_command /
+  lcn.ctl_held_packages_command /
   lcn.ctl_reload_trust_command /
   lcn.ctl_reload_catalog_command
 
 lcn.ctl_info_command = { op: "daemon-info" }
 
+; [G967 on; plan §2.6] expected_manifest_root: the value_root of the manifest
+; commitment the owner approved (inspect_package's manifest_commitment). With
+; it, a create_module of this module whose verified handoff carries another
+; commitment is refused: logosd retires the instance it made and issues none of
+; its automatic grants.
 lcn.ctl_pin_command = {
   op: "set-package-pin",
   module: tstr .size (1..64),
   package: tstr .size (1..128),
   version: tstr .size (1..128),
+  ? expected_manifest_root: bstr .size 32,
 }
 
 lcn.ctl_clear_pin_command = {
@@ -56,6 +65,14 @@ lcn.ctl_revoke_auto_grants_command = {
 }
 
 lcn.ctl_host_stats_command = { op: "host-stats" }
+
+; [G975] The UI apps' view pairs (state/view-pairs.cbor) as this run sees them:
+; what the shell needs to open an app's view, and nothing a client chooses.
+lcn.ctl_view_pairs_command = { op: "view-pairs" }
+
+; [G1034; Fable, basecamp-app-upgrade.md, "The logosctl refusal"] What
+; `logosctl package remove|update` refuses to take away unless told to.
+lcn.ctl_held_packages_command = { op: "held-packages" }
 
 lcn.ctl_reload_trust_command = {
   op: "reload-package-trust",
@@ -119,6 +136,53 @@ lcn.ctl_daemon_info = {
   trust_revision: uint64,
   started_at_ms: uint64,
   socket: tstr,
+}
+
+; [G975] revision: view-pairs.cbor's. in_process (G972): the apps marked now,
+; whose views may open with no confined view host: each built-in app
+; ui_views.in_process names, and [G1050] each package of
+; ui_views.in_process_packages whose pair is usable, with a backend that runs
+; that package under that signer's key.
+; Each pair: socket, the absolute path its view binds; usable, whether its view
+; may start in this run (its input set), and reason when it may not;
+; configured, a built-in app's pair, stated by ui_views.builtin_apps (G984).
+; [G1034] A ready pair whose backend's package version is not installed is
+; not usable, and its reason says so; [G1050] so is one whose installed
+; package is not the one its backend runs (another manifest commitment or
+; signer, after a forced removal and a new install).
+lcn.ctl_view_pairs_result = {
+  revision: uint64,
+  in_process: [* tstr .size (1..128)],
+  pairs: [* lcn.ctl_view_pair],
+}
+
+lcn.ctl_view_pair = {
+  pair: tstr .size (8),
+  app: tstr .size (1..128),
+  ? backend: tstr .size (1..128),
+  ? view: tstr .size (1..128),
+  socket: tstr .size (1..1024),
+  state: "creating" / "ready" / "removing",
+  usable: bool,
+  ? reason: tstr .size (1..512),
+  ? configured: true,
+}
+
+; [G1034] Each installed version something would start from, by package
+; then version: pins, the modules whose durable package pins name it (read
+; whether or not this run replays them); instances, the Runtime's instances
+; whose retained selection it is, in any state (each can start again). Both
+; sorted. Never a partial answer: a pin or an instance that cannot be read
+; fails the command.
+lcn.ctl_held_packages_result = {
+  packages: [* lcn.ctl_held_package],
+}
+
+lcn.ctl_held_package = {
+  package: tstr .size (1..128),
+  version: tstr .size (1..128),
+  pins: [* tstr .size (1..64)],
+  instances: [* tstr .size (1..128)],
 }
 
 lcn.ctl_clear_pin_result = {

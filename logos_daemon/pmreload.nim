@@ -1,5 +1,5 @@
-## Online `package_manager` protected-input reloader (Basecamp Migration Phase 0B;
-## O-BC1 APPROVED 2026-12-06; BC-C7; BC-C9).
+## Online `package_manager` protected-input reloader ([IMPL-DECISION G966], the
+## owner's O-BC1 of 2026-12-06, on core's replaceProtected, G965).
 ##
 ## Supports owner-only `reload-package-trust` (monotonically additive trust
 ## updates only; withdrawals require a full `logosd` restart per [I179]) and
@@ -46,6 +46,7 @@ type
     prevTrustBytes*: seq[byte]
     prevMark*: Opt[LcnTrustMark]
     nextTrust*: LcnPackageTrust
+    nextState*: TrustFileState ## what the mark records once the swap is done
     trustBytes*: seq[byte]
     pmInputBytes*: seq[byte]
 
@@ -185,6 +186,28 @@ proc prepareTrustReload*(
     return err((ecInvalidParams, error))
   if cont != cAdvance:
     return err((ecInvalidParams, "trust continuity did not advance"))
+  # Fable's replaceProtected review, finding 6: an offline edit of trust.cbor
+  # that waits for a restart is never overwritten in silence. The file on disk
+  # must be the trust in force (or both the floor, with no file).
+  let disk = readTrust(s).valueOr:
+    return err(
+      (
+        ecInvalidParams,
+        "trust.cbor on disk does not read (" & error &
+          "), so an offline edit waits for a restart; restart logosd or undo the edit before reloading online",
+      )
+    )
+  let diskCanonical = disk.file.encode.valueOr:
+    return err((ecModule, "failed to encode trust.cbor on disk: " & error))
+  if diskCanonical != bytesOf(rel.curTrustBytes):
+    return err(
+      (
+        ecInvalidParams,
+        "trust.cbor on disk (revision " & $disk.file.revision &
+          ") is not the trust in force (revision " & $curTrust.revision &
+          "): an offline edit waits for a restart; restart logosd to apply it, or undo it, before reloading online",
+      )
+    )
   let prevDiskTrust = readSessionFile(s.dir / TrustName, MaxTrustBytes).valueOr:
     return err((ecModule, "failed to read existing trust.cbor: " & error))
   let newPmInput = replaceMapField(
@@ -206,52 +229,49 @@ proc prepareTrustReload*(
           bytesOf(rel.curTrustBytes),
       prevMark: mark,
       nextTrust: nextTrust,
+      nextState: nextState,
       trustBytes: canonicalTrustBytes,
       pmInputBytes: newPmInput,
     )
   )
 
-proc rollbackTrustPlan*(rel: PmReloader, plan: TrustReloadPlan) =
-  ## Best-effort rollback of `trust.cbor` and `trust-mark.cbor` if
-  ## `applyProtectedInput` fails after `persistTrustPlan` (so retry is never wedged).
+proc rollbackTrustPlan*(rel: PmReloader, plan: TrustReloadPlan): Result[void, string] =
+  ## Puts back the previous `trust.cbor` when the swap fails after
+  ## `persistTrustPlan`, so a retry is never wedged. The mark was not written
+  ## yet (`markTrustPlan` comes after the swap), so it never goes down
+  ## (Fable's replaceProtected review, finding 4; PM l.402).
   if rel == nil:
-    return
+    return ok()
   let s = Session(dir: $rel.sessionDir)
   if plan.prevTrustPresent:
-    discard writeAtomic(s.dir, TrustName, plan.prevTrustBytes)
+    ?writeAtomic(s.dir, TrustName, plan.prevTrustBytes)
   else:
     try:
       if fileExists(s.dir / TrustName):
         removeFile(s.dir / TrustName)
-    except OSError:
-      discard
-  if plan.prevMark.isSome:
-    let enc = plan.prevMark.get.encode
-    if enc.isOk:
-      discard writeAtomic(s.stateDir, TrustMarkName, enc.get)
+    except OSError as e:
+      return err("failed to remove trust.cbor: " & e.msg)
+  ok()
 
 proc persistTrustPlan*(
     rel: PmReloader, plan: TrustReloadPlan
 ): Result[void, (ErrorCode, string)] =
   ## Must be called with `rel.lock` held AFTER `package_manager` is `unloaded`.
-  ## Atomically persists `trust.cbor` and `trust-mark.cbor`; rolls back
-  ## `trust.cbor` if writing the mark fails.
+  ## Writes `trust.cbor` only. The order is file, swap, mark: a crash between
+  ## the last two leaves a newer file with an older mark, which every start
+  ## accepts as an advance (finding 4).
   if rel == nil:
     return err((ecNotReady, "package_manager is not configured in this session"))
   let s = Session(dir: $rel.sessionDir)
-  let written = writeTrustFile(s, plan.nextTrust).valueOr:
+  discard writeTrustFile(s, plan.nextTrust).valueOr:
     return err((ecModule, "failed to persist trust.cbor: " & error))
-  writeMark(s, written).isOkOr:
-    if plan.prevTrustPresent:
-      discard writeAtomic(s.dir, TrustName, plan.prevTrustBytes)
-    else:
-      try:
-        if fileExists(s.dir / TrustName):
-          removeFile(s.dir / TrustName)
-      except OSError:
-        discard
-    return err((ecModule, "failed to persist trust-mark.cbor: " & error))
   ok()
+
+proc markTrustPlan*(rel: PmReloader, plan: TrustReloadPlan): Result[void, string] =
+  ## After a good swap: advance `trust-mark.cbor` to the new revision.
+  if rel == nil:
+    return err("package_manager is not configured in this session")
+  writeMark(Session(dir: $rel.sessionDir), plan.nextState)
 
 proc prepareCatalogReload*(
     rel: PmReloader, storage: string, obj, digest: openArray[byte]
@@ -313,12 +333,14 @@ proc persistCatalogPlan*(
     return err((ecModule, "failed to persist daemon-config.cbor: " & error))
   ok()
 
-proc rollbackCatalogPlan*(rel: PmReloader, plan: CatalogReloadPlan) =
-  ## Best-effort rollback of `daemon-config.cbor` if `applyProtectedInput` fails.
+proc rollbackCatalogPlan*(
+    rel: PmReloader, plan: CatalogReloadPlan
+): Result[void, string] =
+  ## Puts back `daemon-config.cbor` if `applyProtectedInput` fails.
   if rel == nil:
-    return
+    return ok()
   let s = Session(dir: $rel.sessionDir)
-  discard writeAtomic(s.dir, DaemonConfigName, plan.prevConfigBytes)
+  writeAtomic(s.dir, DaemonConfigName, plan.prevConfigBytes)
 
 proc applyProtectedInput*(
     rel: PmReloader, newPmInput: openArray[byte]

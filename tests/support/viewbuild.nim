@@ -1,6 +1,5 @@
-## libbasecamp_bridge for `test_ui_bridge` (Basecamp Migration Phase 0B;
-## BC-C1, BC-C2, BC-C10): built once per test process via `buildKitLibraryIn`
-## with its own `NimMain` prefix and export list.
+## libbasecamp_view for `test_ui_views` (DECISIONS G967 on): built once per test
+## process via `buildKitLibraryIn` with its own `NimMain` prefix and export list.
 
 import std/os
 import logos_sdk_common/crypto/blake3
@@ -18,10 +17,10 @@ const hooks: seq[string] =
   else:
     @[]
 
-proc bridgeLibrary*(): string =
+proc viewLibrary*(): string =
   if built.len > 0:
     return built
-  let given = getEnv("LCN_BRIDGE_LIBRARY")
+  let given = getEnv("LCN_VIEW_LIBRARY")
   built =
     if given.len > 0 and fileExists(given):
       absolutePath(given)
@@ -29,17 +28,17 @@ proc bridgeLibrary*(): string =
       buildKitLibraryIn(
         KitTree(
           sources: @[daemonSrcDir],
-          generated: @[daemonSrcDir / "logos_daemon" / "ui_bridge"],
-          build: daemonDir / "build" / "bridge-lib",
+          generated: @[daemonSrcDir / "logos_daemon" / "ui_views"],
+          build: daemonDir / "build" / "view-lib",
         ),
-        "basecamp_bridge.nim",
-        "basecamp_bridge",
-        exports = "basecamp_bridge",
+        "basecamp_view.nim",
+        "basecamp_view",
+        exports = "basecamp_view",
         defines = hooks,
       )
   built
 
-proc bridgeArtifact*(path = bridgeLibrary()): LcnAppArtifact =
+proc viewArtifact*(path = viewLibrary()): LcnAppArtifact =
   var h: Blake3Hasher
   h.init()
   let bytes =
@@ -48,4 +47,4 @@ proc bridgeArtifact*(path = bridgeLibrary()): LcnAppArtifact =
     except IOError as e:
       raiseAssert path & ": " & e.msg
   h.update(bytes.toOpenArrayByte(0, bytes.high))
-  LcnAppArtifact(id: "basecamp_bridge", local_path: path, hash: @(h.finish()))
+  LcnAppArtifact(id: "basecamp_view", local_path: path, hash: @(h.finish()))

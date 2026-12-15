@@ -159,7 +159,7 @@ lcn.daemon_config = {
   ? state_transfers: [* lcn.app_state_transfer],
   ? ctl: lcn.dc_ctl,
   ? cli: lcn.dc_cli,
-  ? ui_bridge: lcn.dc_ui_bridge,
+  ? ui_views: lcn.dc_ui_views,
   ? package_manager: lcn.dc_package_manager,
   ? test_hooks: lcn.dc_test_hooks,
 }
@@ -311,29 +311,83 @@ lcn.dc_cli = {
   ? route_idle_ms: uint32,
 }
 
-; The Logos Basecamp presentation bridge (Basecamp Migration Phase 0B; BC-C1,
-; BC-C2, BC-C10): logosd composes basecamp_bridge (and optional
-; basecamp_inspector) as hosted_dynamic(placement: "process") consumer-only
-; instances from artifact if given, else the companion library installed with
-; logosd. socket_dir and inspector_socket_dir must be owner-only, as
-; ctl.socket_dir; max_connections 1-64 (default 16), max_sessions_per_conn
-; 1-128 (default 32), idle_timeout_ms 100-600000 (default 30000).
-lcn.dc_ui_bridge = {
+; Logos Basecamp's per-app views (DECISIONS G967 on; DAEMON.md section 7b;
+; tier5-plans/basecamp-per-app-plan.md): logosd composes basecamp_shell, the
+; shell's own consumer instance of the module basecamp_view, as
+; hosted_dynamic(placement: "process"), from artifact if given, else the
+; companion library installed with logosd, whose BLAKE3-256 is compiled in. Its
+; targets are the composed Package Manager (its read methods) and, with intents,
+; the intents module's instance (its presenter methods). Each UI app's view
+; instance (its id the Runtime's, named only by the pair record) is created
+; with the app's backend by logosctl module create --package, never from this
+; section.
+; - socket_dir: where basecamp_shell binds basecamp-shell.sock; owner-only, as
+;   ctl.socket_dir; absent: run/.
+; - idle_timeout_ms: 100 to 600000 (default 30000), every instance's.
+; - auto_start: the orchestrator starts basecamp_shell (default false: the shell
+;   starts it through logosctl.sock).
+; - system_packages: the package names whose backends keep the placement their
+;   manifest asks; any other package's backend runs in sandbox (Windows: is
+;   refused unless the development switch is on). Changed offline only.
+; - in_process: the built-in apps (builtin_apps) whose views may open with no
+;   confined view host, which no system has yet: in the shell's own process
+;   where there is no view host (macOS, Windows), in an unconfined one where
+;   there is (Linux). A name that is no built-in app is refused [G1050].
+;   Changed offline only.
+; - in_process_packages [G1050]: the packages whose views may open so, each
+;   with its signer's public key (the 48-byte key logosctl prints as the
+;   verified signer). The mark holds only while the package's backend runs
+;   under that key, so another publisher's package of the same name is never
+;   marked, and only while its pair is usable: the installed package is the
+;   one that backend runs (its manifest commitment and signer). After the
+;   publisher rotates its key, the mark holds again only once the new key is
+;   written here. No package twice, none with a built-in app's name. Changed
+;   offline only.
+;   A marked view has the shell's whole authority in its process, and the
+;   person's in an unconfined view host (G972). Its screens are not confined:
+;   they can do what you can, such as read and write your files, start
+;   programs and reach the network.
+; - Basecamp opens no other package's view until a view host is confined.
+; - intents: the intents module's instance (a modules entry, whose configuration
+;   binds its presenter and requesters), its contract root (which that entry
+;   states, as primary_contract or in implements), and the
+;   declaration roots of its presenter methods and events, which only
+;   basecamp_shell is granted; requester_methods, the roots of the requester
+;   methods basecamp_shell may call as well (invoke_intent, get_intent_result,
+;   cancel_intent: the shell's own intents), none in presenter_methods; absent,
+;   the shell asks no intent of its own.
+; - builtin_apps [G984]: the built-in apps, each a configured pair: `backend`
+;   is a hosted_dynamic `modules` entry, not package-backed; logosd composes
+;   its view instance, with that one target by `contract_root`. Each app and
+;   each backend appears once; no package may take an app's name. Changed
+;   offline only.
+lcn.dc_ui_views = {
   ? artifact: lcn.app_artifact,
   ? socket_dir: lcn.app_path,
-  ? max_connections: uint8,
-  ? max_sessions_per_conn: uint8,
   ? idle_timeout_ms: uint32,
-  ? allow_admin_ops: bool,
-  ? inspector: bool,
-  ? inspector_socket_dir: lcn.app_path,
   ? auto_start: bool,
-  ? allowed_targets: [* lcn.dc_ui_bridge_target],
+  ? system_packages: [* tstr .size (1..128)],
+  ? in_process: [* tstr .size (1..128)],
+  ? in_process_packages: [* lcn.dc_in_process_package],
+  ? intents: lcn.dc_ui_views_intents,
+  ? builtin_apps: [* lcn.dc_builtin_app],
+}
+lcn.dc_in_process_package = {
+  package: tstr .size (1..128),
+  signer: bstr .size 48,
+}
+lcn.dc_builtin_app = {
+  app: tstr .size (1..128),
+  backend: tstr .size (1..128),
+  contract_root: bstr .size 32,
 }
 
-lcn.dc_ui_bridge_target = {
-  app_id: tstr .size (1..128),
-  target_module: tstr .size (1..64),
+lcn.dc_ui_views_intents = {
+  instance: tstr .size (1..128),
+  contract_root: bstr .size 32,
+  presenter_methods: [* bstr .size 32],
+  ? presenter_events: [* bstr .size 32],
+  ? requester_methods: [* bstr .size 32],
 }
 
 ; The Package Manager (DECISIONS G399, G491; DAEMON.md §3;
@@ -451,7 +505,7 @@ them ([PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/maste
 | `state_transfers` | As in the host configuration: an operator instance's replacement continues from its state, applied once at the next start (§11, "Replacing an instance"). Neither side may be a system instance. |
 | `ctl` | The socket (§7): `socket_dir` (absolute; default `<session>/run`), `workers` (1–32, default 4), `idle_timeout_ms` (100–600000, default 30000). |
 | `cli` | The CLI module (§7a): `artifact` (`lcn.app_artifact`, an absolute path; default the library installed with logosd, with the hash compiled into logosd), `socket_dir` (absolute, owner-only; default `<session>/run`), `workers` (1–32, default 8), `streams` (1–64, default 8), `idle_timeout_ms` (100–600000, default 30000), `route_idle_ms` (1000–86400000, default 600000). |
-| `package_manager` | The Package Manager (DECISIONS G399, G491; [PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md)). logosd composes it itself, as the reserved instance `package_manager` of the module `logos_package_manager`, `hosted_dynamic` with placement `process` by default (host-ambient) or opt-in `placement: "sandbox"` (default-deny `[]`), with PM App A as its `primary_contract` (from the pinned documents; with it the Runtime gives the instance a provider record, which callers find), and starts it after the operator's `orchestration.start` list. `state`: its state assignment. `artifact` (`lcn.app_artifact`, an absolute path, with the id `logos_package_manager`): a development or test override of its library; default the library installed with logosd at `<d>/../lib/logos-core/`, with the hash compiled into logosd. Each start logs which: `package_manager: the Package Manager library is <path> (package_manager.artifact)` or `(installed with logosd)`. A library with another hash under that id is adopted at the next start, keeping the instance's state and grants (DECISIONS G505; [DEPLOYMENT.md](DEPLOYMENT.md) §1). A logosd with neither refuses the section at start: "package_manager: this logosd has no Package Manager library; give package_manager.artifact" (`logosctl`'s checks cannot know which logosd starts, and leave that to the start). `storage`, its bindings, each a name and the operator instance that provides `lcn.storage_fetch` under it; `catalog`, the binding, object locator and BLAKE3-256 digest of the catalog it acquires; `resolver_limits`, all four limits or none; `limits`, its bounds; `readers` (DECISIONS G498; C4), the instances whose ordinary calls observe the installed set and the catalog: absent, `lcn_call` when logosd composes it and none otherwise, and an empty list is none. Each reader is an instance this start runs, named once, never `package_manager` itself; otherwise the start is refused before anything runs: "package_manager.readers names X twice", "package_manager.readers names the Package Manager's own instance", "package_manager.readers names X, which is not an instance this start runs". The list says what the Package Manager answers, not who may call it: a reader other than `lcn_call` needs the operator's grants ([PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md) §15). The former `instance` field is refused, naming `state` and `artifact`; an operator's old Package Manager entry and its installed state are not carried over ([DEPLOYMENT.md](DEPLOYMENT.md) §1). Absent `resolver_limits` is logosd's preset (DECISIONS G443): `partial_closure_names` 256, `dependency_depth` 32, `candidates_per_name` 256 and `assignment_attempts` 1024, the same on every platform and build and never computed from the machine (PM l.1279-1280). An operator may write up to the maxima ([CONFORMANCE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/CONFORMANCE.md), "Resolver limits"), at the cost [DEPLOYMENT.md](DEPLOYMENT.md) §12 states. A changed preset changes the results of an unchanged configuration (PM l.1314-1315), so it comes with a recorded decision and a release note. Each start logs the limits it composed and their origin, as `package_manager: <instance> gets resolver limits partial_closure_names N, dependency_depth N, candidates_per_name N, assignment_attempts N (logosd's preset)`, or `(package_manager.resolver_limits)` when the section names them; `<instance>` is `package_manager`. |
+| `package_manager` | The Package Manager (DECISIONS G399, G491; [PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md)). logosd composes it itself, as the reserved instance `package_manager` of the module `logos_package_manager`, `hosted_dynamic` with placement `process` by default (host-ambient) or opt-in `placement: "sandbox"` (default-deny `[]`), with PM App A as its `primary_contract` (from the pinned documents; with it the Runtime gives the instance a provider record, which callers find), and starts it after the operator's `orchestration.start` list. `state`: its state assignment. `artifact` (`lcn.app_artifact`, an absolute path, with the id `logos_package_manager`): a development or test override of its library; default the library installed with logosd at `<d>/../lib/logos-core/`, with the hash compiled into logosd. Each start logs which: `package_manager: the Package Manager library is <path> (package_manager.artifact)` or `(installed with logosd)`. A library with another hash under that id is adopted at the next start, keeping the instance's state and grants (DECISIONS G505; [DEPLOYMENT.md](DEPLOYMENT.md) §1). A logosd with neither refuses the section at start: "package_manager: this logosd has no Package Manager library; give package_manager.artifact" (`logosctl`'s checks cannot know which logosd starts, and leave that to the start). `storage`, its bindings, each a name and the operator instance that provides `lcn.storage_fetch` under it; `catalog`, the binding, object locator and BLAKE3-256 digest of the catalog it acquires; `resolver_limits`, all four limits or none; `limits`, its bounds; `readers` (DECISIONS G498; C4), the instances whose ordinary calls observe the installed set and the catalog: absent, `lcn_call` when logosd composes it and `basecamp_shell` with `ui_views` (G967), none otherwise, and an empty list is none. A built-in app's backend reads only when listed (S22, G988). Each reader is an instance this start runs, named once, never `package_manager` itself; otherwise the start is refused before anything runs: "package_manager.readers names X twice", "package_manager.readers names the Package Manager's own instance", "package_manager.readers names X, which is not an instance this start runs". The list says what the Package Manager answers, not who may call it: a reader other than `lcn_call` needs the operator's grants ([PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md) §15). The former `instance` field is refused, naming `state` and `artifact`; an operator's old Package Manager entry and its installed state are not carried over ([DEPLOYMENT.md](DEPLOYMENT.md) §1). Absent `resolver_limits` is logosd's preset (DECISIONS G443): `partial_closure_names` 256, `dependency_depth` 32, `candidates_per_name` 256 and `assignment_attempts` 1024, the same on every platform and build and never computed from the machine (PM l.1279-1280). An operator may write up to the maxima ([CONFORMANCE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/CONFORMANCE.md), "Resolver limits"), at the cost [DEPLOYMENT.md](DEPLOYMENT.md) §12 states. A changed preset changes the results of an unchanged configuration (PM l.1314-1315), so it comes with a recorded decision and a release note. Each start logs the limits it composed and their origin, as `package_manager: <instance> gets resolver limits partial_closure_names N, dependency_depth N, candidates_per_name N, assignment_attempts N (logosd's preset)`, or `(package_manager.resolver_limits)` when the section names them; `<instance>` is `package_manager`. |
 | `test_hooks` | Refused by a packaged logosd (§6). `ctl_command_delay_ms` holds each socket command; `loader_failure_after_ms` has the Module Loader report its failure that long after the start, and `loader_failure_on_file` once the file it names exists, whichever comes first; `diagnostics` has the Runtime record `count` diagnostics holding `text`, as text it did not write, after the start's own are logged (§12); `prepare_unavailable` has logosd's preparation requests name a Runtime no orchestrator registered, so each is answered unavailable at once (§13, RUN-1079). |
 
 ### The checks
@@ -583,7 +637,7 @@ When logosd composes the CLI module `lcn_call` (§7a), it adds five more:
 {"kind": "deny", "subject": {"instances": ["lcn_call"]}, "scopes": [{"kind": "runtime-control", "methods": [], "events": ["configuration_state_changed", "permission_settings_changed", "route_state_changed"]}], "code": "consumer-denied"}
 {"kind": "deny", "subject": {"instances": ["lcn_call"]}, "scopes": [{"kind": "module-execution", "targets": {}, "actions": ["start", "stop"]}], "code": "consumer-denied"}
 {"kind": "deny", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["retire_module", "update_configuration", "apply_configuration", "update_permission_settings"], "targets": {"modules": ["lcn_call"]}}], "code": "target-denied"}
-{"kind": "allow", "subject": {"instances": ["lcn_call"]}, "scopes": [{"kind": "provider-access", "contract": "capability-authority", "actions": ["discover"]}, {"kind": "provider-access", "contract": "capability-authority", "actions": ["call", "establish-route", "renew-route"], "providers": {"instances": ["authority"]}, "access": {"methods": ["issue_grant", "revoke_grant"]}}]}
+{"kind": "allow", "subject": {"instances": ["lcn_call"]}, "scopes": [{"kind": "provider-access", "contract": "capability-authority", "actions": ["discover"]}, {"kind": "provider-access", "contract": "capability-authority", "actions": ["call", "establish-route", "renew-route"], "providers": {"instances": ["authority"]}, "access": {"methods": ["issue_grant", "list_grants", "revoke_grant"]}}]}
 ```
 
 - **S6**: `lcn_call` may call the six Runtime Control methods a consumer needs to discover providers
@@ -599,10 +653,76 @@ When logosd composes the CLI module `lcn_call` (§7a), it adds five more:
   (§7a).
 - **S15** (Step 5-8 Option 2; DECISIONS G728): `lcn_call` may discover the Capability Authority,
   establish/renew a route to `authority`, and call `issue_grant` and `revoke_grant` (`logosctl grant
-  issue`, `logosctl grant revoke`). Actual issuance and revocation stay strictly gated by the operator's
-  offline `issue` and `revoke` policy rules (CA §4, §7).
+  issue`, `logosctl grant revoke`) and `list_grants` (G978, for Logos Basecamp's grant list). Actual
+  issuance, revocation and what a list shows stay strictly gated by the operator's offline `issue`,
+  `revoke` and `inspect` policy rules (CA §4, §7, l.806).
+- **S16 to S18** (with `ui_views`; DECISIONS G967 on; §7c): every instance of module `basecamp_view` may
+  call Runtime Control's `get_self`, `establish_route`, `renew_route` and `close_route`; `basecamp_shell`
+  may also call `describe_provider`, and a view instance may only on its backend, through its grant
+  (G975). `basecamp_shell` is denied every Runtime Control event and every execution decision
+  (`consumer-denied`) (**S16**); it may discover,
+  route to and call its targets, the Package Manager's read methods and `installed_packages_changed_event`
+  and, with `ui_views.intents`, that instance's presenter methods and events, and the requester methods
+  `ui_views.intents.requester_methods` names (the shell's own intents; Fable's ruling (D)), each scope
+  naming the provider (**S17**); `logosctl` may not reconfigure, apply the configuration of or change the
+  permission settings of any instance of module `basecamp_view` (**S18**). A `basecamp_view`
+  instance's retirement is logosd's own and goes out as the same instance, so the `logosctl` socket
+  refuses a client's `retire_module` of one, `basecamp_shell` included (`not-authorised`; G975), as it
+  refuses a client's `create_module` of `basecamp_view`.
+- **S19** (with `ui_views` under `permission-profile.v2`; DECISIONS G973; Fable's stage-2 points §6):
+  `logosctl` may `start` any local instance into `sandbox` (mode `local-transport`) with any of profile
+  v2's OS-enforced permissions (`fs-read`, `fs-write`, `net-outbound`, `net-listen`, `process-spawn`,
+  `resources`), read from the profile when the policy is written. It names no instance, module or
+  signer, so an application installed later is covered. What an instance holds is its settings', which
+  the owner's approval sets within its manifest's requests (G970). It is S3's counterpart for `sandbox`
+  and narrower than S3: `start` only, `sandbox` only, never `host-ambient`; S3 covers the stop. A
+  permission the profile gains later is covered only once `daemon config set` writes the policy again;
+  until then a start that carries it is denied.
+- **S20** (with `ui_views.builtin_apps`; DECISIONS G984; Fable's built-in-backends ruling, item 3): one
+  allow rule per built-in app, its subject the app's view instance `basecamp_view_<pair>`, with the
+  scopes an installed app's view grant holds (G975): `discover` on the backend's primary contract, with
+  no provider; `call`, `establish-route`, `renew-route` and `subscribe-event` on that contract, the
+  backend alone as provider; and Runtime Control's `describe_provider`, the backend alone as target. It
+  is S17's counterpart for a view: a composition rule instead of a grant, as the pair is stated by
+  protected input instead of made by `module create --package`. S16 covers the view's other Runtime
+  Control methods.
+- **S21** (with `ui_views.intents` naming a `modules` entry; DECISIONS G985; Fable's built-in-backends
+  ruling, the intents settings, condition 1): as S12 and S18, `logosctl` may not reconfigure, apply the
+  configuration of or change the permission settings of that entry's module (`target-denied`). The
+  module's configuration binds its presenter and the instances that may ask its confirmations
+  (`intents_module`'s `intents_config.config`), so it changes offline only. A runtime-control deny names
+  modules, so S21 covers every instance of that module. An `intents` instance that is not a `modules`
+  entry is refused at load (Fable's Stage 2 review, fix 8): it would get no S21, and its configuration
+  could then change online. So is an entry that does not state `contract_root`, as its `primary_contract`
+  or in `implements`: the Runtime's record of the instance would not offer that contract, and the
+  shell's first call by that root would find no provider.
+- **S22** (with `ui_views.builtin_apps` and a `package_manager` section; DECISIONS G988; Fable's
+  built-in-backends ruling (b), its rule table): for each built-in app's backend that
+  `package_manager.readers` lists (an absent list's defaults never name one), three allow rules, its
+  subject that backend instance:
+  - Runtime Control's `establish_route`, `renew_route` and `close_route`, which a route needs. No
+    `list_modules` and no `describe_provider`: a `single` route request enumerates no candidates and needs
+    no `discover` decision (RUNTIME l.1423), the Runtime takes the first candidate the authority allows
+    (core's choice), and the next two rules name one provider each. When no provider offers the
+    contract, core asks `discover` only to choose between "not found" and "not authorised"; with no
+    `discover` the backend reads "not authorised" there, as RUNTIME l.3060 asks for a caller without
+    discovery authority. A backend asking `all-runtime-visible` is refused.
+  - `call`, `establish-route` and `renew-route` on the Package Manager's contract, `package_manager`
+    alone as provider, with its read methods `inspect_package`, `list_installed_packages`,
+    `list_packages` and `watch_installed_packages`; and `subscribe-event` on
+    `installed_packages_changed_event` there. These are `basecamp_shell`'s reads (S17). The watch is in
+    because the event arrives only through a watch's own call, never broadcast (PM l.1744-1745).
+  - `call`, `establish-route` and `renew-route` on `lcn.storage_fetch`, with `stat_object` and
+    `read_object`, the provider of the catalog's binding (`package_manager.catalog.storage`) alone.
+
+  Nothing else of either provider: no operation, no `get_runtime_handoff`, no `operation_progress`, no
+  `fetch_readiness`, no other binding. Under Fable's ruling the backends hold reads and requests, and
+  the shell makes the store step through `lcn_call` (S14). logosd composes these rules because Logos
+  Basecamp holds no description of those two providers; the rules for `intents_module`, whose
+  description its package carries (`intents_module.lcnbd`), are managed mode's to write. The catalog
+  locator a backend reads is its own protected configuration's (DEPLOYMENT.md §15).
 - **What an operator rule can add.** The system rules give `lcn_call` no provider access besides S14's
-  (the Package Manager) and S15's (`issue_grant` and `revoke_grant`): operator rules grant it the rest, provider by
+  (the Package Manager) and S15's (`issue_grant`, `list_grants` and `revoke_grant`): operator rules grant it the rest, provider by
   provider (§7a, "Grants"), or protected auto-grants cover runtime-created package instances. An operator rule may also grant it more Runtime Control
   methods, but no rule can let it start or stop an instance, itself included: a start or stop also needs
   an execution decision for the requester, which S7 denies (so `lcn_call` never stops itself, G350). Nor
@@ -1157,8 +1277,10 @@ The socket is external application activation, documented by the five items BCP 
    own uid, and refuses otherwise ("nothing was sent").
 3. **Selection.** The socket reaches exactly one instance, `logosctl`, accepted and realized by the
    Loader. No command chooses an instance id or bypasses a realization constraint (BCP l.391-392): the
-   commands are the eighteen methods below, with the Runtime's own checks, and two of logosd's own,
-   `daemon-info` and `set-package-pin`. `set-package-pin` selects the package of a module name, within
+   commands are the eighteen methods below, with the Runtime's own checks, and nine of logosd's own:
+   `daemon-info` and `set-package-pin`, the five of §7b (`clear-package-pin`, `revoke-auto-grants`,
+   `host-stats`, `reload-package-trust`, `reload-package-catalog`), and `view-pairs` and
+   `held-packages` (§7c). `set-package-pin` selects the package of a module name, within
    the checks under "Runtime package pins" and only with `package_manager.allow_runtime_pins`. Two
    commands change what a module may do: `update_permission_settings`, only under an operator rule (§5),
    and `create_module`, after which logosd issues the instance's automatic grants ("Option 2 protected
@@ -1240,6 +1362,28 @@ package-backed entries or `package_manager.allow_runtime_pins = true` are config
   `create_module`. After `create_module` succeeds, `logosctl` queries `get_execution_summary` and prints
   verified `package`, `version`, and `signer` key id/fingerprint clearly apart from manifest metadata
   (BCP l.386).
+- **The approved commitment (`--expect-commitment HEX`, G967 on).** With `--package`, the shell may name
+  the `value_root` of the manifest commitment the owner approved (64 hex digits, from `package inspect`).
+  `set-package-pin` carries it as `expected_manifest_root` and logosd keeps it with the pin. After each
+  `create_module` of that module, the `logosctl` instance reads the new instance's verified handoff
+  (`runtimeInstanceHandoff`); when its commitment is not the approved one (or uses another model,
+  profile or suite), the instance retires it before anyone can start it, issues none of its automatic
+  grants, and answers `invalid-params` with the reason. The Runtime drops a retired instance's create
+  keys (RUN-1028), so the same create replayed with its request key makes a fresh instance, refused and
+  retired in the same way. A create with no `--package` after a restart is checked the same way, since
+  the pin keeps the root; a new `set-package-pin` replaces it.
+- **No pin under another version's instance (G1038; Fable's basecamp-ui review, F4).** Online,
+  `set-package-pin` is refused (`invalid-params`) while a live instance of `module`, in any state, runs another
+  package version than the pin names, as its verified handoff says; a handoff that cannot be read refuses too.
+  It is refused (`not-ready`) while a `create_module` of `module` through `logosctl.sock` is in flight: one lock
+  is held from that check to the pin's write, and a create takes it to enter and to leave. A pin every instance
+  agrees with passes: a second instance of the same version, or the pin set again after `clear-package-pin`.
+  The commitment is not compared: a new root replaces the old (G967 on), and an instance without it is not
+  started (G969). Moving a module to another version means retiring its instances first, until the online
+  upgrade (G1037). Not covered: a `create_module` by a subject an operator rule allows, outside
+  `logosctl.sock`, is not tracked as in flight (its instance counts once the Runtime lists it).
+  `clear-package-pin` is not guarded: the uninstall order clears the pin before it retires, and G1034 keeps
+  the version an instance holds installed.
 - **Offline pin administration (`logosctl pin list`, `logosctl pin remove MODULE`).** Runs under the
   session lock against `state/package-pins.cbor` and never alters existing Runtime instances (R l.3490).
 - **Option 2 protected auto-grants.** Under `capability-authority`, when `create_module` succeeds for a
@@ -1274,10 +1418,12 @@ lcn.package_pins = {
   pins: [* lcn.package_pin_entry],
 }
 
+; expected_manifest_root [G967 on]: set-package-pin's, kept with the pin.
 lcn.package_pin_entry = {
   module: tstr .size (1..64),
   package: tstr .size (1..128),
   version: tstr .size (1..128),
+  ? expected_manifest_root: bstr .size 32,
   requested_by: lcn.package_pin_peer,
   recorded_at_ms: uint64,
 }
@@ -1367,11 +1513,12 @@ lcn.ctl_message = {
 ; records a durable runtime package pin before a subsequent create_module
 ; (Step 5-8; RUNTIME l.3483-3490). clear-package-pin / revoke-auto-grants:
 ; uninstall cleanup for runtime package pins and Option 2 protected grants
-; (BC-C5; CAP-0155). host-stats: OS PID, RSS and CPU time of live supervised
+; (G979; CAP-0155). host-stats: OS PID, RSS and CPU time of live supervised
 ; logos-module-host children. reload-package-trust / reload-package-catalog:
 ; owner-only online refresh of package_manager's protected input via
-; SideTable.replaceProtected while leaving sibling modules running (O-BC1;
-; BC-C7; BC-C9).
+; SideTable.replaceProtected while leaving sibling modules running (G965,
+; G966; the owner's O-BC1). held-packages: the installed versions a durable
+; package pin or an instance's retained selection names (G1034).
 lcn.ctl_command =
   lcn.ctl_info_command /
   lcn.ctl_rc_command /
@@ -1379,16 +1526,24 @@ lcn.ctl_command =
   lcn.ctl_clear_pin_command /
   lcn.ctl_revoke_auto_grants_command /
   lcn.ctl_host_stats_command /
+  lcn.ctl_view_pairs_command /
+  lcn.ctl_held_packages_command /
   lcn.ctl_reload_trust_command /
   lcn.ctl_reload_catalog_command
 
 lcn.ctl_info_command = { op: "daemon-info" }
 
+; [G967 on; plan §2.6] expected_manifest_root: the value_root of the manifest
+; commitment the owner approved (inspect_package's manifest_commitment). With
+; it, a create_module of this module whose verified handoff carries another
+; commitment is refused: logosd retires the instance it made and issues none of
+; its automatic grants.
 lcn.ctl_pin_command = {
   op: "set-package-pin",
   module: tstr .size (1..64),
   package: tstr .size (1..128),
   version: tstr .size (1..128),
+  ? expected_manifest_root: bstr .size 32,
 }
 
 lcn.ctl_clear_pin_command = {
@@ -1403,6 +1558,14 @@ lcn.ctl_revoke_auto_grants_command = {
 }
 
 lcn.ctl_host_stats_command = { op: "host-stats" }
+
+; [G975] The UI apps' view pairs (state/view-pairs.cbor) as this run sees them:
+; what the shell needs to open an app's view, and nothing a client chooses.
+lcn.ctl_view_pairs_command = { op: "view-pairs" }
+
+; [G1034; Fable, basecamp-app-upgrade.md, "The logosctl refusal"] What
+; `logosctl package remove|update` refuses to take away unless told to.
+lcn.ctl_held_packages_command = { op: "held-packages" }
 
 lcn.ctl_reload_trust_command = {
   op: "reload-package-trust",
@@ -1466,6 +1629,53 @@ lcn.ctl_daemon_info = {
   trust_revision: uint64,
   started_at_ms: uint64,
   socket: tstr,
+}
+
+; [G975] revision: view-pairs.cbor's. in_process (G972): the apps marked now,
+; whose views may open with no confined view host: each built-in app
+; ui_views.in_process names, and [G1050] each package of
+; ui_views.in_process_packages whose pair is usable, with a backend that runs
+; that package under that signer's key.
+; Each pair: socket, the absolute path its view binds; usable, whether its view
+; may start in this run (its input set), and reason when it may not;
+; configured, a built-in app's pair, stated by ui_views.builtin_apps (G984).
+; [G1034] A ready pair whose backend's package version is not installed is
+; not usable, and its reason says so; [G1050] so is one whose installed
+; package is not the one its backend runs (another manifest commitment or
+; signer, after a forced removal and a new install).
+lcn.ctl_view_pairs_result = {
+  revision: uint64,
+  in_process: [* tstr .size (1..128)],
+  pairs: [* lcn.ctl_view_pair],
+}
+
+lcn.ctl_view_pair = {
+  pair: tstr .size (8),
+  app: tstr .size (1..128),
+  ? backend: tstr .size (1..128),
+  ? view: tstr .size (1..128),
+  socket: tstr .size (1..1024),
+  state: "creating" / "ready" / "removing",
+  usable: bool,
+  ? reason: tstr .size (1..512),
+  ? configured: true,
+}
+
+; [G1034] Each installed version something would start from, by package
+; then version: pins, the modules whose durable package pins name it (read
+; whether or not this run replays them); instances, the Runtime's instances
+; whose retained selection it is, in any state (each can start again). Both
+; sorted. Never a partial answer: a pin or an instance that cannot be read
+; fails the command.
+lcn.ctl_held_packages_result = {
+  packages: [* lcn.ctl_held_package],
+}
+
+lcn.ctl_held_package = {
+  package: tstr .size (1..128),
+  version: tstr .size (1..128),
+  pins: [* tstr .size (1..64)],
+  instances: [* tstr .size (1..128)],
 }
 
 lcn.ctl_clear_pin_result = {
@@ -2020,14 +2230,19 @@ sending: a value past a bound or a missing name is refused (1) with the request'
 | `package list [PACKAGE]` | `list_installed_packages`, every page | `NAME VERSION` per record, or `no packages installed` |
 | `package inspect PACKAGE [VERSION]` | `inspect_package` | the inspection, in diagnostic notation |
 | `package install PACKAGE [VERSION] [--progress]` | `install_package` | `installed NAME VERSION` |
-| `package remove PACKAGE VERSION [--progress]` | `remove_package` | `NAME VERSION is not installed` |
-| `package update PACKAGE VERSION [--to VERSION] [--progress]` | `update_package` | `installed NAME VERSION` |
+| `package remove PACKAGE VERSION [--progress] [--even-if-held]` | `remove_package` | `NAME VERSION is not installed` |
+| `package update PACKAGE VERSION [--to VERSION] [--progress] [--even-if-held]` | `update_package` | `installed NAME VERSION` |
 | `package handoff PACKAGE VERSION MODULE` | `get_runtime_handoff` | the handoff, in diagnostic notation |
 | `package watch [--count N] [--for DURATION]` | `watch_installed_packages`, with lists | a line at its start and at each change |
 
 In JSON the envelope's `result` is the response; a list's is `{"packages": [...]}` with every page's
 items. `package watch` writes `{"installed": [{"package": NAME, "version": VERSION}, ...]}` per line,
 `installed: NAME VERSION, ...` in text.
+
+[G1034] Before `package remove` and `package update`, the shell asks logosd's `held-packages` (§7c) and
+refuses a version a durable package pin or an instance's retained selection names (exit 4, code
+`held`), since what selects it would fail at its next start; `--even-if-held` skips the check, and
+logosd must be running for it. The flag is refused on any other command.
 
 - **Pages.** A list reads every page, in order. When the Package Manager no longer holds the listing
   (`invalid-request` for its cursor: a commit or a catalog change between two pages), the listing starts
@@ -2137,46 +2352,278 @@ l.1435); an error exits 5 with the code. Revoking a revoked grant answers the sa
 | Hops | 4 continuations on one call (remote nodes, Tier 5 step 5-7a) |
 | Listen backlog | 64 |
 
-## 7b. The Logos Basecamp presentation bridge (`basecamp_bridge` / `basecamp_inspector`)
+## 7b. logosd's own online commands on `logosctl.sock`
 
-When `ui_bridge` is present in `daemon-config.cbor`, logosd composes the consumer-only
-`hosted_dynamic(placement: "process")` module `basecamp_bridge` (compiled with `--mm:orc` per `[G277]`
-for `_sensitive` marked contracts), and optionally a second dedicated instance `basecamp_inspector` when
-`ui_bridge.inspector` is `true` (`BC-C1`, `BC-C2`, `BC-C10`).
+Besides one Runtime Control call per command (§7), the `logosctl` instance serves logosd's own commands
+(`daemon-info` and `set-package-pin` there).
 
-- **Sockets:** `<session>/run/basecamp.sock` (or in `ui_bridge.socket_dir`) and, when enabled,
-  `<session>/run/basecamp-inspector.sock` (or in `ui_bridge.inspector_socket_dir`), bound `0600` on
-  POSIX (owner-only DACL on Windows) with peer UID / owner-SID verification before a byte is read.
-- **Route isolation (`BC-C1`):** `logos_route_handle_t`, route IDs, and one-time 256-bit route tickets
-  never cross `basecamp.sock`; only opaque `uint64` `session_id`, `sub_id`, and `req_id` identifiers do.
-- **Per-app routing (`BC-C2`):** In `bridge` mode, `open_session` enforces strict 1:1
-  `app_id -> <app>_backend` routing (or an explicit `ui_bridge.allowed_targets` entry), refuses
-  reserved/system targets, and separates app-view connections from shell-only `admin_op` connections.
-  In `inspector` mode (`basecamp_inspector`), shell Module Inspector sessions carry their own distinct
-  Runtime principal attribution.
-- **Sensitive payload wiping (`BC-C10`):** Inbound wire frame buffers are wiped immediately after CBOR
-  decoding, `params_cbor` is wiped after `prepare_call`, and when `sensitive: true` is set or the
-  contract method is marked `_sensitive`, outbound payload and wire frame buffers are zero-wiped
-  immediately after transmission.
-- **Online `logosctl.sock` extensions (`BC-C5`, `BC-C7`, `BC-C9`, `O-BC1`):**
+- **Online `logosctl.sock` extensions (DECISIONS G979, G966, the owner's O-BC1):**
   - `revoke-auto-grants`: revokes persisted Option 2 protected grants (`state/package-auto-grants.cbor`)
     via `runtimeRevokeProtectedGrant` (`CAP-0155`) on package uninstall.
   - `clear-package-pin`: clears a live runtime package pin (`runtimeClearPackagePin`) and removes it
     from `state/package-pins.cbor`.
   - `host-stats`: reports OS PID, RSS bytes, and CPU time (ms) of live supervised `logos-module-host`
     children.
-  - `reload-package-trust`: owner-only **monotonically additive** trust update (`revision > cur`, zero
-    anchor/key/package withdrawals — withdrawals require a full `logosd` restart per `[I179]`),
-    refreshing `package_manager`'s protected input via `stop_module` -> `SideTable.replaceProtected` ->
-    `start_module` without interrupting other running modules (`O-BC1`).
+  - `view-pairs` (with `ui_views`; G975): the UI apps' view pairs as this run sees them, each with its
+    view's socket path and whether that view may start (§7c).
+  - `held-packages` (G1034): the installed versions a durable package pin or an instance's retained
+    selection names, which `logosctl package remove|update` refuses to take away (§7c).
+  - `reload-package-trust`: owner-only **monotonically additive** trust update (`revision > cur`, the
+    development switch and the catalog and provenance selections unchanged, zero anchor/key/package
+    withdrawals — withdrawals require a full `logosd` restart per `[I179]`), refreshing
+    `package_manager`'s protected input via `stop_module` -> write `trust.cbor` ->
+    `SideTable.replaceProtected` -> advance `trust-mark.cbor` -> `start_module`, without interrupting
+    other running modules (G965, G966). Refused while `trust.cbor` on disk is not the trust in force (an
+    offline edit waiting for a restart).
   - `reload-package-catalog`: owner-only refresh of `pm_input.catalog` (`{ storage, object, digest }`)
     across the same `package_manager` stop/replace/start cycle without interrupting sibling modules.
+  - When either write fails or the swap is refused, the previous input stays in force: logosd starts
+    `package_manager` again with it, and the error reply says whether it is running again or left
+    stopped.
+
+## 7c. Per-app UI views (`basecamp_shell` and the view instances)
+
+With a `ui_views` section (§3; DECISIONS G967 on), logosd composes the consumer-only module
+`basecamp_view` (`libbasecamp_view`, `hosted_dynamic(placement: "process")`, compiled with `--mm:orc` for
+`_sensitive` marked contracts). It is a relay: each instance serves one owner-only socket, and its
+protected settings (`logos_daemon/ui_views/settings.cddl`) fix its targets, each with the contract root
+it is routed by and the methods and events it may reach. No frame names a module, an application or an
+instance.
+
+- **`basecamp_shell`** (shape `shell`), composed at start: `<session>/run/basecamp-shell.sock` (or in
+  `ui_views.socket_dir`), one connection at a time. Its targets are the composed Package Manager (its read
+  methods and `installed_packages_changed_event`, as a Package Manager reader) and, with
+  `ui_views.intents`, the presenter methods and events of the named `intents_module` instance. Rules S16
+  to S18 (§5): the route methods of Runtime Control only, no Runtime Control event and no execution
+  authority (S16); discover, route and call access to its targets, providers named (S17); `logosctl` is
+  refused `update_configuration`, `apply_configuration` and `update_permission_settings` on module
+  `basecamp_view` (S18); a client's `retire_module` of a `basecamp_view` instance is refused at the
+  socket.
+- **View instances** (shape `view`), one per UI application, created with the application by
+  `logosctl module create --package` (the pairing, below): `<session>/run/views/v<pair>.sock`, one view
+  connection and one shell connection at a time, the application's backend as the only target. A view's
+  id is the Runtime's; which application it serves comes from the pair record below, never from a name.
+  A built-in application's view is composed instead (below).
+- **Settings are protected input** (G976): `basecamp_view` has no configuration. `basecamp_shell` reads
+  its settings from `protected_inputs` (state assignment `basecamp_shell`); a view instance from the
+  input logosd sets for it (`runtimeReplaceProtectedInput`, G400 as amended by G965 and G975), at most
+  16 KiB, canonical. An instance that finds no input, or one that does not decode or check, fails its
+  init and binds nothing.
+- **The wire `logos-core-nim.ui-view.v1`** (`logos_daemon/ui_views/ui_view.cddl`): 4-byte big-endian
+  length (at most 16 MiB), one deterministic-CBOR frame. The first frame is `hello {role}` (`view` or
+  `shell`), answered by `ready` with the instance's own id (from `get_self`; the shell compares it with
+  the pair's `view`) and the targets; a second connection of a role is refused and logged, and a second
+  `hello` closes the connection. View role: `call`, `cancel`, `subscribe`, `unsubscribe`,
+  `read {file_id, offset, length}` (at most 1 MiB). Shell role on a view instance: `file` and
+  `close_file`. On `basecamp_shell`: `call`, `cancel`, `subscribe`, `unsubscribe`, each naming a target
+  by its index. Answers and events carry contract bytes and Core codes unchanged.
+- **Files by id** (G974; POSIX only; RUNTIME l.3779's five items, in `ui_view.cddl`): the shell sends one
+  descriptor of a regular file opened read-only in a `file` frame on the view instance's shell
+  connection, and gets a `file_id`. Only the same instance's view connection reads it, with `pread` at
+  an offset. It dies with `close_file`, the end of either connection, or the instance's stop; ids are
+  never reused. A view instance holds at most 64 files. Only that shell connection accepts descriptors:
+  elsewhere frames are read with no ancillary buffer, so the kernel discards one, and the connection
+  ends. Two costs: the bytes cross the relay twice and the view host's QML engine, and a secret file read
+  this way stays in that engine's memory, which nothing erases.
+- **Files to write** ([G1051]; Fable's QML design addendum, F11). The save service's half in logosd: a
+  `file` frame with `write: {? max_bytes}` passes a new file the person chose to save to.
+  - **The relay checks the descriptor:** a regular file, empty, with one name (`st_nlink` 1), opened
+    exactly `O_WRONLY`. Anything else is closed and refused.
+  - **Its mode is the shell's** (Fable's W1). The shell creates the file owner-only in the `open` itself
+    (`O_CREAT | O_EXCL`, mode `0600`, never a later `fchmod`; Fable's read of QML design draft 3). The
+    relay does not check the mode: a volume without modes (FAT, exFAT, most network mounts) shows group
+    and other bits on every file, and a check would refuse every save there.
+  - **`max_bytes`** is 1 to 64 GiB `[IMPL]`, and absent means 64 GiB.
+  - **The view connection appends** with `write {file_id, data ≤ 1 MiB, ? sensitive}`. The relay writes
+    with `pwrite` at its own position for the file, never at the descriptor's shared offset: no offset on
+    the wire, no hole, no rewrite.
+  - **`write_result`** carries `written`, the file's length as the relay wrote it, on every answer for a
+    known file to write.
+  - **A failure is sticky:** a write past `max_bytes` writes nothing of its frame, and it and an I/O error
+    (`MODULE`: `ENOSPC`, `EFBIG`, ...) fail the file, so every later write is refused.
+  - **A read file is never written, and a write file never read.**
+  - **Every close of a file to write is a barrier:** `close_file`, the end of either connection, or the
+    instance's stop waits for a write in progress, and none lands after it. A `close_file` of an id
+    already closed answers `file_closed`. Once the shell has `file_closed`, the file is final.
+  - **`file_closed` says how it ended** (Fable's W2): `written`, the file's final length, and
+    `failed: true` when a write on it failed. The relay keeps this for the last 64 files to write it
+    closed, whichever close it was. The shell renames only a file not failed whose length by its own
+    `fstat` equals `written`, after its device and inode check and `fsync`. A view host that goes on after
+    `ENOSPC` therefore never has a broken file renamed over the chosen one. The relay never sees a path
+    and does not `fsync`.
+  - **A `pwrite` that never returns** (a dead network mount) holds every close of that file (Fable's W3).
+    The shell's wait for `file_closed` has its own deadline; past it the save failed and nothing is
+    renamed. The instance's stop then rests on the Runtime ending its process.
+  - **A view instance ignores `SIGXFSZ`** `[IMPL]`, so a write past `RLIMIT_FSIZE` answers `EFBIG`
+    instead of ending it. It is alone in its Module Host (placement `process`).
+  - `sensitive: true` on a write wipes its decoded data after the write. The view host flags a download's
+    writes when its chunk response is marked; the relay cannot tie bytes to a call, so it honours the
+    flag.
+  - What a view host can do with it: append up to `max_bytes` bytes to one new, empty, single-name file
+    the person chose, and nothing else. **The cost is disk** (Fable's W4): up to `max_bytes` for each file
+    chosen, 64 GiB when absent, so one save dialog lets a view fill the disk. It takes the person's own
+    choice of a file.
+- **Admission:** the peer's uid (Windows: the owner SID) before a byte is read; a refused peer is logged.
+- **Wiping:** frame buffers after decoding, parameters after the call, and for `_sensitive` methods the
+  answer's bytes and frames after they are sent.
+- **A marked method's call must come flagged** ([G1052]; Fable's QML design addendum, F14, S6). A call to a
+  method marked sensitive, on its request or its response, without `sensitive: true` is refused
+  `INVALID_PARAMS` before any call: its parameters are wiped, and the target sees nothing. This holds on
+  every instance, a view instance and `basecamp_shell` alike. Before G1052 the relay flagged such a call
+  itself.
+- **Administration** is not on these sockets: grants, the Module Inspector, starts and stops go through
+  `logosctl.sock` (§7) and `lcn_call.sock` (§7a).
+
+**The pairing** (G975, G977). A package is a UI app when its signed record has a `basecamp-app-meta`
+artifact (`lcn.basecamp_app_meta.v1`: `schema`, `backend_module`, and optionally `display_name`,
+`main_qml`, `app_id`). `logosctl module create --package NAME@VER --expect-commitment HEX` of its
+backend module, in a session with `ui_views` and a composed Package Manager, does this under one lock:
+
+1. Reads the resource from the Package Manager's installed store, read-only, through core's decoders:
+   the approved root must equal the commitment recomputed over the installed manifest; the artifact's
+   bytes must give its signed hash; `backend_module` must be the module being created and `app_id`, if
+   present, the package's name. A `resource` artifact that is a shared library or a `qmldir` with a
+   `plugin` line refuses the create. A UI app with no approved root is refused. Nothing is written
+   before this.
+2. Writes the pair `creating`; creates and checks the backend (G969) with its automatic grants.
+3. Creates the view: logosd's own `create_module` of `basecamp_view`; the Runtime's id is written to
+   the pair at once. Sets the view's settings as its protected input (one target, `backend`, by the
+   backend's primary contract root).
+4. Issues the view's grant (recorded in `package-auto-grants.cbor`, view as grantee): `discover` on
+   each contract of the backend's surface; `call`, `establish-route`, `renew-route` and
+   `subscribe-event` on its primary contract, on the backend alone; Runtime Control
+   `describe_provider` on the backend alone. Then the pair is `ready`.
+
+A failure after the backend exists undoes the view, its grant and the pair, keeps the backend and says
+so (`module`). A second create of a paired app's module is retired and refused; a create replayed with
+its request key keeps its answer. A client's `create_module` of `basecamp_view` is refused
+(`not-authorised`).
+
+At each start, after G969's check: `creating` and `removing` pairs are removed with their views; each
+`ready` pair is checked (both instances, the view's module, its recorded grant, the backend's handoff
+commitment) and its view's input set (an `error` view stopped first, 30 s at most). A pair that fails is
+unusable for the run, with its reason. Every other `basecamp_view` instance but `basecamp_shell` is
+retired. `logosctl module start` and `recover` of a view instance need a `ready` pair whose view's input
+this run set. `revoke-auto-grants` and `clear-package-pin` of a UI app mark its pair `removing`, retire
+the view and revoke its grant before the backend's own steps, then remove the pair.
+
+**Built-in applications** (G984; Fable's built-in-backends ruling, option (a) as configured pairs). An
+application that is part of the deployment, not a package, is stated by `ui_views.builtin_apps` (§3), each
+`{app, backend, contract_root}`, offline only. The checks at load: `backend` is a `modules` entry of
+strategy `hosted_dynamic` (`process` or `sandbox`), not package-backed and not a reserved instance;
+`contract_root`, 32 bytes, is the root of the entry's `primary_contract`, which the entry must state (G1038:
+absent is refused as different is); each app and
+each backend appears once; at most 16 apps; no `modules` entry takes a view's id. For each, logosd
+composes, as it composes `basecamp_shell`:
+
+- the pair id: the first four bytes of BLAKE3 over `logos-core-nim.builtin-view-pair.v1`, a zero byte
+  and the app's name, as 8 lowercase hex digits, the same at every start (two apps whose ids collide are
+  refused: rename one); a package's new pair never takes it;
+- the view instance `basecamp_view_<pair>`: shape `view`, the shell's artifact, `process`, state
+  assignment its own id, in `artifact_adoption`, not started at start; `logosctl module start` and
+  `recover` of it need no pair record entry;
+- its settings as its protected input: one target, `backend`, by `contract_root`, with the whole
+  contract; the socket `<session>/run/views/v<pair>.sock`;
+- its authority: S20 (§5) and S16.
+
+The start sweep keeps these views. Nothing installs under a built-in app's name: `set-package-pin` (and so
+`module create --package`) of a package with that name is refused (`not-authorised`), and nothing is
+created. Nothing removes one online: `revoke-auto-grants` naming the app, its backend or its view,
+`clear-package-pin` of its backend's module, and a client's `retire_module` of its backend or its view
+are refused (`not-authorised`); it changes with `ui_views.builtin_apps`. `ui_views.in_process` may name
+it. The pair record does not hold it.
+
+**The mark ([G1050]; Fable's ruling on the QML write hole, point 5).** No system has a confined view host
+yet, so Basecamp opens an app's view only when it is marked:
+- in its own process where there is no view host (macOS, Windows), with the shell's whole authority;
+- in an unconfined view host where there is one (Linux), with the person's.
+
+Either way, a marked app's screens are not confined (G972): they can do what you can, such as read and
+write your files, start programs and reach the network.
+- `ui_views.in_process` names built-in apps only. A built-in app's name is safe as a mark, since no
+  package may take it.
+- A package is marked in `ui_views.in_process_packages`, with its signer's public key.
+- **When a package mark holds:** while the package's pair is `ready` and usable, and its backend's verified
+  handoff names that package and that key (and the package signing profile). Usable includes that the
+  installed `package@version` is the package the backend runs: the same manifest commitment and the same
+  signer (Fable's Stage 2 recheck, addendum 2). It does not hold when:
+  - another publisher's package of the same name is installed after a removal;
+  - the package is removed under its running backend (a raw `remove_package`, or `--even-if-held`), and
+    when another package of the same name and version is then installed: another publisher's, or other
+    bytes under the same key;
+  - a trust file lets a second anchor sign the name;
+  - the backend's handoff cannot be read;
+  - the publisher has rotated its signing key, until the operator writes the new key. That is the safe
+    way round.
+- The marked names are computed at each `view-pairs` answer.
+- **Not closed:** the shell reads `view-pairs`, then loads the app's files. A removal and a new install
+  between the two are the shell's to notice, by the pair or the revision it read.
+
+`logosctl view-pairs` (op `view-pairs`) answers the record's revision, the apps marked now (`in_process`,
+above), and per pair its id, app, instances, socket path, state, and whether its view may start in this
+run (with the reason when not); the built-in apps' pairs come first, `ready`, usable, with `configured: true`.
+Without `ui_views`, or without a composed Package Manager and with no built-in app, it answers
+`not-ready`. [G1034] A `ready` pair whose backend's package version is no longer installed is not
+usable, with the reason "its backend's package P@V is not installed; installing that version again
+makes the app usable": the backend's next start would fail.
+
+`logosctl held-packages` (op `held-packages`; G1034, Fable's `basecamp-app-upgrade.md`, "The logosctl
+refusal") answers, by package then version, each installed version something would start from: `pins`,
+the modules whose durable package pins name it (read from `state/package-pins.cbor` whether or not
+this run replays them), and `instances`, the Runtime's instances whose retained selection it is, in any
+state (each can start again; a retired instance is not listed). A pin or an instance that cannot be
+read fails the command (`module-error`); it never answers in part. `logosctl package remove` and
+`package update PACKAGE VERSION` ask it first and refuse a held version (exit 4, code `held`), naming
+the pins and instances; `--even-if-held` skips that check. It is a guard, not a boundary: a raw
+`logosctl call package_manager remove_package` never meets it (DEPLOYMENT.md §15).
+
+The pair record, `<session>/state/view-pairs.cbor` (0600, beside `package-auto-grants.cbor`), one entry
+per UI application:
+
+```cddl
+; logos-core-nim.view-pairs.v1: logosd's pairs of a UI app's backend and its
+; view instance (DECISIONS G967 on; tier5-plans/basecamp-per-app-plan.md §2.2).
+; One Logos deterministic-CBOR lcn.view_pairs value in
+; <session>/state/view-pairs.cbor (mode 0600), beside package-auto-grants.cbor.
+; docs/DAEMON.md documents each field.
+
+lcn.view_pairs = {
+  format: "logos-core-nim.view-pairs.v1",
+  revision: uint64,
+  pairs: [* lcn.view_pair],
+}
+
+; pair: 8 lowercase hex digits, random, unique in the session. app: the
+; package's name as the Package Manager records it, byte for byte; one pair per
+; app. backend: the instance `module create --package` made from it; view: its
+; view instance; each absent until it is created. socket: "v" and the pair; the
+; view instance serves <session>/run/views/<socket>.sock. commitment: the value
+; root of the manifest commitment the owner approved, which the backend's pin
+; carries. state: "creating" until both instances and the view's grant exist,
+; then "ready"; "removing" from the start of an uninstall until the pair is
+; gone.
+lcn.view_pair = {
+  pair: tstr .size 8,
+  app: tstr .size (1..128),
+  ? backend: tstr .size (1..128),
+  ? view: tstr .size (1..128),
+  socket: tstr .size 9,
+  commitment: bstr .size 32,
+  state: lcn.view_pair_state,
+}
+
+lcn.view_pair_state = "creating" / "ready" / "removing"
+```
 
 ## 8. Administration
 
-There is no approval path and no client command that changes the policy. The policy and the trust input
-change only through the owner-only files, offline: `logosctl init`, `logosctl daemon config
-set`, `logosctl trust …`, or the owner's own edits, each applying at the next start (BCP l.385-387).
+No client command changes the policy. Two changes to the trust input may be applied while logosd runs,
+by the session owner over the owner-only `logosctl` socket, and each replaces only the Package Manager's
+protected input (§7b): an addition to the package-signing trust (`reload-package-trust`: a higher
+revision, with nothing withdrawn or changed) and a new catalog pin (`reload-package-catalog`). Everything
+else, and every withdrawal, changes offline through the owner-only files: `logosctl init`, `logosctl
+daemon config set`, `logosctl trust …`, or the owner's own edits, each applying at the next start (BCP
+l.385-387). The `ui_views` sockets administer nothing (§7c; [DEPLOYMENT.md](DEPLOYMENT.md) §17).
 
 - **Authentication** of that path is the operating system's: the files are the session owner's, mode
   0600 in 0700 directories, and logosd refuses a session others can access.

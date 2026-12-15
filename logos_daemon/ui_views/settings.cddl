@@ -1,0 +1,36 @@
+; basecamp_view configuration (DECISIONS G967 on): what logosd provisions for a
+; basecamp_view instance at every start, from the pair record
+; (state/view-pairs.cbor) for an app's view instance, or from daemon-config
+; ui_views for basecamp_shell, and from the trust file. Startup-only
+; configuration; never from a client.
+
+basecamp_view.settings = {
+  ; The owner-only socket the instance binds (ui_view.cddl).
+  socket: tstr .size (1..1024),
+  ; "view": an app's view instance, with exactly one target; serves a "view" and
+  ; a "shell" connection. "shell": basecamp_shell; serves one "shell" connection.
+  shape: "view" / "shell",
+  ; The trust file's development switch (D27).
+  deployment: "production" / "non-production",
+  ; The instances this one calls, in the index order the wire uses: exactly one
+  ; for "view", one or more for "shell" (checked by the instance at init).
+  targets: [* basecamp_view.target],
+  ; Socket I/O idle timeout in milliseconds (100-600000).
+  idle_timeout_ms: uint32,
+}
+
+; contract_root: the target's primary contract root. The instance opens its route
+; to the target by this root alone, checks that the route reached instance, and
+; describes the provider the route names (so it needs no list_modules).
+; methods, subscribe_events: the route's access, as declaration roots in ascending
+; order: what the instance's grant on this target allows, since the Capability
+; Authority never narrows a request (an app's view instance: absent, the whole
+; contract; basecamp_shell: the Package Manager's read methods and the intents
+; module's presenter methods).
+basecamp_view.target = {
+  name: tstr .size (1..64),
+  instance: tstr .size (1..128),
+  contract_root: bstr .size 32,
+  ? methods: [* bstr .size 32],
+  ? subscribe_events: [* bstr .size 32],
+}

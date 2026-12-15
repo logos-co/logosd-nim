@@ -14,6 +14,7 @@ suite "daemon.nim-types: the daemon's generated modules (D29)":
     check generatedRemoteTrustTypes().get == readFile(remoteTrustTypesPath)
     check generatedRemoteExposureTypes().get == readFile(remoteExposureTypesPath)
     check generatedPackagePinsTypes().get == readFile(packagePinsTypesPath)
+    check generatedViewPairsTypes().get == readFile(viewPairsTypesPath)
     check generatedEvstoreTypes().get == readFile(evstoreTypesPath)
     check generatedCtlTypes().get == readFile(ctlTypesPath)
     check generatedLogosctlTypes().get == readFile(logosctlTypesPath)
@@ -33,25 +34,24 @@ suite "daemon.nim-types: the daemon's generated modules (D29)":
       check generatedLocalStoreExports(kind).get == readFile(
         localStoreExportsPath(kind)
       )
-    check generatedUiBridgeTypes().get == readFile(uiBridgeTypesPath)
-    check generatedBasecampBridgeTypes().get == readFile(basecampBridgeTypesPath)
-    check generatedBasecampBridgeConfigTypes().get ==
-      readFile(basecampBridgeConfigTypesPath)
-    check generatedBasecampBridgeKit().get == readFile(basecampBridgeKitPath)
+    check generatedUiViewTypes().get == readFile(uiViewTypesPath)
+    check generatedBasecampViewTypes().get == readFile(basecampViewTypesPath)
+    check generatedViewSettingsTypes().get == readFile(viewSettingsTypesPath)
+    check generatedBasecampViewKit().get == readFile(basecampViewKitPath)
     for kind in ExportListKind:
-      checkpoint basecampBridgeExportsPath(kind)
-      check generatedBasecampBridgeExports(kind).get ==
-        readFile(basecampBridgeExportsPath(kind))
+      checkpoint basecampViewExportsPath(kind)
+      check generatedBasecampViewExports(kind).get ==
+        readFile(basecampViewExportsPath(kind))
 
   test "every generated module carries the provisional stamp of the pinned spec":
     let stamp = "PROVISIONAL (spec " & SpecRevision[0 .. 7] & ")"
     for path in [
       daemonConfigTypesPath, trustTypesPath, remoteTrustTypesPath,
-      remoteExposureTypesPath, packagePinsTypesPath, evstoreTypesPath, ctlTypesPath,
-      logosctlTypesPath, logosctlKitPath, cliTypesPath, lcnCallTypesPath,
-      lcnCallConfigTypesPath, lcnCallKitPath, localStoreTypesPath,
-      localStoreConfigTypesPath, localStoreKitPath, uiBridgeTypesPath,
-      basecampBridgeTypesPath, basecampBridgeConfigTypesPath, basecampBridgeKitPath,
+      remoteExposureTypesPath, packagePinsTypesPath, viewPairsTypesPath,
+      evstoreTypesPath, ctlTypesPath, logosctlTypesPath, logosctlKitPath, cliTypesPath,
+      lcnCallTypesPath, lcnCallConfigTypesPath, lcnCallKitPath, localStoreTypesPath,
+      localStoreConfigTypesPath, localStoreKitPath, uiViewTypesPath,
+      basecampViewTypesPath, viewSettingsTypesPath, basecampViewKitPath,
     ]:
       checkpoint path
       check stamp in readFile(path)

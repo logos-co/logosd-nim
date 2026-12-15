@@ -112,7 +112,7 @@ online (through logosd's socket):
   module status|readiness MODULE [--instance I | --provider P]
   module wait MODULE [--instance I | --provider P] [--state unloaded|loaded|ready|stopping]
   module summary INSTANCE
-  module create MODULE [--package NAME@VERSION] [--request-key K]
+  module create MODULE [--package NAME@VERSION [--expect-commitment HEX]] [--request-key K]
   module start|stop MODULE [--instance I | --provider P] [--if-revision N]
   module recover|retire INSTANCE [--revision N]
   route ls [--module M]
@@ -125,6 +125,8 @@ online (through logosd's socket):
   revoke-auto-grants [--instance I] [--package P]
   clear-package-pin MODULE
   host-stats
+  view-pairs
+  held-packages
   reload-package-trust FILE
   reload-package-catalog --storage BINDING --object LOCATOR --digest HEX
   daemon stop [--wait]
@@ -139,8 +141,8 @@ online, through the lcn_call instance (it writes the result itself):
   package list [PACKAGE]
   package inspect PACKAGE [VERSION]
   package install PACKAGE [VERSION] [--progress]
-  package remove PACKAGE VERSION [--progress]
-  package update PACKAGE VERSION [--to VERSION] [--progress]
+  package remove PACKAGE VERSION [--progress] [--even-if-held]
+  package update PACKAGE VERSION [--to VERSION] [--progress] [--even-if-held]
   package handoff PACKAGE VERSION MODULE
   package watch [--count N] [--for DURATION]
   catalog list [PACKAGE]
@@ -218,7 +220,7 @@ fields); --provider names an export of that listener."""
     MaxFileArgs = 14 ## [G344] 16 descriptors, stdout and stderr included
     NoValue = [
       "json", "text", "wait", "development", "remove", "print-template", "help",
-      "version", "yes", "all", "progress", "wait-ready", "clear",
+      "version", "yes", "all", "progress", "wait-ready", "clear", "even-if-held",
     ]
 
   type
@@ -758,6 +760,8 @@ fields); --provider names an export of that listener."""
       let module = ?c.arg(2, "MODULE")
       let key = ?keyOf(c)
       let pkgFlag = c.opt("package")
+      if pkgFlag.isNone and c.opt("expect-commitment").isSome:
+        return err(usage("--expect-commitment needs --package"))
       if pkgFlag.isSome:
         let spec = pkgFlag.get
         let atPos = spec.rfind('@')
@@ -765,7 +769,17 @@ fields); --provider names an export of that listener."""
           return err(usage("--package expects NAME@VERSION (exact SemVer 2.0.0)"))
         let pkgName = spec[0 ..< atPos]
         let pkgVer = spec[atPos + 1 .. ^1]
-        let pr = cl.exchange(pinMessage(module, pkgName, pkgVer)).valueOr:
+        # [G967 on; plan §2.6] The approved manifest commitment's value root, 64
+        # hex digits: a package that changed after the approval creates nothing.
+        var expected = Opt.none(seq[byte])
+        let ec = c.opt("expect-commitment")
+        if ec.isSome:
+          let b = hex.fromHex(ec.get).valueOr:
+            return err(usage("--expect-commitment expects 64 hex digits"))
+          if b.len != 32:
+            return err(usage("--expect-commitment expects 64 hex digits"))
+          expected = Opt.some(b)
+        let pr = cl.exchange(pinMessage(module, pkgName, pkgVer, expected)).valueOr:
           return err(error[0])
         discard ?outcomeOf(pr)
       let req =
@@ -1253,7 +1267,7 @@ fields); --provider names an export of that listener."""
       err(usage("unknown permissions command " & sub))
 
   proc cmdRevokeAutoGrants(cl: var Client, c: Cli): Result[Done, Fail] =
-    ## [BC-C5] Online cleanup of Option 2 protected grants on package uninstall.
+    ## [G979] Online cleanup of Option 2 protected grants on package uninstall.
     let inst = c.opt("instance")
     let pkg = c.opt("package")
     if inst.isNone and pkg.isNone:
@@ -1270,7 +1284,7 @@ fields); --provider names an export of that listener."""
     ok(cl.done("revoke-auto-grants", jsonOf(res.toCbor), text))
 
   proc cmdClearPackagePin(cl: var Client, c: Cli): Result[Done, Fail] =
-    ## [BC-C5] Online removal of a live runtime package pin and its persisted entry.
+    ## [G979] Online removal of a live runtime package pin and its persisted entry.
     let module = ?c.arg(1, "MODULE")
     let r = cl.exchange(clearPinMessage(module)).valueOr:
       return err(error[0])
@@ -1304,8 +1318,63 @@ fields); --provider names an export of that listener."""
           table(["PID", "INSTANCE", "MODULE", "RSS_BYTES", "CPU_MS"], rows)
     ok(cl.done("host-stats", jsonOf(res.toCbor), text))
 
+  proc cmdViewPairs(cl: var Client): Result[Done, Fail] =
+    ## [G975] The UI apps' view pairs as the running logosd sees them.
+    let r = cl.exchange(viewPairsMessage()).valueOr:
+      return err(error[0])
+    let bytes = ?outcomeOf(r)
+    let res = LcnCtlViewPairsResult.decode(bytes).valueOr:
+      return err(fail(ExitRc, "view-pairs does not decode: " & error, $ecModule))
+    var rows: seq[seq[string]]
+    for p in res.pairs:
+      rows.add(
+        @[
+          p.pair,
+          p.app,
+          p.backend.get("-"),
+          p.view.get("-"),
+          ($p.state.kind).toLowerAscii,
+          (if p.usable: "yes" else: "no: " & p.reason.get("")),
+        ]
+      )
+    let text =
+      if rows.len == 0:
+        "no view pairs (revision " & $res.revision & ")"
+      else:
+        table(["PAIR", "APP", "BACKEND", "VIEW", "STATE", "USABLE"], rows)
+    ok(cl.done("view-pairs", jsonOf(res.toCbor), text))
+
+  proc heldPackages(cl: var Client): Result[LcnCtlHeldPackagesResult, Fail] =
+    let r = cl.exchange(heldPackagesMessage()).valueOr:
+      return err(error[0])
+    let bytes = ?outcomeOf(r)
+    LcnCtlHeldPackagesResult.decode(bytes).mapErr(
+      proc(e: string): Fail =
+        fail(ExitRc, "held-packages does not decode: " & e, $ecModule)
+    )
+
+  proc cmdHeldPackages(cl: var Client): Result[Done, Fail] =
+    ## [G1034] The installed versions a package pin or an instance names.
+    let res = ?cl.heldPackages()
+    var rows: seq[seq[string]]
+    for h in res.packages:
+      rows.add(
+        @[
+          h.package,
+          h.version,
+          (if h.pins.len == 0: "-" else: h.pins.join(",")),
+          (if h.instances.len == 0: "-" else: h.instances.join(",")),
+        ]
+      )
+    let text =
+      if rows.len == 0:
+        "no package is held"
+      else:
+        table(["PACKAGE", "VERSION", "PINNED-BY", "INSTANCES"], rows)
+    ok(cl.done("held-packages", jsonOf(res.toCbor), text))
+
   proc cmdReloadPackageTrust(cl: var Client, c: Cli): Result[Done, Fail] =
-    ## [O-BC1; BC-C7] Monotonically additive online trust reload.
+    ## [IMPL-DECISION G966] Monotonically additive online trust reload.
     var path = ?c.arg(1, "FILE")
     if path.startsWith("@"):
       path = path[1 .. ^1]
@@ -1339,7 +1408,7 @@ fields); --provider names an export of that listener."""
     ok(cl.done("reload-package-trust", jsonOf(res.toCbor), text))
 
   proc cmdReloadPackageCatalog(cl: var Client, c: Cli): Result[Done, Fail] =
-    ## [O-BC1; BC-C9] Online refresh of pinned pm_input.catalog digest.
+    ## [IMPL-DECISION G966] Online refresh of pinned pm_input.catalog digest.
     let storage = c.opt("storage").valueOr:
       return err(usage("reload-package-catalog requires --storage BINDING"))
     let objArg = c.opt("object").valueOr:
@@ -1390,6 +1459,10 @@ fields); --provider names an export of that listener."""
       cl.cmdClearPackagePin(c)
     of "host-stats":
       cl.cmdHostStats()
+    of "view-pairs":
+      cl.cmdViewPairs()
+    of "held-packages":
+      cl.cmdHeldPackages()
     of "reload-package-trust":
       cl.cmdReloadPackageTrust(c)
     of "reload-package-catalog":
@@ -1943,6 +2016,8 @@ fields); --provider names an export of that listener."""
       return err(usage("--progress is for package install, remove and update"))
     if c.opt("to").isSome and action != "update":
       return err(usage("--to is for package update"))
+    if "even-if-held" in c.flags and action notin ["remove", "update"]:
+      return err(usage("--even-if-held is for package remove and update"))
     case action
     of "list":
       cmd.action = LcnCliPackageAction(kind: LcnCliPackageActionKind.List)
@@ -3709,6 +3784,41 @@ fields); --provider names an export of that listener."""
         say("NON-PRODUCTION deployment: the development switch is on")
       say(ctlFailureLine(f.code, f.message, f.external))
 
+  proc guardHeld(c: Cli, s: Session): Result[void, Fail] =
+    ## [G1034; Fable, basecamp-app-upgrade.md, "The logosctl refusal"]
+    ## `package remove|update PACKAGE VERSION` refuses a version a durable
+    ## package pin or an instance's retained selection names: what selects it
+    ## would fail at its next start. A guard, not a boundary: `--even-if-held`
+    ## skips it, and a raw `call package_manager remove_package` never meets it
+    ## (DEPLOYMENT.md §15).
+    let (package, version) = (c.args[2], c.args[3])
+    var cl = ?connect(s, c)
+    defer:
+      cl.close()
+    let res = ?cl.heldPackages()
+    for h in res.packages:
+      if h.package == package and h.version == version:
+        var by: seq[string]
+        for m in h.pins:
+          by.add("the pin of " & m)
+        for i in h.instances:
+          by.add("instance " & i)
+        let shown =
+          if by.len > 6:
+            by[0 ..< 6].join(", ") & " and " & $(by.len - 6) & " more"
+          else:
+            by.join(", ")
+        return err(
+          fail(
+            ExitRc,
+            package & " " & version & " is held by " & shown &
+              ": what it selects would fail at its next start. Retire the " &
+              "instances and clear the pins first, or pass --even-if-held",
+            "held",
+          )
+        )
+    ok()
+
   proc main(): int =
     # [G795] Off before anything else. Only `daemon start` keeps the hard limit,
     # for the logosd it starts (`cmdDaemonStart`).
@@ -3732,6 +3842,13 @@ fields); --provider names an export of that listener."""
     let command = c.args.join(" ")
     if c.args[0] in
         ["call", "describe", "subscribe", "events", "package", "catalog", "grant"]:
+      if c.args[0] == "package" and c.args.len == 4 and c.args[1] in [
+        "remove", "update"
+      ] and "even-if-held" notin c.flags:
+        let g = guardHeld(c, s)
+        if g.isErr:
+          c.emitFail(command, "unknown", g.error)
+          return g.error.exit
       let r = cmdLaunch(c, s)
       if r.isErr:
         if r.error.exit != ExitInterrupted:

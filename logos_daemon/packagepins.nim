@@ -22,7 +22,11 @@ from logos_sdk_common/pins import CommitmentModelId, HashProfileId, HashSuiteId
 import logos_core/durable
 import logos_core/authority/scopes
 import logos_core/runtime/[host, records]
+from logos_core/permissions import HostAmbient, HostAmbientConstraints
+import logos_sdk_common/contracts/rc_types
 import ./[config, logging, package_pins_types, session]
+import ./ui_views/uiresource
+from logos_core/pm/installed import InstalledRecord
 
 export results, package_pins_types
 
@@ -54,6 +58,24 @@ type
     authorityEnabled: bool
     cliComposed: bool
     replayed: bool
+    pairsLock: Lock
+      ## [G975] One pairing, start sweep or pair removal at a time; taken
+      ## before `issueLock` and `lock`, never under them
+    statusLock: Lock ## `status` alone; never held across a call
+    viewsOn: bool ## daemon-config `ui_views` and a composed Package Manager
+    uiViews: bool ## daemon-config `ui_views`, with or without a Package Manager
+    pmStateDir: cstring ## the Package Manager's state directory (G977)
+    viewIdleMs: int
+    inProcess: SharedBuf ## `ui_views.in_process`, a CBOR array of names
+    inProcessPkgs: SharedBuf
+      ## [G1050] `ui_views.in_process_packages`, checked: a CBOR array of
+      ## [package, signer]
+    builtins: SharedBuf
+      ## [G984] `ui_views.builtin_apps`, checked: a CBOR array of
+      ## [app, backend, module, root, pair, view]
+    status: SharedBuf
+      ## [G975] this run's view of each pair: a CBOR map, pair -> [usable,
+      ## reason]; usable once its view's input is set this run
 
   PinManager* = ptr PinManagerObj
 
@@ -466,6 +488,8 @@ proc newPinManager*(
   let mgr = cast[PinManager](allocShared0(sizeof(PinManagerObj)))
   initLock(mgr.lock)
   initLock(mgr.issueLock)
+  initLock(mgr.pairsLock)
+  initLock(mgr.statusLock)
   mgr.rt = rt
   mgr.sessionDir = allocText(s.dir)
   mgr.runtimeId = allocText(dc.runtime.runtime_instance_id)
@@ -478,8 +502,15 @@ proc freePinManager*(mgr: PinManager) =
   if mgr == nil:
     return
   freeBuf(mgr.ctxCbor)
+  freeBuf(mgr.inProcess)
+  freeBuf(mgr.inProcessPkgs)
+  freeBuf(mgr.builtins)
+  freeBuf(mgr.status)
   freeText(mgr.sessionDir)
   freeText(mgr.runtimeId)
+  freeText(mgr.pmStateDir)
+  deinitLock(mgr.statusLock)
+  deinitLock(mgr.pairsLock)
   deinitLock(mgr.issueLock)
   deinitLock(mgr.lock)
   deallocShared(mgr)
@@ -537,34 +568,65 @@ proc ensureReplayed*(mgr: PinManager) =
         )
     mgr.replayed = true
 
+proc pinRulesLocked(
+    mgr: PinManager, module, package, version: string, expectedRoot: Opt[seq[byte]]
+): Result[LcnPackagePins, (ErrorCode, string)] =
+  ## The safety rules, under `mgr.lock`: the pins as read when they hold.
+  let s = Session(dir: $mgr.sessionDir)
+  let ctx = decodeContext(bytesOf(mgr.ctxCbor)).valueOr:
+    return err((ecModule, error))
+  if not ctx.allowRuntimePins:
+    return err(
+      (
+        ecNotAuthorised,
+        "runtime package pins are disabled; set package_manager.allow_runtime_pins " &
+          "to true offline in daemon-config",
+      )
+    )
+  let doc = readPackagePins(s).valueOr:
+    return err((ecModule, error))
+  checkPinAllowed(ctx, doc.pins, module, package, version).isOkOr:
+    return err((ecInvalidParams, error))
+  if expectedRoot.isSome and expectedRoot.get.len != 32:
+    return err((ecInvalidParams, "expected_manifest_root must be 32 bytes"))
+  ok(doc)
+
+proc checkRuntimePin*(
+    mgr: PinManager,
+    module, package, version: string,
+    expectedRoot = Opt.none(seq[byte]),
+): Result[void, (ErrorCode, string)] =
+  ## [G1038] `setRuntimePin`'s safety rules without the write, so that a
+  ## caller's own refusal comes after them (`setRuntimePin` checks them again).
+  if mgr == nil:
+    return err((ecNotReady, "runtime package pins are not available"))
+  mgr.ensureReplayed()
+  withLock mgr.lock:
+    discard ?pinRulesLocked(mgr, module, package, version, expectedRoot)
+  ok()
+
 proc setRuntimePin*(
-    mgr: PinManager, module, package, version: string, uid: uint32, pid: int32
+    mgr: PinManager,
+    module, package, version: string,
+    uid: uint32,
+    pid: int32,
+    expectedRoot = Opt.none(seq[byte]),
 ): Result[void, (ErrorCode, string)] =
   ## Enforces all safety rules, atomically writes `state/package-pins.cbor`
   ## (incrementing revision) BEFORE registering the pin in the Runtime engine.
+  ## [G967 on] `expectedRoot`: the approved manifest commitment's value root,
+  ## kept with the pin and checked at each `create_module` (`checkCreated`).
   if mgr == nil:
     return err((ecNotReady, "runtime package pins are not available"))
   mgr.ensureReplayed()
   withLock mgr.lock:
     let s = Session(dir: $mgr.sessionDir)
-    let ctx = decodeContext(bytesOf(mgr.ctxCbor)).valueOr:
-      return err((ecModule, error))
-    if not ctx.allowRuntimePins:
-      return err(
-        (
-          ecNotAuthorised,
-          "runtime package pins are disabled; set package_manager.allow_runtime_pins " &
-            "to true offline in daemon-config",
-        )
-      )
-    var doc = readPackagePins(s).valueOr:
-      return err((ecModule, error))
-    checkPinAllowed(ctx, doc.pins, module, package, version).isOkOr:
-      return err((ecInvalidParams, error))
+    var doc = ?pinRulesLocked(mgr, module, package, version, expectedRoot)
     let entry = LcnPackagePinEntry(
       module: module,
       package: package,
       version: version,
+      expected_manifest_root: expectedRoot,
       requested_by: LcnPackagePinPeer(uid: uid, pid: pid),
       recorded_at_ms: nowMs(),
     )
@@ -593,6 +655,152 @@ proc setRuntimePin*(
       "package pin: module " & module & " -> " & package & "@" & version & " (rev " &
         $doc.revision & ") from uid " & $uid & " pid " & $pid
     )
+  ok()
+
+const NotPackageBacked* = ["unknown module instance", "instance is not package-backed"]
+  ## The two handoff errors that leave a request to the Runtime (G969, G970).
+
+proc expectedRootOf(mgr: PinManager, module: string): Result[Opt[seq[byte]], string] =
+  ## The approved manifest root `module`'s pin carries, if any.
+  var expected = Opt.none(seq[byte])
+  withLock mgr.lock:
+    let doc = readPackagePins(Session(dir: $mgr.sessionDir)).valueOr:
+      return err("the package pins cannot be read: " & error)
+    for p in doc.pins:
+      if p.module == module:
+        expected = p.expected_manifest_root
+  ok(expected)
+
+proc rootedModules*(mgr: PinManager): Result[seq[string], string] =
+  ## [G969] The modules whose pins carry an approved manifest root.
+  if mgr == nil:
+    return ok(newSeq[string]())
+  var modules: seq[string]
+  withLock mgr.lock:
+    let doc = readPackagePins(Session(dir: $mgr.sessionDir)).valueOr:
+      return err("the package pins cannot be read: " & error)
+    for p in doc.pins:
+      if p.expected_manifest_root.isSome:
+        modules.add(p.module)
+  ok(modules)
+
+func checkRoot(h: InstanceHandoffInfo, expected: seq[byte]): Result[void, string] =
+  if not h.resolved:
+    return err("its handoff is not verified yet")
+  let c = h.manifestCommitment
+  if c.commitmentModel != CommitmentModelId or c.hashProfile != HashProfileId or
+      c.hashSuite != HashSuiteId:
+    return err("its manifest commitment uses another model, profile or suite")
+  if @(c.valueRoot) != expected:
+    return err(
+      h.package & "@" & h.version &
+        "'s manifest commitment differs from the approved one"
+    )
+  ok()
+
+proc checkCommitment(
+    mgr: PinManager, module, instance: string, unknownOk: bool
+): Result[void, string] =
+  if mgr == nil:
+    return ok()
+  let expected = ?mgr.expectedRootOf(module)
+  if expected.isNone:
+    return ok()
+  let h = runtimeInstanceHandoff(mgr.rt, instance).valueOr:
+    if unknownOk and error.message in NotPackageBacked:
+      return ok()
+    return err("its verified handoff cannot be read: " & error.message)
+  checkRoot(h, expected.get)
+
+proc checkCreated*(mgr: PinManager, module, instance: string): Result[void, string] =
+  ## [G969; plan §2.6, F4] When `module`'s pin carries an expected manifest
+  ## root, the instance `create_module` just made must carry that commitment in
+  ## its verified handoff, under the pinned commitment model, hash profile and
+  ## suite. An error says why it does not; the caller retires the instance and
+  ## issues none of its automatic grants, before logosd answers the create. No
+  ## pin, or a pin with no expected root: nothing to check.
+  checkCommitment(mgr, module, instance, unknownOk = false)
+
+proc checkStartable*(mgr: PinManager, module, instance: string): Result[void, string] =
+  ## [G969] The same check before `logosctl` passes a start or a recovery of
+  ## `instance` on, and at each logosd start for every instance of a module
+  ## with a root: an instance nobody approved is never started through
+  ## `logosctl` (a failed retirement, or a crash between a create and its
+  ## check, leaves one). An instance the Runtime does not know, or that is not
+  ## package-backed, is the Runtime's to answer.
+  checkCommitment(mgr, module, instance, unknownOk = true)
+
+proc pinFitsInstance*(
+    mgr: PinManager, instance, package, version: string
+): Result[void, string] =
+  ## [G1038; Fable's basecamp-ui review, F4] Whether a pin naming
+  ## `package@version` agrees with what the live `instance` runs: its verified
+  ## handoff names that package version. A handoff that cannot be read, or is
+  ## not verified yet, does not agree (fail closed). The commitment is not
+  ## compared: a later approval replaces a pin's root (Fable's §5.4 finding 4),
+  ## and an instance that does not carry it is not started through logosctl
+  ## and is retired at the next start (G969).
+  let h = runtimeInstanceHandoff(mgr.rt, instance).valueOr:
+    return err(
+      "instance " & instance & "'s verified handoff cannot be read: " & error.message
+    )
+  if not h.resolved:
+    return err("instance " & instance & "'s handoff is not verified yet")
+  if h.package != package or h.version != version:
+    return err("instance " & instance & " runs " & h.package & "@" & h.version)
+  ok()
+
+proc instanceKnown*(mgr: PinManager, instance: string): bool =
+  ## Whether the Runtime still holds `instance` (a replayed create's answer may
+  ## name one an earlier refusal retired).
+  if mgr == nil:
+    return true
+  let h = runtimeInstanceHandoff(mgr.rt, instance)
+  h.isOk or h.error.message != NotPackageBacked[0]
+
+proc checkPermissionUpdate*(mgr: PinManager, params: seq[byte]): Result[void, string] =
+  ## [G970] An `update_permission_settings` request that reaches the Runtime
+  ## through `logosctl` for a package-backed instance of this Runtime may set
+  ## only permissions its verified handoff requests, each with the requested
+  ## constraints byte for byte (PKG-0335: the request is kept as declared), and
+  ## the profile's minimum `host-ambient` (G110, G253: every `process`
+  ## realization holds it, and a `sandbox` placement refuses it, so allowing it
+  ## here adds nothing). Byte for byte means the owner approves or drops each
+  ## request whole: the installer applies exactly the approved subset, and
+  ## narrowing one is not possible (do not loosen the comparison to allow it).
+  ## Another Runtime, bytes that do not decode (the Runtime's own generated
+  ## type, so the Runtime refuses them too), an unknown instance and a
+  ## configured one are the Runtime's to answer; any other failure to read the
+  ## handoff refuses (fail closed). Other subjects and remote Runtime Control
+  ## reach the Runtime directly: this is a property of `logosctl`, not of the
+  ## Runtime (DEPLOYMENT.md §17).
+  if mgr == nil:
+    return ok()
+  let q = LogosNSRuntimeControlUpdatePermissionSettingsRequest.decode(params).valueOr:
+    return ok()
+  if q.target.runtime_instance_id != $mgr.runtimeId:
+    return ok()
+  let instance = q.target.module_instance_id
+  let h = runtimeInstanceHandoff(mgr.rt, instance).valueOr:
+    if error.message in NotPackageBacked:
+      return ok()
+    return
+      err("the verified handoff of " & instance & " cannot be read: " & error.message)
+  if not h.resolved:
+    return err(instance & "'s package handoff is not verified yet")
+  for p in q.permissions:
+    if p.permission == HostAmbient and p.constraints == HostAmbientConstraints:
+      continue
+    var requested = false
+    for r in h.requestedPermissions:
+      if r.permission == p.permission and r.constraints == p.constraints:
+        requested = true
+        break
+    if not requested:
+      return err(
+        h.package & "@" & h.version & " does not request " & p.permission &
+          " with these constraints, so " & instance & " may not hold it"
+      )
   ok()
 
 proc onInstanceCreated*(mgr: PinManager, instance: string) =
@@ -638,7 +846,7 @@ proc onInstanceCreated*(mgr: PinManager, instance: string) =
 proc clearRuntimePin*(
     mgr: PinManager, module: string, uid: uint32, pid: int32
 ): Result[bool, (ErrorCode, string)] =
-  ## [BC-C5] Clears a live runtime package pin (`runtimeClearPackagePin`) and
+  ## [G979] Clears a live runtime package pin (`runtimeClearPackagePin`) and
   ## removes `module` from persisted `state/package-pins.cbor`.
   if mgr == nil:
     return err((ecNotReady, "runtime package pins are not available"))
@@ -677,7 +885,7 @@ proc clearRuntimePin*(
 proc revokeAutoGrants*(
     mgr: PinManager, instance, package: string, uid: uint32, pid: int32
 ): Result[(uint32, seq[string]), (ErrorCode, string)] =
-  ## [BC-C5; CAP-0155] Iterates persisted `state/package-auto-grants.cbor`
+  ## [G979; CAP-0155] Iterates persisted `state/package-auto-grants.cbor`
   ## entries matching `instance` and/or `package`, calls
   ## `runtimeRevokeProtectedGrant` for each tracked protected grant, and
   ## removes revoked entries from `state/package-auto-grants.cbor`.
@@ -730,7 +938,7 @@ proc revokeAutoGrants*(
           anyRevoked = true
           continue
         let rr = runtimeRevokeProtectedGrant(
-          mgr.rt, AutoGrantSource, gid, Opt.some("package uninstall cleanup (BC-C5)")
+          mgr.rt, AutoGrantSource, gid, Opt.some("package uninstall cleanup (G979)")
         )
         if rr.isOk:
           inc revokedCount
@@ -763,5 +971,361 @@ proc revokeAutoGrants*(
         $affectedInstances.len & " instance(s) from uid " & $uid & " pid " & $pid
     )
   ok((revokedCount, affectedInstances))
+
+# UI apps' view pairs (G975, G977) ------------------------------------------------
+
+proc setViews*(
+    mgr: PinManager, pmStateDir: string, idleMs: int, inProcess: openArray[string]
+) =
+  ## [G975] With `ui_views` and a composed Package Manager, before
+  ## `runtimeStart`: what the pairing needs.
+  if mgr == nil:
+    return
+  var items: seq[CborValue]
+  for x in inProcess:
+    items.add(cbor(x))
+  withLock mgr.lock:
+    freeText(mgr.pmStateDir)
+    mgr.pmStateDir = allocText(pmStateDir)
+    mgr.viewIdleMs = idleMs
+    freeBuf(mgr.inProcess)
+    mgr.inProcess = allocBuf(encodeCbor(CborValue(kind: ckArray, items: items)))
+    mgr.viewsOn = true
+
+proc setBuiltins*(
+    mgr: PinManager,
+    apps: openArray[BuiltinApp],
+    inProcess: openArray[string],
+    inProcessPackages: openArray[InProcessPackage],
+) =
+  ## [G984] With `ui_views`, before `runtimeStart`: the configured pairs,
+  ## `ui_views.in_process` and ([G1050]) `ui_views.in_process_packages`,
+  ## whether or not a Package Manager is composed.
+  if mgr == nil:
+    return
+  var names: seq[CborValue]
+  for x in inProcess:
+    names.add(cbor(x))
+  var marks: seq[CborValue]
+  for x in inProcessPackages:
+    marks.add(CborValue(kind: ckArray, items: @[cbor(x.package), cbor(x.signer)]))
+  var items: seq[CborValue]
+  for b in apps:
+    items.add(
+      CborValue(
+        kind: ckArray,
+        items: @[
+          cbor(b.app),
+          cbor(b.backend),
+          cbor(b.module),
+          cbor(b.root),
+          cbor(b.pair),
+          cbor(b.view),
+        ],
+      )
+    )
+  withLock mgr.lock:
+    freeBuf(mgr.builtins)
+    mgr.builtins = allocBuf(encodeCbor(CborValue(kind: ckArray, items: items)))
+    freeBuf(mgr.inProcess)
+    mgr.inProcess = allocBuf(encodeCbor(CborValue(kind: ckArray, items: names)))
+    freeBuf(mgr.inProcessPkgs)
+    mgr.inProcessPkgs = allocBuf(encodeCbor(CborValue(kind: ckArray, items: marks)))
+    mgr.uiViews = true
+
+proc builtinsOf*(mgr: PinManager): seq[BuiltinApp] =
+  ## [G984] The configured pairs; none without `ui_views`. [Fable's Stage 2
+  ## review] The buffer is logosd's own, written by `setBuiltins`: one that
+  ## does not read back is a defect, never "no built-in apps", which would
+  ## pass every G984 check.
+  if mgr == nil:
+    return
+  withLock mgr.lock:
+    if mgr.builtins.len == 0:
+      return
+    let v = decodeCbor(bytesOf(mgr.builtins))
+    if v.isErr or v.get.kind != ckArray:
+      raiseAssert "the built-in apps buffer does not decode"
+    for x in v.get.items:
+      if x.kind != ckArray or x.items.len != 6 or x.items[3].kind != ckBytes:
+        raiseAssert "the built-in apps buffer holds an entry of another shape"
+      for i in [0, 1, 2, 4, 5]:
+        if x.items[i].kind != ckText:
+          raiseAssert "the built-in apps buffer holds an entry of another shape"
+      result.add(
+        BuiltinApp(
+          app: x.items[0].text,
+          backend: x.items[1].text,
+          module: x.items[2].text,
+          root: x.items[3].bytes,
+          pair: x.items[4].text,
+          view: x.items[5].text,
+        )
+      )
+
+proc viewsOn*(mgr: PinManager): bool =
+  if mgr == nil:
+    return false
+  withLock mgr.lock:
+    result = mgr.viewsOn
+
+proc uiViewsOn*(mgr: PinManager): bool =
+  ## Daemon-config `ui_views`, whether or not a Package Manager is composed.
+  if mgr == nil:
+    return false
+  withLock mgr.lock:
+    result = mgr.uiViews
+
+proc viewIdleMsOf*(mgr: PinManager): int =
+  withLock mgr.lock:
+    result = mgr.viewIdleMs
+
+proc inProcessOf*(mgr: PinManager): seq[string] =
+  withLock mgr.lock:
+    let v = decodeCbor(bytesOf(mgr.inProcess))
+    if v.isOk and v.get.kind == ckArray:
+      for x in v.get.items:
+        if x.kind == ckText:
+          result.add(x.text)
+
+func markHolds*(h: InstanceHandoffInfo, m: InProcessPackage): bool =
+  ## [G1050] An in-process mark holds for a verified handoff of the marked
+  ## package under the mark's signer key, in the package signing profile.
+  h.resolved and h.package == m.package and h.signerProfile == PackageSigningProfileId and
+    h.signerPublicKey == m.signer
+
+proc inProcessPackagesOf*(mgr: PinManager): seq[InProcessPackage] =
+  ## [G1050] The package marks; none without `ui_views`. The buffer is logosd's
+  ## own, written by `setBuiltins`: one that does not read back is a defect,
+  ## never "no marks".
+  if mgr == nil:
+    return
+  withLock mgr.lock:
+    if mgr.inProcessPkgs.len == 0:
+      return
+    let v = decodeCbor(bytesOf(mgr.inProcessPkgs))
+    if v.isErr or v.get.kind != ckArray:
+      raiseAssert "the in-process packages buffer does not decode"
+    for x in v.get.items:
+      if x.kind != ckArray or x.items.len != 2 or x.items[0].kind != ckText or
+          x.items[1].kind != ckBytes:
+        raiseAssert "the in-process packages buffer holds an entry of another shape"
+      result.add(InProcessPackage(package: x.items[0].text, signer: x.items[1].bytes))
+
+proc sessionOf*(mgr: PinManager): Session =
+  ## Set once, at `newPinManager`.
+  Session(dir: $mgr.sessionDir)
+
+proc runtimeIdOf*(mgr: PinManager): string =
+  $mgr.runtimeId
+
+proc lockPairs*(mgr: PinManager) =
+  ## [G975] One pairing, start sweep or pair removal at a time: taken before
+  ## any other lock of the manager, released with `unlockPairs`.
+  acquire(mgr.pairsLock)
+
+proc unlockPairs*(mgr: PinManager) =
+  release(mgr.pairsLock)
+
+proc pinOf*(mgr: PinManager, module: string): Result[Opt[LcnPackagePinEntry], string] =
+  withLock mgr.lock:
+    let doc = ?readPackagePins(Session(dir: $mgr.sessionDir))
+    for p in doc.pins:
+      if p.module == module:
+        return ok(Opt.some(p))
+  ok(Opt.none(LcnPackagePinEntry))
+
+proc pinsOf*(mgr: PinManager): Result[seq[LcnPackagePinEntry], string] =
+  ## [G1034] Every durable pin, whether or not this run replays them.
+  withLock mgr.lock:
+    let doc = ?readPackagePins(Session(dir: $mgr.sessionDir))
+    return ok(doc.pins)
+
+proc installedRecord*(
+    mgr: PinManager, package, version: string
+): Result[Opt[InstalledRecord], string] =
+  ## [G1034] `package@version`'s record in the Package Manager's installed
+  ## store (`setViews` named its state directory); none when it is not
+  ## installed.
+  var dir: string
+  withLock mgr.lock:
+    dir = $mgr.pmStateDir
+  if dir.len == 0:
+    return err("no Package Manager state directory in this run")
+  installedRecordOf(dir, package, version)
+
+func runsInstalled*(h: InstanceHandoffInfo, r: InstalledRecord): bool =
+  ## [G1050; Fable's Stage 2 recheck, addendum 2] Whether the installed record
+  ## is the package the backend's verified handoff runs: the same manifest
+  ## commitment and the same signer. The same name and version are not
+  ## enough: after a forced removal another package of that name and version
+  ## can be installed, another publisher's or other bytes under the same key.
+  let a = h.manifestCommitment
+  let b = r.commitment
+  a.commitmentModel == b.commitmentModel and a.hashProfile == b.hashProfile and
+    a.hashSuite == b.hashSuite and a.schemaRoot == b.schemaRoot and
+    a.schemaSubtreeRoot == b.schemaSubtreeRoot and a.valueRoot == b.valueRoot and
+    h.signerProfile == r.signer.profile and h.signerPublicKey == @(r.signer.key)
+
+proc uiAppOf*(
+    mgr: PinManager, module: string, pin: LcnPackagePinEntry
+): Result[Opt[UiApp], string] =
+  ## [G977] The pinned package's UI resource, read verified from the Package
+  ## Manager's installed store (`uiresource.nim`); none for a package without
+  ## one.
+  var dir: string
+  withLock mgr.lock:
+    dir = $mgr.pmStateDir
+  readUiApp(dir, pin.package, pin.version, module, pin.expected_manifest_root)
+
+proc handoffOf*(
+    mgr: PinManager, instance: string
+): Result[InstanceHandoffInfo, string] =
+  let h = runtimeInstanceHandoff(mgr.rt, instance)
+  if h.isErr:
+    return err(h.error.message)
+  ok(h.get)
+
+proc setViewInput*(
+    mgr: PinManager, view: string, bytes: openArray[byte]
+): Result[void, string] =
+  ## [G975, G976; Fable's §4 question 2] The view's settings, as its protected
+  ## input: only while it is `unloaded` with nothing in flight. Core adds an
+  ## entry for an instance created at run time and frees none before logosd
+  ## restarts.
+  runtimeReplaceProtectedInput(mgr.rt, view, bytes).isOkOr:
+    return err(error.message)
+  ok()
+
+proc viewGrantScopes*(
+    runtimeId: string, h: InstanceHandoffInfo
+): Result[seq[Scope], string] =
+  ## [G975; Fable's §2] `discover` on every contract of the backend's surface,
+  ## with no providers; `call`, `establish-route`, `renew-route` and
+  ## `subscribe-event` on its primary contract, on that provider alone; and
+  ## Runtime Control's `describe_provider`, on that provider alone.
+  if h.primaryContract.isNone or h.providerId.len == 0:
+    return err(h.instance & " has no primary contract and provider to present")
+  let provider =
+    ProviderAddress(runtime_instance_id: Opt.some(runtimeId), provider: h.providerId)
+  var scopes: seq[Scope]
+  for d in uniqueContracts(h):
+    scopes.add(
+      toScope(
+        ProviderAccessScope(
+          contract: commitmentOf(d), actions: @[PaAction(kind: PaActionKind.Discover)]
+        )
+      )
+    )
+  scopes.add(
+    toScope(
+      ProviderAccessScope(
+        contract: commitmentOf(h.primaryContract.get),
+        actions: @[
+          PaAction(kind: PaActionKind.Call),
+          PaAction(kind: PaActionKind.Establish_route),
+          PaAction(kind: PaActionKind.Renew_route),
+          PaAction(kind: PaActionKind.Subscribe_event),
+        ],
+        providers: Opt.some(@[provider]),
+      )
+    )
+  )
+  scopes.add(
+    toScope(
+      RuntimeControlScope(
+        runtime: runtimeId,
+        contract: rcContract(),
+        methods: Opt.some(@[rcMethodRoot("describe_provider")]),
+        providers: Opt.some(@[provider]),
+      )
+    )
+  )
+  canonicalOrder(scopes)
+  ok(scopes)
+
+proc grantsOn*(mgr: PinManager): bool =
+  ## Under `allow-all` no grant is issued, and none is checked.
+  mgr.authorityEnabled
+
+proc issueViewGrant*(
+    mgr: PinManager, view: string, backend: InstanceHandoffInfo
+): Result[void, string] =
+  ## [G975; plan §2.2 step 5] The view's automatic grant on its backend,
+  ## recorded in `package-auto-grants.cbor` with the view as grantee and the
+  ## backend's package, so the package's uninstall revokes it too.
+  if not mgr.authorityEnabled:
+    return ok()
+  let scopes = ?viewGrantScopes($mgr.runtimeId, backend)
+  let target = Address(runtime_instance_id: $mgr.runtimeId, module_instance_id: view)
+  withLock mgr.issueLock:
+    let g = runtimeIssueProtectedGrant(mgr.rt, AutoGrantSource, target, scopes)
+    if g.isErr:
+      return err("the view's grant: " & $g.error.code & " " & g.error.detail)
+    var recorded: Result[void, string]
+    withLock mgr.lock:
+      recorded = recordAutoGrants(
+        Session(dir: $mgr.sessionDir), view, @[g.get.grant_id], backend.package
+      )
+    if recorded.isErr:
+      discard runtimeRevokeProtectedGrant(mgr.rt, AutoGrantSource, g.get.grant_id)
+      return err("the view's grant was not recorded: " & recorded.error)
+    logInfo(
+      "view pair: issued view grant " & g.get.grant_id & " to " & view & " on " &
+        backend.instance
+    )
+  ok()
+
+proc viewGrantsOf*(mgr: PinManager, view: string): Result[seq[string], string] =
+  withLock mgr.lock:
+    let cur = ?readAutoGrants(Session(dir: $mgr.sessionDir))
+    return ok(cur.getOrDefault(view))
+
+proc revokeGrantsOf*(mgr: PinManager, instance: string): Result[void, string] =
+  ## Every recorded automatic grant to `instance`, revoked and dropped.
+  let r = revokeAutoGrants(mgr, instance, "", 0, -1)
+  if r.isErr:
+    return err(r.error[1])
+  ok()
+
+proc statusDoc(mgr: PinManager): seq[(string, bool, string)] =
+  ## Under `statusLock`.
+  let v = decodeCbor(bytesOf(mgr.status))
+  if v.isErr or v.get.kind != ckMap:
+    return
+  for (k, x) in v.get.entries:
+    if k.kind == ckText and x.kind == ckArray and x.items.len == 2 and x.items[0].isBool and
+        x.items[1].kind == ckText:
+      result.add((k.text, x.items[0].asBool, x.items[1].text))
+
+proc setPairStatus*(mgr: PinManager, pair: string, usable: bool, reason = "") =
+  ## [G975] This run's view of `pair`; usable once its view's input is set.
+  withLock mgr.statusLock:
+    var entries: seq[(CborValue, CborValue)]
+    for (p, u, r) in mgr.statusDoc:
+      if p != pair:
+        entries.add((cbor(p), CborValue(kind: ckArray, items: @[cbor(u), cbor(r)])))
+    entries.add(
+      (cbor(pair), CborValue(kind: ckArray, items: @[cbor(usable), cbor(reason)]))
+    )
+    freeBuf(mgr.status)
+    mgr.status = allocBuf(encodeCbor(CborValue(kind: ckMap, entries: entries)))
+
+proc dropPairStatus*(mgr: PinManager, pair: string) =
+  withLock mgr.statusLock:
+    var entries: seq[(CborValue, CborValue)]
+    for (p, u, r) in mgr.statusDoc:
+      if p != pair:
+        entries.add((cbor(p), CborValue(kind: ckArray, items: @[cbor(u), cbor(r)])))
+    freeBuf(mgr.status)
+    mgr.status = allocBuf(encodeCbor(CborValue(kind: ckMap, entries: entries)))
+
+proc pairStatusOf*(mgr: PinManager, pair: string): (bool, string) =
+  ## Not usable until this run set its view's input.
+  withLock mgr.statusLock:
+    for (p, u, r) in mgr.statusDoc:
+      if p == pair:
+        return (u, r)
+  (false, "not checked yet in this run")
 
 {.pop.}

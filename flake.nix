@@ -66,7 +66,7 @@
             "logosd.nim"
             "logosctl.nim"
             "lcn_call.nim"
-            "basecamp_bridge.nim"
+            "basecamp_view.nim"
             "lcn_local_store.nim"
             "logos_keyholder.nim"
           ];
