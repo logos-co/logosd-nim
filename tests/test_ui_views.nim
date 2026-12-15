@@ -1579,9 +1579,9 @@ when defined(posix) or defined(windows):
     defer:
       discard fdClose(fd)
     writeFrame(fd, msg.encode.expect("encode ctl"), IoTimeoutMs).expect("write ctl")
-    LcnCtlReply.decode(readFrame(fd, IoTimeoutMs).expect("read ctl")).expect(
-      "decode ctl"
-    )
+    let raw = readFrame(fd, IoTimeoutMs).expect("read ctl")
+    let decoded = LcnCtlReply.decode(raw)
+    result = decoded.expect("decode ctl")
 
   proc waitSocket(path: string, timeoutMs: int): bool =
     let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)

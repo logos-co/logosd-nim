@@ -319,14 +319,14 @@ proc writeViewServerMsg*(
 
 proc writeViewClientMsg*(
     fd: cint,
-    msg: sink LcnUvClientMsg,
+    msg: LcnUvClientMsg,
     timeoutMs: int,
     sensitive = false,
     fds: openArray[cint] = [],
 ): Result[void, string] =
   ## The client's side (tests, and the reference for Basecamp's): `fds` is a
   ## `file` frame's descriptor.
-  var frame = LcnUvClientFrame(msg: move(msg))
+  var frame = LcnUvClientFrame(msg: msg)
   defer:
     if sensitive:
       wipeClientMsg(frame.msg)

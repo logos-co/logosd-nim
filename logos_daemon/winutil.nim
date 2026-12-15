@@ -43,8 +43,8 @@ when defined(windows):
     WIN_CTRL_SHUTDOWN_EVENT* = 6'u32
     WIN_CREATE_NEW_PROCESS_GROUP* = 0x0000_0200'u32
     WIN_CREATE_NO_WINDOW* = 0x0800_0000'u32 ## a console of its own, with no window
-    WIN_FD_READ = 0x01'i32
-    WIN_FD_WRITE = 0x02'i32
+    WIN_FD_READ* = 0x01'i32
+    WIN_FD_WRITE* = 0x02'i32
     WIN_FD_ACCEPT* = 0x08'i32
     WIN_FD_CLOSE* = 0x20'i32
 
