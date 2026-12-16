@@ -31,7 +31,10 @@
 ##   G1051). Every id ends with either connection, and every close of a file to
 ##   write waits for a write in progress on it.
 ## - **Marked methods (G1052).** A call to a method marked sensitive must come
-##   flagged; one that does not is refused before any call is made.
+##   flagged; one that does not is refused before any call is made. The marks come
+##   from the surface the target's provider describes as its route opens, so the
+##   route opens first: while the route cannot open, such a call is answered with
+##   that failure, and nothing is sent (Fable's v0.6.2 review §4, option (a)).
 ## - **Wiping.** A frame is wiped after decoding, a call's parameters right after
 ##   `prepare_call`, and a sensitive call's answer after it is sent (G967).
 ##
