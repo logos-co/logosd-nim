@@ -2034,10 +2034,37 @@ when defined(posix) or defined(windows):
       # hello is refused and ends it; the role is free again afterwards.
       send(fd, helloMsg(false))
       check closedAfter(fd)
-      let (fd3, again) = helloOn(shellSock)
-      defer:
-        discard fdClose(fd3)
-      check again.kind == LcnUvServerMsgKind.lcn_Uv_ready
+      block:
+        let (fd3, again) = helloOn(shellSock)
+        defer:
+          discard fdClose(fd3)
+        must again.kind == LcnUvServerMsgKind.lcn_Uv_ready
+        # [Fable's v0.6.2 review §1.2] A pause longer than the Windows relay's
+        # 100 ms wait leaves the connection open (v0.6.1 review H2, fault 2): a
+        # call after it is answered.
+        sleep(300)
+        send(
+          fd3,
+          callMsg(40, "read", encodeCbor(cborMap((cbor("channel"), cbor(20'u64)))), t0),
+        )
+        let r40 = recv(fd3).expect("r40")
+        must r40.kind == LcnUvServerMsgKind.lcn_Uv_call_complete
+        check r40.arm_lcn_Uv_call_complete.req_id == 40'u64
+        check r40.arm_lcn_Uv_call_complete.code == 0'u8
+      # Once the client closes, the role is free again: the relay sees the
+      # connection's end (on Windows, by its look at the socket on every pass).
+      # The close and the next hello race, so a refusal is retried.
+      var reopened = false
+      let reopenBy = getMonoTime() + initDuration(milliseconds = 10_000 * Slow)
+      while not reopened and getMonoTime() < reopenBy:
+        let (fd4, ans) = helloOn(shellSock)
+        discard fdClose(fd4)
+        if ans.kind == LcnUvServerMsgKind.lcn_Uv_ready:
+          reopened = true
+        else:
+          checkpoint "a hello after the close: " & $ans.kind
+          sleep(50)
+      check reopened
 
     test "[G1052; Fable's QML design addendum, F14] S6: a call to a marked method must come flagged; one that does not is refused before any call":
       if ledgerSkips:
