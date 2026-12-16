@@ -308,9 +308,12 @@ proc writeViewServerMsg*(
   # [IMPL] [v0.6.1 review L3] `move` of a variant runs Nim 2.2.14's `=wasMoved` hook,
   # which resets call_complete, the first kind, whatever kind `msg` holds, and so reads
   # the discriminators of call_complete's Opt fields (upstream draft 6,
-  # upstream-drafts/ISSUES.md). That is safe here only because every server message is a
-  # builder's result, and Nim 2.2.14 zero-fills a builder's `result` before it writes
-  # the active branch (`nimZeroMem` in the generated C), so those bytes are zero. A
+  # upstream-drafts/ISSUES.md). Those bytes are zero here for two reasons together
+  # [Fable's v0.6.2 review §1.3]: the hook has already reset the active branch's own
+  # fields by then (each field, then the kind, then the new branch; Nim 2.2.14's
+  # liftdestructors), and the builder's zero-fill covers the rest of the union. Every
+  # server message is a builder's result, and Nim 2.2.14 zero-fills a builder's
+  # `result` before it writes the active branch (`nimZeroMem` in the generated C). A
   # constructor temporary passed straight here is not zero-filled, and is what
   # writeViewClientMsg hit (UBSan "not a valid value for type '_Bool'", MSan). Taking
   # `msg` by value instead, as writeViewClientMsg does, would copy every payload and
@@ -397,7 +400,8 @@ proc connectView*(
 # Builders ---------------------------------------------------------------------------
 #
 # Every server message is made by one of these: writeViewServerMsg's `move` relies on
-# their zero-filled results (upstream draft 6; see writeViewServerMsg).
+# their zero-filled results for the union bytes the active branch leaves alone (upstream
+# draft 6; see writeViewServerMsg).
 
 func uvReady*(
     view: bool, instance: string, targets: seq[LcnUvTargetInfo]
