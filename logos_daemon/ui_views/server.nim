@@ -1946,28 +1946,30 @@ proc serveConn(s: ptr Server, c: ConnInfo) =
     while not s.isClosing:
       if not drainOutQueue(cs):
         break
+      # [IMPL; v0.6.1 review H2; Fable's v0.6.2 review §1.1] Every pass looks at
+      # the socket, as POSIX's loop does on every pass `poll` wakes: after an idle
+      # tick (only a wait that failed ends the connection), after a hub wake (so
+      # events a provider pushes faster than the loop turns cannot hold back a
+      # `cancel` or an `unsubscribe`), and after the socket's own event. The loop
+      # then does not rely on Winsock's FD_CLOSE alone to learn that the peer
+      # closed.
       let idx = winWaitTwoHandles(hub.wakeEv, sockEv, 100)
-      if idx == WIN_WAIT_TWO_TIMEOUT:
-        # [IMPL; v0.6.1 review H2] An idle tick, as POSIX's `n == 0`: the loop
-        # goes on. Only a wait that failed ends the connection.
-        continue
-      if idx < 0:
+      if idx == WIN_WAIT_TWO_FAILED:
         break
-      if idx == 0:
-        if not drainOutQueue(cs):
-          break
-        continue
+      if idx == 0 and not drainOutQueue(cs):
+        break
       discard winEnumEvents(c.fd, sockEv, nil, nil, nil, nil, nil)
-      # [IMPL; v0.6.1 review H2] A recv that leaves bytes behind posts FD_READ
-      # again, so the event can still be set after readViewFrame took the
-      # whole frame. Only a socket with bytes or its end to read is read, as
-      # POSIX reads on POLLIN. Otherwise the relay sits in a read while a
-      # completion waits in the hub.
+      # [IMPL; v0.6.1 review H2] The event alone does not mean a frame waits: a
+      # recv that leaves bytes behind posts FD_READ again, so it can still be set
+      # after readViewFrame took the whole frame. Only a socket with bytes or its
+      # end to read is read, as POSIX reads on POLLIN; otherwise the relay would
+      # sit in a read while a completion waits in the hub. Clearing the event
+      # before this check loses nothing: bytes that come after the clear set it
+      # again, and the next wait returns at once. The check is a plain `select`
+      # (no wake event), so it keeps the socket's WSAEventSelect association.
       let readable = winWaitSocket(c.fd, false, 0).valueOr:
         break
-      if not readable[0]:
-        continue
-      if not readAndDispatch(cs):
+      if readable[0] and not readAndDispatch(cs):
         break
 
 proc workerMain(arg: (ptr Server, int)) {.thread.} =
