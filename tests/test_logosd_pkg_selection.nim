@@ -1554,7 +1554,7 @@ when defined(posix) or defined(windows):
         let (_, ij, _) = c.ctlJson("package", "inspect", pkg, "1.0.0")
         let root =
           ij{"result"}{"inspection"}{"manifest_commitment"}{"value_root"}.getStr
-        let (rc, _, raw) = c.ctlJson(
+        let (rc, cj, raw) = c.ctlJson(
           "module",
           "create",
           "watch_module",
@@ -1567,6 +1567,12 @@ when defined(posix) or defined(windows):
         )
         checkpoint raw
         check rc != 0 and why in raw
+        if rc == 0:
+          # It got through: retire it, so the next package is checked on its
+          # own and not refused for this one's live instance.
+          let escaped = cj{"result"}{"instance"}.getStr
+          discard c.ctl("module", "stop", "watch_module", "--instance", escaped)
+          discard c.ctl("module", "retire", escaped)
         discard c.ctl("clear-package-pin", "watch_module")
       # Nothing was created or paired.
       let (_, lj, _) = c.ctlJson("module", "ls", "--module", "watch_module")
