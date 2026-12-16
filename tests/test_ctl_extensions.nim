@@ -28,7 +28,7 @@ when defined(posix) or defined(windows):
       childbuild, modulehostbuild, pmbuild, pmfixture, sanitizerenv, shortdir, slowdown
     ]
   import logos_sdk/testing/kitbuild
-  import ./support/[clibuild, daemonbuild, daemonproc]
+  import ./support/[clibuild, daemonbuild, daemonproc, hellobound]
 
 suite "ctl_extensions.unit: additive trust enforcement (G966 / I179)":
   test "checkAdditiveTrust accepts strictly additive updates and rejects withdrawals, modifications, and non-monotonic revisions":
@@ -521,6 +521,7 @@ when defined(posix) or defined(windows):
       dc.runtime.module_host_env = Opt.some(@SanitizerEnv)
       dc.runtime.stop_deadline_ms = Opt.some(uint32(10_000 * Slow))
       dc.runtime.shutdown_grace_ms = Opt.some(uint32(10_000 * Slow))
+      dc.withHelloBound() # [G951] lcn_call's routes to the hosted providers
       dc.modules = Opt.some(
         @[
           hostedEntry(

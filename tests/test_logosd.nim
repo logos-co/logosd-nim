@@ -41,7 +41,7 @@ when defined(posix) or defined(windows):
   from logos_core/durable import
     acquire, ensurePrivateDir, release, removeIfPresent, writeAtomic
   import
-    ./support/[clibuild, daemonbuild, daemonproc, evfixture, nossl],
+    ./support/[clibuild, daemonbuild, daemonproc, evfixture, hellobound, nossl],
     logos_core/testing/[kittree, modulehostbuild, shortdir, signals, slowdown],
     logos_sdk_common/testing/[specdata, testdirs],
     logos_sdk/testing/kitbuild
@@ -221,6 +221,7 @@ when defined(posix) or defined(windows):
 
   proc initWith(c: Case, dc: LcnDaemonConfig, extra: varargs[string]): Ran =
     var dc = dc
+    dc.withHelloBound() # [G951] every route's Hello, lcn_call's included
     when Slow > 1:
       dc.runtime.stop_deadline_ms = Opt.some(uint32(StopDeadlineMs))
       dc.runtime.shutdown_grace_ms = Opt.some(uint32(StopDeadlineMs))
@@ -348,11 +349,6 @@ when defined(posix) or defined(windows):
     var dc = defaultDaemonConfig("assigned-by-init")
     dc.runtime.module_host = Opt.some(hostExe)
     dc.runtime.module_host_env = Opt.some(@SanitizerEnv)
-    # [G951] A route's Hello waits core's unscaled 10 s unless configured: lcn_call's
-    # route to the provider, whose Hello went past it under TSan on a loaded host
-    # (TRANSPORT_ERROR "the Hello exchange failed or timed out", exit 4).
-    dc.transport =
-      Opt.some(LcnAppTransport(hello_timeout_ms: Opt.some(uint32(10_000 * Slow))))
     dc.modules = Opt.some(@[provider])
     let root = provider.primary_contract.get.schema_root
     var actions = @[

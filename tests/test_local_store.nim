@@ -34,7 +34,7 @@ when defined(posix) or defined(windows):
       [modulehostbuild, pmbuild, pmfixture, sanitizerenv, shortdir, slowdown]
   import ../logos_daemon/[compose, config, daemon_config_types, session, sessioninit]
   import ../logos_daemon/local_store/declaration
-  import ./support/[clibuild, daemonbuild, daemonproc, daemontree]
+  import ./support/[clibuild, daemonbuild, daemonproc, daemontree, hellobound]
 
   const
     ReadyMs = 120_000 * Slow
@@ -285,6 +285,7 @@ when defined(posix) or defined(windows):
     result = defaultDaemonConfig("assigned-by-init")
     result.runtime.module_host = Opt.some(hostExe)
     result.runtime.module_host_env = Opt.some(@SanitizerEnv)
+    result.withHelloBound() # [G951] lcn_call's routes to the store and the meter
     when Slow > 1:
       result.runtime.stop_deadline_ms = Opt.some(uint32(StopDeadlineMs))
       result.runtime.shutdown_grace_ms = Opt.some(uint32(StopDeadlineMs))

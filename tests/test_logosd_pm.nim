@@ -38,7 +38,7 @@ when defined(posix) or defined(windows):
     LcnStorageFetchRoot
   import
     logos_core/testing/[childbuild, modulehostbuild, shortdir, slowdown],
-    ./support/[clibuild, daemonbuild, daemonproc],
+    ./support/[clibuild, daemonbuild, daemonproc, hellobound],
     logos_core/testing/[pmbuild, pmfixture, sanitizerenv, signals],
     logos_sdk_common/testing/[specdata, testdirs],
     logos_sdk/testing/kitbuild
@@ -328,6 +328,7 @@ when defined(posix) or defined(windows):
     result = defaultDaemonConfig("assigned-by-init")
     result.runtime.module_host = Opt.some(hostExe)
     result.runtime.module_host_env = Opt.some(@SanitizerEnv)
+    result.withHelloBound() # [G951] lcn_call's and the Package Manager's routes
     when Slow > 1:
       result.runtime.stop_deadline_ms = Opt.some(uint32(StopDeadlineMs))
       result.runtime.shutdown_grace_ms = Opt.some(uint32(StopDeadlineMs))
