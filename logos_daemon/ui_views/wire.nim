@@ -303,6 +303,18 @@ proc wipeClientMsg*(msg: var LcnUvClientMsg) =
 proc writeViewServerMsg*(
     fd: cint, msg: sink LcnUvServerMsg, timeoutMs: int, sensitive = false
 ): Result[void, string] =
+  ## `msg` must come from one of the builders below (uvReady ... uvError). With
+  ## `sensitive`, the message itself is wiped, since it is moved into the frame.
+  # [IMPL] [v0.6.1 review L3] `move` of a variant runs Nim 2.2.14's `=wasMoved` hook,
+  # which resets call_complete, the first kind, whatever kind `msg` holds, and so reads
+  # the discriminators of call_complete's Opt fields (upstream draft 6,
+  # upstream-drafts/ISSUES.md). That is safe here only because every server message is a
+  # builder's result, and Nim 2.2.14 zero-fills a builder's `result` before it writes
+  # the active branch (`nimZeroMem` in the generated C), so those bytes are zero. A
+  # constructor temporary passed straight here is not zero-filled, and is what
+  # writeViewClientMsg hit (UBSan "not a valid value for type '_Bool'", MSan). Taking
+  # `msg` by value instead, as writeViewClientMsg does, would copy every payload and
+  # leave a marked answer's original unwiped in the caller's temporary.
   var frame = LcnUvServerFrame(msg: move(msg))
   defer:
     if sensitive:
@@ -325,7 +337,14 @@ proc writeViewClientMsg*(
     fds: openArray[cint] = [],
 ): Result[void, string] =
   ## The client's side (tests, and the reference for Basecamp's): `fds` is a
-  ## `file` frame's descriptor.
+  ## `file` frame's descriptor. With `sensitive`, only the frame's copy of `msg`
+  ## and its encodings are wiped, not the caller's `msg`: a caller that holds marked
+  ## text wipes its own copy.
+  # [IMPL] [v0.6.1 review L3] `msg` by value, not `sink` with `move` (5468976): callers
+  # pass constructor temporaries, whose union bytes outside the active branch are not
+  # initialized, and Nim 2.2.14's `=wasMoved` hook of the variant reads them through the
+  # first kind's Opt discriminators (upstream draft 6, upstream-drafts/ISSUES.md; UBSan
+  # and MSan in the Stage 2 merge's CI).
   var frame = LcnUvClientFrame(msg: msg)
   defer:
     if sensitive:
@@ -376,6 +395,9 @@ proc connectView*(
   connectCtl(path, timeoutMs, credOf)
 
 # Builders ---------------------------------------------------------------------------
+#
+# Every server message is made by one of these: writeViewServerMsg's `move` relies on
+# their zero-filled results (upstream draft 6; see writeViewServerMsg).
 
 func uvReady*(
     view: bool, instance: string, targets: seq[LcnUvTargetInfo]

@@ -1236,6 +1236,8 @@ proc routeFor(
 proc sendMsg(
     cs: var ConnState, msg: sink LcnUvServerMsg, sensitive = false
 ): Result[void, string] =
+  # [IMPL] [v0.6.1 review L3] `msg` is always a wire.nim builder's result, which keeps
+  # this `move` of a variant clear of upstream draft 6 (see writeViewServerMsg).
   writeViewServerMsg(cs.fd, move(msg), cs.server.idleTimeoutMs, sensitive)
 
 proc refuse(
