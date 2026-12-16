@@ -105,10 +105,17 @@ proc checkUiAppMeta*(
     )
   )
 
+func foldLongS(name: string): string =
+  ## [Fable's review of the qmldir fix §3] The long s (U+017F) as `s`: on
+  ## macOS a file named `a.j\u017Fc` opens when a program asks for `a.jsc`.
+  ## By Unicode's case folding it is the only character outside ASCII that
+  ## folds to a letter of the names below; `qmldir` has no `s`.
+  name.replace("\u017F", "s")
+
 func isNativeCode*(path: string, head: openArray[byte]): bool =
   ## A shared library by its first bytes (ELF, Mach-O thin or fat, PE) or by
-  ## its name.
-  let lower = path.toLowerAscii
+  ## its name, without ASCII case and with the long s read as `s`.
+  let lower = path.foldLongS.toLowerAscii
   for ext in [".so", ".dylib", ".dll", ".bundle"]:
     if lower.endsWith(ext):
       return true
@@ -168,12 +175,13 @@ func isCompiledQml*(path: string): bool =
   ## [Fable's view-stub-rule review §3] A file Qt's disk cache can load in
   ## place of a QML or JavaScript source beside it, trusting its content:
   ## `.qmlc`, `.jsc`, `.mjsc`. Compared as `isQmldir` compares: without ASCII
-  ## case, trailing dots and spaces dropped. Only `QML_DISABLE_DISK_CACHE` in
-  ## Basecamp's two mains keeps Qt from loading one today.
+  ## case, trailing dots and spaces dropped; and with the long s read as `s`.
+  ## Only `QML_DISABLE_DISK_CACHE` in Basecamp's two mains keeps Qt from
+  ## loading one today.
   var name = path.extractFilename
   while name.len > 0 and name[^1] in {'.', ' '}:
     name.setLen(name.len - 1)
-  let lower = name.toLowerAscii
+  let lower = name.foldLongS.toLowerAscii
   for ext in [".qmlc", ".jsc", ".mjsc"]:
     if lower.endsWith(ext):
       return true

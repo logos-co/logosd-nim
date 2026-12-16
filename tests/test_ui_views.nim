@@ -846,6 +846,8 @@ suite "ui_views.unit: the UI resource, read verified":
     check isNativeCode("qml/libfoo.so.1.2", [byte('x')])
     check isNativeCode("qml/Foo.dylib", newSeq[byte]())
     check isNativeCode("qml/Foo.bundle", newSeq[byte]())
+    # [Fable's review of the qmldir fix §3] the long s, which macOS opens as `s`
+    check isNativeCode("qml/libfoo.\u017Fo", newSeq[byte]())
     # [Fable's Stage 2 review] a name that holds `.bundle.` or `.so.` and is
     # no library loads (the bytes still say so for one that is)
     check not isNativeCode("qml/app.bundle.js", [byte('/'), byte('/'), 0, 0])
@@ -897,8 +899,17 @@ suite "ui_views.unit: the UI resource, read verified":
 
   test "[Fable's view-stub-rule review §3] compiled QML is found by name, without case":
     for name in [
-      "ui/qml/Main.qmlc", "ui/qml/Main.QMLC", "ui/qml/lib.jsc", "ui/qml/mod.mjsc",
-      "ui/qml/Mod.MJSC", "ui/qml/Main.qmlc.", "ui/qml/Main.qmlc ", "x.jsc",
+      "ui/qml/Main.qmlc",
+      "ui/qml/Main.QMLC",
+      "ui/qml/lib.jsc",
+      "ui/qml/mod.mjsc",
+      "ui/qml/Mod.MJSC",
+      "ui/qml/Main.qmlc.",
+      "ui/qml/Main.qmlc ",
+      "x.jsc",
+      # [Fable's review of the qmldir fix §3] the long s, which macOS opens as `s`
+      "ui/qml/a.j\u017Fc",
+      "ui/qml/m.mj\u017Fc",
     ]:
       checkpoint name
       check name.isCompiledQml
