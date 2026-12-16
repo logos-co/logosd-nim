@@ -1590,6 +1590,29 @@ when defined(posix) or defined(windows):
     let decoded = LcnCtlReply.decode(raw)
     result = decoded.expect("decode ctl")
 
+  proc instanceReady(sockPath, instance: string, timeoutMs: int): bool =
+    ## Whether `instance` is ready within `timeoutMs`, by list_modules.
+    let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
+    while getMonoTime() < deadline:
+      let reply = ctlCall(
+        sockPath,
+        rcMessage(
+          LcnCtlMethodKind.List_modules,
+          LogosNSRuntimeControlListModulesRequest().encode.expect("enc"),
+        ),
+      )
+      if reply.outcome.kind == LcnCtlOutcomeKind.lcn_Ctl_ok:
+        let listed = LogosNSRuntimeControlListModulesResponse.decode(
+          reply.outcome.arm_lcn_Ctl_ok.result.get(@[])
+        )
+        if listed.isOk:
+          for m in listed.get.modules:
+            if m.instance == Opt.some(instance) and
+                m.state.kind == LogosNSRuntimeControlStateKind.Ready:
+              return true
+      sleep(50)
+    false
+
   proc waitSocket(path: string, timeoutMs: int): bool =
     let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
     while getMonoTime() < deadline:
@@ -2078,6 +2101,13 @@ when defined(posix) or defined(windows):
               killChild(dChild)
         let shellSock = s.runDir / ShellSocketName
         if not waitSocket(s.socketPath(), ReadyMs) or not waitSocket(shellSock, ReadyMs):
+          checkpoint "logosd stderr:\n" & dChild.errText
+          fail()
+        # [IMPL; v0.6.1 review L5] The relay reads a method's marks from the
+        # surface it describes once the route is open, so a call refused for its
+        # marks still needs ledger-1 ready: wait for it, or the first call races
+        # its start and comes back not ready.
+        if not instanceReady(s.socketPath(), "ledger-1", ReadyMs):
           checkpoint "logosd stderr:\n" & dChild.errText
           fail()
         let (fd, ready) = helloOn(shellSock)
