@@ -2501,11 +2501,15 @@ its request key keeps its answer. A client's `create_module` of `basecamp_view` 
 
 At each start, after G969's check: `creating` and `removing` pairs are removed with their views; each
 `ready` pair is checked (both instances, the view's module, its recorded grant, the backend's handoff
-commitment) and its view's input set (an `error` view stopped first, 30 s at most). A pair that fails is
-unusable for the run, with its reason. Every other `basecamp_view` instance but `basecamp_shell` is
-retired. `logosctl module start` and `recover` of a view instance need a `ready` pair whose view's input
-this run set. `revoke-auto-grants` and `clear-package-pin` of a UI app mark its pair `removing`, retire
-the view and revoke its grant before the backend's own steps, then remove the pair.
+commitment) and its view's input set (an `error` view stopped first, 30 s at most). The orchestrator
+recovers a view that ran at the last stop meanwhile, and the Runtime refuses the input (`NOT_READY`) unless
+the view is `unloaded` with nothing in flight: a view that recovery moved is then stopped and its input set
+again, within the same 30 s. A view stopped here stays stopped, since the stop ends its run intent: it
+starts when its app is opened (`module start`). A pair that fails is unusable for the run, with its
+reason. Every other `basecamp_view` instance but `basecamp_shell` is retired. `logosctl module start` and
+`recover` of a view instance need a `ready` pair whose view's input this run set. `revoke-auto-grants`
+and `clear-package-pin` of a UI app mark its pair `removing`, retire the view and revoke its grant before
+the backend's own steps, then remove the pair.
 
 **Built-in applications** (G984; Fable's built-in-backends ruling, option (a) as configured pairs). An
 application that is part of the deployment, not a package, is stated by `ui_views.builtin_apps` (§3), each

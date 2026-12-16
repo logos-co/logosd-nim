@@ -1337,7 +1337,9 @@ when defined(posix) or defined(windows):
       # `unloaded` between the start check's read of its state and its input
       # set, as the orchestrator's recovery of it can: a test build's check
       # starts the view first, which fails for want of the input. The Runtime
-      # refuses the set then; the check stops the view and sets it again.
+      # refuses the set then; the check stops the view and sets it again. The
+      # stop ends the view's run intent, so it stays `unloaded` until
+      # `viewAnswers` starts it.
       check stopDaemonProc(d) == 0
       d = spawnChild(
         dExe,
@@ -1358,6 +1360,7 @@ when defined(posix) or defined(windows):
       )
       check "test hook: started " & view & " before its input was set" in d.errText
       check "view pairs: " & view & " was not unloaded as its input was set" in d.errText
+      check c.stateOf(view) == "unloaded"
       check viewAnswers()
 
       # The store reader (Fable's §5.1 tests), on the installed store.

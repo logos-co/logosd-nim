@@ -1186,15 +1186,24 @@ proc handoffOf*(
     return err(h.error.message)
   ok(h.get)
 
-proc setViewInput*(
+proc trySetViewInput*(
     mgr: PinManager, view: string, bytes: openArray[byte]
-): Result[void, string] =
+): Result[void, (ErrorCode, string)] =
   ## [G975, G976; Fable's §4 question 2] The view's settings, as its protected
   ## input: only while it is `unloaded` with nothing in flight. Core adds an
   ## entry for an instance created at run time and frees none before logosd
-  ## restarts.
+  ## restarts. A refusal keeps the Runtime's code: NOT_READY while the view is
+  ## not `unloaded` or has a start, a recovery or a stop in flight.
   runtimeReplaceProtectedInput(mgr.rt, view, bytes).isOkOr:
-    return err(error.message)
+    return err((error.code, error.message))
+  ok()
+
+proc setViewInput*(
+    mgr: PinManager, view: string, bytes: openArray[byte]
+): Result[void, string] =
+  ## `trySetViewInput` with the refusal's message alone.
+  mgr.trySetViewInput(view, bytes).isOkOr:
+    return err(error[1])
   ok()
 
 proc viewGrantScopes*(

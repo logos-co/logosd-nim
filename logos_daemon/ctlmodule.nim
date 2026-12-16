@@ -949,6 +949,10 @@ proc completePairing(
   )
   ok()
 
+const ViewInputRetryMs = 100
+  ## [IMPL; v0.6.2 CI] the pause before a view's input is set again, after the
+  ## Runtime refused it because the view was not `unloaded` and idle
+
 when defined(lcnTestHooks):
   var viewRaceDone: Atomic[bool]
 
@@ -980,6 +984,17 @@ proc provisionView(
   ## `basecamp_view`, its grant is recorded, the backend's verified handoff
   ## carries the pair's commitment. An `error` view is stopped first; a view
   ## whose host still holds its lock is waited for `waitMs` at most.
+  ##
+  ## [IMPL; v0.6.2 CI] At a start the reference orchestrator recovers a view
+  ## that ran at the last stop on its own, while the start's checks run. The
+  ## Runtime refuses the input (NOT_READY) unless the view is `unloaded` with
+  ## nothing in flight, so a recovery that begins, or fails, between the state
+  ## read and the set makes the set fail, and the recovery, with no input,
+  ## fails too. So a refused view is stopped to `unloaded` and its input set
+  ## again, within the same `waitMs`. The stop ends the view's run intent
+  ## (RUNTIME l.1735), and with it the orchestrator's recovery: the view stays
+  ## `unloaded`, its input set, until it is started (Basecamp starts it when its
+  ## app opens), as an `error` view stopped here always did.
   let view = pair.view.get
   let backend = pair.backend.get
   var viewState = Opt.none(LogosNSRuntimeControlStateKind)
@@ -995,13 +1010,27 @@ proc provisionView(
   if mgr.grantsOn and (?mgr.viewGrantsOf(view)).len == 0:
     return err("its view " & view & " has no recorded grant")
   let settings = ?viewSettings(s, mgr, pair.pair, h)
-  if viewState.get != LogosNSRuntimeControlStateKind.Unloaded:
-    ?stopToUnloaded(s, ViewModule, view, waitMs)
   ?ensureViewsDir(mgr.sessionOf)
-  when defined(lcnTestHooks):
-    raceViewInputForTests(s, view)
-  ?mgr.setViewInput(view, settings)
-  ok()
+  let deadline = getMonoTime() + initDuration(milliseconds = waitMs)
+  var told = false
+  while true:
+    let left = int((deadline - getMonoTime()).inMilliseconds)
+    ?stopToUnloaded(s, ViewModule, view, max(left, 1))
+    when defined(lcnTestHooks):
+      raceViewInputForTests(s, view)
+    let set = mgr.trySetViewInput(view, settings)
+    if set.isOk:
+      return ok()
+    let (code, why) = set.error
+    if code != ecNotReady or s.isClosing or getMonoTime() >= deadline:
+      return err(why)
+    if not told:
+      logInfo(
+        "view pairs: " & view & " was not unloaded as its input was set (" & why &
+          "); it is stopped and its input set again"
+      )
+      told = true
+    sleep(ViewInputRetryMs)
 
 proc sweepPairs(s: ptr Server, mgr: PinManager) =
   ## [G975; plan §2.2; Fable's §4 conditions 1 and 4] At each logosd start,
