@@ -55,6 +55,8 @@ when defined(posix) or defined(windows):
     MeterInstance = "meter-1"
     BeaconInstance = "beacon-1"
     ConsumerInstance = "cons-1"
+    RcTimedOut = "timed out waiting for remote Runtime Control response"
+    RcTries = when Slow > 1: 3 else: 1
 
   let
     e2eTree = coreKitTreeOf(currentSourcePath())
@@ -412,6 +414,36 @@ when defined(posix) or defined(windows):
       toHex(metricsRoot),
     )
 
+  proc triedOnRcTimeout(
+      what: string, op: proc(): (int, JsonNode, string) {.closure.}
+  ): (int, JsonNode, string) =
+    ## [IMPL; G797] One call through A's facade that crosses to B. A facade's
+    ## refresh waits G797's 5 s cap for each of its calls to the target; a logosd
+    ## child has no test setting for it (the case's hooks reach only the daemon in
+    ## this process), and on a slow runner a sanitizer build can pass it (daemon CI
+    ## 49868371978, MSan, step 3's call). There, and only on exactly that answer
+    ## (NOT_READY with `RcTimedOut`), the call is tried again, as
+    ## `test_remote_e2e`'s `callNodeB` does for the remote Hello (e8517d2):
+    ## `RcTries` in all, within `Patience`, each failed try printed with its time
+    ## and answer. A plain build tries once; the last answer is the caller's.
+    let until = getMonoTime() + initDuration(seconds = Patience)
+    var tries = 0
+    var took: seq[int64] ## each try's milliseconds
+    while true:
+      let started = getMonoTime()
+      result = op()
+      took.add (getMonoTime() - started).inMilliseconds
+      inc tries
+      let timedOut =
+        result[1]{"code"}.getStr == "NOT_READY" and
+        result[1]{"message"}.getStr == RcTimedOut
+      if result[0] == 0 or not timedOut or tries >= RcTries or getMonoTime() >= until:
+        break
+      let failed = "try " & $tries & " (exit " & $result[0] & ", " & $took[^1] & " ms)"
+      echo "  ", what, ", ", failed, ": ", result[2]
+    let count = $tries & (if tries == 1: " try" else: " tries")
+    echo "  ", what, ": ", count, ", ", took.join(" + "), " ms"
+
   # In-process log capture for the payload-path proof -------------------------------------
 
   var
@@ -718,9 +750,13 @@ when defined(posix) or defined(windows):
       check "remote-state-unknown" in rdTxt.stdout
 
       # 3. `logosctl call` through newly started local facade triggers refresh -> ready!
-      let (cCode, cJson, cRaw) = ctlJson(
-        p.sA, p.base, "call", "meter_module", "read", "channel=7", "--provider",
-        "fac-meter",
+      let (cCode, cJson, cRaw) = triedOnRcTimeout(
+        "step 3's call",
+        proc(): (int, JsonNode, string) =
+          ctlJson(
+            p.sA, p.base, "call", "meter_module", "read", "channel=7", "--provider",
+            "fac-meter",
+          ),
       )
       checkpoint cRaw
       check cCode == 0
@@ -770,7 +806,11 @@ when defined(posix) or defined(windows):
       check "\"value\":150" in subOut
 
       # 5. Hosted consumer on A calls B through local facade
-      let (hcCode, _, hcRaw) = driveConsumer(p.sA, p.base, 1)
+      let (hcCode, _, hcRaw) = triedOnRcTimeout(
+        "step 5's consumer call",
+        proc(): (int, JsonNode, string) =
+          driveConsumer(p.sA, p.base, 1),
+      )
       checkpoint hcRaw
       check hcCode == 0
       let (hsCode, hsJson, hsRaw) = readConsumerSnapshot(p.sA, p.base)
