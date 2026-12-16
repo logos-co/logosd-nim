@@ -1341,7 +1341,8 @@ when defined(posix) or defined(windows):
       check readUiApp(pmDir, "logos.uimeter", "1.0.0", "meter_module", rootBytes).get.isSome
       var uiManifest, meterManifest = ""
       for f in walkDirRec(pmDir / "install" / "r"):
-        if f.endsWith("m/manifest.cbor"):
+        # [IMPL; v0.6.1 review L4] By path components, so `\` holds on Windows.
+        if f.extractFilename == "manifest.cbor" and f.parentDir.extractFilename == "m":
           let b = readFile(f)
           if "logos.uimeter" in b:
             uiManifest = f
