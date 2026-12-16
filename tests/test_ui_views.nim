@@ -1580,6 +1580,13 @@ when defined(posix) or defined(windows):
       discard fdClose(fd)
     writeFrame(fd, msg.encode.expect("encode ctl"), IoTimeoutMs).expect("write ctl")
     let raw = readFrame(fd, IoTimeoutMs).expect("read ctl")
+    # [IMPL] [v0.6.1 review L2] An assignment to `result`, not the proc's last expression:
+    # with the `defer` above, Nim 2.2.14 (ORC) destroyed the Result that `decode` returned
+    # before copying the reply out of `expect`'s `lent` view, and the copy read freed
+    # memory (ASan heap-use-after-free, MSan use-of-uninitialized-value in the Stage 2
+    # merge's CI). The assignment is the fix; the `decoded` binding is not needed for it.
+    # Upstream draft 249 (upstream-drafts/ISSUES.md); the removed test_ui_bridge.nim had
+    # the same fix (51423cb).
     let decoded = LcnCtlReply.decode(raw)
     result = decoded.expect("decode ctl")
 
