@@ -414,10 +414,23 @@ when defined(posix) or defined(windows):
       toHex(metricsRoot),
     )
 
+  proc isRcTimeout(j: JsonNode): bool =
+    ## [IMPL; G797] exactly the answer of a facade refresh call that passed its
+    ## cap: NOT_READY with `RcTimedOut`
+    j{"code"}.getStr == "NOT_READY" and j{"message"}.getStr == RcTimedOut
+
+  proc isRcTimeout(raw: string): bool =
+    ## `raw` is one JSON answer, and that one
+    try:
+      isRcTimeout(parseJson(raw))
+    except CatchableError:
+      false
+
   proc triedOnRcTimeout(
       what: string, op: proc(): (int, JsonNode, string) {.closure.}
   ): (int, JsonNode, string) =
-    ## [IMPL; G797] One call through A's facade that crosses to B. A facade's
+    ## [IMPL; G797] One call through A's facade that crosses to B (and on, in
+    ## the three-daemon case, to C), asked by a logosd child. A facade's
     ## refresh waits G797's 5 s cap for each of its calls to the target; a logosd
     ## child has no test setting for it (the case's hooks reach only the daemon in
     ## this process), and on a slow runner a sanitizer build can pass it (daemon CI
@@ -434,10 +447,8 @@ when defined(posix) or defined(windows):
       result = op()
       took.add (getMonoTime() - started).inMilliseconds
       inc tries
-      let timedOut =
-        result[1]{"code"}.getStr == "NOT_READY" and
-        result[1]{"message"}.getStr == RcTimedOut
-      if result[0] == 0 or not timedOut or tries >= RcTries or getMonoTime() >= until:
+      if result[0] == 0 or not isRcTimeout(result[1]) or tries >= RcTries or
+          getMonoTime() >= until:
         break
       let failed = "try " & $tries & " (exit " & $result[0] & ", " & $took[^1] & " ms)"
       echo "  ", what, ", ", failed, ": ", result[2]
@@ -779,29 +790,49 @@ when defined(posix) or defined(windows):
       check descCode == 0
       check descJson{"result", "mode"}.getStr == "remote-transport"
 
-      let subChild = spawnChild(
-        ctlExe,
-        @[
-          "--session-dir", p.sA.dir, "--json", "subscribe", "meter_module", "changed",
-          "--provider", "fac-meter", "--count", "1",
-        ],
-        p.base,
-        "sub-fac",
-      )
+      # [IMPL; G797] The subscribe opens a route of its own through the facade,
+      # and so refreshes it as step 3's call does; a readiness check first would
+      # not help, since it does not refresh. A subscriber that ended on exactly
+      # that timeout (`isRcTimeout`) is spawned again, as `triedOnRcTimeout`
+      # tries a call: `RcTries` in all, within `Patience`, each such end printed.
+      let subFirst = getMonoTime()
       var subExit = -1
-      let subUntil = getMonoTime() + initDuration(milliseconds = StopMs)
-      while subExit < 0 and getMonoTime() < subUntil:
-        let (pubCode, _, pubRaw) = ctlJson(
-          p.sA, p.base, "call", "meter_module", "read", "channel=15", "--provider",
-          "fac-meter",
+      var subOut = ""
+      var subTries = 0
+      while true:
+        inc subTries
+        let subChild = spawnChild(
+          ctlExe,
+          @[
+            "--session-dir", p.sA.dir, "--json", "subscribe", "meter_module", "changed",
+            "--provider", "fac-meter", "--count", "1",
+          ],
+          p.base,
+          if subTries == 1:
+            "sub-fac"
+          else:
+            "sub-fac-" & $subTries,
         )
-        checkpoint pubRaw
-        check pubCode == 0
-        subExit = waitExit(subChild, 250)
-      if subExit < 0:
-        subExit = waitExit(subChild, StopMs)
-      let subOut = readFile(subChild.outPath)
-      checkpoint subOut & readFile(subChild.errPath)
+        subExit = -1
+        let subUntil = getMonoTime() + initDuration(milliseconds = StopMs)
+        while subExit < 0 and getMonoTime() < subUntil:
+          let (pubCode, _, pubRaw) = ctlJson(
+            p.sA, p.base, "call", "meter_module", "read", "channel=15", "--provider",
+            "fac-meter",
+          )
+          checkpoint pubRaw
+          check pubCode == 0
+          subExit = waitExit(subChild, 250)
+        if subExit < 0:
+          subExit = waitExit(subChild, StopMs)
+        subOut = readFile(subChild.outPath)
+        checkpoint subOut & readFile(subChild.errPath)
+        if subExit == 0 or not isRcTimeout(subOut) or subTries >= RcTries or
+            getMonoTime() - subFirst >= initDuration(seconds = Patience):
+          break
+        echo "  step 4's subscribe, try ",
+          subTries, " (exit ", subExit, "): ", subOut.strip
+      echo "  step 4's subscribe: ", subTries, (if subTries == 1: " try" else: " tries")
       check subExit == 0
       check "\"value\":150" in subOut
 
@@ -917,7 +948,14 @@ when defined(posix) or defined(windows):
         check ctl(
           p.sA, p.base, "module", "start", "meter_module", "--provider", "fac-meter"
         ).code == 0
-        check driveConsumer(p.sA, p.base, 1)[0] == 0
+        # [IMPL; G797] A asks, a child: the raised bounds are B's, in this process.
+        let (h2Code, _, h2Raw) = triedOnRcTimeout(
+          "step 6's consumer call, B in this process",
+          proc(): (int, JsonNode, string) =
+            driveConsumer(p.sA, p.base, 1),
+        )
+        checkpoint h2Raw
+        check h2Code == 0
 
         traceMarkers(marks)
         let (p3Code, _, p3Raw) = driveConsumer(p.sA, p.base, 3)
@@ -962,9 +1000,13 @@ when defined(posix) or defined(windows):
       check rd0Json{"result", "failure"}.getStr == "remote-state-unknown"
 
       # 2. Call refreshes facade -> ready
-      let (c1Code, c1Json, c1Raw) = ctlJson(
-        p.sA, p.base, "call", "meter_module", "read", "channel=5", "--provider",
-        "fac-ttl",
+      let (c1Code, c1Json, c1Raw) = triedOnRcTimeout(
+        "the staleness case, step 2's call",
+        proc(): (int, JsonNode, string) =
+          ctlJson(
+            p.sA, p.base, "call", "meter_module", "read", "channel=5", "--provider",
+            "fac-ttl",
+          ),
       )
       checkpoint c1Raw
       check c1Code == 0
@@ -988,9 +1030,13 @@ when defined(posix) or defined(windows):
       check rdStaleJson{"result", "failure"}.getStr == "remote-state-unknown"
 
       # 4. Fresh call restores ready and clears failure
-      let (c2Code, c2Json, c2Raw) = ctlJson(
-        p.sA, p.base, "call", "meter_module", "read", "channel=6", "--provider",
-        "fac-ttl",
+      let (c2Code, c2Json, c2Raw) = triedOnRcTimeout(
+        "the staleness case, step 4's call",
+        proc(): (int, JsonNode, string) =
+          ctlJson(
+            p.sA, p.base, "call", "meter_module", "read", "channel=6", "--provider",
+            "fac-ttl",
+          ),
       )
       checkpoint c2Raw
       check c2Code == 0
@@ -1010,9 +1056,15 @@ when defined(posix) or defined(windows):
       check waitInstanceState(p.sB, p.base, MeterInstance, "unloaded")
       # Wait > TTL so lcn_call probes fresh state (or route ended when B stopped meter-1)
       sleep(expireWaitMs)
-      let (cStopCode, _, cStopRaw) = ctlJson(
-        p.sA, p.base, "call", "meter_module", "read", "channel=7", "--provider",
-        "fac-ttl",
+      # [IMPL; G797] This call must fail, as `remote-stopped`: a refresh timeout
+      # would leave `remote-state-unknown` instead, so it alone is tried again.
+      let (cStopCode, _, cStopRaw) = triedOnRcTimeout(
+        "the staleness case, step 5's call",
+        proc(): (int, JsonNode, string) =
+          ctlJson(
+            p.sA, p.base, "call", "meter_module", "read", "channel=7", "--provider",
+            "fac-ttl",
+          ),
       )
       checkpoint cStopRaw
       check cStopCode != 0
@@ -1029,9 +1081,13 @@ when defined(posix) or defined(windows):
         p.sB, p.base, "module", "start", "meter_module", "--instance", MeterInstance
       ).code == 0
       check waitProvidersReady(p.sB, p.base, @[MeterInstance]).isOk
-      let (c3Code, c3Json, c3Raw) = ctlJson(
-        p.sA, p.base, "call", "meter_module", "read", "channel=8", "--provider",
-        "fac-ttl",
+      let (c3Code, c3Json, c3Raw) = triedOnRcTimeout(
+        "the staleness case, step 6's call",
+        proc(): (int, JsonNode, string) =
+          ctlJson(
+            p.sA, p.base, "call", "meter_module", "read", "channel=8", "--provider",
+            "fac-ttl",
+          ),
       )
       checkpoint c3Raw
       check c3Code == 0
@@ -1341,7 +1397,11 @@ when defined(posix) or defined(windows):
       check waitProvidersReady(sA, base, @[ConsumerInstance]).isOk
 
       # Part 3a: Local facade on A pointing to B's exported facade -> resolves transparently to C!
-      let (o1Code, _, o1Raw) = driveConsumer(sA, base, 1)
+      let (o1Code, _, o1Raw) = triedOnRcTimeout(
+        "the three-daemon case's first consumer call",
+        proc(): (int, JsonNode, string) =
+          driveConsumer(sA, base, 1),
+      )
       checkpoint o1Raw
       check o1Code == 0
       let (s1Code, s1Json, s1Raw) = readConsumerSnapshot(sA, base)
