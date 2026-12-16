@@ -348,6 +348,11 @@ when defined(posix) or defined(windows):
     var dc = defaultDaemonConfig("assigned-by-init")
     dc.runtime.module_host = Opt.some(hostExe)
     dc.runtime.module_host_env = Opt.some(@SanitizerEnv)
+    # [G951] A route's Hello waits core's unscaled 10 s unless configured: lcn_call's
+    # route to the provider, whose Hello went past it under TSan on a loaded host
+    # (TRANSPORT_ERROR "the Hello exchange failed or timed out", exit 4).
+    dc.transport =
+      Opt.some(LcnAppTransport(hello_timeout_ms: Opt.some(uint32(10_000 * Slow))))
     dc.modules = Opt.some(@[provider])
     let root = provider.primary_contract.get.schema_root
     var actions = @[
@@ -1991,7 +1996,13 @@ when defined(posix) or defined(windows):
       check c.startMeter().code == 0
       check c.ctl("module", "wait", "meter_module", "--instance", MeterInstance).code ==
         0
-      check c.lcn("call", "meter_module", "read", "channel=7").code == 0
+      # Exit 4 is any Runtime Control failure (G349): the answer names the code,
+      # and logosd's log the call's outcome and what came before it.
+      let a = c.lcn("call", "meter_module", "read", "channel=7")
+      if a.code != 0:
+        checkpoint a.stdout & a.stderr
+        checkpoint("logosd stderr:\n" & d.errText)
+      check a.code == 0
       check c.state(CliInstance) == "ready"
       killChild(d)
       d = c.start("logosd2")
