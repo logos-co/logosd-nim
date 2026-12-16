@@ -36,6 +36,9 @@
 ##   every thread. A `shutdown_runtime` call is not cancelled, and a worker
 ##   writing an answer finishes it first, so that command gets the Runtime's
 ##   answer (I97).
+## - **Loader-loss exit** (G302). logosd destroys no module; it calls
+##   `endStartChecks`, which ends the start's checks and joins their thread,
+##   waiting a bounded time (v0.6.1 review M1).
 ## - **Preparations** (W3-S.3; DECISIONS G568, G563, G564). With entries handed
 ##   over (`preparing.setPrepInput`), `stop_module` first asks the reference
 ##   orchestrator to prepare the instance (`prepareForStop`), then sends the
@@ -289,6 +292,10 @@ type
     acceptStarted: bool
     checksThread: Thread[ptr Server] ## [G969] the start's checks
     checksStarted: bool
+    checksEnd: bool
+      ## [IMPL; v0.6.1 review M1] the start's checks are to give up:
+      ## logosd's Loader-loss exit (`endStartChecks`)
+    checksDone: bool ## the start's checks have returned
     lastRefusal: MonoTime
     quiet: int ## refusals not logged since the last line
     pinGate: Lock
@@ -304,9 +311,14 @@ type
   CtlServer* = ref object ## The module instance.
     s: ptr Server
 
+var onChecks {.threadvar.}: bool ## this thread runs the start's checks
+
 proc isClosing(s: ptr Server): bool =
+  ## The module is closing; on the start checks' thread, also once logosd's
+  ## Loader-loss exit has told them to end (`endStartChecks`), so their waits
+  ## and calls end as they do at a destroy.
   withLock s.lock:
-    result = s.closing
+    result = s.closing or (onChecks and s.checksEnd)
 
 proc pidText(pid: int32): string =
   if pid >= 0:
@@ -1419,14 +1431,17 @@ proc checkRooted(s: ptr Server, mgr: PinManager) =
 proc startChecksMain(s: ptr Server) {.thread.} =
   ## The start's checks, off its path: a stuck host delays only these. The
   ## approved commitments first, then the view pairs, whose check reads the
-  ## backends the first may have retired.
+  ## backends the first may have retired. `checksDone` last, for
+  ## `endStartChecks`.
+  onChecks = true
   {.cast(gcsafe).}:
     let mgr = currentPinManager()
-    if mgr == nil:
-      return
-    checkRooted(s, mgr)
-    if mgr.viewsOn and not s.isClosing:
-      sweepPairs(s, mgr)
+    if mgr != nil:
+      checkRooted(s, mgr)
+      if mgr.viewsOn and not s.isClosing:
+        sweepPairs(s, mgr)
+  withLock s.lock:
+    s.checksDone = true
 
 proc pmState(
     s: ptr Server
@@ -2540,6 +2555,53 @@ proc stop(s: ptr Server) =
       discard winCloseHandle(s.wakeEv)
       s.wakeEv = 0
 
+const
+  ChecksEndMs* = 5_000
+    ## [IMPL; v0.6.1 review M1] how long logosd's Loader-loss exit waits for
+    ## the start's checks to return
+  ChecksPollMs = 10
+
+var
+  liveLock: Lock
+  liveServer: ptr Server ## the instance's, from its init to its destroy
+
+initLock(liveLock)
+
+proc endStartChecks*(waitMs = ChecksEndMs): bool =
+  ## [IMPL; v0.6.1 review M1; G302] logosd's exit after a Loader loss destroys
+  ## no module, so `stop` never joins the start's checks: a thread of theirs
+  ## that had returned was left unjoined, a leak ThreadSanitizer reports at
+  ## the exit. This tells the checks to end, as a destroy does, and joins
+  ## their thread once it has returned, waiting at most `waitMs`.
+  ##
+  ## Told, the checks see it within one wait slice (100 ms at most) and cancel
+  ## a call in flight. What they cannot cut short: a cancelled call's answer,
+  ## which the Runtime's thread gives (still running, as logosd destroys
+  ## nothing; the call's deadline, 60 s, bounds it otherwise), and the view
+  ## pairs' lock (`lockPairs`), which a worker holds across its own calls. So
+  ## `waitMs` bounds the exit. False when their thread has not returned by
+  ## then: it ends with the process, as the accept thread and the workers do.
+  ## True when there are none to end.
+  withLock liveLock:
+    let s = liveServer
+    if s == nil or not s.checksStarted:
+      return true
+    withLock s.lock:
+      s.checksEnd = true
+    let until = getMonoTime() + initDuration(milliseconds = waitMs)
+    while true:
+      var done = false
+      withLock s.lock:
+        done = s.checksDone
+      if done:
+        break
+      if getMonoTime() >= until:
+        return false
+      sleep(ChecksPollMs)
+    joinThread(s.checksThread)
+    s.checksStarted = false # `stop` does not join it again
+  true
+
 proc initModule(
     _: type CtlServer, init: ModuleInit
 ): Result[CtlServer, InvocationFailure] =
@@ -2623,6 +2685,8 @@ proc initModule(
     s.checksStarted = true
   except ResourceExhaustedError as e:
     logWarn("logosctl: the start's checks did not run: " & e.msg)
+  withLock liveLock:
+    liveServer = s
   withLock s.lock:
     s.serving = true # [BCP l.393] init's last step
     broadcast(s.cond)
@@ -2631,6 +2695,9 @@ proc initModule(
 
 proc destroyModule(m: CtlServer) =
   if m.s != nil:
+    withLock liveLock:
+      if liveServer == m.s:
+        liveServer = nil
     stop(m.s)
     freeServer(m.s)
     m.s = nil

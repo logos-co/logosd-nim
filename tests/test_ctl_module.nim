@@ -865,6 +865,9 @@ when defined(posix) or defined(windows):
         check errorCode(int64(w.code)).get(ecOk) == ecModule
         check "the host process must end" in $w.message
         check "termination required" in logText()
+        # [v0.6.1 review M1] As logosd's exit does: the start's checks end and
+        # their thread is joined; the destroy below does not join it again.
+        check endStartChecks()
         # The process would end here (exit 4); the test confirms the termination
         # instead, as the protected mechanism would, then destroys.
         confirmTerminationForTests(engineOf(l.d.rt))

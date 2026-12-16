@@ -1731,6 +1731,7 @@ when defined(posix) or defined(windows):
       check "the Module Loader failed; termination required" in log
       check "exiting with 4" in log
       check "Module Host locks still held" notin log
+      check "start checks did not end" notin log # [v0.6.1 review M1]
       check hostsGone(2_000 * Slow)
       check heldLocks(c.s.workDir).len == 0
       check c.lockFree

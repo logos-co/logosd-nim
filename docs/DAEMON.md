@@ -3138,8 +3138,10 @@ must end (R l.3685-3688). logosd:
    termination hook on whichever thread the Runtime ran it, which signals the process
    (`kill(getpid(), SIGUSR1)`), so logosd's signal thread takes it;
 2. requests shutdown; the wait returns with the loss;
-3. does not destroy the Runtime. It writes out the call-evidence store (§9), waits up to 10 s for every
-   Module Host to be gone (their restart locks under `work/hosts/`), logs "exiting with 4", and exits 4.
+3. does not destroy the Runtime. It ends the logosctl instance's start checks and joins their thread,
+   waiting up to 5 s (a thread still running then ends with the process), writes out the call-evidence
+   store (§9), waits up to 10 s for every Module Host to be gone (their restart locks under
+   `work/hosts/`), logs "exiting with 4", and exits 4.
    It keeps the session lock to the end: the kernel drops it with the process, so no offline writer or
    second logosd holds the session while the orphaned in-process code still runs (R l.3688, l.2568).
 

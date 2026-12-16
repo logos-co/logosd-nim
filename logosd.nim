@@ -65,6 +65,7 @@ when defined(posix) or defined(windows):
   import logos_core/runtime/host
   from logos_core/orchestration import prepareForShutdown, cancelPreparation
   import ./logos_daemon/[assemble, evstore, logging, preparing, session]
+  from ./logos_daemon/ctlmodule import endStartChecks, ChecksEndMs
 
   const Usage =
     "usage: logosd [--session-dir DIR] [--log-level error|warn|info] [--version]"
@@ -456,6 +457,13 @@ when defined(posix) or defined(windows):
       # by their restart locks, then the process ends.
       withLock sig.lock:
         sig.destroying = true
+      # [IMPL; v0.6.1 review M1] No destroy joins the logosctl instance's
+      # start checks: they end here, the wait bounded.
+      if not endStartChecks():
+        logWarn(
+          "the logosctl instance's start checks did not end within " & $ChecksEndMs &
+            " ms; they end with the process"
+        )
       stop(d.store) # [G301] what was offered is written before the exit
       let held = confirmHostsGone(s.workDir)
       logError(
