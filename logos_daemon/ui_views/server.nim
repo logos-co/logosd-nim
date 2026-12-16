@@ -1947,6 +1947,10 @@ proc serveConn(s: ptr Server, c: ConnInfo) =
       if not drainOutQueue(cs):
         break
       let idx = winWaitTwoHandles(hub.wakeEv, sockEv, 100)
+      if idx == WIN_WAIT_TWO_TIMEOUT:
+        # [IMPL; v0.6.1 review H2] An idle tick, as POSIX's `n == 0`: the loop
+        # goes on. Only a wait that failed ends the connection.
+        continue
       if idx < 0:
         break
       if idx == 0:
@@ -1954,6 +1958,15 @@ proc serveConn(s: ptr Server, c: ConnInfo) =
           break
         continue
       discard winEnumEvents(c.fd, sockEv, nil, nil, nil, nil, nil)
+      # [IMPL; v0.6.1 review H2] A recv that leaves bytes behind posts FD_READ
+      # again, so the event can still be set after readViewFrame took the
+      # whole frame. Only a socket with bytes or its end to read is read, as
+      # POSIX reads on POLLIN. Otherwise the relay sits in a read while a
+      # completion waits in the hub.
+      let readable = winWaitSocket(c.fd, false, 0).valueOr:
+        break
+      if not readable[0]:
+        continue
       if not readAndDispatch(cs):
         break
 

@@ -35,6 +35,8 @@ when defined(windows):
     WIN_ERROR_PATH_NOT_FOUND* = 3'u32
     WIN_WAIT_OBJECT_0* = 0'u32
     WIN_WAIT_TIMEOUT* = 0x0000_0102'u32
+    WIN_WAIT_TWO_TIMEOUT* = -1 ## `winWaitTwoHandles`: neither handle was set in time
+    WIN_WAIT_TWO_FAILED* = -2 ## `winWaitTwoHandles`: the wait itself failed
     WIN_INFINITE* = -1'i32
     WIN_CTRL_C_EVENT* = 0'u32
     WIN_CTRL_BREAK_EVENT* = 1'u32
@@ -305,7 +307,11 @@ when defined(windows):
     uint32(waitForSingleObject(Handle(h), int32(timeoutMs)))
 
   proc winWaitTwoHandles*(h0, h1: uint, timeoutMs: int): int =
-    ## Waits for `h0` or `h1`. Returns `0` for `h0`, `1` for `h1`, `-1` on timeout/error.
+    ## Waits for `h0` or `h1`. Returns `0` for `h0`, `1` for `h1`,
+    ## `WIN_WAIT_TWO_TIMEOUT` when neither was set within `timeoutMs`, and
+    ## `WIN_WAIT_TWO_FAILED` when the wait itself failed. Both are negative, so
+    ## a caller that ends on `< 0` treats them alike. [IMPL; v0.6.1 review H2]
+    ## A caller with a finite timeout tells them apart.
     var hs: WOHandleArray
     hs[0] = Handle(h0)
     hs[1] = Handle(h1)
@@ -319,7 +325,9 @@ when defined(windows):
       return 0
     if w == WIN_WAIT_OBJECT_0 + 1'u32:
       return 1
-    -1
+    if w == WIN_WAIT_TIMEOUT:
+      return WIN_WAIT_TWO_TIMEOUT
+    WIN_WAIT_TWO_FAILED
 
   proc winCreateManualEvent*(): uint =
     ## An event that stays set, for every waiter: `winCreateEvent`'s wakes one. 0: none.
