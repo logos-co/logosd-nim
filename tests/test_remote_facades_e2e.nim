@@ -38,13 +38,14 @@ when defined(posix) or defined(windows):
   from logos_core/durable import release
   import logos_core/runtime/[engine, host]
   from logos_core/runtime/hostsup import traceMarkers, traced
+  from logos_core/runtime/remotesrc import setOpenTimeoutForTests, setRefreshCapForTests
   import
     logos_core/testing/
       [kittree, modulehostbuild, remotebuild, sanitizerenv, shortdir, slowdown]
   import
     ../logos_daemon/
       [assemble, config, credential, daemon_config_types, logging, session, sessioninit]
-  import ./support/[clibuild, daemonbuild, daemonproc]
+  import ./support/[clibuild, daemonbuild, daemonproc, hellobound]
 
   const
     Load = when compileOption("mm", "refc"): 4 else: 1
@@ -382,6 +383,7 @@ when defined(posix) or defined(windows):
     if withCli:
       dc.cli = Opt.some(LcnDcCli(artifact: Opt.some(cliArt)))
     dc.remote = Opt.some(LcnDcRemote(enabled: true))
+    dc.withHelloBound() # [G951] the local leg's Hello, the facade's and lcn_call's
     dc
 
   proc driveConsumer(s: Session, dir: string, limit: int): (int, JsonNode, string) =
@@ -647,6 +649,15 @@ when defined(posix) or defined(windows):
       endCaseBases(testStatusIMPL == TestStatus.FAILED)
 
     test "2-daemon facade lifecycle, logosctl/lcn_call call & subscribe, hosted consumer and zero-payload proof":
+      # [IMPL; G797] as the remote pair: a facade refresh's calls wait 5 s at most,
+      # and the open of a connection 15 s; a sanitized build on a slow host gets
+      # those times `Slow`, never more than three and four times. They reach the
+      # daemon this process runs (step 6), not a logosd child.
+      setRefreshCapForTests(5_000 * min(Slow, 3))
+      setOpenTimeoutForTests(15_000 * min(Slow, 4))
+      defer:
+        setRefreshCapForTests(0)
+        setOpenTimeoutForTests(0)
       var p =
         buildTwoNode(facadeId = "fac-meter", facadeStarted = false, withConsumer = true)
       let dB = startLogosd(p.sB, p.base, "logosd-b")
