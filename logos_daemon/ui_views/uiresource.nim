@@ -171,6 +171,25 @@ func hasPluginLine*(qmldir: openArray[byte]): bool =
       return true
   false
 
+func hfsIgnoredChar*(path: string): Opt[string] =
+  ## [Fable's review of the view-windows branch §3] A character HFS+ ignores in
+  ## a name, as `U+XXXX`, if `path` holds one: U+200C to U+200F, U+202A to
+  ## U+202E, U+206A to U+206F and U+FEFF. On HFS+ `qml<U+200C>dir` opens as
+  ## `qmldir` and `a.js<U+200C>c` as `a.jsc`, past the name checks here; so a
+  ## UI app with one in any file name is refused. Matched on the UTF-8 bytes.
+  for i in 0 .. path.len - 3:
+    let (a, b, c) = (uint8(path[i]), uint8(path[i + 1]), uint8(path[i + 2]))
+    var cp = 0
+    if a == 0xE2 and b == 0x80 and (c in 0x8C'u8 .. 0x8F'u8 or c in 0xAA'u8 .. 0xAE'u8):
+      cp = 0x2000 + int(c - 0x80)
+    elif a == 0xE2 and b == 0x81 and c in 0xAA'u8 .. 0xAF'u8:
+      cp = 0x2040 + int(c - 0x80)
+    elif a == 0xEF and b == 0xBB and c == 0xBF:
+      cp = 0xFEFF
+    if cp != 0:
+      return Opt.some("U+" & toHex(cp, 4))
+  Opt.none(string)
+
 func isCompiledQml*(path: string): bool =
   ## [Fable's view-stub-rule review §3] A file Qt's disk cache can load in
   ## place of a QML or JavaScript source beside it, trusting its content:
@@ -294,8 +313,16 @@ when defined(posix) or defined(windows):
     # [plan §2.5; Fable's view-stub-rule review §1] The view reaches every file
     # of the package, whatever its artifact kind: native code is refused in
     # all but a `module-binary`, and every `qmldir` is checked, a
-    # `module-binary` one included. Compiled QML is refused in any kind.
+    # `module-binary` one included. Compiled QML is refused in any kind, and
+    # so is a name the checks would read otherwise than HFS+ does.
     for r in f.record.artifacts:
+      let ignored = hfsIgnoredChar(r.path)
+      if ignored.isSome:
+        return err(
+          "the UI app's artifact " & r.id & " (" & $r.kind & ") has " & ignored.get &
+            " in its name, which HFS+ ignores in a name (`qml` " & ignored.get &
+            " `dir` opens there as `qmldir`)"
+        )
       if r.path.isCompiledQml:
         return err(
           "the UI app's artifact " & r.id & " (" & $r.kind &

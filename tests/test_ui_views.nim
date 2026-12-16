@@ -920,6 +920,32 @@ suite "ui_views.unit: the UI resource, read verified":
       checkpoint name
       check not name.isCompiledQml
 
+  test "[Fable's review of the view-windows branch §3] a character HFS+ ignores in a name is found":
+    # Each end of the four runs HFS+ ignores, and one inside each.
+    for (name, cp) in [
+      ("ui/qml/qml\u200Cdir", "U+200C"),
+      ("ui/qml/a.js\u200Dc", "U+200D"),
+      ("ui/qml/b.dy\u200Flib", "U+200F"),
+      ("\u202Aqmldir", "U+202A"),
+      ("ui/\u202Cqml/Main.qml", "U+202C"),
+      ("ui/qml/x\u202E", "U+202E"),
+      ("ui/qml/\u206Aa.qml", "U+206A"),
+      ("ui/qml/a\u206D.qml", "U+206D"),
+      ("ui/qml/a.qml\u206F", "U+206F"),
+      ("\uFEFFui/qml/qmldir", "U+FEFF"),
+    ]:
+      checkpoint name
+      check hfsIgnoredChar(name) == Opt.some(cp)
+    # Controls: their neighbours, other invisible characters, and plain names.
+    for name in [
+      "ui/qml/qmldir", "ui/qml/Main.qml", "", "ab", "ui/qml/q\u200Bdir",
+      "ui/qml/q\u2010dir", "ui/qml/q\u2029dir", "ui/qml/q\u202Fdir",
+      "ui/qml/q\u2069dir", "ui/qml/q\u2070dir", "ui/qml/q\uFEFEdir",
+      "ui/qml/caf\u00E9.qml", "ui/qml/a.j\u017Fc",
+    ]:
+      checkpoint name
+      check hfsIgnoredChar(name).isNone
+
   test "[Fable's basecamp-apps recheck] a qmldir is found without case":
     # Planted: each of these names was missed by the exact comparison, and a
     # case-insensitive file system opens it as `qmldir`.

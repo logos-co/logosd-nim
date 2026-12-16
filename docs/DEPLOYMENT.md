@@ -996,8 +996,9 @@ Item 15.
   the create. So does any file of the package the view can reach, whatever its artifact kind, that is
   native code (a shared library by its bytes or its name), unless it is a `module-binary`, or that is a
   `qmldir` holding a byte outside ASCII or a `plugin` line, or that is compiled QML (`.qmlc`, `.jsc`,
-  `.mjsc`, by name, in any kind). Each such file is read whole, at most 64 MiB; a larger one refuses the
-  create.
+  `.mjsc`, by name, in any kind). So does a file named with a character HFS+ ignores in a name (U+200C
+  to U+200F, U+202A to U+202E, U+206A to U+206F, U+FEFF), since on HFS+ `qml<U+200C>dir` opens as
+  `qmldir`. Each such file is read whole, at most 64 MiB; a larger one refuses the create.
 
 ## 16. Facilities that cannot be supplied
 

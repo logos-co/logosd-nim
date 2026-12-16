@@ -346,6 +346,16 @@ when defined(posix) or defined(windows):
           bytesOf("module QtQuick.Layouts\nplugin qquicklayoutsplugin\n"),
           "loads a native plugin",
         ),
+        # [Fable's review of the view-windows branch §3] a `qmldir` packed as
+        # data, its name with U+200C, which HFS+ ignores: it opens there as
+        # `qmldir`, past the name check
+        (
+          "logos.uizwnj",
+          "data",
+          "ui/qml/qml\u200Cdir",
+          bytesOf("module UiPlug\nplugin uiplug\n"),
+          "has U+200C in its name",
+        ),
         # [Fable's view-stub-rule review §3] compiled QML, which Qt's disk
         # cache would load in place of `Main.qml`
         (
@@ -1563,7 +1573,7 @@ when defined(posix) or defined(windows):
         check m{"instance"}.getStr != view
       check stopDaemonProc(d) == 0
 
-    test "[G977; Fable's view-stub-rule review §1, §3] a qmldir with a Unicode space or a plugin line in an app's own Qt module folder, a qmldir or a library packed as data, and compiled QML refuse the create":
+    test "[G977; Fable's view-stub-rule review §1, §3] a qmldir with a Unicode space or a plugin line in an app's own Qt module folder, a qmldir or a library packed as data, compiled QML, and a name with a character HFS+ ignores refuse the create":
       let c = newCase()
       var dc = baseConfig(allowPins = true, catalogDoc = uiOddCatalog)
       dc.ui_views = Opt.some(LcnDcUiViews(artifact: Opt.some(viewArt)))
