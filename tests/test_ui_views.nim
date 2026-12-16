@@ -49,7 +49,7 @@ when defined(posix) or defined(windows):
       [childbuild, kittree, modulehostbuild, sanitizerenv, shortdir, slowdown]
   import logos_sdk/testing/kitbuild
   import logos_sdk_common/testing/testdirs
-  import ./support/[daemonbuild, daemonproc, hellobound, viewbuild]
+  import ./support/[daemonbuild, daemonproc, testbounds, viewbuild]
 
 func root32(b: byte): seq[byte] =
   result = newSeq[byte](32)
@@ -1818,7 +1818,7 @@ when defined(posix) or defined(windows):
       dc.runtime.module_host_env = Opt.some(@SanitizerEnv)
       dc.runtime.stop_deadline_ms = Opt.some(uint32(5_000 * Slow))
       dc.runtime.shutdown_grace_ms = Opt.some(uint32(5_000 * Slow))
-      dc.withHelloBound() # [G951] the bridge's live case: past 10 s under TSan
+      dc.withTestBounds() # [G951] the bridge's live case: past 10 s under TSan
       # Two providers of one contract: the shell's grant names meter-1 only, and a
       # route by root alone reaches it (engine.establish's per-candidate check).
       dc.modules = Opt.some(
@@ -2165,7 +2165,7 @@ when defined(posix) or defined(windows):
         dc.runtime.module_host_env = Opt.some(@SanitizerEnv)
         dc.runtime.stop_deadline_ms = Opt.some(uint32(5_000 * Slow))
         dc.runtime.shutdown_grace_ms = Opt.some(uint32(5_000 * Slow))
-        dc.withHelloBound() # [G951] as in the views' other live case
+        dc.withTestBounds() # [G951] as in the views' other live case
         dc.modules =
           Opt.some(@[hostedEntry("ledger-1", "ledger_module", ledgerRoot, ledgerLib)])
         var orch = dc.orchestration.get(LcnDcOrchestration())

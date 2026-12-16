@@ -32,7 +32,7 @@ when defined(posix) or defined(windows):
       [compose, config, daemon_config_types, packagepins, session, sessioninit]
   import ../logos_daemon/ui_views/[pairs, ui_view_types, uiresource, wire]
   import logos_core/transport/io/sock
-  import ./support/[clibuild, daemonbuild, daemonproc, hellobound, viewbuild]
+  import ./support/[clibuild, daemonbuild, daemonproc, testbounds, viewbuild]
   when defined(posix):
     from std/posix import nil
 
@@ -613,7 +613,7 @@ when defined(posix) or defined(windows):
     result = defaultDaemonConfig("assigned-by-init")
     result.runtime.module_host = Opt.some(hostExe)
     result.runtime.module_host_env = Opt.some(@SanitizerEnv)
-    result.withHelloBound() # [G951] the views' routes, and lcn_call's
+    result.withTestBounds() # [G951] the views' routes, and lcn_call's
     when Slow > 1:
       result.runtime.stop_deadline_ms = Opt.some(uint32(StopDeadlineMs))
       result.runtime.shutdown_grace_ms = Opt.some(uint32(StopDeadlineMs))

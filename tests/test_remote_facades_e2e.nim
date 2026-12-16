@@ -45,7 +45,7 @@ when defined(posix) or defined(windows):
   import
     ../logos_daemon/
       [assemble, config, credential, daemon_config_types, logging, session, sessioninit]
-  import ./support/[clibuild, daemonbuild, daemonproc, hellobound]
+  import ./support/[clibuild, daemonbuild, daemonproc, testbounds]
 
   const
     Load = when compileOption("mm", "refc"): 4 else: 1
@@ -385,7 +385,7 @@ when defined(posix) or defined(windows):
     if withCli:
       dc.cli = Opt.some(LcnDcCli(artifact: Opt.some(cliArt)))
     dc.remote = Opt.some(LcnDcRemote(enabled: true))
-    dc.withHelloBound() # [G951] the local leg's Hello, the facade's and lcn_call's
+    dc.withTestBounds() # [G951] the local leg's Hello, the facade's and lcn_call's
     dc
 
   proc driveConsumer(s: Session, dir: string, limit: int): (int, JsonNode, string) =

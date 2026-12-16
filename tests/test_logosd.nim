@@ -41,7 +41,7 @@ when defined(posix) or defined(windows):
   from logos_core/durable import
     acquire, ensurePrivateDir, release, removeIfPresent, writeAtomic
   import
-    ./support/[clibuild, daemonbuild, daemonproc, evfixture, hellobound, nossl],
+    ./support/[clibuild, daemonbuild, daemonproc, evfixture, testbounds, nossl],
     logos_core/testing/[kittree, modulehostbuild, shortdir, signals, slowdown],
     logos_sdk_common/testing/[specdata, testdirs],
     logos_sdk/testing/kitbuild
@@ -221,7 +221,7 @@ when defined(posix) or defined(windows):
 
   proc initWith(c: Case, dc: LcnDaemonConfig, extra: varargs[string]): Ran =
     var dc = dc
-    dc.withHelloBound() # [G951] every route's Hello, lcn_call's included
+    dc.withTestBounds() # [G951] every route's Hello; the authority's evaluations
     when Slow > 1:
       dc.runtime.stop_deadline_ms = Opt.some(uint32(StopDeadlineMs))
       dc.runtime.shutdown_grace_ms = Opt.some(uint32(StopDeadlineMs))
