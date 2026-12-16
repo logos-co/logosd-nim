@@ -47,7 +47,7 @@ const
   UiAppMetaId* = "basecamp-app-meta" ## the artifact id `mkLogosUiLgxPackage` packs
   UiAppMetaSchema* = "lcn.basecamp_app_meta.v1"
   MaxUiAppMetaBytes* = 64 * 1024
-  MaxUiResourceBytes = 64 * 1024 * 1024
+  MaxUiResourceBytes* = 64 * 1024 * 1024
     ## an artifact read for the native-code and `qmldir` checks: a larger one
     ## refuses the create, since its first bytes go unread
   CommitmentModel = "logos.commitment-model.2026-10"

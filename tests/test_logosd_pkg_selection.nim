@@ -337,6 +337,15 @@ when defined(posix) or defined(windows):
           "loads a native plugin",
         ),
         ("logos.uidlib", "data", "ui/qml/uiplug.bin", watchBytes, "is native code"),
+        # [Fable's review of the qmldir fix §1] an app's own copy of a listed
+        # Qt module's folder, with a plugin line
+        (
+          "logos.uiqtlayouts",
+          "resource",
+          "ui/qml/QtQuick/Layouts/qmldir",
+          bytesOf("module QtQuick.Layouts\nplugin qquicklayoutsplugin\n"),
+          "loads a native plugin",
+        ),
         # [Fable's view-stub-rule review §3] compiled QML, which Qt's disk
         # cache would load in place of `Main.qml`
         (
@@ -1489,6 +1498,25 @@ when defined(posix) or defined(windows):
       moveFile(metaPath & ".kept", metaPath)
       setFilePermissions(uiDir, dirPerms)
       check readUiApp(pmDir, "logos.uimeter", "1.0.0", "meter_module", rootBytes).get.isSome
+      # [Fable's review of the qmldir fix §4] A file the view reaches, not the
+      # module binary, over the 64 MiB read refuses: `Main.qml` grown in place
+      # to one byte past it, sparse, so the test stays cheap.
+      let qmlPath = metaPath.parentDir / "qml" / "Main.qml"
+      check fileExists(qmlPath)
+      block:
+        let savedQml = readFile(qmlPath)
+        let qmlPerms = writable(qmlPath)
+        var big = open(qmlPath, fmReadWriteExisting)
+        big.setFilePos(MaxUiResourceBytes)
+        big.write('\0')
+        big.close()
+        check getFileSize(qmlPath) == MaxUiResourceBytes + 1
+        let r = readUiApp(pmDir, "logos.uimeter", "1.0.0", "meter_module", rootBytes)
+        checkpoint (if r.isErr: r.error else: "read")
+        check r.isErr and ("is larger than " & $MaxUiResourceBytes) in r.error
+        writeFile(qmlPath, savedQml)
+        setFilePermissions(qmlPath, qmlPerms)
+      check readUiApp(pmDir, "logos.uimeter", "1.0.0", "meter_module", rootBytes).get.isSome
 
       # A crash left a `creating` pair: the next start removes it.
       var doc = readViewPairs(c.s).get
@@ -1535,7 +1563,7 @@ when defined(posix) or defined(windows):
         check m{"instance"}.getStr != view
       check stopDaemonProc(d) == 0
 
-    test "[G977; Fable's view-stub-rule review §1, §3] a qmldir with a Unicode space, a qmldir or a library packed as data, and compiled QML refuse the create":
+    test "[G977; Fable's view-stub-rule review §1, §3] a qmldir with a Unicode space or a plugin line in an app's own Qt module folder, a qmldir or a library packed as data, and compiled QML refuse the create":
       let c = newCase()
       var dc = baseConfig(allowPins = true, catalogDoc = uiOddCatalog)
       dc.ui_views = Opt.some(LcnDcUiViews(artifact: Opt.some(viewArt)))
