@@ -302,6 +302,70 @@ when defined(posix) or defined(windows):
     )
     uiObjects =
       baseObjects & @[("uimeter-1.0.0", uiMeter100), ("uiplug-1.0.0", uiPlug100)]
+    # [Fable's view-stub-rule review §1] What the view reaches past a check of
+    # `resource` artifacts with ASCII spaces: a `qmldir` spaced with a Unicode
+    # space, which Qt splits words on, and a `qmldir` or a library packed as
+    # `data`. Each (package, why it is refused, its LGX).
+    uiOddPackages = block:
+      let meta = encodeCbor(
+        cborMap(
+          (cbor("schema"), cbor(UiAppMetaSchema)),
+          (cbor("backend_module"), cbor("watch_module")),
+        )
+      )
+      var r: seq[(string, string, seq[byte])]
+      for (pkg, kind, path, bytes, why) in [
+        (
+          "logos.uinbsp",
+          "resource",
+          "ui/qml/qmldir",
+          bytesOf("module UiPlug\nplugin\u00A0uiplug\n"),
+          "holds a byte outside ASCII",
+        ),
+        (
+          "logos.uiideo",
+          "resource",
+          "ui/qml/qmldir",
+          bytesOf("module UiPlug\n\u3000plugin uiplug\n"),
+          "holds a byte outside ASCII",
+        ),
+        (
+          "logos.uidqmldir",
+          "data",
+          "ui/qml/qmldir",
+          bytesOf("module UiPlug\nplugin uiplug\n"),
+          "loads a native plugin",
+        ),
+        ("logos.uidlib", "data", "ui/qml/uiplug.bin", watchBytes, "is native code"),
+      ]:
+        r.add(
+          (
+            pkg,
+            why,
+            buildModuleLgx(
+              pkg,
+              "1.0.0",
+              "watch_module",
+              "watch",
+              watchBytes,
+              watchRoot,
+              "org1",
+              orgKey1,
+              extra = @[
+                (UiAppMetaId, "data", "ui/basecamp-app.cbor", meta),
+                ("ui-file", kind, path, bytes),
+              ],
+            ),
+          )
+        )
+      r
+    uiOddCatalog = block:
+      var entries: seq[typeof(entryOf("", ""))]
+      for (pkg, _, _) in uiOddPackages:
+        entries.add(
+          entryOf(pkg, "1.0.0", locator = "fetch-fake/state/" & pkg & "-1.0.0")
+        )
+      catalogBytes(entries)
     uiCatalog = catalogBytes(
       [
         entryOf("logos.meter", "1.0.0", locator = "fetch-fake/state/meter-1.0.0"),
@@ -1460,6 +1524,46 @@ when defined(posix) or defined(windows):
       checkpoint vraw2
       for m in vj{"result"}{"modules"}.getElems:
         check m{"instance"}.getStr != view
+      check stopDaemonProc(d) == 0
+
+    test "[G977; Fable's view-stub-rule review §1] a qmldir with a Unicode space, and a qmldir or a library packed as data, refuse the create":
+      let c = newCase()
+      var dc = baseConfig(allowPins = true, catalogDoc = uiOddCatalog)
+      dc.ui_views = Opt.some(LcnDcUiViews(artifact: Opt.some(viewArt)))
+      check c.initWith(dc).code == 0
+      var objs: seq[(string, seq[byte])]
+      var names: seq[string]
+      for (pkg, _, lgx) in uiOddPackages:
+        objs.add((pkg & "-1.0.0", lgx))
+        names.add(pkg)
+      c.stock(catalogDoc = uiOddCatalog, objs = objs)
+      c.addAnchor("org1", orgPub1, names)
+      let d = c.readyWithCatalog(pkgCheck = names[0])
+      for (pkg, why, _) in uiOddPackages:
+        checkpoint pkg
+        c.installPackage(d, pkg, "1.0.0")
+        let (_, ij, _) = c.ctlJson("package", "inspect", pkg, "1.0.0")
+        let root =
+          ij{"result"}{"inspection"}{"manifest_commitment"}{"value_root"}.getStr
+        let (rc, _, raw) = c.ctlJson(
+          "module",
+          "create",
+          "watch_module",
+          "--package",
+          pkg & "@1.0.0",
+          "--expect-commitment",
+          root,
+          "--request-key",
+          "ui-odd-" & pkg,
+        )
+        checkpoint raw
+        check rc != 0 and why in raw
+        discard c.ctl("clear-package-pin", "watch_module")
+      # Nothing was created or paired.
+      let (_, lj, _) = c.ctlJson("module", "ls", "--module", "watch_module")
+      check lj{"result"}{"modules"}.getElems.len == 0
+      let (_, pj, _) = c.ctlJson("view-pairs")
+      check pj{"result"}{"pairs"}.getElems.len == 0
       check stopDaemonProc(d) == 0
 
     test "[G1050; Fable's ruling on the QML write hole, point 5] the in-process mark names its signer: another publisher's package of the same name is not marked":
