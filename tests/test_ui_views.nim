@@ -864,6 +864,37 @@ suite "ui_views.unit: the UI resource, read verified":
       bytesOf("module Foo\ntypeinfo foo.qmltypes\nMain 1.0 Main.qml\n")
     )
 
+  test "[G977; Fable's view-stub-rule review §1] a qmldir is read as Qt reads it: a byte outside ASCII refuses it":
+    proc bytesOf(t: string): seq[byte] =
+      for ch in t:
+        result.add(byte(ch))
+
+    const Outside = "holds a byte outside ASCII, which Qt may read as a space"
+    # Qt splits a qmldir's words at each of these Unicode spaces, so each line
+    # loads `evil` there; the ASCII reading alone misses every one.
+    for line in [
+      "plugin\u00A0evil", "plugin\u2003evil", "\u3000plugin evil",
+      "optional\u2003plugin evil", "plugin\u0085evil", "plugin\u1680evil",
+    ]:
+      let q = bytesOf("module Foo\n" & line & "\n")
+      checkpoint line
+      check not hasPluginLine(q)
+      check qmldirProblem(q).get("") == Outside
+    # Any byte outside ASCII, a comment's included.
+    check qmldirProblem(bytesOf("# caf\u00E9\nmodule Foo\n")).get("") == Outside
+    # Qt's ASCII spaces are the plugin-line check's: tab, vertical tab, form
+    # feed, carriage return, space.
+    for line in [
+      "plugin\tevil", "\vplugin evil", "plugin\fevil", "\rplugin evil",
+      "optional\tplugin evil",
+    ]:
+      checkpoint line
+      check qmldirProblem(bytesOf("module Foo\n" & line & "\n")).get("") ==
+        "loads a native plugin"
+    check qmldirProblem(
+      bytesOf("module Foo\ntypeinfo foo.qmltypes\nMain 1.0 Main.qml\n")
+    ).isNone
+
   test "[Fable's basecamp-apps recheck] a qmldir is found without case":
     # Planted: each of these names was missed by the exact comparison, and a
     # case-insensitive file system opens it as `qmldir`.

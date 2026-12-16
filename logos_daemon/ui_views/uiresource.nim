@@ -22,9 +22,12 @@
 ## - **logosd holds nothing in the store** and never takes its `lock`. The store
 ##   deletes a retired directory once its own holders are gone, so a removal
 ##   can take the files away mid-read: a failed read refuses the create.
-## - **Native code** in a UI resource is refused (plan §2.5): a `resource`
-##   artifact that is a shared library (ELF, Mach-O, PE) or named like one, or
-##   a `qmldir` with a `plugin` line.
+## - **Native code** is refused in every file the view can reach, whatever its
+##   artifact kind (plan §2.5; Fable's view-stub-rule review §1): any artifact
+##   but a `module-binary` that is a shared library (ELF, Mach-O, PE) or named
+##   like one, and any `qmldir`, a `module-binary` one included, that holds a
+##   byte outside ASCII or a `plugin` line. Each file but a `module-binary`
+##   that is not a `qmldir` is read whole, at most `MaxUiResourceBytes`.
 
 {.push raises: [], gcsafe.}
 
@@ -41,7 +44,9 @@ const
   UiAppMetaId* = "basecamp-app-meta" ## the artifact id `mkLogosUiLgxPackage` packs
   UiAppMetaSchema* = "lcn.basecamp_app_meta.v1"
   MaxUiAppMetaBytes* = 64 * 1024
-  MaxUiResourceBytes = 64 * 1024 * 1024 ## a resource read for the native-code check
+  MaxUiResourceBytes = 64 * 1024 * 1024
+    ## an artifact read for the native-code and `qmldir` checks: a larger one
+    ## refuses the create, since its first bytes go unread
   CommitmentModel = "logos.commitment-model.2026-10"
   HashProfile = "logos.hash-profile.2026-08.choice-index"
   HashSuite = "logos.hash-suite.blake3-256"
@@ -141,7 +146,9 @@ func isQmldir*(path: string): bool =
   name.toLowerAscii == "qmldir"
 
 func hasPluginLine*(qmldir: openArray[byte]): bool =
-  ## A `qmldir` that loads a native plugin (`plugin`, `optional plugin`).
+  ## A `qmldir` that loads a native plugin (`plugin`, `optional plugin`), its
+  ## words split at ASCII spaces only: `qmldirProblem` refuses any other byte
+  ## first.
   var text = newString(qmldir.len)
   for i, b in qmldir:
     text[i] = char(b)
@@ -153,6 +160,22 @@ func hasPluginLine*(qmldir: openArray[byte]): bool =
     ):
       return true
   false
+
+func qmldirProblem*(qmldir: openArray[byte]): Opt[string] =
+  ## [plan §2.5; Fable's view-stub-rule review §1] Why a `qmldir` is refused, if
+  ## it is. Qt reads a `qmldir` as UTF-8 and splits its words at every Unicode
+  ## space (`QChar::isSpace`: U+0085, U+00A0, U+2003, U+3000, …), so
+  ## `plugin<U+00A0>name` loads a plugin that `hasPluginLine` does not see. A
+  ## byte outside ASCII is refused, which leaves one reading: within ASCII,
+  ## Qt's spaces are `splitWhitespace`'s (tab, line feed, vertical tab, form
+  ## feed, carriage return, space), and Qt ends a line only at a line feed, a
+  ## subset of `splitLines`' ends. Then a line that loads a native plugin.
+  for b in qmldir:
+    if b >= 0x80'u8:
+      return Opt.some("holds a byte outside ASCII, which Qt may read as a space")
+  if hasPluginLine(qmldir):
+    return Opt.some("loads a native plugin")
+  Opt.none(string)
 
 when defined(posix) or defined(windows):
   proc indexEntryOf(root, package, version: string): Result[Opt[IndexEntry], string] =
@@ -242,18 +265,25 @@ when defined(posix) or defined(windows):
       return err("the UI resource does not match its signed hash")
     var app = ?checkUiAppMeta(bytes, package, module)
     app.version = version
-    # [plan §2.5] Native code in a UI resource is refused.
+    # [plan §2.5; Fable's view-stub-rule review §1] The view reaches every file
+    # of the package, whatever its artifact kind: native code is refused in
+    # all but a `module-binary`, and every `qmldir` is checked, a
+    # `module-binary` one included.
     for r in f.record.artifacts:
-      if r.kind != akResource:
+      let library = r.kind == akModuleBinary
+      if library and not r.path.isQmldir:
         continue
       let data = readBelow(a, r.path, MaxUiResourceBytes).valueOr:
-        return err("the UI resource " & r.id & ": " & error.detail)
-      if isNativeCode(r.path, data.toOpenArray(0, min(data.len, 4) - 1)):
+        return err("the UI app's artifact " & r.id & ": " & error.detail)
+      if not library and isNativeCode(r.path, data.toOpenArray(0, min(data.len, 4) - 1)):
         return err(
-          "the UI resource " & r.id & " is native code, which a UI app may not carry"
+          "the UI app's artifact " & r.id & " (" & $r.kind &
+            ") is native code, which a UI app may carry only as a module binary"
         )
-      if r.path.isQmldir and hasPluginLine(data):
-        return err("the UI resource " & r.id & " loads a native plugin")
+      if r.path.isQmldir:
+        let why = qmldirProblem(data)
+        if why.isSome:
+          return err("the UI app's qmldir " & r.id & " (" & $r.kind & ") " & why.get)
     ok(Opt.some(app))
 
 {.pop.}

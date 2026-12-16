@@ -993,8 +993,10 @@ Item 15.
   over the installed manifest, the artifact's bytes must give its signed hash, and it must name the module
   being created. Reading is below the record's directory by descriptor, no link followed, regular files
   only, bounded. logosd holds nothing in the store and takes none of its locks; a read that fails refuses
-  the create. A `resource` artifact that is native code (a shared library by its bytes or its name), or
-  a `qmldir` with a `plugin` line, refuses it too.
+  the create. So does any file of the package the view can reach, whatever its artifact kind, that is
+  native code (a shared library by its bytes or its name), unless it is a `module-binary`, or that is a
+  `qmldir` holding a byte outside ASCII or a `plugin` line. Each such file is read whole, at most 64 MiB;
+  a larger one refuses the create.
 
 ## 16. Facilities that cannot be supplied
 
