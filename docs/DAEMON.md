@@ -2413,7 +2413,13 @@ instance.
   length (at most 16 MiB), one deterministic-CBOR frame. The first frame is `hello {role}` (`view` or
   `shell`), answered by `ready` with the instance's own id (from `get_self`; the shell compares it with
   the pair's `view`) and the targets; a second connection of a role is refused and logged, and a second
-  `hello` closes the connection. View role: `call`, `cancel`, `subscribe`, `unsubscribe`,
+  `hello` closes the connection. A role is free again only once its connection is torn down: the
+  relay learns of a close after the fact (on Windows within one 100 ms wait), cancels the connection's
+  calls and waits for them up to 5 s (`CloseWaitMs`), ends its subscriptions, closes its routes and, on
+  a view instance, its files. Until then a `hello` for that role is answered `NOT_READY` ("a view
+  connection is already open", or "a shell connection …"), as it is while every connection slot is in
+  use or before the instance can name itself; a client retries a `NOT_READY` hello for a little longer
+  than 5 s (Fable's logosd v0.6.2 review, addendum). View role: `call`, `cancel`, `subscribe`, `unsubscribe`,
   `read {file_id, offset, length}` (at most 1 MiB). Shell role on a view instance: `file` and
   `close_file`. On `basecamp_shell`: `call`, `cancel`, `subscribe`, `unsubscribe`, each naming a target
   by its index. Answers and events carry contract bytes and Core codes unchanged.
