@@ -576,10 +576,14 @@ when defined(posix) or defined(windows):
       let fetchObjDir = fetchDir / "objects"
       for d in [s.stateDir, s.modulesDir, fetchDir, fetchObjDir]:
         ensurePrivateDir(d).expect("fetch dirs")
-      writeFile(fetchObjDir / "catalog-v1", cast[string](catV1))
-      writeFile(fetchObjDir / "catalog-v2", cast[string](catV2))
-      writeFile(fetchObjDir / "watch-1.0.0", cast[string](watchLgx))
-      writeFile(fetchObjDir / "shapes-2.0.0", cast[string](shapesLgx))
+      # [IMPL; v0.6.1 review L6] Bytes go to writeFile's openArray[byte]
+      # overload, which writes by length. On Windows the string overload writes
+      # up to a NUL (fprintf "%s"), and a seq[byte] cast to a string has none,
+      # so whatever followed it in memory landed in the file too.
+      writeFile(fetchObjDir / "catalog-v1", catV1)
+      writeFile(fetchObjDir / "catalog-v2", catV2)
+      writeFile(fetchObjDir / "watch-1.0.0", watchLgx)
+      writeFile(fetchObjDir / "shapes-2.0.0", shapesLgx)
 
       # Initial trust file (revision 2): trusts ONLY pub-1 for logos.watch.
       let a1 = LcnTrustAnchor(
@@ -722,7 +726,8 @@ when defined(posix) or defined(windows):
       # 3. reload-package-trust (G966):
       # 3a. Reject non-monotonic revision (revision 2 <= 2)
       let badRevFile = root / "trust-same-rev.cbor"
-      writeFile(badRevFile, cast[string](trustV2.encode.expect("enc")))
+      # [IMPL; v0.6.1 review L6] Bytes, not a cast string, as the objects above.
+      writeFile(badRevFile, trustV2.encode.expect("enc"))
       let (brRc, brOut, _) =
         runCtl(ctlExe, s.dir, ["reload-package-trust", badRevFile], root)
       check brRc != 0
@@ -732,7 +737,7 @@ when defined(posix) or defined(windows):
       var withdrawn = floorTrust()
       withdrawn.revision = 3'u64
       let wdFile = root / "trust-withdrawn.cbor"
-      writeFile(wdFile, cast[string](withdrawn.encode.expect("enc")))
+      writeFile(wdFile, withdrawn.encode.expect("enc"))
       let (wdRc, wdOut, _) =
         runCtl(ctlExe, s.dir, ["reload-package-trust", wdFile], root)
       check wdRc != 0
@@ -752,7 +757,7 @@ when defined(posix) or defined(windows):
           .expect("early a2")
         early.revision = 3'u64
         let earlyFile = root / "trust-v3-early.cbor"
-        writeFile(earlyFile, cast[string](early.encode.expect("enc")))
+        writeFile(earlyFile, early.encode.expect("enc"))
         setFilePermissions(s.dir, {fpUserRead, fpUserExec})
         let (wfRc, wfOut, wfErr) =
           runCtl(ctlExe, s.dir, ["reload-package-trust", earlyFile], root)
@@ -770,7 +775,7 @@ when defined(posix) or defined(windows):
       var trustV3 = trustV2.withAnchor(a2).expect("withAnchor a2")
       trustV3.revision = 3'u64
       let addFile = root / "trust-v3.cbor"
-      writeFile(addFile, cast[string](trustV3.encode.expect("enc")))
+      writeFile(addFile, trustV3.encode.expect("enc"))
       let (rtRc, rtOut, rtErr) =
         runCtl(ctlExe, s.dir, ["reload-package-trust", addFile], root)
       checkpoint rtOut & rtErr
