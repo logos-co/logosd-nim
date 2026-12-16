@@ -337,6 +337,15 @@ when defined(posix) or defined(windows):
           "loads a native plugin",
         ),
         ("logos.uidlib", "data", "ui/qml/uiplug.bin", watchBytes, "is native code"),
+        # [Fable's view-stub-rule review §3] compiled QML, which Qt's disk
+        # cache would load in place of `Main.qml`
+        (
+          "logos.uiqmlc",
+          "resource",
+          "ui/qml/Main.qmlc",
+          bytesOf("qv4cdata"),
+          "is compiled QML",
+        ),
       ]:
         r.add(
           (
@@ -1526,7 +1535,7 @@ when defined(posix) or defined(windows):
         check m{"instance"}.getStr != view
       check stopDaemonProc(d) == 0
 
-    test "[G977; Fable's view-stub-rule review §1] a qmldir with a Unicode space, and a qmldir or a library packed as data, refuse the create":
+    test "[G977; Fable's view-stub-rule review §1, §3] a qmldir with a Unicode space, a qmldir or a library packed as data, and compiled QML refuse the create":
       let c = newCase()
       var dc = baseConfig(allowPins = true, catalogDoc = uiOddCatalog)
       dc.ui_views = Opt.some(LcnDcUiViews(artifact: Opt.some(viewArt)))

@@ -28,6 +28,9 @@
 ##   like one, and any `qmldir`, a `module-binary` one included, that holds a
 ##   byte outside ASCII or a `plugin` line. Each file but a `module-binary`
 ##   that is not a `qmldir` is read whole, at most `MaxUiResourceBytes`.
+## - **Compiled QML** (`.qmlc`, `.jsc`, `.mjsc`) is refused by name in every
+##   artifact kind (Fable's view-stub-rule review §3): Qt can load it in place
+##   of the source beside it and trusts its content.
 
 {.push raises: [], gcsafe.}
 
@@ -161,6 +164,21 @@ func hasPluginLine*(qmldir: openArray[byte]): bool =
       return true
   false
 
+func isCompiledQml*(path: string): bool =
+  ## [Fable's view-stub-rule review §3] A file Qt's disk cache can load in
+  ## place of a QML or JavaScript source beside it, trusting its content:
+  ## `.qmlc`, `.jsc`, `.mjsc`. Compared as `isQmldir` compares: without ASCII
+  ## case, trailing dots and spaces dropped. Only `QML_DISABLE_DISK_CACHE` in
+  ## Basecamp's two mains keeps Qt from loading one today.
+  var name = path.extractFilename
+  while name.len > 0 and name[^1] in {'.', ' '}:
+    name.setLen(name.len - 1)
+  let lower = name.toLowerAscii
+  for ext in [".qmlc", ".jsc", ".mjsc"]:
+    if lower.endsWith(ext):
+      return true
+  false
+
 func qmldirProblem*(qmldir: openArray[byte]): Opt[string] =
   ## [plan §2.5; Fable's view-stub-rule review §1] Why a `qmldir` is refused, if
   ## it is. Qt reads a `qmldir` as UTF-8 and splits its words at every Unicode
@@ -268,8 +286,13 @@ when defined(posix) or defined(windows):
     # [plan §2.5; Fable's view-stub-rule review §1] The view reaches every file
     # of the package, whatever its artifact kind: native code is refused in
     # all but a `module-binary`, and every `qmldir` is checked, a
-    # `module-binary` one included.
+    # `module-binary` one included. Compiled QML is refused in any kind.
     for r in f.record.artifacts:
+      if r.path.isCompiledQml:
+        return err(
+          "the UI app's artifact " & r.id & " (" & $r.kind &
+            ") is compiled QML, which Qt would trust in place of its source"
+        )
       let library = r.kind == akModuleBinary
       if library and not r.path.isQmldir:
         continue

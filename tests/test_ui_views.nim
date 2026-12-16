@@ -895,6 +895,20 @@ suite "ui_views.unit: the UI resource, read verified":
       bytesOf("module Foo\ntypeinfo foo.qmltypes\nMain 1.0 Main.qml\n")
     ).isNone
 
+  test "[Fable's view-stub-rule review §3] compiled QML is found by name, without case":
+    for name in [
+      "ui/qml/Main.qmlc", "ui/qml/Main.QMLC", "ui/qml/lib.jsc", "ui/qml/mod.mjsc",
+      "ui/qml/Mod.MJSC", "ui/qml/Main.qmlc.", "ui/qml/Main.qmlc ", "x.jsc",
+    ]:
+      checkpoint name
+      check name.isCompiledQml
+    for name in [
+      "ui/qml/Main.qml", "ui/qml/app.js", "ui/qml/mod.mjs", "ui/qml/Main.qmlcache",
+      "ui/qml/qmlc", "ui/qml/jsc", "ui/qmlc/Main.qml", "",
+    ]:
+      checkpoint name
+      check not name.isCompiledQml
+
   test "[Fable's basecamp-apps recheck] a qmldir is found without case":
     # Planted: each of these names was missed by the exact comparison, and a
     # case-insensitive file system opens it as `qmldir`.

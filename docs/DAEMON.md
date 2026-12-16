@@ -2485,8 +2485,9 @@ backend module, in a session with `ui_views` and a composed Package Manager, doe
    present, the package's name. Every file of the package the view can reach is checked, whatever its
    artifact kind: one that is a shared library, unless it is a `module-binary`, and any `qmldir` that
    holds a byte outside ASCII (Qt splits a `qmldir`'s words at every Unicode space) or a `plugin` line,
-   refuse the create. Each such file is read whole, at most 64 MiB, and a larger one refuses too. A UI
-   app with no approved root is refused. Nothing is written before this.
+   refuse the create, as does compiled QML (`.qmlc`, `.jsc`, `.mjsc`, by name, in any kind), which Qt
+   can load in place of its source. Each such file is read whole, at most 64 MiB, and a larger one
+   refuses too. A UI app with no approved root is refused. Nothing is written before this.
 2. Writes the pair `creating`; creates and checks the backend (G969) with its automatic grants.
 3. Creates the view: logosd's own `create_module` of `basecamp_view`; the Runtime's id is written to
    the pair at once. Sets the view's settings as its protected input (one target, `backend`, by the
