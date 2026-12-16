@@ -949,6 +949,29 @@ proc completePairing(
   )
   ok()
 
+when defined(lcnTestHooks):
+  var viewRaceDone: Atomic[bool]
+
+  proc raceViewInputForTests(s: ptr Server, view: string) =
+    ## [IMPL; v0.6.2 CI] With `LCN_TEST_VIEW_INPUT_RACE=1`, a test build's
+    ## first view input set comes right after a start of the view, made here,
+    ## that fails for want of that input. The view is then `error`, not
+    ## `unloaded`, as when the orchestrator's recovery of a view that ran at
+    ## the last stop overlaps the check between its state read and its set.
+    ## Once per process.
+    if getEnv("LCN_TEST_VIEW_INPUT_RACE") != "1" or viewRaceDone.exchange(true):
+      return
+    let req = LogosNSRuntimeControlStartModuleRequest(
+      module: ViewModule, instance: Opt.some(view)
+    ).encode.valueOr:
+      return
+    let o = rcCall(s, "start_module", req, 30_000)
+    let st = stateOf(s, ViewModule, view)
+    logInfo(
+      "test hook: started " & view & " before its input was set: code " & $o.code &
+        ", now " & (if st.isOk: $st.get else: st.error)
+    )
+
 proc provisionView(
     s: ptr Server, mgr: PinManager, pair: LcnViewPair, waitMs: int
 ): Result[void, string] =
@@ -975,6 +998,8 @@ proc provisionView(
   if viewState.get != LogosNSRuntimeControlStateKind.Unloaded:
     ?stopToUnloaded(s, ViewModule, view, waitMs)
   ?ensureViewsDir(mgr.sessionOf)
+  when defined(lcnTestHooks):
+    raceViewInputForTests(s, view)
   ?mgr.setViewInput(view, settings)
   ok()
 

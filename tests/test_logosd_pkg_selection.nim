@@ -1333,6 +1333,33 @@ when defined(posix) or defined(windows):
       )
       check viewAnswers()
 
+      # [IMPL; v0.6.2 CI] The same restart, with the view moved out of
+      # `unloaded` between the start check's read of its state and its input
+      # set, as the orchestrator's recovery of it can: a test build's check
+      # starts the view first, which fails for want of the input. The Runtime
+      # refuses the set then; the check stops the view and sets it again.
+      check stopDaemonProc(d) == 0
+      d = spawnChild(
+        dExe,
+        ["--session-dir", c.s.dir],
+        c.dir,
+        "logosd-view-race",
+        env = [("LCN_TEST_VIEW_INPUT_RACE", "1")],
+      )
+      children.add(d)
+      c.expectReady(d)
+      check eventually(
+        "the pair usable after its view left unloaded",
+        d,
+        proc(): bool =
+          let (_, j, _) = c.ctlJson("view-pairs")
+          let ps = j{"result"}{"pairs"}.getElems
+          ps.len == 1 and ps[0]{"usable"}.getBool,
+      )
+      check "test hook: started " & view & " before its input was set" in d.errText
+      check "view pairs: " & view & " was not unloaded as its input was set" in d.errText
+      check viewAnswers()
+
       # The store reader (Fable's §5.1 tests), on the installed store.
       check stopDaemonProc(d) == 0
       let pmDir = c.s.modulesDir / PmState
