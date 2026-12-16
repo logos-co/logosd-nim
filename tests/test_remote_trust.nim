@@ -17,7 +17,7 @@ when defined(posix) or defined(windows):
   import logos_core/transport/tls/[p256, x509]
   from logos_core/durable import ensurePrivateDir, removeIfPresent, writeAtomic
   import
-    ./support/[daemonbuild, daemonproc, genfixtures_daemon],
+    ./support/[daemonbuild, daemonproc, genfixtures_daemon, testbounds],
     logos_core/testing/[shortdir, slowdown]
   from logos_sdk/testing/kitbuild import kitVariant
   import logos_sdk_common/testing/specdata
@@ -685,6 +685,7 @@ when defined(posix) or defined(windows):
     var dc = defaultDaemonConfig("assigned-by-init")
     if enabled:
       dc.remote = Opt.some(LcnDcRemote(enabled: true))
+    dc.withTestBounds() # [G951] the Hello, and the authority's evaluations
     let path = c.dir / "config.cbor"
     writeFile(path, textOf(dc.encode.expect("an encoding")))
     c.ctl("init", "--config", "@" & path)

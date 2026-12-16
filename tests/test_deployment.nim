@@ -69,7 +69,7 @@ when defined(posix) or defined(windows):
   import logos_sdk_common/testing/testdirs
   import logos_sdk_common/testing/[namescan, sdk_mirrored_names]
   import logos_core/testing/core_mirrored_names as core_names
-  import ./support/daemontree
+  import ./support/[daemontree, testbounds]
 
   when defined(posix):
     import std/posix
@@ -212,6 +212,7 @@ when defined(posix) or defined(windows):
       var o = dc.orchestration.get(LcnDcOrchestration())
       o.start = Opt.some(@[ChatterInstance])
       dc.orchestration = Opt.some(o)
+    dc.withTestBounds() # [G951] the Hello, and the authority's evaluations
     let r = initSession(s, InitOptions(config: Opt.some(dc)))
     doAssert r.isOk, "init: " & r.error
     s

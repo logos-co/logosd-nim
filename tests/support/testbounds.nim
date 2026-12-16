@@ -14,9 +14,10 @@
 ##   authority went past it. Core's own suites raise it too (test_hosted and
 ##   test_host_authority 60 s, test_host_orchestrator 10 s).
 ##
-## Every suite whose sessions open routes to a Module Host's provider, or from
-## `lcn_call`, sets them here. `support/lcncall_live` keeps its own, longer Hello
-## bound (`HelloMs`).
+## Every suite whose live sessions open routes to a Module Host's provider, or
+## from `lcn_call`, or run a Capability Authority under a sanitizer, sets them
+## here. A longer bound a suite sets itself stays (`support/lcncall_live`'s
+## `HelloMs`).
 
 import results
 import logos_core/testing/slowdown
@@ -31,13 +32,15 @@ static:
   doAssert EvaluationDeadlineMs <= 60_000 and EvaluationDeadlineMs < 120_000
 
 proc withTestBounds*(dc: var LcnDaemonConfig) =
-  ## `transport.hello_timeout_ms` is `HelloBoundMs`, the rest of `transport` as it
-  ## is; under a capability-authority policy, `evaluation_deadline_ms` is
-  ## `EvaluationDeadlineMs`. Call it after the policy's kind is chosen: a policy
+  ## `transport.hello_timeout_ms` is at least `HelloBoundMs`, the rest of
+  ## `transport` as it is; under a capability-authority policy,
+  ## `evaluation_deadline_ms` is at least `EvaluationDeadlineMs`. A longer value
+  ## already set stays. Call it after the policy's kind is chosen: a policy
   ## replaced afterwards has core's 5 s again.
   var t = dc.transport.get(LcnAppTransport())
-  t.hello_timeout_ms = Opt.some(uint32(HelloBoundMs))
+  t.hello_timeout_ms = Opt.some(max(t.hello_timeout_ms.get(0), uint32(HelloBoundMs)))
   dc.transport = Opt.some(t)
   if dc.policy.kind == LcnDcPolicyKind.Capability_authority:
+    let was = dc.policy.arm_Capability_authority.evaluation_deadline_ms.get(0)
     dc.policy.arm_Capability_authority.evaluation_deadline_ms =
-      Opt.some(uint32(EvaluationDeadlineMs))
+      Opt.some(max(was, uint32(EvaluationDeadlineMs)))

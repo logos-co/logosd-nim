@@ -31,6 +31,7 @@ when defined(posix) or defined(windows):
     ../logos_daemon/
       [assemble, ctlmodule, ctlwire, daemon_config_types, logging, session, sessioninit]
   import logos_sdk/testing/kitbuild, logos_core/testing/[shortdir, slowdown]
+  import ./support/testbounds
 
   when defined(posix):
     import std/posix
@@ -122,6 +123,7 @@ when defined(posix) or defined(windows):
     )
     if edit != nil:
       edit(dc)
+    dc.withTestBounds() # [G951] the Hello, and the authority's evaluations
     let r = initSession(s, InitOptions(config: Opt.some(dc), development: development))
     doAssert r.isOk, "init: " & r.error
     s

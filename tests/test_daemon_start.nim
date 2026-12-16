@@ -38,7 +38,7 @@ when defined(posix) or defined(windows):
   from logos_core/durable import release, writeAtomic
   from ../logos_daemon/cli/daemonstart import cleanTail, TailLines
   import
-    ./support/[daemonbuild, daemonproc, procinfo],
+    ./support/[daemonbuild, daemonproc, procinfo, testbounds],
     logos_core/testing/[modulehostbuild, sanitizerenv, shortdir, signals, slowdown]
   when defined(linux):
     from logos_core/coredumps import CoreDumpsAllowed
@@ -166,6 +166,7 @@ when defined(posix) or defined(windows):
     result.declarations = Opt.some(@[sensorDecl()])
     result.runtime.module_host = Opt.some(hostExe)
     result.runtime.module_host_env = Opt.some(@SanitizerEnv)
+    result.withTestBounds() # [G951] the Hello, and the authority's evaluations
 
   proc withChatter(
       dc: LcnDaemonConfig, more: seq[LcnAppModule] = @[]

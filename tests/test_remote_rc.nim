@@ -44,7 +44,7 @@ when defined(posix) or defined(windows):
   import logos_core/runtime/host
   from logos_core/runtime/hostsup import nil # compiles hostspawn.c
   import
-    ./support/[daemonbuild, daemonproc],
+    ./support/[daemonbuild, daemonproc, testbounds],
     logos_core/testing/[remotebuild, shortdir, slowdown, tls_fixtures],
     logos_sdk_common/testing/specdata
 
@@ -310,6 +310,7 @@ when defined(posix) or defined(windows):
     dc.policy.arm_Capability_authority.rules = rs
     if meter:
       dc.modules = Opt.some(@[meterModule(c.dir)])
+    dc.withTestBounds() # [G951] the Hello, and the authority's evaluations
     dc
 
   proc newCase(

@@ -61,7 +61,7 @@ when defined(posix) or defined(windows):
     ]
   from ../logos_daemon/compose import cliSocketPath
   import ../logos_daemon/cli/[cli_types, launcher]
-  import ./support/[clibuild, daemonbuild, daemonproc]
+  import ./support/[clibuild, daemonbuild, daemonproc, testbounds]
 
   const
     Load = when compileOption("mm", "refc"): 4 else: 1
@@ -640,6 +640,7 @@ when defined(posix) or defined(windows):
     dcA.runtime.shutdown_grace_ms = Opt.some(uint32(Patience * 1000))
     dcA.cli = Opt.some(LcnDcCli(artifact: Opt.some(cliArt)))
     dcA.remote = Opt.some(LcnDcRemote(enabled: true))
+    dcA.withTestBounds() # [G951] each daemon's Hello and evaluation deadline
 
     var dcB = defaultDaemonConfig("assigned-by-init")
     dcB.runtime.module_host = Opt.some(hostExe)
@@ -657,6 +658,7 @@ when defined(posix) or defined(windows):
     var orchB = dcB.orchestration.get(LcnDcOrchestration())
     orchB.start = Opt.some(startB)
     dcB.orchestration = Opt.some(orchB)
+    dcB.withTestBounds() # [G951] as A's
     let lB = LcnRcRemoteListenerRecord(
       address: dcTlsAddr(result.portB), enabled: true, runtime_control_enabled: true
     )

@@ -42,7 +42,7 @@ when defined(posix) or defined(windows):
   from std/unicode import validateUtf8
   from logos_core/runtime/remotesup import cutMessage, ReplyMessageMax
   import
-    ./support/[daemonbuild, daemonproc, rchannel],
+    ./support/[daemonbuild, daemonproc, rchannel, testbounds],
     logos_core/testing/[remotebuild, shortdir, signals, slowdown, tls_fixtures]
   when defined(linux):
     import logos_core/coredumps
@@ -188,6 +188,7 @@ when defined(posix) or defined(windows):
         Opt.some(LcnDcRemoteSigning(kind: LcnDcRemoteSigningKind.Key_holder))
       remote.key_holder = Opt.some(keyholderProgram())
     dc.remote = Opt.some(remote)
+    dc.withTestBounds() # [G951] the Hello, and the authority's evaluations
     let path = result.dir / "config.cbor"
     writeFile(path, textOf(dc.encode.expect("an encoding")))
     check result.ctl("init", "--config", "@" & path).code == 0

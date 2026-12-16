@@ -39,6 +39,7 @@ from ../../logos_daemon/cli/wire import writeRequest, readReply
 from logos_core/runtime/authscopes import caRoots, AuthorityModule
 import logos_sdk_common/testing/testdirs
 import ./clibuild, logos_core/testing/[kittree, modulehostbuild, shortdir, slowdown]
+import ./testbounds
 
 let liveTree =
   coreKitTreeOf(currentSourcePath().parentDir.parentDir / "test_lcn_call.nim")
@@ -279,6 +280,7 @@ proc newSession(shape = Shape()): Session =
   dc.runtime.stop_deadline_ms = Opt.some(uint32(shape.stopDeadlineMs))
   dc.runtime.shutdown_grace_ms = Opt.some(uint32(StopBoundMs))
   dc.transport = Opt.some(LcnAppTransport(hello_timeout_ms: Opt.some(uint32(HelloMs))))
+  dc.withTestBounds() # [G951] the evaluation deadline; `HelloMs` is longer and stays
   dc.modules = Opt.some(
     @[
       hosted(MeterInstance, "meter_module", meterRoot, meterLib, MeterState),
