@@ -55,12 +55,15 @@ when defined(posix) or defined(windows):
     MeterInstance = "meter-1"
     BeaconInstance = "beacon-1"
     ConsumerInstance = "cons-1"
-    RcTimedOut = "timed out waiting for remote Runtime Control response"
-    ConsumerRcTimedOut = "NOT_READY: " & RcTimedOut
-      ## the consumer fixture's form of it: a provider answers no NOT_READY, so
-      ## the fixture's is MODULE_ERROR with this message (`providerFailure`)
-    HelloTimedOut = "timed out waiting for remote Hello response"
-      ## core's TRANSPORT_ERROR message when a remote Hello does not come in time
+    BoundAnswers = [
+      ("NOT_READY", "timed out waiting for remote Runtime Control response"),
+      ("TRANSPORT_ERROR", "timed out waiting for remote Hello response"),
+    ]
+      ## [IMPL; G797, G951] the answers of the two bounds core keeps unscaled in a
+      ## logosd child: a facade refresh call past G797's 5 s cap, and a remote
+      ## session's Hello past the remote process's 10 s TLS handshake bound
+      ## (`defaultTlsConfig`, remote/target_core.nim), which no daemon or host
+      ## configuration sets
     RcTries = when Slow > 1: 3 else: 1
     CallTimeoutMs = 65_000 * Slow * Load
       ## [IMPL] logosctl's `--timeout` for a `call`: its 65 s default
@@ -440,33 +443,38 @@ when defined(posix) or defined(windows):
       toHex(metricsRoot),
     )
 
-  proc isRcTimeout(j: JsonNode): bool =
-    ## [IMPL; G797] exactly the answer of a facade refresh call that passed its
-    ## cap: NOT_READY with `RcTimedOut`, or, through the consumer fixture,
-    ## MODULE_ERROR with `ConsumerRcTimedOut`
-    (j{"code"}.getStr == "NOT_READY" and j{"message"}.getStr == RcTimedOut) or
-      (j{"code"}.getStr == "MODULE_ERROR" and j{"message"}.getStr == ConsumerRcTimedOut)
+  proc isBoundTimeout(j: JsonNode): bool =
+    ## [IMPL; G797, G951] exactly one of `BoundAnswers`, or, through the consumer
+    ## fixture, MODULE_ERROR with that answer's code and message in its message
+    ## (`providerFailure`: a provider answers neither code)
+    let code = j{"code"}.getStr
+    let message = j{"message"}.getStr
+    for (c, m) in BoundAnswers:
+      if (code == c and message == m) or
+          (code == "MODULE_ERROR" and message == c & ": " & m):
+        return true
+    false
 
-  proc isRcTimeout(raw: string): bool =
+  proc isBoundTimeout(raw: string): bool =
     ## `raw` is one JSON answer, and that one
     try:
-      isRcTimeout(parseJson(raw))
+      isBoundTimeout(parseJson(raw))
     except CatchableError:
       false
 
-  proc isHelloTimeout(j: JsonNode): bool =
-    ## [IMPL; G951] exactly the answer of a remote session whose Hello did not
-    ## come in time: TRANSPORT_ERROR with `HelloTimedOut`
-    j{"code"}.getStr == "TRANSPORT_ERROR" and j{"message"}.getStr == HelloTimedOut
-
-  proc triedOn(
-      what: string,
-      again: proc(j: JsonNode): bool {.nimcall.},
-      op: proc(): (int, JsonNode, string) {.closure.},
+  proc triedOnBound(
+      what: string, op: proc(): (int, JsonNode, string) {.closure.}
   ): (int, JsonNode, string) =
-    ## `op`, tried again while it fails with an answer `again` takes: `RcTries`
-    ## in all, within `Patience`, each failed try printed with its time and
-    ## answer. A plain build tries once; the last answer is the caller's.
+    ## [IMPL; G797, G951] One call from A that crosses to B (and on, in the
+    ## three-daemon case, to C), asked by a logosd child, whose own bounds for
+    ## it are core's unscaled ones (`BoundAnswers`): the case's hooks reach only
+    ## the daemon in this process. On a slow runner a sanitizer build can pass
+    ## them (daemon CI 49868371978, MSan, step 3's call; CI 49923899405, TSan,
+    ## the three-daemon case's `call --node b`). There, and only on exactly those
+    ## answers (`isBoundTimeout`), the call is tried again, as
+    ## `test_remote_e2e`'s `callNodeB` does for the remote Hello (e8517d2):
+    ## `RcTries` in all, within `Patience`, each failed try printed with its time
+    ## and answer. A plain build tries once; the last answer is the caller's.
     let until = getMonoTime() + initDuration(seconds = Patience)
     var tries = 0
     var took: seq[int64] ## each try's milliseconds
@@ -475,39 +483,13 @@ when defined(posix) or defined(windows):
       result = op()
       took.add (getMonoTime() - started).inMilliseconds
       inc tries
-      if result[0] == 0 or not again(result[1]) or tries >= RcTries or
+      if result[0] == 0 or not isBoundTimeout(result[1]) or tries >= RcTries or
           getMonoTime() >= until:
         break
       let failed = "try " & $tries & " (exit " & $result[0] & ", " & $took[^1] & " ms)"
       echo "  ", what, ", ", failed, ": ", result[2]
     let count = $tries & (if tries == 1: " try" else: " tries")
     echo "  ", what, ": ", count, ", ", took.join(" + "), " ms"
-
-  proc triedOnRcTimeout(
-      what: string, op: proc(): (int, JsonNode, string) {.closure.}
-  ): (int, JsonNode, string) =
-    ## [IMPL; G797] One call through A's facade that crosses to B (and on, in
-    ## the three-daemon case, to C), asked by a logosd child. A facade's
-    ## refresh waits G797's 5 s cap for each of its calls to the target; a logosd
-    ## child has no test setting for it (the case's hooks reach only the daemon in
-    ## this process), and on a slow runner a sanitizer build can pass it (daemon CI
-    ## 49868371978, MSan, step 3's call). There, and only on exactly that answer
-    ## (`isRcTimeout`), the call is tried again (`triedOn`), as
-    ## `test_remote_e2e`'s `callNodeB` does for the remote Hello (e8517d2).
-    triedOn(what, isRcTimeout, op)
-
-  proc triedOnHelloTimeout(
-      what: string, op: proc(): (int, JsonNode, string) {.closure.}
-  ): (int, JsonNode, string) =
-    ## [IMPL; G951] One call from A that opens new remote sessions, asked by a
-    ## logosd child. A remote session's Hello waits core's 10 s, the remote
-    ## process's TLS handshake bound (`defaultTlsConfig`, remote/target_core.nim),
-    ## which no daemon or host configuration sets, and on a slow runner a
-    ## sanitizer build can pass it (daemon CI 49923899405, TSan, the three-daemon
-    ## case's `call --node b`). There, and only on exactly that answer
-    ## (TRANSPORT_ERROR with `HelloTimedOut`), the call is tried again
-    ## (`triedOn`), as `test_remote_e2e`'s `callNodeB` does.
-    triedOn(what, isHelloTimeout, op)
 
   # In-process log capture for the payload-path proof -------------------------------------
 
@@ -815,7 +797,7 @@ when defined(posix) or defined(windows):
       check "remote-state-unknown" in rdTxt.stdout
 
       # 3. `logosctl call` through newly started local facade triggers refresh -> ready!
-      let (cCode, cJson, cRaw) = triedOnRcTimeout(
+      let (cCode, cJson, cRaw) = triedOnBound(
         "step 3's call",
         proc(): (int, JsonNode, string) =
           ctlJson(
@@ -844,11 +826,12 @@ when defined(posix) or defined(windows):
       check descCode == 0
       check descJson{"result", "mode"}.getStr == "remote-transport"
 
-      # [IMPL; G797] The subscribe opens a route of its own through the facade,
-      # and so refreshes it as step 3's call does; a readiness check first would
-      # not help, since it does not refresh. A subscriber that ended on exactly
-      # that timeout (`isRcTimeout`) is spawned again, as `triedOnRcTimeout`
-      # tries a call: `RcTries` in all, within `Patience`, each such end printed.
+      # [IMPL; G797, G951] The subscribe opens a route of its own through the
+      # facade, and so refreshes it as step 3's call does; a readiness check first
+      # would not help, since it does not refresh. A subscriber that ended on
+      # exactly one of `BoundAnswers` (`isBoundTimeout`) is spawned again, as
+      # `triedOnBound` tries a call: `RcTries` in all, within `Patience`, each such
+      # end printed.
       let subFirst = getMonoTime()
       var subExit = -1
       var subOut = ""
@@ -881,7 +864,7 @@ when defined(posix) or defined(windows):
           subExit = waitExit(subChild, StopMs)
         subOut = readFile(subChild.outPath)
         checkpoint subOut & readFile(subChild.errPath)
-        if subExit == 0 or not isRcTimeout(subOut) or subTries >= RcTries or
+        if subExit == 0 or not isBoundTimeout(subOut) or subTries >= RcTries or
             getMonoTime() - subFirst >= initDuration(seconds = Patience):
           break
         echo "  step 4's subscribe, try ",
@@ -891,7 +874,7 @@ when defined(posix) or defined(windows):
       check "\"value\":150" in subOut
 
       # 5. Hosted consumer on A calls B through local facade
-      let (hcCode, _, hcRaw) = triedOnRcTimeout(
+      let (hcCode, _, hcRaw) = triedOnBound(
         "step 5's consumer call",
         proc(): (int, JsonNode, string) =
           driveConsumer(p.sA, p.base, 1),
@@ -1002,8 +985,9 @@ when defined(posix) or defined(windows):
         check ctl(
           p.sA, p.base, "module", "start", "meter_module", "--provider", "fac-meter"
         ).code == 0
-        # [IMPL; G797] A asks, a child: the raised bounds are B's, in this process.
-        let (h2Code, _, h2Raw) = triedOnRcTimeout(
+        # [IMPL; G797, G951] A asks, a child: the raised bounds are B's, in this
+        # process.
+        let (h2Code, _, h2Raw) = triedOnBound(
           "step 6's consumer call, B in this process",
           proc(): (int, JsonNode, string) =
             driveConsumer(p.sA, p.base, 1),
@@ -1054,7 +1038,7 @@ when defined(posix) or defined(windows):
       check rd0Json{"result", "failure"}.getStr == "remote-state-unknown"
 
       # 2. Call refreshes facade -> ready
-      let (c1Code, c1Json, c1Raw) = triedOnRcTimeout(
+      let (c1Code, c1Json, c1Raw) = triedOnBound(
         "the staleness case, step 2's call",
         proc(): (int, JsonNode, string) =
           ctlJson(
@@ -1084,7 +1068,7 @@ when defined(posix) or defined(windows):
       check rdStaleJson{"result", "failure"}.getStr == "remote-state-unknown"
 
       # 4. Fresh call restores ready and clears failure
-      let (c2Code, c2Json, c2Raw) = triedOnRcTimeout(
+      let (c2Code, c2Json, c2Raw) = triedOnBound(
         "the staleness case, step 4's call",
         proc(): (int, JsonNode, string) =
           ctlJson(
@@ -1110,9 +1094,10 @@ when defined(posix) or defined(windows):
       check waitInstanceState(p.sB, p.base, MeterInstance, "unloaded")
       # Wait > TTL so lcn_call probes fresh state (or route ended when B stopped meter-1)
       sleep(expireWaitMs)
-      # [IMPL; G797] This call must fail, as `remote-stopped`: a refresh timeout
-      # would leave `remote-state-unknown` instead, so it alone is tried again.
-      let (cStopCode, _, cStopRaw) = triedOnRcTimeout(
+      # [IMPL; G797, G951] This call must fail, as `remote-stopped`: a refresh or
+      # Hello timeout would leave `remote-state-unknown` instead, so only those are
+      # tried again.
+      let (cStopCode, _, cStopRaw) = triedOnBound(
         "the staleness case, step 5's call",
         proc(): (int, JsonNode, string) =
           ctlJson(
@@ -1135,7 +1120,7 @@ when defined(posix) or defined(windows):
         p.sB, p.base, "module", "start", "meter_module", "--instance", MeterInstance
       ).code == 0
       check waitProvidersReady(p.sB, p.base, @[MeterInstance]).isOk
-      let (c3Code, c3Json, c3Raw) = triedOnRcTimeout(
+      let (c3Code, c3Json, c3Raw) = triedOnBound(
         "the staleness case, step 6's call",
         proc(): (int, JsonNode, string) =
           ctlJson(
@@ -1451,7 +1436,7 @@ when defined(posix) or defined(windows):
       check waitProvidersReady(sA, base, @[ConsumerInstance]).isOk
 
       # Part 3a: Local facade on A pointing to B's exported facade -> resolves transparently to C!
-      let (o1Code, _, o1Raw) = triedOnRcTimeout(
+      let (o1Code, _, o1Raw) = triedOnBound(
         "the three-daemon case's first consumer call",
         proc(): (int, JsonNode, string) =
           driveConsumer(sA, base, 1),
@@ -1484,7 +1469,7 @@ when defined(posix) or defined(windows):
       check startBFac.code == 0
 
       # Part 3b: `lcn_call --node b` receives B's continuation (`TXT-0188`) and follows it to node `c`
-      let (rcCallCode, rcCallJson, rcCallRaw) = triedOnHelloTimeout(
+      let (rcCallCode, rcCallJson, rcCallRaw) = triedOnBound(
         "the three-daemon case's call --node b",
         proc(): (int, JsonNode, string) =
           ctlJson(sA, base, "call", "meter_module", "read", "channel=9", "--node", "b"),
