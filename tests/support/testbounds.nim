@@ -35,8 +35,9 @@ proc withTestBounds*(dc: var LcnDaemonConfig) =
   ## `transport.hello_timeout_ms` is at least `HelloBoundMs`, the rest of
   ## `transport` as it is; under a capability-authority policy,
   ## `evaluation_deadline_ms` is at least `EvaluationDeadlineMs`. A longer value
-  ## already set stays. Call it after the policy's kind is chosen: a policy
-  ## replaced afterwards has core's 5 s again.
+  ## already set stays; a shorter one is raised without a word, so a test of
+  ## either limit itself sets its value after this call. Call it after the
+  ## policy's kind is chosen: a policy replaced afterwards has core's 5 s again.
   var t = dc.transport.get(LcnAppTransport())
   t.hello_timeout_ms = Opt.some(max(t.hello_timeout_ms.get(0), uint32(HelloBoundMs)))
   dc.transport = Opt.some(t)
