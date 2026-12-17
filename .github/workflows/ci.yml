@@ -211,7 +211,10 @@ jobs:
         os: [windows-2025]
         shard: [1, 2, 3, 4]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    # [IMPL] 120 minutes, as the nimble jobs': run 50062228232 (fe6f649) stopped shard 3 at the
+    # former 90 inside test_logosd_pkg_selection, which took 70 minutes of it there and 53 in run
+    # 49923899405 (585c90f) on a faster runner. Its UI-app cases are test_logosd_pkg_ui since.
+    timeout-minutes: 120
     defaults:
       run:
         shell: pwsh
