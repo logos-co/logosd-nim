@@ -59,15 +59,22 @@ when defined(posix) or defined(windows):
     BoundAnswers = [
       ("NOT_READY", "timed out waiting for remote Runtime Control response"),
       ("TRANSPORT_ERROR", "timed out waiting for remote Hello response"),
+      ("NOT_READY", "timed out waiting for remote Hello response"),
     ]
-      ## [IMPL; G797, G951] the answers of the two bounds core keeps unscaled in a
-      ## logosd child: a facade refresh call past G797's 5 s cap, and a remote
-      ## session's Hello past the remote process's 10 s TLS handshake bound
-      ## (`defaultTlsConfig`, remote/target_core.nim), which no daemon or host
-      ## configuration sets
+      ## [IMPL; G797, G951] the answers of two bounds core keeps unscaled: a
+      ## facade refresh call past G797's 5 s cap (raised by this process's hooks
+      ## for its own daemon only), and a Hello past the remote process's 10 s TLS
+      ## handshake bound (`defaultTlsConfig`, remote/target_core.nim), which no
+      ## daemon or host configuration sets and no hook reaches. A Hello timeout is
+      ## TRANSPORT_ERROR on a route's session or `connect_remote`, and NOT_READY on
+      ## the Runtime Control connection a facade's refresh opens at each hop
+      ## (core remotesrc `connectRefused`). Core keeps other limits unscaled too
+      ## (a connection's open, 15 s; the target process's start, 10 s; a
+      ## handshake's own "no answer within 10000 ms"); they are not retried until
+      ## a run shows one.
     RcTries = when Slow > 1: 3 else: 1
     CallTimeoutMs = 65_000 * Slow * Load
-      ## [IMPL] logosctl's `--timeout` for a `call`: its 65 s default
+      ## [IMPL] logosctl's `--timeout` for a `call` or `describe`: its 65 s default
       ## (`DefaultTimeoutMs`), scaled as the suite's other bounds are. It bounds
       ## lcn_call's activation and the call together, the call getting what is
       ## left, and a daemon's first call starts its lcn_call. A local TSan run
@@ -334,7 +341,7 @@ when defined(posix) or defined(windows):
       s: Session, dir: string, args: varargs[string]
   ): (int, JsonNode, string) =
     var full = @["--session-dir", s.dir, "--json"]
-    if args.len > 0 and args[0] == "call":
+    if args.len > 0 and args[0] in ["call", "describe"]:
       full.add ["--timeout", $CallTimeoutMs]
     let r = runOnce(ctlExe, full & @args, dir, timeoutMs = ReadyMs)
     let j =
@@ -468,15 +475,16 @@ when defined(posix) or defined(windows):
       what: string, op: proc(): (int, JsonNode, string) {.closure.}
   ): (int, JsonNode, string) =
     ## [IMPL; G797, G951] One call from A that crosses to B (and on, in the
-    ## three-daemon case, to C), asked by a logosd child, whose own bounds for
-    ## it are core's unscaled ones (`BoundAnswers`): the case's hooks reach only
-    ## the daemon in this process. On a slow runner a sanitizer build can pass
-    ## them (daemon CI 49868371978, MSan, step 3's call; CI 49923899405, TSan,
-    ## the three-daemon case's `call --node b`). There, and only on exactly those
+    ## three-daemon case, to C), within bounds core keeps unscaled
+    ## (`BoundAnswers`). On a slow runner a sanitizer build can pass them
+    ## (daemon CI 49868371978, MSan, step 3's call; CI 49923899405, TSan, the
+    ## three-daemon case's `call --node b`). There, and only on exactly those
     ## answers (`isBoundTimeout`), the call is tried again, as
     ## `test_remote_e2e`'s `callNodeB` does for the remote Hello (e8517d2):
     ## `RcTries` in all, within `Patience`, each failed try printed with its time
-    ## and answer. A plain build tries once; the last answer is the caller's.
+    ## and answer. A plain build tries once; the last answer is the caller's. A
+    ## try that passes quickly right after one that waited a full bound points
+    ## at a lost Hello or answer, not a slow one.
     let until = getMonoTime() + initDuration(seconds = Patience)
     var tries = 0
     var took: seq[int64] ## each try's milliseconds
@@ -934,7 +942,15 @@ when defined(posix) or defined(windows):
         check ctl(
           p.sA, p.base, "module", "start", "meter_module", "--provider", "fac-meter"
         ).code == 0
-        check driveConsumer(p.sA, p.base, 1)[0] == 0
+        # [IMPL; G951] A in this process: the hooks raise its refresh cap and
+        # open, but no hook reaches the Hello.
+        let (h1Code, _, h1Raw) = triedOnBound(
+          "step 6's consumer call, A in this process",
+          proc(): (int, JsonNode, string) =
+            driveConsumer(p.sA, p.base, 1),
+        )
+        checkpoint h1Raw
+        check h1Code == 0
 
         traceMarkers(marks)
         let (p3Code, _, p3Raw) = driveConsumer(p.sA, p.base, 3)
@@ -1011,8 +1027,11 @@ when defined(posix) or defined(windows):
 
     test "NL-07 state transitions, staleness TTL, target stop/restart, target crash and facade stop":
       let ttlMs =
-        when defined(msan):
-          30_000'u32
+        when defined(msan) or defined(tsan):
+          # The readiness after a call is a second logosctl's, and on a sanitizer
+          # CI runner one took 15 to 60 s: 30 s went stale between them in the
+          # two-daemon case (daemon CI 49923899405, MSan; `FreshMs`).
+          90_000'u32
         elif defined(windows) or defined(asan):
           # The readiness after a call is a second logosctl's, and a debug build's
           # load alone takes 2.1 s on Windows: with 3 s the state was stale each
@@ -1482,27 +1501,46 @@ when defined(posix) or defined(windows):
       check rcCallJson{"result", "reading", "value"}.getBiggestInt == 90
 
       # `lcn_call subscribe --node b` also follows B's continuation to node `c`!
-      let subB = spawnChild(
-        ctlExe,
-        @[
-          "--session-dir", sA.dir, "--json", "subscribe", "meter_module", "changed",
-          "--node", "b", "--count", "1",
-        ],
-        base,
-        "sub-node-b",
-      )
+      # [IMPL; G951] Its route is a new one, and so is its session: a subscriber
+      # that ended on exactly one of `BoundAnswers` is spawned again, as step 4's.
+      let subBFirst = getMonoTime()
       var subBExit = -1
-      let subBUntil = getMonoTime() + initDuration(milliseconds = StopMs)
-      while subBExit < 0 and getMonoTime() < subBUntil:
-        let (trigCode, _, trigRaw) =
-          ctlJson(sA, base, "call", "meter_module", "read", "channel=15", "--node", "c")
-        checkpoint trigRaw
-        check trigCode == 0
-        subBExit = waitExit(subB, 250)
-      if subBExit < 0:
-        subBExit = waitExit(subB, StopMs)
-      let subBOut = readFile(subB.outPath)
-      checkpoint subBOut & readFile(subB.errPath)
+      var subBOut = ""
+      var subBTries = 0
+      while true:
+        inc subBTries
+        let subB = spawnChild(
+          ctlExe,
+          @[
+            "--session-dir", sA.dir, "--json", "subscribe", "meter_module", "changed",
+            "--node", "b", "--count", "1",
+          ],
+          base,
+          if subBTries == 1:
+            "sub-node-b"
+          else:
+            "sub-node-b-" & $subBTries,
+        )
+        subBExit = -1
+        let subBUntil = getMonoTime() + initDuration(milliseconds = StopMs)
+        while subBExit < 0 and getMonoTime() < subBUntil:
+          let (trigCode, _, trigRaw) = ctlJson(
+            sA, base, "call", "meter_module", "read", "channel=15", "--node", "c"
+          )
+          checkpoint trigRaw
+          check trigCode == 0
+          subBExit = waitExit(subB, 250)
+        if subBExit < 0:
+          subBExit = waitExit(subB, StopMs)
+        subBOut = readFile(subB.outPath)
+        checkpoint subBOut & readFile(subB.errPath)
+        if subBExit == 0 or not isBoundTimeout(subBOut) or subBTries >= RcTries or
+            getMonoTime() - subBFirst >= initDuration(seconds = Patience):
+          break
+        echo "  the three-daemon case's subscribe --node b, try ",
+          subBTries, " (exit ", subBExit, "): ", subBOut.strip
+      echo "  the three-daemon case's subscribe --node b: ",
+        subBTries, (if subBTries == 1: " try" else: " tries")
       check subBExit == 0
       check "\"value\":150" in subBOut
 
@@ -1520,8 +1558,11 @@ when defined(posix) or defined(windows):
 
       let dA2 = startLogosd(sA, base, "logosd-a-noc")
       check waitReady(sA, base, dA2)
-      let (refCode, _, refRaw) =
-        ctlJson(sA, base, "call", "meter_module", "read", "channel=9", "--node", "b")
+      let (refCode, _, refRaw) = triedOnBound(
+        "the three-daemon case's call --node b after A's restart",
+        proc(): (int, JsonNode, string) =
+          ctlJson(sA, base, "call", "meter_module", "read", "channel=9", "--node", "b"),
+      )
       checkpoint refRaw
       check refCode == 1
       check "add that Runtime as a node" in refRaw
@@ -1542,8 +1583,11 @@ when defined(posix) or defined(windows):
       check waitInstanceState(p.sB, p.base, BeaconInstance, "ready")
 
       # Warm up lcn_call and its `--node b` connection before spawning `events`.
-      let (wCode, _, wRaw) =
-        ctlJson(p.sA, p.base, "describe", "meter_module", "--node", "b")
+      let (wCode, _, wRaw) = triedOnBound(
+        "the events case's describe --node b",
+        proc(): (int, JsonNode, string) =
+          ctlJson(p.sA, p.base, "describe", "meter_module", "--node", "b"),
+      )
       checkpoint wRaw
       check wCode == 0
 
