@@ -56,6 +56,9 @@ when defined(posix) or defined(windows):
     BeaconInstance = "beacon-1"
     ConsumerInstance = "cons-1"
     RcTimedOut = "timed out waiting for remote Runtime Control response"
+    ConsumerRcTimedOut = "NOT_READY: " & RcTimedOut
+      ## the consumer fixture's form of it: a provider answers no NOT_READY, so
+      ## the fixture's is MODULE_ERROR with this message (`providerFailure`)
     HelloTimedOut = "timed out waiting for remote Hello response"
       ## core's TRANSPORT_ERROR message when a remote Hello does not come in time
     RcTries = when Slow > 1: 3 else: 1
@@ -428,8 +431,10 @@ when defined(posix) or defined(windows):
 
   proc isRcTimeout(j: JsonNode): bool =
     ## [IMPL; G797] exactly the answer of a facade refresh call that passed its
-    ## cap: NOT_READY with `RcTimedOut`
-    j{"code"}.getStr == "NOT_READY" and j{"message"}.getStr == RcTimedOut
+    ## cap: NOT_READY with `RcTimedOut`, or, through the consumer fixture,
+    ## MODULE_ERROR with `ConsumerRcTimedOut`
+    (j{"code"}.getStr == "NOT_READY" and j{"message"}.getStr == RcTimedOut) or
+      (j{"code"}.getStr == "MODULE_ERROR" and j{"message"}.getStr == ConsumerRcTimedOut)
 
   proc isRcTimeout(raw: string): bool =
     ## `raw` is one JSON answer, and that one
@@ -476,7 +481,7 @@ when defined(posix) or defined(windows):
     ## child has no test setting for it (the case's hooks reach only the daemon in
     ## this process), and on a slow runner a sanitizer build can pass it (daemon CI
     ## 49868371978, MSan, step 3's call). There, and only on exactly that answer
-    ## (NOT_READY with `RcTimedOut`), the call is tried again (`triedOn`), as
+    ## (`isRcTimeout`), the call is tried again (`triedOn`), as
     ## `test_remote_e2e`'s `callNodeB` does for the remote Hello (e8517d2).
     triedOn(what, isRcTimeout, op)
 

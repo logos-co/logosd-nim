@@ -13,6 +13,10 @@
 ## - `configure(limit = 4)`: releases the open route handle cleanly.
 ## - `snapshot()`: returns the last observed `meter.reading.value`.
 ##
+## `configure` fails only as a provider may (`providerFailure`): any other status
+## from its own work is MODULE_ERROR, with that status's code and message in the
+## message ("NOT_READY: timed out waiting for remote Runtime Control response").
+##
 ## All cross-thread state sits in C-allocated shared memory (`SharedConsumer`)
 ## guarded by a `Lock` / `Atomic` so this module runs safely under both
 ## `--mm:orc` and `--mm:refc`.
@@ -178,9 +182,26 @@ proc openAndCall(
   s.lastValue.store(ans.reading.value)
   ok()
 
-proc `configure`(
+func providerFailure(f: InvocationFailure): InvocationFailure =
+  ## [SPEC INTERFACE l.3306-3311; IMPL] A provider answers LOGOS_OK,
+  ## METHOD_NOT_FOUND, INVALID_PARAMS or MODULE_ERROR. Any other status from
+  ## this fixture's own work (its Runtime Control call, its route's call, or "no
+  ## open facade route") would reach the caller as MODULE_ERROR with no message
+  ## (`providerChecked`), and a test could not tell a facade refresh that passed
+  ## G797's cap from any other failure. It is MODULE_ERROR here, its code and
+  ## message kept in the message.
+  if providerStatusAllowed(f.code, cancelKnown = false):
+    return f
+  let said =
+    if f.message.isSome:
+      ": " & f.message.get
+    else:
+      ""
+  failure(ecModule, $f.code & said)
+
+proc act(
     m: FacadeConsumer, request: SensorNSControlConfigureRequest
-): Result[SensorNSControlConfigureResponse, InvocationFailure] =
+): Result[void, InvocationFailure] =
   let s = m.shared
   withLock s.lock:
     case request.settings.limit
@@ -200,6 +221,14 @@ proc `configure`(
       releaseOpenRoute(s)
     else:
       return err(failure(ecInvalidParams, "unknown action limit"))
+  ok()
+
+proc `configure`(
+    m: FacadeConsumer, request: SensorNSControlConfigureRequest
+): Result[SensorNSControlConfigureResponse, InvocationFailure] =
+  let r = act(m, request)
+  if r.isErr:
+    return err(providerFailure(r.error))
   ok(SensorNSControlConfigureResponse())
 
 proc `snapshot`(
