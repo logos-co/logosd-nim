@@ -13,9 +13,9 @@
 ## - `configure(limit = 4)`: releases the open route handle cleanly.
 ## - `snapshot()`: returns the last observed `meter.reading.value`.
 ##
-## `configure` fails only as a provider may (`providerFailure`): any other status
-## from its own work is MODULE_ERROR, with that status's code and message in the
-## message ("NOT_READY: timed out waiting for remote Runtime Control response").
+## `configure` fails only as a provider may (`providerFailure`): a failure of its
+## own work is MODULE_ERROR, with that failure's code and message in the message
+## ("NOT_READY: timed out waiting for remote Runtime Control response").
 ##
 ## All cross-thread state sits in C-allocated shared memory (`SharedConsumer`)
 ## guarded by a `Lock` / `Atomic` so this module runs safely under both
@@ -188,9 +188,11 @@ func providerFailure(f: InvocationFailure): InvocationFailure =
   ## this fixture's own work (its Runtime Control call, its route's call, or "no
   ## open facade route") would reach the caller as MODULE_ERROR with no message
   ## (`providerChecked`), and a test could not tell a facade refresh that passed
-  ## G797's cap from any other failure. It is MODULE_ERROR here, its code and
-  ## message kept in the message.
-  if providerStatusAllowed(f.code, cancelKnown = false):
+  ## G797's cap from any other failure; an inner INVALID_PARAMS or
+  ## METHOD_NOT_FOUND passed on would say this `configure` request was wrong.
+  ## Every such failure is MODULE_ERROR here, its code and message kept in the
+  ## message (text for people and this fixture's own test, INTERFACE l.3274-3275).
+  if f.code == ecModule:
     return f
   let said =
     if f.message.isSome:
@@ -220,12 +222,14 @@ proc act(
     of 4'u64:
       releaseOpenRoute(s)
     else:
-      return err(failure(ecInvalidParams, "unknown action limit"))
+      discard # `configure` refuses any other limit first
   ok()
 
 proc `configure`(
     m: FacadeConsumer, request: SensorNSControlConfigureRequest
 ): Result[SensorNSControlConfigureResponse, InvocationFailure] =
+  if request.settings.limit notin 1'u64 .. 4'u64:
+    return err(failure(ecInvalidParams, "unknown action limit"))
   let r = act(m, request)
   if r.isErr:
     return err(providerFailure(r.error))
