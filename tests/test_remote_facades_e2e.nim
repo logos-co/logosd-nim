@@ -62,6 +62,14 @@ when defined(posix) or defined(windows):
     HelloTimedOut = "timed out waiting for remote Hello response"
       ## core's TRANSPORT_ERROR message when a remote Hello does not come in time
     RcTries = when Slow > 1: 3 else: 1
+    CallTimeoutMs = 65_000 * Slow * Load
+      ## [IMPL] logosctl's `--timeout` for a `call`: its 65 s default
+      ## (`DefaultTimeoutMs`), scaled as the suite's other bounds are. It bounds
+      ## lcn_call's activation and the call together, the call getting what is
+      ## left, and a daemon's first call starts its lcn_call. A local TSan run
+      ## under load: the three-daemon case's first consumer call answered TIMEOUT
+      ## after 166 s, its provider still working; daemon CI 49923899405, MSan:
+      ## step 3's second try took 61.5 s.
     FreshMs = uint32(Patience * 1000)
       ## [IMPL] a facade's `facade_freshness_ms` where a case sets none: a refresh
       ## stays fresh for one of the suite's steps (`Patience`), as the suite's other
@@ -72,6 +80,8 @@ when defined(posix) or defined(windows):
 
   static:
     doAssert FreshMs <= 3_600_000 # core's `MaxFacadeFreshnessMs`
+    doAssert CallTimeoutMs <= 3_600_000 # logosctl's most for `--timeout`
+    doAssert CallTimeoutMs < ReadyMs # `ctlJson`'s bound on the process
 
   let
     e2eTree = coreKitTreeOf(currentSourcePath())
@@ -319,9 +329,10 @@ when defined(posix) or defined(windows):
   proc ctlJson(
       s: Session, dir: string, args: varargs[string]
   ): (int, JsonNode, string) =
-    let r = runOnce(
-      ctlExe, @["--session-dir", s.dir, "--json"] & @args, dir, timeoutMs = ReadyMs
-    )
+    var full = @["--session-dir", s.dir, "--json"]
+    if args.len > 0 and args[0] == "call":
+      full.add ["--timeout", $CallTimeoutMs]
+    let r = runOnce(ctlExe, full & @args, dir, timeoutMs = ReadyMs)
     let j =
       try:
         parseJson(r.stdout)
