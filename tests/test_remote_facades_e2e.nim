@@ -57,6 +57,16 @@ when defined(posix) or defined(windows):
     ConsumerInstance = "cons-1"
     RcTimedOut = "timed out waiting for remote Runtime Control response"
     RcTries = when Slow > 1: 3 else: 1
+    FreshMs = uint32(Patience * 1000)
+      ## [IMPL] a facade's `facade_freshness_ms` where a case sets none: a refresh
+      ## stays fresh for one of the suite's steps (`Patience`), as the suite's other
+      ## bounds are scaled, not core's 30 s (`DefaultFacadeFreshnessMs`). Daemon CI
+      ## 49923899405, MSan: step 3's readiness, a second logosctl's after the call
+      ## that refreshed, came more than 30 s after the refresh and read
+      ## `remote-state-unknown`. The staleness case sets its own.
+
+  static:
+    doAssert FreshMs <= 3_600_000 # core's `MaxFacadeFreshnessMs`
 
   let
     e2eTree = coreKitTreeOf(currentSourcePath())
@@ -493,7 +503,7 @@ when defined(posix) or defined(windows):
   proc buildTwoNode(
       facadeId = "fac-meter",
       facadeStarted = false,
-      freshnessMs = Opt.none(uint32),
+      freshnessMs = Opt.some(FreshMs),
       withConsumer = false,
       withUnexportedBeacon = false,
   ): TwoNode =
