@@ -56,6 +56,8 @@ when defined(posix) or defined(windows):
     BeaconInstance = "beacon-1"
     ConsumerInstance = "cons-1"
     RcTimedOut = "timed out waiting for remote Runtime Control response"
+    HelloTimedOut = "timed out waiting for remote Hello response"
+      ## core's TRANSPORT_ERROR message when a remote Hello does not come in time
     RcTries = when Slow > 1: 3 else: 1
     FreshMs = uint32(Patience * 1000)
       ## [IMPL] a facade's `facade_freshness_ms` where a case sets none: a refresh
@@ -436,6 +438,35 @@ when defined(posix) or defined(windows):
     except CatchableError:
       false
 
+  proc isHelloTimeout(j: JsonNode): bool =
+    ## [IMPL; G951] exactly the answer of a remote session whose Hello did not
+    ## come in time: TRANSPORT_ERROR with `HelloTimedOut`
+    j{"code"}.getStr == "TRANSPORT_ERROR" and j{"message"}.getStr == HelloTimedOut
+
+  proc triedOn(
+      what: string,
+      again: proc(j: JsonNode): bool {.nimcall.},
+      op: proc(): (int, JsonNode, string) {.closure.},
+  ): (int, JsonNode, string) =
+    ## `op`, tried again while it fails with an answer `again` takes: `RcTries`
+    ## in all, within `Patience`, each failed try printed with its time and
+    ## answer. A plain build tries once; the last answer is the caller's.
+    let until = getMonoTime() + initDuration(seconds = Patience)
+    var tries = 0
+    var took: seq[int64] ## each try's milliseconds
+    while true:
+      let started = getMonoTime()
+      result = op()
+      took.add (getMonoTime() - started).inMilliseconds
+      inc tries
+      if result[0] == 0 or not again(result[1]) or tries >= RcTries or
+          getMonoTime() >= until:
+        break
+      let failed = "try " & $tries & " (exit " & $result[0] & ", " & $took[^1] & " ms)"
+      echo "  ", what, ", ", failed, ": ", result[2]
+    let count = $tries & (if tries == 1: " try" else: " tries")
+    echo "  ", what, ": ", count, ", ", took.join(" + "), " ms"
+
   proc triedOnRcTimeout(
       what: string, op: proc(): (int, JsonNode, string) {.closure.}
   ): (int, JsonNode, string) =
@@ -445,25 +476,22 @@ when defined(posix) or defined(windows):
     ## child has no test setting for it (the case's hooks reach only the daemon in
     ## this process), and on a slow runner a sanitizer build can pass it (daemon CI
     ## 49868371978, MSan, step 3's call). There, and only on exactly that answer
-    ## (NOT_READY with `RcTimedOut`), the call is tried again, as
-    ## `test_remote_e2e`'s `callNodeB` does for the remote Hello (e8517d2):
-    ## `RcTries` in all, within `Patience`, each failed try printed with its time
-    ## and answer. A plain build tries once; the last answer is the caller's.
-    let until = getMonoTime() + initDuration(seconds = Patience)
-    var tries = 0
-    var took: seq[int64] ## each try's milliseconds
-    while true:
-      let started = getMonoTime()
-      result = op()
-      took.add (getMonoTime() - started).inMilliseconds
-      inc tries
-      if result[0] == 0 or not isRcTimeout(result[1]) or tries >= RcTries or
-          getMonoTime() >= until:
-        break
-      let failed = "try " & $tries & " (exit " & $result[0] & ", " & $took[^1] & " ms)"
-      echo "  ", what, ", ", failed, ": ", result[2]
-    let count = $tries & (if tries == 1: " try" else: " tries")
-    echo "  ", what, ": ", count, ", ", took.join(" + "), " ms"
+    ## (NOT_READY with `RcTimedOut`), the call is tried again (`triedOn`), as
+    ## `test_remote_e2e`'s `callNodeB` does for the remote Hello (e8517d2).
+    triedOn(what, isRcTimeout, op)
+
+  proc triedOnHelloTimeout(
+      what: string, op: proc(): (int, JsonNode, string) {.closure.}
+  ): (int, JsonNode, string) =
+    ## [IMPL; G951] One call from A that opens new remote sessions, asked by a
+    ## logosd child. A remote session's Hello waits core's 10 s, the remote
+    ## process's TLS handshake bound (`defaultTlsConfig`, remote/target_core.nim),
+    ## which no daemon or host configuration sets, and on a slow runner a
+    ## sanitizer build can pass it (daemon CI 49923899405, TSan, the three-daemon
+    ## case's `call --node b`). There, and only on exactly that answer
+    ## (TRANSPORT_ERROR with `HelloTimedOut`), the call is tried again
+    ## (`triedOn`), as `test_remote_e2e`'s `callNodeB` does.
+    triedOn(what, isHelloTimeout, op)
 
   # In-process log capture for the payload-path proof -------------------------------------
 
@@ -1440,8 +1468,11 @@ when defined(posix) or defined(windows):
       check startBFac.code == 0
 
       # Part 3b: `lcn_call --node b` receives B's continuation (`TXT-0188`) and follows it to node `c`
-      let (rcCallCode, rcCallJson, rcCallRaw) =
-        ctlJson(sA, base, "call", "meter_module", "read", "channel=9", "--node", "b")
+      let (rcCallCode, rcCallJson, rcCallRaw) = triedOnHelloTimeout(
+        "the three-daemon case's call --node b",
+        proc(): (int, JsonNode, string) =
+          ctlJson(sA, base, "call", "meter_module", "read", "channel=9", "--node", "b"),
+      )
       checkpoint rcCallRaw
       check rcCallCode == 0
       check rcCallJson{"result", "label"}.getStr == "ch9"
