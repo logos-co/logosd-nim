@@ -69,11 +69,11 @@ when defined(posix) or defined(windows):
     CtlRunMs = 120_000 * Slow ## one logosctl run, ended past it
     CtlTimeout = $(100_000 * Slow)
       ## [IMPL] logosctl's --timeout for `ctl` and `call`, which run every install here, as
-      ## test_local_store's and test_logosd_pkg_selection's: scaled as the waits here are
-      ## and under `CtlRunMs`, so a late command ends with logosctl's own answer. Its 65 s
-      ## default is the command's whole call deadline (DAEMON.md §7a, §14), which an
-      ## install under a sanitizer can pass (daemon CI 47473516117, tsan 1/2, in
-      ## test_logosd_pkg_selection).
+      ## test_local_store's and the package-selection suites' (support/pkgselcase): scaled
+      ## as the waits here are and under `CtlRunMs`, so a late command ends with logosctl's
+      ## own answer. Its 65 s default is the command's whole call deadline (DAEMON.md §7a,
+      ## §14), which an install under a sanitizer can pass (daemon CI 47473516117, tsan 1/2,
+      ## in test_logosd_pkg_selection).
     RestartInitialMs = 200
       ## [IMPL] The operator's restart policy in the override case: an instance it
       ## covers is started again within this.
