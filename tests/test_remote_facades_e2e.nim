@@ -45,6 +45,7 @@ when defined(posix) or defined(windows):
   import
     ../logos_daemon/
       [assemble, config, credential, daemon_config_types, logging, session, sessioninit]
+  from ../logos_daemon/render import declaredText
   import ./support/[clibuild, daemonbuild, daemonproc, testbounds]
 
   const
@@ -446,12 +447,13 @@ when defined(posix) or defined(windows):
   proc isBoundTimeout(j: JsonNode): bool =
     ## [IMPL; G797, G951] exactly one of `BoundAnswers`, or, through the consumer
     ## fixture, MODULE_ERROR with that answer's code and message in its message
-    ## (`providerFailure`: a provider answers neither code)
+    ## (`providerFailure`: a provider answers neither code), which lcn_call shows
+    ## quoted and labelled as a provider's text (`declaredText`)
     let code = j{"code"}.getStr
     let message = j{"message"}.getStr
     for (c, m) in BoundAnswers:
       if (code == c and message == m) or
-          (code == "MODULE_ERROR" and message == c & ": " & m):
+          (code == "MODULE_ERROR" and message == declaredText(c & ": " & m)):
         return true
     false
 
