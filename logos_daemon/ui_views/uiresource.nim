@@ -113,8 +113,10 @@ func foldLongS(name: string): string =
   name.replace("\u017F", "s")
 
 func isNativeCode*(path: string, head: openArray[byte]): bool =
-  ## A shared library by its first bytes (ELF, Mach-O thin or fat, PE) or by
-  ## its name, without ASCII case and with the long s read as `s`.
+  ## A shared library by its first bytes (ELF; Mach-O thin, fat or 64-bit fat,
+  ## each in both byte orders; PE) or by its name, without ASCII case and with
+  ## the long s read as `s`. The C++ copy of this check planned for
+  ## logos-qt-host must keep the same list: a change to one goes into the other.
   let lower = path.foldLongS.toLowerAscii
   for ext in [".so", ".dylib", ".dll", ".bundle"]:
     if lower.endsWith(ext):
@@ -140,6 +142,11 @@ func isNativeCode*(path: string, head: openArray[byte]): bool =
       [0xCF'u8, 0xFA, 0xED, 0xFE],
       [0xCA'u8, 0xFE, 0xBA, 0xBE],
       [0xBE'u8, 0xBA, 0xFE, 0xCA],
+      # [Fable's review of Q1's item 5 plan] FAT_MAGIC_64 and FAT_CIGAM_64
+      # (mach-o/fat.h): a fat file whose table has 64-bit offsets and sizes
+      # (`lipo -fat64`). dyld loads one under any name.
+      [0xCA'u8, 0xFE, 0xBA, 0xBF],
+      [0xBF'u8, 0xBA, 0xFE, 0xCA],
     ]:
       if w == magic:
         return true

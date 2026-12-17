@@ -842,6 +842,47 @@ suite "ui_views.unit: the UI resource, read verified":
     check isNativeCode("qml/x.bin", [0xCF'u8, 0xFA, 0xED, 0xFE]) # Mach-O 64
     check isNativeCode("qml/x.bin", [0xCA'u8, 0xFE, 0xBA, 0xBE]) # fat
     check isNativeCode("qml/x.bin", [byte('M'), byte('Z'), 0, 0]) # PE
+    # The Mach-O magics the rows above leave out (mach-o/loader.h, mach-o/fat.h):
+    # with them, each thin and fat magic in both byte orders; FAT_MAGIC_64 below
+    for magic in [
+      [0xFE'u8, 0xED, 0xFA, 0xCE], # MH_MAGIC
+      [0xCE'u8, 0xFA, 0xED, 0xFE], # MH_CIGAM
+      [0xFE'u8, 0xED, 0xFA, 0xCF], # MH_MAGIC_64
+      [0xBE'u8, 0xBA, 0xFE, 0xCA], # FAT_CIGAM
+    ]:
+      check isNativeCode("qml/x.bin", magic)
+    # [Fable's review of Q1's item 5 plan] a fat file whose table has 64-bit
+    # offsets and sizes (FAT_MAGIC_64, 0xCAFEBABF; `lipo -fat64`): a minimal
+    # header with one arm64 slice, in both byte orders, under names that are
+    # no library's
+    proc fat64Header(swapped: bool): seq[byte] =
+      proc u32(v: uint32): seq[byte] =
+        for i in 0 .. 3:
+          let k =
+            if swapped:
+              i
+            else:
+              3 - i
+          result.add(byte((v shr (8 * k)) and 0xFF))
+
+      proc u64(v: uint64): seq[byte] =
+        let hi = u32(uint32(v shr 32))
+        let lo = u32(uint32(v and 0xFFFF_FFFF'u64))
+        if swapped:
+          lo & hi
+        else:
+          hi & lo
+
+      # fat_header, then one fat_arch_64: cputype (CPU_TYPE_ARM64),
+      # cpusubtype, offset, size, align, reserved
+      u32(0xCAFE_BABF'u32) & u32(1) & u32(0x0100_000C'u32) & u32(0) & u64(0x4000) &
+        u64(0x1000) & u32(14) & u32(0)
+
+    check fat64Header(false)[0 .. 3] == @[0xCA'u8, 0xFE, 0xBA, 0xBF]
+    check fat64Header(true)[0 .. 3] == @[0xBF'u8, 0xBA, 0xFE, 0xCA]
+    for name in ["qml/x.bin", "qml/Main.qml", "qml/app.bundle.js"]:
+      check isNativeCode(name, fat64Header(false))
+      check isNativeCode(name, fat64Header(true))
     check isNativeCode("qml/libfoo.so.1", [byte('x')])
     check isNativeCode("qml/libfoo.so.1.2", [byte('x')])
     check isNativeCode("qml/Foo.dylib", newSeq[byte]())

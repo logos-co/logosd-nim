@@ -337,6 +337,28 @@ when defined(posix) or defined(windows):
           "loads a native plugin",
         ),
         ("logos.uidlib", "data", "ui/qml/uiplug.bin", watchBytes, "is native code"),
+        # [Fable's review of Q1's item 5 plan] a library packed as data: a fat
+        # file whose table has 64-bit offsets and sizes (FAT_MAGIC_64), in both
+        # byte orders, under a name that is no library's: a minimal header with
+        # one arm64 slice
+        (
+          "logos.uifat64",
+          "data",
+          "ui/qml/uiplug.bin",
+          @[0xCA'u8, 0xFE, 0xBA, 0xBF, 0, 0, 0, 1, 1, 0, 0, 0x0C, 0, 0, 0, 0] &
+            @[0'u8, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0x10, 0] &
+            @[0'u8, 0, 0, 14, 0, 0, 0, 0],
+          "is native code",
+        ),
+        (
+          "logos.uifat64le",
+          "data",
+          "ui/qml/uiplug.bin",
+          @[0xBF'u8, 0xBA, 0xFE, 0xCA, 1, 0, 0, 0, 0x0C, 0, 0, 1, 0, 0, 0, 0] &
+            @[0'u8, 0x40, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0] &
+            @[14'u8, 0, 0, 0, 0, 0, 0, 0],
+          "is native code",
+        ),
         # [Fable's review of the qmldir fix §1] an app's own copy of a listed
         # Qt module's folder, with a plugin line
         (
