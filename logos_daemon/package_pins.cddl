@@ -10,10 +10,12 @@ lcn.package_pins = {
 }
 
 ; expected_manifest_root [G967 on]: set-package-pin's, kept with the pin.
+; placement [G1139; D1-C1]: absent defaults to "process".
 lcn.package_pin_entry = {
   module: tstr .size (1..64),
   package: tstr .size (1..128),
   version: tstr .size (1..128),
+  ? placement: "process" / "sandbox",
   ? expected_manifest_root: bstr .size 32,
   requested_by: lcn.package_pin_peer,
   recorded_at_ms: uint64,

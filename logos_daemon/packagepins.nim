@@ -24,7 +24,7 @@ import logos_core/authority/scopes
 import logos_core/runtime/[host, records]
 from logos_core/permissions import HostAmbient, HostAmbientConstraints
 import logos_sdk_common/contracts/rc_types
-import ./[config, logging, package_pins_types, session]
+import ./[config, logging, moduleinstall, package_pins_types, session]
 import ./ui_views/uiresource
 from logos_core/pm/installed import InstalledRecord
 
@@ -204,6 +204,13 @@ proc checkPinAllowed*(
   ok()
 
 # Durable pin file (`state/package-pins.cbor`) --------------------------------
+
+func pinPlacementText*(p: Opt[LcnPackagePinEntryPlacementChoice]): string =
+  ## [G1139; D1-C1] Absent placement defaults to `"process"` for backwards compatibility.
+  if p.isSome and p.get.kind == LcnPackagePinEntryPlacementChoiceKind.Sandbox:
+    "sandbox"
+  else:
+    "process"
 
 proc checkPinsDoc(doc: LcnPackagePins): Result[void, string] =
   if doc.format != PackagePinsFormat:
@@ -549,8 +556,9 @@ proc ensureReplayed*(mgr: PinManager) =
             p.version & "): " & okSafety.error
         )
         continue
+      let placement = pinPlacementText(p.placement)
       let r = runtimeSetPackagePin(
-        mgr.rt, p.module, p.package, p.version, persistentState = true
+        mgr.rt, p.module, p.package, p.version, placement, persistentState = true
       )
       if int64(r.code) != 0:
         let msg =
@@ -560,16 +568,20 @@ proc ensureReplayed*(mgr: PinManager) =
             ""
         logWarn(
           "package pins: failed to replay pin for " & p.module & " (" & p.package & "@" &
-            p.version & "): " & msg
+            p.version & ", " & placement & "): " & msg
         )
       else:
         logInfo(
-          "package pins: replayed pin " & p.module & " -> " & p.package & "@" & p.version
+          "package pins: replayed pin " & p.module & " -> " & p.package & "@" & p.version &
+            " (" & placement & ")"
         )
     mgr.replayed = true
 
 proc pinRulesLocked(
-    mgr: PinManager, module, package, version: string, expectedRoot: Opt[seq[byte]]
+    mgr: PinManager,
+    module, package, version: string,
+    expectedRoot: Opt[seq[byte]],
+    placement = "process",
 ): Result[LcnPackagePins, (ErrorCode, string)] =
   ## The safety rules, under `mgr.lock`: the pins as read when they hold.
   let s = Session(dir: $mgr.sessionDir)
@@ -583,6 +595,8 @@ proc pinRulesLocked(
           "to true offline in daemon-config",
       )
     )
+  if placement notin ["process", "sandbox"]:
+    return err((ecInvalidParams, "placement must be \"process\" or \"sandbox\""))
   let doc = readPackagePins(s).valueOr:
     return err((ecModule, error))
   checkPinAllowed(ctx, doc.pins, module, package, version).isOkOr:
@@ -595,6 +609,7 @@ proc checkRuntimePin*(
     mgr: PinManager,
     module, package, version: string,
     expectedRoot = Opt.none(seq[byte]),
+    placement = "process",
 ): Result[void, (ErrorCode, string)] =
   ## [G1038] `setRuntimePin`'s safety rules without the write, so that a
   ## caller's own refusal comes after them (`setRuntimePin` checks them again).
@@ -602,7 +617,7 @@ proc checkRuntimePin*(
     return err((ecNotReady, "runtime package pins are not available"))
   mgr.ensureReplayed()
   withLock mgr.lock:
-    discard ?pinRulesLocked(mgr, module, package, version, expectedRoot)
+    discard ?pinRulesLocked(mgr, module, package, version, expectedRoot, placement)
   ok()
 
 proc setRuntimePin*(
@@ -611,21 +626,39 @@ proc setRuntimePin*(
     uid: uint32,
     pid: int32,
     expectedRoot = Opt.none(seq[byte]),
+    placement = "process",
 ): Result[void, (ErrorCode, string)] =
   ## Enforces all safety rules, atomically writes `state/package-pins.cbor`
   ## (incrementing revision) BEFORE registering the pin in the Runtime engine.
   ## [G967 on] `expectedRoot`: the approved manifest commitment's value root,
   ## kept with the pin and checked at each `create_module` (`checkCreated`).
+  ## [G1139; D1-C1] `placement`: `"process"` (default) or `"sandbox"`.
   if mgr == nil:
     return err((ecNotReady, "runtime package pins are not available"))
   mgr.ensureReplayed()
   withLock mgr.lock:
     let s = Session(dir: $mgr.sessionDir)
-    var doc = ?pinRulesLocked(mgr, module, package, version, expectedRoot)
+    let prevDoc =
+      ?pinRulesLocked(mgr, module, package, version, expectedRoot, placement)
+    var doc = prevDoc
+    let placementChoice =
+      if placement == "sandbox":
+        Opt.some(
+          LcnPackagePinEntryPlacementChoice(
+            kind: LcnPackagePinEntryPlacementChoiceKind.Sandbox
+          )
+        )
+      else:
+        Opt.some(
+          LcnPackagePinEntryPlacementChoice(
+            kind: LcnPackagePinEntryPlacementChoiceKind.Process
+          )
+        )
     let entry = LcnPackagePinEntry(
       module: module,
       package: package,
       version: version,
+      placement: placementChoice,
       expected_manifest_root: expectedRoot,
       requested_by: LcnPackagePinPeer(uid: uid, pid: pid),
       recorded_at_ms: nowMs(),
@@ -641,9 +674,11 @@ proc setRuntimePin*(
     inc doc.revision
     writePackagePins(s, doc).isOkOr:
       return err((ecModule, "failed to persist package pin: " & error))
-    let r =
-      runtimeSetPackagePin(mgr.rt, module, package, version, persistentState = true)
+    let r = runtimeSetPackagePin(
+      mgr.rt, module, package, version, placement, persistentState = true
+    )
     if int64(r.code) != 0:
+      discard writePackagePins(s, prevDoc)
       let code = errorCode(int64(r.code)).get(ecModule)
       let msg =
         if r.message != nil:
@@ -652,8 +687,8 @@ proc setRuntimePin*(
           $code
       return err((code, msg))
     logInfo(
-      "package pin: module " & module & " -> " & package & "@" & version & " (rev " &
-        $doc.revision & ") from uid " & $uid & " pid " & $pid
+      "package pin: module " & module & " -> " & package & "@" & version & " (" &
+        placement & ", rev " & $doc.revision & ") from uid " & $uid & " pid " & $pid
     )
   ok()
 
@@ -731,15 +766,12 @@ proc checkStartable*(mgr: PinManager, module, instance: string): Result[void, st
   checkCommitment(mgr, module, instance, unknownOk = true)
 
 proc pinFitsInstance*(
-    mgr: PinManager, instance, package, version: string
+    mgr: PinManager, instance, package, version: string, placement = ""
 ): Result[void, string] =
   ## [G1038; Fable's basecamp-ui review, F4] Whether a pin naming
   ## `package@version` agrees with what the live `instance` runs: its verified
-  ## handoff names that package version. A handoff that cannot be read, or is
-  ## not verified yet, does not agree (fail closed). The commitment is not
-  ## compared: a later approval replaces a pin's root (Fable's §5.4 finding 4),
-  ## and an instance that does not carry it is not started through logosctl
-  ## and is retired at the next start (G969).
+  ## handoff names that package version (and placement when specified). A handoff
+  ## that cannot be read, or is not verified yet, does not agree (fail closed).
   let h = runtimeInstanceHandoff(mgr.rt, instance).valueOr:
     return err(
       "instance " & instance & "'s verified handoff cannot be read: " & error.message
@@ -748,6 +780,11 @@ proc pinFitsInstance*(
     return err("instance " & instance & "'s handoff is not verified yet")
   if h.package != package or h.version != version:
     return err("instance " & instance & " runs " & h.package & "@" & h.version)
+  if placement.len > 0 and h.placement != placement:
+    return err(
+      "instance " & instance & " runs with placement " & h.placement & ", not " &
+        placement
+    )
   ok()
 
 proc instanceKnown*(mgr: PinManager, instance: string): bool =
@@ -758,22 +795,18 @@ proc instanceKnown*(mgr: PinManager, instance: string): bool =
   let h = runtimeInstanceHandoff(mgr.rt, instance)
   h.isOk or h.error.message != NotPackageBacked[0]
 
-proc checkPermissionUpdate*(mgr: PinManager, params: seq[byte]): Result[void, string] =
-  ## [G970] An `update_permission_settings` request that reaches the Runtime
-  ## through `logosctl` for a package-backed instance of this Runtime may set
-  ## only permissions its verified handoff requests, each with the requested
-  ## constraints byte for byte (PKG-0335: the request is kept as declared), and
-  ## the profile's minimum `host-ambient` (G110, G253: every `process`
-  ## realization holds it, and a `sandbox` placement refuses it, so allowing it
-  ## here adds nothing). Byte for byte means the owner approves or drops each
-  ## request whole: the installer applies exactly the approved subset, and
-  ## narrowing one is not possible (do not loosen the comparison to allow it).
-  ## Another Runtime, bytes that do not decode (the Runtime's own generated
-  ## type, so the Runtime refuses them too), an unknown instance and a
-  ## configured one are the Runtime's to answer; any other failure to read the
-  ## handoff refuses (fail closed). Other subjects and remote Runtime Control
-  ## reach the Runtime directly: this is a property of `logosctl`, not of the
-  ## Runtime (DEPLOYMENT.md §17).
+proc checkPermissionUpdate*(
+    mgr: PinManager, params: seq[byte], installMgr: ModuleInstallManager = nil
+): Result[void, string] =
+  ## [G970; D1-5; D1-C6] An `update_permission_settings` request that reaches
+  ## the Runtime through `logosctl` for a package-backed instance of this
+  ## Runtime may set only permissions its verified handoff requests, each with
+  ## the requested constraints byte for byte (PKG-0335: the request is kept as
+  ## declared), and the profile's minimum `host-ambient` ONLY when the instance
+  ## is not in `sandbox` placement AND (when `require_host_assignment` is active)
+  ## has an active `host_program` assignment in offline config or
+  ## `state/module-install-config.cbor` (read lock-inversion-free from
+  ## `installMgr`'s leaf snapshot).
   if mgr == nil:
     return ok()
   let q = LogosNSRuntimeControlUpdatePermissionSettingsRequest.decode(params).valueOr:
@@ -789,8 +822,17 @@ proc checkPermissionUpdate*(mgr: PinManager, params: seq[byte]): Result[void, st
   if not h.resolved:
     return err(instance & "'s package handoff is not verified yet")
   for p in q.permissions:
-    if p.permission == HostAmbient and p.constraints == HostAmbientConstraints:
-      continue
+    if p.permission == HostAmbient:
+      if h.placement == "sandbox":
+        return err("sandbox instance " & instance & " may not hold " & HostAmbient)
+      if installMgr != nil and installMgr.requiresHostAssignment() and
+          not installMgr.hasHostAssignment(h.module, instance):
+        return err(
+          h.module & " has no host_program assignment while require_host_assignment " &
+            "is enabled, so " & instance & " may not hold " & HostAmbient
+        )
+      if p.constraints == HostAmbientConstraints:
+        continue
     var requested = false
     for r in h.requestedPermissions:
       if r.permission == p.permission and r.constraints == p.constraints:

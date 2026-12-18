@@ -55,6 +55,8 @@ const
     ## [5-8] durable runtime package pins under `state/`
   PackageAutoGrantsName* = "package-auto-grants.cbor"
     ## [5-8] durable auto-grant index for package-backed instances under `state/`
+  ModuleInstallConfigName* = "module-install-config.cbor"
+    ## [G1190] durable generic per-module install records under `state/`
   ViewPairsName* = "view-pairs.cbor" ## [G967 on] the per-app view pairs
   LogsName* = "logs" ## [G560] `logosctl daemon start`'s logs
   LogName* = "logosd.log" ## [G560] under `logs/`, the current start's
@@ -122,6 +124,10 @@ func viewPairsPath*(s: Session): string =
 func packageAutoGrantsPath*(s: Session): string =
   ## [5-8] `state/package-auto-grants.cbor`, durable Option 2 auto-grant index (0600).
   s.dir / StateName / PackageAutoGrantsName
+
+func moduleInstallConfigPath*(s: Session): string =
+  ## [G1190] `state/module-install-config.cbor`, durable generic install records (0600).
+  s.dir / StateName / ModuleInstallConfigName
 
 func logsDir*(s: Session): string =
   ## [G560] `logs/`, made by `logosctl daemon start`.

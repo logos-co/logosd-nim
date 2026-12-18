@@ -51,22 +51,29 @@
 
 {.push raises: [], gcsafe.}
 
-import std/[algorithm, atomics, locks, monotimes, os, strutils, times]
+import std/[algorithm, atomics, locks, monotimes, os, sets, strutils, times]
 import results
 import logos_sdk_common/abi/[checks, types]
 import logos_sdk_common/base/[entry, perthread, testhooks]
+import logos_sdk_common/cbor
+from logos_sdk_common/iface/names import checkModuleName
 import logos_sdk_common/iface/outcome
 from logos_sdk/kit/rcclient import checkBinding, `$`
 import logos_core/runtime/bell, logos_sdk_common/contracts/rc_types
 import logos_core/transport/io/[peercred, sock]
 from logos_core/orchestration import
   prepareForStop, prepareForShutdown, undoPreparation, endPreparation
+from logos_core/permissions import HostAmbient, HostAmbientConstraints, ProfileV3
+from logos_core/runtime/host import
+  runtimeSetHostProgram, runtimeSetHostChannel, runtimeRemoveHostChannel,
+  runtimeSetResourceFolder
+from logos_core/runtime/plumbing import InstanceHandoffInfo, isValidHostChannelName
 import
   ./[
-    config, ctlwire, hoststats, logging, logosctl_kit, packagepins, pmreload, preparing
+    config, ctlwire, hoststats, logging, logosctl_kit, moduleinstall, packagepins,
+    pmreload, preparing,
   ]
 import ./ui_views/[pairs, uiresource, viewsettings]
-from logos_core/runtime/plumbing import InstanceHandoffInfo
 
 when defined(posix):
   import std/posix except Stat
@@ -145,6 +152,7 @@ var
   handoffLock: Lock
   handoff: Handoff
   pinManagerRef: Atomic[pointer]
+  installManagerRef: Atomic[pointer]
   pmReloaderRef: Atomic[pointer]
 
 initLock(handoffLock)
@@ -158,6 +166,16 @@ proc clearPinManager*() =
 
 proc currentPinManager(): PinManager =
   cast[PinManager](pinManagerRef.load)
+
+proc setModuleInstallManager*(mgr: ModuleInstallManager) =
+  ## [D1] logosd's generic module install manager handoff, before `runtimeStart`.
+  installManagerRef.store(cast[pointer](mgr))
+
+proc clearModuleInstallManager*() =
+  installManagerRef.store(nil)
+
+proc currentModuleInstallManager(): ModuleInstallManager =
+  cast[ModuleInstallManager](installManagerRef.load)
 
 proc setPmReloader*(rel: PmReloader) =
   ## [IMPL-DECISION G966] logosd's online PM reloader handoff, before `runtimeStart`.
@@ -1351,6 +1369,17 @@ proc heldPackagesOf(
     let i = res.entryOf(h.get.package, h.get.version)
     if inst notin res.packages[i].instances:
       res.packages[i].instances.add(inst)
+  let instMgr = currentModuleInstallManager()
+  if instMgr != nil:
+    # [D1-C4 #3; G1034] Protect installed packages bound by module-install-config
+    # resource_folder entries from premature removal.
+    let resPkgs = instMgr.heldResourcePackages().valueOr:
+      return
+        err((ecModule, clipped("the module install config cannot be read: " & error)))
+    for (modName, rp) in resPkgs:
+      let i = res.entryOf(rp.package, rp.version)
+      if modName notin res.packages[i].pins:
+        res.packages[i].pins.add(modName)
   for h in res.packages.mitems:
     h.pins.sort()
     h.instances.sort()
@@ -1607,6 +1636,12 @@ proc leaveCreate(s: ptr Server, slot: int) =
     else:
       dec s.creatingLost
 
+func ctlPinPlacementText(p: Opt[LcnCtlPinCommandPlacementChoice]): string =
+  if p.isSome and p.get.kind == LcnCtlPinCommandPlacementChoiceKind.Sandbox:
+    "sandbox"
+  else:
+    "process"
+
 proc pinRefusal(
     s: ptr Server, mgr: PinManager, pin: LcnCtlPinCommand
 ): Opt[(ErrorCode, string)] =
@@ -1643,13 +1678,14 @@ proc pinRefusal(
     return Opt.some(
       (ecModule, "the instances of " & pin.module & " cannot be listed: " & error)
     )
+  let placement = ctlPinPlacementText(pin.placement)
   for (instance, _) in instances:
-    pinFitsInstance(mgr, instance, pin.package, pin.version).isOkOr:
+    pinFitsInstance(mgr, instance, pin.package, pin.version, placement).isOkOr:
       return Opt.some(
         (
           ecInvalidParams,
-          "the pin would name another package version than a live instance of " &
-            pin.module & " runs (" & error & "); retire it first",
+          "the pin would name another package version or placement than a live " &
+            "instance of " & pin.module & " runs (" & error & "); retire it first",
         )
       )
   Opt.none((ErrorCode, string))
@@ -1657,15 +1693,17 @@ proc pinRefusal(
 proc setPinGuarded(
     s: ptr Server, mgr: PinManager, pin: LcnCtlPinCommand, uid: uint32, pid: int32
 ): Result[void, (ErrorCode, string)] =
-  ## [G1038] `setRuntimePin` behind `pinRefusal`, both under `pinGate`, after
-  ## the pin's own safety rules, so that theirs is the refusal a client reads
-  ## for a configured module or another package.
+  ## [G1038; D1-C1] `setRuntimePin` behind `pinRefusal`, both under `pinGate`,
+  ## after the pin's own safety rules, so that theirs is the refusal a client
+  ## reads for a configured module or another package.
+  let placement = ctlPinPlacementText(pin.placement)
   if mgr == nil:
     return setRuntimePin(
-      mgr, pin.module, pin.package, pin.version, uid, pid, pin.expected_manifest_root
+      mgr, pin.module, pin.package, pin.version, uid, pid, pin.expected_manifest_root,
+      placement,
     )
   ?checkRuntimePin(
-    mgr, pin.module, pin.package, pin.version, pin.expected_manifest_root
+    mgr, pin.module, pin.package, pin.version, pin.expected_manifest_root, placement
   )
   withLock s.pinGate:
     let refused = pinRefusal(s, mgr, pin)
@@ -1675,8 +1713,819 @@ proc setPinGuarded(
       )
       return err((refused.get[0], clipped(refused.get[1])))
     return setRuntimePin(
-      mgr, pin.module, pin.package, pin.version, uid, pid, pin.expected_manifest_root
+      mgr, pin.module, pin.package, pin.version, uid, pid, pin.expected_manifest_root,
+      placement,
     )
+
+# Generic per-module install operations (D1) ----------------------------------
+
+proc selfRuntimeId(s: ptr Server): Result[string, (ErrorCode, string)] =
+  let selfReq = LogosNSRuntimeControlGetSelfRequest().encode.valueOr:
+    return err((ecModule, error))
+  let me = rcCall(s, "get_self", selfReq, MaxDeadlineMs)
+  if me.code != ecOk:
+    return err((me.code, me.message.get("get_self failed")))
+  let resp = LogosNSRuntimeControlGetSelfResponse.decode(me.response).valueOr:
+    return err((ecModule, "get_self does not decode: " & error))
+  ok(resp.consumer.runtime_instance_id)
+
+proc rcGetPermissionSettings(
+    s: ptr Server, runtimeId, instance: string
+): Result[LogosNSRuntimeControlPermissionSettingsState, (ErrorCode, string)] =
+  let req = LogosNSRuntimeControlGetPermissionSettingsRequest(
+    target: LogosNSRuntimeModuleInstanceAddress(
+      module_instance_id: instance, runtime_instance_id: runtimeId
+    )
+  ).encode.valueOr:
+    return err((ecModule, error))
+  let o = rcCall(s, "get_permission_settings", req, MaxDeadlineMs)
+  if o.code != ecOk:
+    return err((o.code, o.message.get("get_permission_settings failed")))
+  let resp = LogosNSRuntimeControlGetPermissionSettingsResponse.decode(o.response).valueOr:
+    return err((ecModule, "get_permission_settings does not decode: " & error))
+  ok(resp.state)
+
+func rcErrorInfo(e: LogosNSRuntimeControlError): (ErrorCode, string) =
+  let label =
+    case e.code.kind
+    of LogosNSRuntimeControlErrorCodeKind.Configuration_rejected:
+      "configuration rejected"
+    of LogosNSRuntimeControlErrorCodeKind.Declaration_unavailable:
+      "declaration unavailable"
+    of LogosNSRuntimeControlErrorCodeKind.Stale_revision:
+      "stale revision"
+  let msg =
+    if e.current_revision.isSome:
+      label & " (current revision " & $e.current_revision.get & ")"
+    else:
+      label
+  (ecInvalidParams, msg)
+
+proc rcUpdatePermissionSettings(
+    s: ptr Server,
+    runtimeId, instance: string,
+    expectedRevision: uint64,
+    perms: seq[LogosNSRuntimeControlPermissionSetting],
+): Result[void, (ErrorCode, string)] =
+  let req = LogosNSRuntimeControlUpdatePermissionSettingsRequest(
+    target: LogosNSRuntimeModuleInstanceAddress(
+      module_instance_id: instance, runtime_instance_id: runtimeId
+    ),
+    expected_revision: expectedRevision,
+    permissions: perms,
+  ).encode.valueOr:
+    return err((ecModule, error))
+  let o = rcCall(s, "update_permission_settings", req, MaxDeadlineMs)
+  if o.code != ecOk:
+    return err((o.code, o.message.get("update_permission_settings failed")))
+  let resp = LogosNSRuntimeControlUpdatePermissionSettingsResponse.decode(o.response).valueOr:
+    return err((ecModule, "update_permission_settings does not decode: " & error))
+  if resp.kind == LogosNSRuntimeControlUpdatePermissionSettingsResponseKind.Map_error:
+    return err(rcErrorInfo(resp.arm_Map_error.error))
+  ok()
+
+proc rcGetConfiguration(
+    s: ptr Server, runtimeId, instance: string
+): Result[LogosNSModuleConfigurationConfigurationState, (ErrorCode, string)] =
+  let req = LogosNSRuntimeControlGetConfigurationRequest(
+    target: LogosNSRuntimeModuleInstanceAddress(
+      module_instance_id: instance, runtime_instance_id: runtimeId
+    )
+  ).encode.valueOr:
+    return err((ecModule, error))
+  let o = rcCall(s, "get_configuration", req, MaxDeadlineMs)
+  if o.code != ecOk:
+    return err((o.code, o.message.get("get_configuration failed")))
+  let resp = LogosNSRuntimeControlGetConfigurationResponse.decode(o.response).valueOr:
+    return err((ecModule, "get_configuration does not decode: " & error))
+  ok(resp.state)
+
+proc rcStageConfiguration(
+    s: ptr Server,
+    runtimeId, instance: string,
+    expectedRevision: uint64,
+    schemaCommitment: LogosNSModuleConfigurationSchemaCommitment,
+    valueBytes: seq[byte],
+): Result[void, (ErrorCode, string)] =
+  let req = LogosNSRuntimeControlUpdateConfigurationRequest(
+    kind: LogosNSRuntimeControlUpdateConfigurationRequestKind.Stage,
+    arm_Stage: LogosNSRuntimeControlUpdateConfigurationRequestARStageMap(
+      target: LogosNSRuntimeModuleInstanceAddress(
+        module_instance_id: instance, runtime_instance_id: runtimeId
+      ),
+      expected_state_revision: expectedRevision,
+      expected_schema_commitment: schemaCommitment,
+      value: valueBytes,
+    ),
+  ).encode.valueOr:
+    return err((ecModule, error))
+  let o = rcCall(s, "update_configuration", req, MaxDeadlineMs)
+  if o.code != ecOk:
+    return err((o.code, o.message.get("update_configuration failed")))
+  let resp = LogosNSRuntimeControlUpdateConfigurationResponse.decode(o.response).valueOr:
+    return err((ecModule, "update_configuration does not decode: " & error))
+  if resp.kind == LogosNSRuntimeControlUpdateConfigurationResponseKind.Map_error:
+    return err(rcErrorInfo(resp.arm_Map_error.error))
+  ok()
+
+proc rcDiscardConfiguration(
+    s: ptr Server,
+    runtimeId, instance: string,
+    expectedRevision: uint64,
+    schemaCommitment: LogosNSModuleConfigurationSchemaCommitment,
+): Result[void, (ErrorCode, string)] =
+  let req = LogosNSRuntimeControlUpdateConfigurationRequest(
+    kind: LogosNSRuntimeControlUpdateConfigurationRequestKind.Discard,
+    arm_Discard: LogosNSRuntimeControlUpdateConfigurationRequestARDiscardMap(
+      target: LogosNSRuntimeModuleInstanceAddress(
+        module_instance_id: instance, runtime_instance_id: runtimeId
+      ),
+      expected_state_revision: expectedRevision,
+      expected_schema_commitment: schemaCommitment,
+    ),
+  ).encode.valueOr:
+    return err((ecModule, error))
+  let o = rcCall(s, "update_configuration", req, MaxDeadlineMs)
+  if o.code != ecOk:
+    return err((o.code, o.message.get("update_configuration discard failed")))
+  let resp = LogosNSRuntimeControlUpdateConfigurationResponse.decode(o.response).valueOr:
+    return err((ecModule, "update_configuration does not decode: " & error))
+  if resp.kind == LogosNSRuntimeControlUpdateConfigurationResponseKind.Map_error:
+    return err(rcErrorInfo(resp.arm_Map_error.error))
+  ok()
+
+proc mergeConfigField(
+    state: LogosNSModuleConfigurationConfigurationState, field, val: string
+): Result[seq[byte], string] =
+  ## [D1-C5] Merges `(field, val)` into `state.staged.value` (else
+  ## `state.current.value`, else `{}`) as deterministic CBOR.
+  var base: CborValue
+  if state.staged.isSome:
+    base = decodeCbor(state.staged.get.value).valueOr:
+      return err("staged configuration is not deterministic CBOR: " & error.msg)
+  elif state.current.isSome:
+    base = decodeCbor(state.current.get.value).valueOr:
+      return err("current configuration is not deterministic CBOR: " & error.msg)
+  else:
+    base = cborMap()
+  if base.kind != ckMap:
+    return err("instance configuration root value is not a CBOR map")
+  var entries: seq[CborEntry]
+  var replaced = false
+  for (k, v) in base.entries:
+    if k.kind == ckText and k.text == field:
+      entries.add((k, cbor(val)))
+      replaced = true
+    else:
+      entries.add((k, v))
+  if not replaced:
+    entries.add((cbor(field), cbor(val)))
+  ok(encodeCbor(cborMap(entries)))
+
+proc checkCreateNotInFlight(
+    s: ptr Server, module: string
+): Result[void, (ErrorCode, string)] =
+  ## [D1-C7] Called under `s.pinGate`: refuses while a `create_module` of
+  ## `module` is in flight through `logosctl`.
+  if s.creatingLost > 0:
+    return err(
+      (
+        ecNotReady,
+        "a create_module through logosctl is in flight; retry when it answers",
+      )
+    )
+  for i in 0 ..< s.workers:
+    if s.creating[i].data != nil and textOf(s.creating[i]) == module:
+      return err(
+        (
+          ecNotReady,
+          "a create_module of " & module & " is in flight; retry when it answers",
+        )
+      )
+  ok()
+
+proc findInstallEntry(
+    doc: LcnModuleInstallConfig, module: string
+): Opt[LcnModuleInstallEntry] =
+  for e in doc.entries:
+    if e.module == module:
+      return Opt.some(e)
+  Opt.none(LcnModuleInstallEntry)
+
+proc upsertInstallEntry(doc: var LcnModuleInstallConfig, entry: LcnModuleInstallEntry) =
+  for i in 0 ..< doc.entries.len:
+    if doc.entries[i].module == entry.module:
+      doc.entries[i] = entry
+      return
+  doc.entries.add(entry)
+
+proc removeInstallEntry(doc: var LcnModuleInstallConfig, module: string): bool =
+  var kept: seq[LcnModuleInstallEntry]
+  for e in doc.entries:
+    if e.module == module:
+      result = true
+    else:
+      kept.add(e)
+  doc.entries = kept
+
+proc configureModuleInstall(
+    s: ptr Server, cmd: LcnCtlConfigureInstallCommand, uid: uint32, pid: int32
+): Result[LcnCtlConfigureInstallResult, (ErrorCode, string)] =
+  ## [D1-4; D1-C4..D1-C7] Ordered mapping-then-permission forward transaction:
+  ## upfront fail-closed validation -> Step 1 host_program -> Step 2 resource
+  ## folder, host_channels, staged config_field -> Step 3 permissions LAST,
+  ## with full rollback on any Step 2 or Step 3 failure.
+  let instMgr = currentModuleInstallManager()
+  let pinMgr = currentPinManager()
+  if instMgr == nil or pinMgr == nil:
+    return err((ecNotReady, "module install configuration is not available"))
+  if not instMgr.allowRuntimePinsOf:
+    return err(
+      (
+        ecNotAuthorised,
+        "runtime package pins are disabled; set package_manager.allow_runtime_pins " &
+          "to true offline in daemon-config",
+      )
+    )
+  if cmd.module.isReservedModule or cmd.module.startsWith(SystemPrefix):
+    return err(
+      (
+        ecInvalidParams,
+        "module " & cmd.module & " uses a reserved module name or prefix",
+      )
+    )
+  checkModuleName(cmd.module, system = false).isOkOr:
+    return err((ecInvalidParams, "invalid module name " & cmd.module & ": " & error))
+  if cmd.module in instMgr.configuredModulesOf:
+    return err(
+      (
+        ecInvalidParams,
+        "module " & cmd.module & " is configured offline in daemon-config",
+      )
+    )
+  if cmd.host_program.isNone and cmd.resource.isNone and cmd.host_channels.isNone and
+      cmd.permissions.isNone:
+    return err(
+      (
+        ecInvalidParams,
+        "configure-module-install requires at least one of host_program, resource, " &
+          "host_channels, or permissions",
+      )
+    )
+  let needsInstance =
+    cmd.permissions.isSome or
+    (cmd.resource.isSome and cmd.resource.get.config_field.isSome)
+  if needsInstance and cmd.instance.isNone:
+    return err(
+      (ecInvalidParams, "permissions and resource.config_field require an instance id")
+    )
+  # [D1-C7] Lock hierarchy: pinGate -> installLock -> PinManager.lock.
+  withLock s.pinGate:
+    ?checkCreateNotInFlight(s, cmd.module)
+    instMgr.lockInstall()
+    defer:
+      instMgr.unlockInstall()
+    let sess = instMgr.sessionOf
+    let rt = instMgr.rtOf
+    let pinOpt = pinMgr.pinOf(cmd.module).valueOr:
+      return err((ecModule, "package pins cannot be read: " & error))
+    if pinOpt.isNone:
+      return err(
+        (ecInvalidParams, "module " & cmd.module & " has no active runtime package pin")
+      )
+    let pin = pinOpt.get
+    let prevDoc = readModuleInstallConfig(sess).valueOr:
+      return err((ecModule, "module-install-config cannot be read: " & error))
+    let prevEntry = findInstallEntry(prevDoc, cmd.module)
+    # [D1-C5] Require target instance (and all instances of module on module-wide
+    # mutations) to be in `unloaded` state.
+    let instances = instancesOf(s, cmd.module).valueOr:
+      return
+        err((ecModule, "instances of " & cmd.module & " cannot be listed: " & error))
+    let mutatesModuleWide =
+      cmd.host_program.isSome or cmd.resource.isSome or cmd.host_channels.isSome
+    if cmd.instance.isSome:
+      let targetInst = cmd.instance.get
+      var found = false
+      for (instId, st) in instances:
+        if instId == targetInst:
+          found = true
+          if st != LogosNSRuntimeControlStateKind.Unloaded:
+            return err(
+              (ecNotReady, "stop " & targetInst & " before configuring module install")
+            )
+      if not found:
+        return err(
+          (
+            ecInvalidParams,
+            "instance " & targetInst & " is not an instance of module " & cmd.module,
+          )
+        )
+    if mutatesModuleWide:
+      for (instId, st) in instances:
+        if st != LogosNSRuntimeControlStateKind.Unloaded:
+          return
+            err((ecNotReady, "stop " & instId & " before configuring module install"))
+    # Validate host_program
+    let offAssignMods = instMgr.offlineAssignModsOf
+    let offAssignInsts = instMgr.offlineAssignInstsOf
+    if cmd.host_program.isSome:
+      let prog = cmd.host_program.get
+      if prog notin instMgr.definedProgramsOf:
+        return err(
+          (
+            ecInvalidParams,
+            "host_program " & prog & " is not defined in runtime.host_programs",
+          )
+        )
+      if cmd.module in offAssignMods:
+        return err(
+          (
+            ecInvalidParams,
+            "module " & cmd.module &
+              " already has an offline host_program_assignments entry",
+          )
+        )
+    # Validate host_channels (D1-C6 #1)
+    var newChannels: seq[LcnModuleInstallChannel]
+    if cmd.host_channels.isSome:
+      let specs = cmd.host_channels.get
+      if specs.len > 0:
+        when not defined(posix):
+          return
+            err((ecInvalidParams, "host_channels is only supported on POSIX platforms"))
+      let profName = instMgr.profileNameOf
+      let offChanKeys = instMgr.offlineChanKeysOf
+      var seenKeys = initHashSet[string]()
+      for sp in specs:
+        if not isValidHostChannelName(sp.name):
+          return err(
+            (
+              ecInvalidParams,
+              "host channel name must be 1..64 bytes matching [a-z0-9._-]",
+            )
+          )
+        if sp.target_module.isReservedModule or sp.target_module.startsWith(
+          SystemPrefix
+        ):
+          return err(
+            (
+              ecInvalidParams,
+              "host channel targets reserved module " & sp.target_module,
+            )
+          )
+        checkModuleName(sp.target_module, system = false).isOkOr:
+          return err((ecInvalidParams, "host channel target_module: " & error))
+        if sp.target_instance.isSome and sp.target_instance.get.isReservedInstance:
+          return err(
+            (
+              ecInvalidParams,
+              "host channel targets reserved instance " & sp.target_instance.get,
+            )
+          )
+        if sp.target_module == cmd.module and sp.target_instance.isNone:
+          return err(
+            (
+              ecInvalidParams,
+              "host channel " & sp.name & " cannot connect a module to itself",
+            )
+          )
+        if sp.require_display.get(false) and profName != ProfileV3:
+          return err(
+            (
+              ecInvalidParams,
+              "host channel " & sp.name &
+                " sets require_display, which requires permissions.profile " & ProfileV3,
+            )
+          )
+        let tInst = if sp.target_instance.isSome: sp.target_instance.get else: ""
+        let key = channelKey(sp.name, cmd.module, "", sp.target_module, tInst)
+        if seenKeys.containsOrIncl(key):
+          return err(
+            (
+              ecInvalidParams,
+              "duplicate host_channels entry for " & sp.name & " -> " & sp.target_module,
+            )
+          )
+        if key in offChanKeys:
+          return err(
+            (
+              ecInvalidParams,
+              "host channel " & sp.name &
+                " collides with offline daemon-config host_channels",
+            )
+          )
+        var ch: LcnModuleInstallChannel
+        ch.name = sp.name
+        ch.target_module = sp.target_module
+        if sp.target_instance.isSome:
+          ch.target_instance = Opt.some(sp.target_instance.get)
+        if sp.require_display.isSome:
+          ch.require_display = sp.require_display
+        newChannels.add(ch)
+      newChannels.sort(cmpInstallChannel)
+    # Read verified handoff when instance is provided (for resource & permissions)
+    var handoffOpt = Opt.none(InstanceHandoffInfo)
+    if cmd.instance.isSome:
+      let h = pinMgr.handoffOf(cmd.instance.get).valueOr:
+        return err(
+          (
+            ecInvalidParams,
+            "verified handoff of " & cmd.instance.get & " cannot be read: " & error,
+          )
+        )
+      if not h.resolved:
+        return err((ecNotReady, cmd.instance.get & "'s handoff is not verified yet"))
+      if h.module != cmd.module:
+        return err(
+          (
+            ecInvalidParams,
+            "instance " & cmd.instance.get & " belongs to module " & h.module & ", not " &
+              cmd.module,
+          )
+        )
+      handoffOpt = Opt.some(h)
+    # Validate & derive resource folder (D1-C4)
+    var derivedRes = Opt.none(DerivedResource)
+    if cmd.resource.isSome:
+      if cmd.module in instMgr.offlineResModsOf:
+        return err(
+          (
+            ecInvalidParams,
+            "module " & cmd.module & " already has an offline resource_folders entry",
+          )
+        )
+      let rb = cmd.resource.get
+      if rb.config_field.isSome:
+        validateConfigField(rb.config_field.get).isOkOr:
+          return err((ecInvalidParams, error))
+      let drv = deriveResourceFolder(
+        instMgr, cmd.module, pin.package, pin.version, pin.expected_manifest_root,
+        handoffOpt, rb.subdir,
+      ).valueOr:
+        return err((ecInvalidParams, error))
+      derivedRes = Opt.some(drv)
+    # Validate permissions upfront (D1-4, D1-C6 #3)
+    var sortedPerms: seq[LogosNSRuntimeControlPermissionSetting]
+    var runtimeId = ""
+    var permRevision = 0'u64
+    if cmd.permissions.isSome:
+      let targetInst = cmd.instance.get
+      let h = handoffOpt.get
+      let effectiveHasHostProg =
+        cmd.host_program.isSome or
+        (prevEntry.isSome and prevEntry.get.host_program.isSome) or
+        (cmd.module in offAssignMods) or (targetInst in offAssignInsts)
+      var seenPerms = initHashSet[string]()
+      for p in cmd.permissions.get:
+        if seenPerms.containsOrIncl(p.permission):
+          return err(
+            (ecInvalidParams, "duplicate permission " & p.permission & " in request")
+          )
+        if p.permission == HostAmbient:
+          if h.placement == "sandbox":
+            return err(
+              (
+                ecNotAuthorised,
+                "sandbox instance " & targetInst & " may not hold " & HostAmbient,
+              )
+            )
+          if instMgr.requiresHostAssignment() and not effectiveHasHostProg:
+            return err(
+              (
+                ecNotAuthorised,
+                cmd.module & " has no host_program assignment while " &
+                  "require_host_assignment is enabled, so " & targetInst &
+                  " may not hold " & HostAmbient,
+              )
+            )
+          if p.constraints != HostAmbientConstraints:
+            return
+              err((ecInvalidParams, HostAmbient & " requires empty map constraints"))
+        else:
+          var requested = false
+          for r in h.requestedPermissions:
+            if r.permission == p.permission and r.constraints == p.constraints:
+              requested = true
+              break
+          if not requested:
+            return err(
+              (
+                ecNotAuthorised,
+                h.package & "@" & h.version & " does not request " & p.permission &
+                  " with these constraints, so " & targetInst & " may not hold it",
+              )
+            )
+        sortedPerms.add(
+          LogosNSRuntimeControlPermissionSetting(
+            permission: p.permission, constraints: p.constraints
+          )
+        )
+      sortedPerms.sort(
+        proc(a, b: LogosNSRuntimeControlPermissionSetting): int =
+          cmp(a.permission, b.permission)
+      )
+    # Pre-read Runtime Control state for config_field / permissions before any mutation
+    var prevCfgState = Opt.none(LogosNSModuleConfigurationConfigurationState)
+    var mergedCfgBytes: seq[byte]
+    if needsInstance:
+      runtimeId = ?selfRuntimeId(s)
+    if cmd.resource.isSome and cmd.resource.get.config_field.isSome:
+      let st = ?rcGetConfiguration(s, runtimeId, cmd.instance.get)
+      mergedCfgBytes = mergeConfigField(
+        st, cmd.resource.get.config_field.get, derivedRes.get.canonicalPath
+      ).valueOr:
+        return err((ecInvalidParams, error))
+      prevCfgState = Opt.some(st)
+    if cmd.permissions.isSome:
+      let pState = ?rcGetPermissionSettings(s, runtimeId, cmd.instance.get)
+      permRevision = pState.revision
+    # Build previous values for exact rollback
+    var prevHostProg = Opt.none(string)
+    var prevResFolder = Opt.none(string)
+    var prevResPkg = Opt.none(LcnModuleInstallPackage)
+    var prevChannels: seq[LcnModuleInstallChannel]
+    if prevEntry.isSome:
+      let pe = prevEntry.get
+      if pe.host_program.isSome:
+        prevHostProg = Opt.some(pe.host_program.get)
+      if pe.resource_folder.isSome:
+        prevResFolder = Opt.some(pe.resource_folder.get)
+      if pe.resource_package.isSome:
+        prevResPkg = pe.resource_package
+      if pe.host_channels.isSome:
+        prevChannels = pe.host_channels.get
+    let peer = LcnModuleInstallPeer(uid: uid, pid: pid)
+    let ts = nowMs()
+    var hostProgApplied = false
+    var resFolderApplied = false
+    var channelsApplied = false
+    var configStaged = false
+
+    proc rollbackAll() =
+      if configStaged and prevCfgState.isSome and cmd.instance.isSome:
+        let curCfg = rcGetConfiguration(s, runtimeId, cmd.instance.get)
+        if curCfg.isOk:
+          let prevSt = prevCfgState.get
+          if prevSt.staged.isSome:
+            discard rcStageConfiguration(
+              s, runtimeId, cmd.instance.get, curCfg.get.state_revision,
+              curCfg.get.schema_commitment, prevSt.staged.get.value,
+            )
+          else:
+            discard rcDiscardConfiguration(
+              s, runtimeId, cmd.instance.get, curCfg.get.state_revision,
+              curCfg.get.schema_commitment,
+            )
+      if channelsApplied:
+        var removedNames = initHashSet[string]()
+        for ch in newChannels:
+          if not removedNames.containsOrIncl(ch.name):
+            discard runtimeRemoveHostChannel(rt, ch.name, cmd.module)
+        for ch in prevChannels:
+          if not removedNames.containsOrIncl(ch.name):
+            discard runtimeRemoveHostChannel(rt, ch.name, cmd.module)
+        for ch in prevChannels:
+          var ti = Opt.none(string)
+          if ch.target_instance.isSome:
+            ti = Opt.some(ch.target_instance.get)
+          discard runtimeSetHostChannel(
+            rt, ch.name, cmd.module, ch.target_module, ti, ch.require_display.get(false)
+          )
+      if resFolderApplied:
+        discard runtimeSetResourceFolder(rt, cmd.module, prevResFolder)
+      if hostProgApplied:
+        discard runtimeSetHostProgram(rt, cmd.module, prevHostProg)
+      discard writeModuleInstallConfig(sess, prevDoc)
+      instMgr.refreshAssignedSnapshot(prevDoc)
+
+    # Step 1: Host program assignment FIRST (durable + Runtime)
+    var curDoc = prevDoc
+    var curEntry: LcnModuleInstallEntry
+    curEntry.module = cmd.module
+    if prevHostProg.isSome:
+      curEntry.host_program = Opt.some(prevHostProg.get)
+    if prevResFolder.isSome:
+      curEntry.resource_folder = Opt.some(prevResFolder.get)
+    if prevResPkg.isSome:
+      curEntry.resource_package = prevResPkg
+    if prevChannels.len > 0:
+      curEntry.host_channels = Opt.some(prevChannels)
+    curEntry.requested_by = peer
+    curEntry.updated_at_ms = ts
+
+    if cmd.host_program.isSome:
+      curEntry.host_program = Opt.some(cmd.host_program.get)
+      upsertInstallEntry(curDoc, curEntry)
+      inc curDoc.revision
+      writeModuleInstallConfig(sess, curDoc).isOkOr:
+        return err((ecModule, "failed to persist host_program: " & error))
+      let hpRes = runtimeSetHostProgram(rt, cmd.module, Opt.some(cmd.host_program.get))
+      if hpRes.isErr:
+        discard writeModuleInstallConfig(sess, prevDoc)
+        instMgr.refreshAssignedSnapshot(prevDoc)
+        return err((hpRes.error.code, hpRes.error.message))
+      hostProgApplied = true
+      instMgr.refreshAssignedSnapshot(curDoc)
+
+    # Step 2: Resource folder, host channels, and staged config_field
+    if cmd.resource.isSome or cmd.host_channels.isSome:
+      if derivedRes.isSome:
+        curEntry.resource_folder = Opt.some(derivedRes.get.canonicalPath)
+        curEntry.resource_package = Opt.some(derivedRes.get.package)
+      if cmd.host_channels.isSome:
+        if newChannels.len > 0:
+          curEntry.host_channels = Opt.some(newChannels)
+        else:
+          curEntry.host_channels = Opt.none(seq[LcnModuleInstallChannel])
+      curEntry.updated_at_ms = nowMs()
+      upsertInstallEntry(curDoc, curEntry)
+      inc curDoc.revision
+      writeModuleInstallConfig(sess, curDoc).isOkOr:
+        rollbackAll()
+        return err((ecModule, "failed to persist module install config: " & error))
+      if derivedRes.isSome:
+        let rfRes = runtimeSetResourceFolder(
+          rt, cmd.module, Opt.some(derivedRes.get.canonicalPath)
+        )
+        if rfRes.isErr:
+          rollbackAll()
+          return err((rfRes.error.code, rfRes.error.message))
+        resFolderApplied = true
+      if cmd.host_channels.isSome:
+        var oldNames = initHashSet[string]()
+        for ch in prevChannels:
+          if not oldNames.containsOrIncl(ch.name):
+            discard runtimeRemoveHostChannel(rt, ch.name, cmd.module)
+        channelsApplied = true
+        for ch in newChannels:
+          var ti = Opt.none(string)
+          if ch.target_instance.isSome:
+            ti = Opt.some(ch.target_instance.get)
+          let hcRes = runtimeSetHostChannel(
+            rt, ch.name, cmd.module, ch.target_module, ti, ch.require_display.get(false)
+          )
+          if hcRes.isErr:
+            rollbackAll()
+            return err((hcRes.error.code, hcRes.error.message))
+      if cmd.resource.isSome and cmd.resource.get.config_field.isSome:
+        let prevSt = prevCfgState.get
+        let stageRes = rcStageConfiguration(
+          s, runtimeId, cmd.instance.get, prevSt.state_revision,
+          prevSt.schema_commitment, mergedCfgBytes,
+        )
+        if stageRes.isErr:
+          rollbackAll()
+          return err(stageRes.error)
+        configStaged = true
+
+    # Step 3: Permission settings LAST
+    if cmd.permissions.isSome:
+      let permRes = rcUpdatePermissionSettings(
+        s, runtimeId, cmd.instance.get, permRevision, sortedPerms
+      )
+      if permRes.isErr:
+        rollbackAll()
+        return err(permRes.error)
+
+    var res: LcnCtlConfigureInstallResult
+    res.module = cmd.module
+    if curEntry.host_program.isSome:
+      res.host_program = Opt.some(curEntry.host_program.get)
+    if curEntry.resource_folder.isSome:
+      res.resource_folder = Opt.some(curEntry.resource_folder.get)
+    res.channels_set = uint32(curEntry.host_channels.get(@[]).len)
+    res.permissions_applied = cmd.permissions.isSome
+    logInfo(
+      "module install: configured " & cmd.module & " (rev " & $curDoc.revision &
+        ", channels " & $res.channels_set & ", perms=" & $res.permissions_applied &
+        ") from uid " & $uid & " pid " & $pid
+    )
+    return ok(res)
+
+proc clearModuleInstall(
+    s: ptr Server, cmd: LcnCtlClearInstallCommand, uid: uint32, pid: int32
+): Result[LcnCtlClearInstallResult, (ErrorCode, string)] =
+  ## [D1-4; D1-C5..D1-C7] Strict reverse transaction:
+  ## Step 1 permissions revoked FIRST -> Step 2 channels & resource folder
+  ## -> Step 3 host_program removed LAST.
+  let instMgr = currentModuleInstallManager()
+  if instMgr == nil:
+    return err((ecNotReady, "module install configuration is not available"))
+  if cmd.module.isReservedModule or cmd.module.startsWith(SystemPrefix):
+    return err(
+      (
+        ecInvalidParams,
+        "module " & cmd.module & " uses a reserved module name or prefix",
+      )
+    )
+  checkModuleName(cmd.module, system = false).isOkOr:
+    return err((ecInvalidParams, "invalid module name " & cmd.module & ": " & error))
+  withLock s.pinGate:
+    ?checkCreateNotInFlight(s, cmd.module)
+    instMgr.lockInstall()
+    defer:
+      instMgr.unlockInstall()
+    let sess = instMgr.sessionOf
+    let rt = instMgr.rtOf
+    var doc = readModuleInstallConfig(sess).valueOr:
+      return err((ecModule, "module-install-config cannot be read: " & error))
+    let prevEntry = findInstallEntry(doc, cmd.module)
+    let instances = instancesOf(s, cmd.module).valueOr:
+      return
+        err((ecModule, "instances of " & cmd.module & " cannot be listed: " & error))
+    # [D1-C6 #2] Multi-instance safety: refuse clearing module-wide install when
+    # --instance is given and any other non-retired instance of `module` exists.
+    if cmd.instance.isSome:
+      let targetInst = cmd.instance.get
+      for (instId, _) in instances:
+        if instId != targetInst:
+          return err(
+            (
+              ecNotReady,
+              "cannot clear module-wide install config for " & cmd.module &
+                " while another instance (" & instId &
+                ") exists; omit --instance to revoke all or retire other instances first",
+            )
+          )
+    # [D1-C5] Require all instances of `module` to be `unloaded`.
+    for (instId, st) in instances:
+      if st != LogosNSRuntimeControlStateKind.Unloaded:
+        return err((ecNotReady, "stop " & instId & " before clearing module install"))
+    # Step 1: Revoke permissions FIRST on every live instance of `module`.
+    var revoked = 0'u32
+    if instances.len > 0:
+      let runtimeId = ?selfRuntimeId(s)
+      for (instId, _) in instances:
+        if cmd.instance.isSome and instId != cmd.instance.get:
+          continue
+        let pState = ?rcGetPermissionSettings(s, runtimeId, instId)
+        if pState.permissions.len > 0:
+          ?rcUpdatePermissionSettings(s, runtimeId, instId, pState.revision, @[])
+          inc revoked
+    # Step 2: Host channels & resource folder
+    var cleared = false
+    if prevEntry.isSome:
+      let pe = prevEntry.get
+      var seenNames = initHashSet[string]()
+      for ch in pe.host_channels.get(@[]):
+        if not seenNames.containsOrIncl(ch.name):
+          discard runtimeRemoveHostChannel(rt, ch.name, cmd.module)
+      if pe.resource_folder.isSome:
+        discard runtimeSetResourceFolder(rt, cmd.module, Opt.none(string))
+      # Step 3: Host program assignment LAST
+      cleared = removeInstallEntry(doc, cmd.module)
+      inc doc.revision
+      writeModuleInstallConfig(sess, doc).isOkOr:
+        return
+          err((ecModule, "failed to persist cleared module install config: " & error))
+      if pe.host_program.isSome:
+        let hpRes = runtimeSetHostProgram(rt, cmd.module, Opt.none(string))
+        if hpRes.isErr:
+          return err((hpRes.error.code, hpRes.error.message))
+      instMgr.refreshAssignedSnapshot(doc)
+    logInfo(
+      "module install: cleared " & cmd.module & " (cleared=" & $cleared & ", revoked=" &
+        $revoked & ") from uid " & $uid & " pid " & $pid
+    )
+    return ok(
+      LcnCtlClearInstallResult(
+        module: cmd.module, cleared: cleared, permissions_revoked: revoked
+      )
+    )
+
+proc moduleInstallConfigOf(
+    cmd: LcnCtlInstallConfigCommand
+): Result[LcnCtlInstallConfigResult, (ErrorCode, string)] =
+  let instMgr = currentModuleInstallManager()
+  if instMgr == nil:
+    return err((ecNotReady, "module install configuration is not available"))
+  instMgr.lockInstall()
+  defer:
+    instMgr.unlockInstall()
+  let doc = readModuleInstallConfig(instMgr.sessionOf).valueOr:
+    return err((ecModule, "module-install-config cannot be read: " & error))
+  var res = LcnCtlInstallConfigResult(revision: doc.revision)
+  for e in doc.entries:
+    if cmd.module.isSome and e.module != cmd.module.get:
+      continue
+    var outEntry: LcnCtlInstallConfigEntry
+    outEntry.module = e.module
+    if e.host_program.isSome:
+      outEntry.host_program = Opt.some(e.host_program.get)
+    if e.resource_folder.isSome:
+      outEntry.resource_folder = Opt.some(e.resource_folder.get)
+    for ch in e.host_channels.get(@[]):
+      var spec: LcnCtlHostChannelSpec
+      spec.name = ch.name
+      spec.target_module = ch.target_module
+      if ch.target_instance.isSome:
+        spec.target_instance = Opt.some(ch.target_instance.get)
+      if ch.require_display.isSome:
+        spec.require_display = ch.require_display
+      outEntry.host_channels.add(spec)
+    res.entries.add(outEntry)
+  ok(res)
 
 proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
   ## [G296; BCP l.397] One command, one call; the request bytes are the
@@ -1719,11 +2568,11 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
       cr = Result[bool, (ErrorCode, string)].err((ecNotAuthorised, refused.get))
     else:
       let removal = beginAppRemoval(s, mgr, mgr.appOfModule(cp.module))
-      cr =
-        if removal.isErr:
-          Result[bool, (ErrorCode, string)].err((ecModule, removal.error))
-        else:
-          clearRuntimePin(mgr, cp.module, c.uid, c.pid)
+      if removal.isErr:
+        cr = Result[bool, (ErrorCode, string)].err((ecModule, removal.error))
+      else:
+        withLock s.pinGate:
+          cr = clearRuntimePin(mgr, cp.module, c.uid, c.pid)
       endAppRemoval(mgr, removal, cr.isOk)
     if cr.isOk:
       let res = LcnCtlClearPinResult(module: cp.module, cleared: cr.get).encode
@@ -2028,15 +2877,79 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
                     Opt.none(seq[byte]),
                   )
                   outcome = $ecModule
+  of LcnCtlCommandKind.lcn_Ctl_configure_install_command:
+    let cfgCmd = m.command.arm_lcn_Ctl_configure_install_command
+    what = "configure-module-install"
+    let cr = configureModuleInstall(s, cfgCmd, c.uid, c.pid)
+    if cr.isOk:
+      let enc = cr.get.encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = cr.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_clear_install_command:
+    let clrCmd = m.command.arm_lcn_Ctl_clear_install_command
+    what = "clear-module-install"
+    let cr = clearModuleInstall(s, clrCmd, c.uid, c.pid)
+    if cr.isOk:
+      let enc = cr.get.encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = cr.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_install_config_command:
+    let icCmd = m.command.arm_lcn_Ctl_install_config_command
+    what = "module-install-config"
+    let ir = moduleInstallConfigOf(icCmd)
+    if ir.isOk:
+      let enc = ir.get.encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = ir.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
   of LcnCtlCommandKind.lcn_Ctl_rc_command:
     let rc = m.command.arm_lcn_Ctl_rc_command
     let kind = rc.`method`.kind
     what = methodName(kind)
-    # [G967 on; plan §2.5] A package instance's permission settings are limited
-    # to what its verified manifest requests.
+    # [G967 on; plan §2.5; D1-5; D1-C6] A package instance's permission settings
+    # are limited to what its verified manifest requests, and host-ambient is
+    # refused for sandbox instances or unassigned hosts under
+    # require_host_assignment.
     let permChecked =
       if kind == LcnCtlMethodKind.Update_permission_settings:
-        checkPermissionUpdate(currentPinManager(), rc.params)
+        checkPermissionUpdate(
+          currentPinManager(), rc.params, currentModuleInstallManager()
+        )
       else:
         Result[void, string].ok()
     # [G969] An instance nobody approved is never started through logosctl.

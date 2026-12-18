@@ -105,6 +105,8 @@ const
   remoteExposurePrimary* = "logos_daemon/remote_exposure.cddl"
   packagePinsTypesPath* = "logos_daemon/package_pins_types.nim"
   packagePinsPrimary* = "logos_daemon/package_pins.cddl"
+  moduleInstallTypesPath* = "logos_daemon/module_install_types.nim"
+  moduleInstallPrimary* = "logos_daemon/module_install.cddl"
   viewPairsTypesPath* = "logos_daemon/ui_views/view_pairs_types.nim"
   viewPairsPrimary* = "logos_daemon/ui_views/view_pairs.cddl"
 
@@ -140,6 +142,19 @@ proc generatedPackagePinsTypes*(): Result[string, string] =
     nimModule(
       set,
       NimOptions(importPrefix: CommonImportRoot, schemaAccessor: "packagePinsSchema"),
+      false,
+    )
+  except IOError as e:
+    err(e.msg)
+
+proc generatedModuleInstallTypes*(): Result[string, string] =
+  ## Durable generic per-module install records (D1), for `logos_daemon/moduleinstall.nim`.
+  try:
+    let set =
+      ?acceptContractSet(readFile(moduleInstallPrimary), [], [], AcceptOptions())
+    nimModule(
+      set,
+      NimOptions(importPrefix: CommonImportRoot, schemaAccessor: "moduleInstallSchema"),
       false,
     )
   except IOError as e:

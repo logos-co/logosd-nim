@@ -28,9 +28,9 @@ from logos_core/transport/io/sock import fitsSunPath, sunPathMax
 from logos_core/durable import ensurePrivateDir
 import
   ./[
-    compose, credential, ctlmodule, diagdrain, evstore, logging, packagepins, pmreload,
-    preparing, remoteexposure, remoteside, remotetrust, session, signsvc, supervise,
-    trustfile,
+    compose, credential, ctlmodule, diagdrain, evstore, logging, moduleinstall,
+    packagepins, pmreload, preparing, remoteexposure, remoteside, remotetrust, session,
+    signsvc, supervise, trustfile,
   ]
 
 when defined(posix):
@@ -95,6 +95,8 @@ type
       ## their log lines; freed once the Runtime is destroyed
     pinManager*: PinManager
       ## [5-8] durable runtime package pins and Option 2 auto-grants
+    installManager*: ModuleInstallManager
+      ## [D1] durable generic per-module install records & resource validation
     pmReloader*: PmReloader
       ## [IMPL-DECISION G966] online package_manager trust & catalog reloader
 
@@ -260,6 +262,10 @@ proc assembleDaemon*(
     # [G412; Q4] The disables Runtime Control made durable.
     exposure = readExposure(s).valueOr:
       return err(startError(ExitRefused, "the remote exposure file: " & error))
+  # [D1-C3] Validate durable module-install-config.cbor before compose() so
+  # removed host_programs or collisions fail closed before any mark advances.
+  let installDoc = validateModuleInstallStore(s).valueOr:
+    return err(startError(ExitRefused, "the module install config: " & error))
   let prepared = prepareDaemon(
     s,
     bytes,
@@ -272,6 +278,7 @@ proc assembleDaemon*(
         Opt.some(RemoteSeen(snapshot: remote.get.snapshot, exposure: exposure))
       else:
         Opt.none(RemoteSeen),
+    installs = installDoc.entries,
   ).valueOr:
     return err(startError(ExitRefused, error))
   validatePinStore(s).isOkOr:
@@ -519,6 +526,17 @@ proc assembleDaemon*(
       c.uiViews.get.inProcessPackages,
     )
   setPinManager(pinMgr)
+  let installMgr = newModuleInstallManager(s, rt, c).valueOr:
+    clearPinManager()
+    freePinManager(pinMgr)
+    discard runtimeDestroy(rt)
+    closeRemoteSide(side)
+    closeStore(store)
+    freeSupervisor(sv)
+    if signer != nil:
+      signer.close()
+    return err(startError(ExitRefused, "the module install manager: " & error))
+  setModuleInstallManager(installMgr)
   var pmRel: PmReloader = nil
   if c.pm.isSome and comp.appConfig.protected_inputs.isSome:
     var pmProtectedBytes: seq[byte]
@@ -528,6 +546,8 @@ proc assembleDaemon*(
         break
     if pmProtectedBytes.len > 0:
       pmRel = newPmReloader(s, rt, trust, pmProtectedBytes, evidenceKeys).valueOr:
+        clearModuleInstallManager()
+        freeModuleInstallManager(installMgr)
         clearPinManager()
         freePinManager(pinMgr)
         discard runtimeDestroy(rt)
@@ -579,6 +599,7 @@ proc assembleDaemon*(
       signer: signer,
       remoteSide: side,
       pinManager: pinMgr,
+      installManager: installMgr,
       pmReloader: pmRel,
       graceMs:
         if grace.isSome:
@@ -614,12 +635,15 @@ proc release*(d: var Daemon) =
   ## remote side and the signing service are kept, for its sign thread.
   clearPresentation()
   clearPrepInput()
+  clearModuleInstallManager()
   clearPinManager()
   clearPmReloader()
   setOrchestratorDiagnostics(nil)
   if d.rt == nil:
     freePmReloader(d.pmReloader)
     d.pmReloader = nil
+    freeModuleInstallManager(d.installManager)
+    d.installManager = nil
     freePinManager(d.pinManager)
     d.pinManager = nil
     closeRemoteSide(d.remoteSide)

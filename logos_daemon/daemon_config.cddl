@@ -32,11 +32,17 @@ lcn.daemon_config = {
   ? cli: lcn.dc_cli,
   ? ui_views: lcn.dc_ui_views,
   ? package_manager: lcn.dc_package_manager,
+  ? host_program_assignments: [* lcn.app_host_program_assignment],
+  ? host_channels: [* lcn.app_host_channel],
+  ? resource_folders: [* lcn.app_resource_folder],
   ? test_hooks: lcn.dc_test_hooks,
 }
 
 ; runtime_instance_id: assigned by logosctl init (RUNTIME l.2586) and fixed for
 ; the session's life. The directories come from the session layout.
+; host_programs [G1121]: named Module Host programs for host_program_assignments
+; and online module install records. require_host_assignment [G1127]: defaults
+; to true whenever host_programs is present; set explicitly to false to disable.
 lcn.dc_runtime = {
   runtime_instance_id: tstr .size (1..128),
   ? startup_deadline_ms: uint32,
@@ -48,6 +54,8 @@ lcn.dc_runtime = {
   ? module_host_env: [* lcn.app_env_name],
   ? remote_program: lcn.app_path,
   ? allow_core_dumps: bool,
+  ? host_programs: [* lcn.app_host_program],
+  ? require_host_assignment: bool,
 }
 
 ; allow_core_dumps: logosd, its Module Hosts and its remote processes may dump
@@ -153,11 +161,12 @@ lcn.dc_evidence_store = {
 
 ; profile: absent selects the reference profile (v1), since logosd always selects
 ; one (decision 3). v2 adds OS-enforced sandbox permissions for placement "sandbox".
+; v3 [G1134] adds logos-core-nim.display for sandboxed display-capable modules.
 ; initial: the operator instances' settings; logosd adds the system instances'
 ; settings (host-ambient for process/direct, empty default-deny for a sandboxed
 ; Package Manager).
 lcn.dc_permissions = {
-  ? profile: "logos-core-nim.permission-profile.v1" / "logos-core-nim.permission-profile.v2",
+  ? profile: "logos-core-nim.permission-profile.v1" / "logos-core-nim.permission-profile.v2" / "logos-core-nim.permission-profile.v3",
   ? initial: [* lcn.app_initial_settings],
 }
 

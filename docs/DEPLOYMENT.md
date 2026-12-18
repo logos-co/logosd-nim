@@ -448,18 +448,19 @@ Items 6a and 6b. The Loader is built in, `direct_static`, bound first, never con
 ## 7. Permission definitions
 
 Item 7. logosd always selects a permission profile: `logos-core-nim.permission-profile.v1` (frozen)
-by default, or opt-in `logos-core-nim.permission-profile.v2` via `permissions.profile` (DECISIONS
-G110, G279, G283).
+by default, or opt-in `logos-core-nim.permission-profile.v2` or `logos-core-nim.permission-profile.v3`
+via `permissions.profile` (DECISIONS G110, G279, G283, G1134).
 
 | Permission | Profile | Constraints | Facility classes | Enforced by | When it cannot be enforced | When revoked |
 |---|---|---|---|---|---|---|
-| `logos-core-nim.host-ambient` | `v1`, `v2` | the empty map (`0xa0`) | all seven (CA l.396-402) | Runtime admission (`direct_*`, `process` only; refused on `sandbox`) | the start or recovery is refused | the Runtime stops the execution form; intent is kept |
-| `logos-core-nim.fs-read` | `v2` | `{ paths: [* tstr] }` | filesystem | OS sandbox (`sandbox` only; refused on `direct_*`/`process`) | the start or recovery is refused (`CAP-0084`) | the Runtime stops the execution form; intent is kept |
-| `logos-core-nim.fs-write` | `v2` | `{ paths: [* tstr] }` | filesystem (noexec) | OS sandbox (`sandbox` only) | the start or recovery is refused (`CAP-0084`) | the Runtime stops the execution form; intent is kept |
-| `logos-core-nim.net-outbound` | `v2` | `{ ? protocols, ? scope, ? tcp_ports }` | network | OS sandbox (`sandbox` only) | the start or recovery is refused (`CAP-0084`) | the Runtime stops the execution form; intent is kept |
-| `logos-core-nim.net-listen` | `v2` | `{ ? protocols, ? scope, ? tcp_ports }` | network | OS sandbox (`sandbox` only) | the start or recovery is refused (`CAP-0084`) | the Runtime stops the execution form; intent is kept |
-| `logos-core-nim.process-spawn` | `v2` | `{ ? max_processes }` | process | OS sandbox (`sandbox` only) | the start or recovery is refused (`CAP-0084`) | the Runtime stops the execution form; intent is kept |
-| `logos-core-nim.resources` | `v2` | `{ ? max_memory_bytes, ? max_open_files, ? max_file_size_bytes, ? max_cpu_seconds }` | resources | OS sandbox (`sandbox` only) | the start or recovery is refused (`CAP-0084`) | the Runtime stops the execution form; intent is kept |
+| `logos-core-nim.host-ambient` | `v1`, `v2`, `v3` | the empty map (`0xa0`) | all seven (CA l.396-402) | Runtime admission (`direct_*`, `process` only; refused on `sandbox`) | the start or recovery is refused | the Runtime stops the execution form; intent is kept |
+| `logos-core-nim.fs-read` | `v2`, `v3` | `{ paths: [* tstr] }` | filesystem | OS sandbox (`sandbox` only; refused on `direct_*`/`process`) | the start or recovery is refused (`CAP-0084`) | the Runtime stops the execution form; intent is kept |
+| `logos-core-nim.fs-write` | `v2`, `v3` | `{ paths: [* tstr] }` | filesystem (noexec) | OS sandbox (`sandbox` only) | the start or recovery is refused (`CAP-0084`) | the Runtime stops the execution form; intent is kept |
+| `logos-core-nim.net-outbound` | `v2`, `v3` | `{ ? protocols, ? scope, ? tcp_ports }` | network | OS sandbox (`sandbox` only) | the start or recovery is refused (`CAP-0084`) | the Runtime stops the execution form; intent is kept |
+| `logos-core-nim.net-listen` | `v2`, `v3` | `{ ? protocols, ? scope, ? tcp_ports }` | network | OS sandbox (`sandbox` only) | the start or recovery is refused (`CAP-0084`) | the Runtime stops the execution form; intent is kept |
+| `logos-core-nim.process-spawn` | `v2`, `v3` | `{ ? max_processes }` | process | OS sandbox (`sandbox` only) | the start or recovery is refused (`CAP-0084`) | the Runtime stops the execution form; intent is kept |
+| `logos-core-nim.resources` | `v2`, `v3` | `{ ? max_memory_bytes, ? max_open_files, ? max_file_size_bytes, ? max_cpu_seconds }` | resources | OS sandbox (`sandbox` only) | the start or recovery is refused (`CAP-0084`) | the Runtime stops the execution form; intent is kept |
+| `logos-core-nim.display` | `v3` | the empty map (`0xa0`) | display / presentation | OS sandbox (`sandbox` only; gates `host_channels` with `require_display: true`) | the start or recovery is refused (`CAP-0084`) | the Runtime stops the execution form; intent is kept |
 
 An unknown permission and one that cannot be enforced are refused (CAP-0074, CAP-0084). Operator
 `sandbox` instances without an explicit `permissions.initial` entry default to `[]` (default-deny
@@ -594,9 +595,16 @@ Items 10a and 10b (DECISIONS G55, G311).
     configured package-backed entries and sets `permissions.default_package_permissions` to `[host-ambient]`.
   - **Opt-in runtime pins** (form `(b)`): enabled offline via `package_manager.allow_runtime_pins = true`,
     stored durably in `<session>/state/package-pins.cbor` (0600, `logos-core-nim.package-pins.v1`) with
-    requester uid/pid provenance, administered via `logosctl module create MODULE --package NAME@VERSION`
+    optional `placement` (`"process"` default or `"sandbox"`, `G1139`) and requester uid/pid provenance,
+    administered via `logosctl module create MODULE --package NAME@VERSION [--placement process|sandbox]`
     (never sending a package selector on the Runtime Control wire) and offline `logosctl pin list` /
     `logosctl pin remove MODULE` (under the session lock; never altering existing instances, R l.3490).
+    Generic per-module host-program assignments, server-derived read-only packaged `resource_folder`
+    bindings (`<pmStateDir>/install/r/<rid>/a/<subdir>`, `G1133`, `G1139`), and POSIX `host_channels`
+    (`G1132`) are stored durably in `<session>/state/module-install-config.cbor` (0600,
+    `logos-core-nim.module-install-config.v1`) via `logosctl module configure-install` / `clear-install`.
+    When `runtime.host_programs` is configured, `runtime.require_host_assignment` defaults to `true`
+    (`G1127`) and `default_package_permissions` is omitted.
     Runtime pins are refused for reserved/`logos_*` modules, configured `modules`/`declarations`, modules
     named in `policy.rules` (R l.1367), or a different package for an already-pinned module.
 

@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; logos-core-nim.package-pins.v1: logosd\'s durable runtime package pins (Tier 5\x0A; step 5-8; RUNTIME l.3483-3490; BCP l.387). One Logos deterministic-CBOR\x0A; lcn.package_pins value in <session>/state/package-pins.cbor (mode 0600).\x0A; docs/DAEMON.md documents each field.\x0A\x0Alcn.package_pins = {\x0A  format: \"logos-core-nim.package-pins.v1\",\x0A  revision: uint64,\x0A  pins: [* lcn.package_pin_entry],\x0A}\x0A\x0A; expected_manifest_root [G967 on]: set-package-pin\'s, kept with the pin.\x0Alcn.package_pin_entry = {\x0A  module: tstr .size (1..64),\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A  ? expected_manifest_root: bstr .size 32,\x0A  requested_by: lcn.package_pin_peer,\x0A  recorded_at_ms: uint64,\x0A}\x0A\x0Alcn.package_pin_peer = {\x0A  uid: uint32,\x0A  pid: int32,\x0A}\x0A"
+  primaryDocument = "; logos-core-nim.package-pins.v1: logosd\'s durable runtime package pins (Tier 5\x0A; step 5-8; RUNTIME l.3483-3490; BCP l.387). One Logos deterministic-CBOR\x0A; lcn.package_pins value in <session>/state/package-pins.cbor (mode 0600).\x0A; docs/DAEMON.md documents each field.\x0A\x0Alcn.package_pins = {\x0A  format: \"logos-core-nim.package-pins.v1\",\x0A  revision: uint64,\x0A  pins: [* lcn.package_pin_entry],\x0A}\x0A\x0A; expected_manifest_root [G967 on]: set-package-pin\'s, kept with the pin.\x0A; placement [G1139; D1-C1]: absent defaults to \"process\".\x0Alcn.package_pin_entry = {\x0A  module: tstr .size (1..64),\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A  ? placement: \"process\" / \"sandbox\",\x0A  ? expected_manifest_root: bstr .size 32,\x0A  requested_by: lcn.package_pin_peer,\x0A  recorded_at_ms: uint64,\x0A}\x0A\x0Alcn.package_pin_peer = {\x0A  uid: uint32,\x0A  pid: int32,\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -26,10 +26,22 @@ template packagePinsSchema*(): GeneratedSchema =
   generatedSchema()
 
 type
+  LcnPackagePinEntryPlacementChoiceKind* {.pure.} = enum
+    Process
+    Sandbox
+
+  LcnPackagePinEntryPlacementChoice* = object
+    case kind*: LcnPackagePinEntryPlacementChoiceKind
+    of LcnPackagePinEntryPlacementChoiceKind.Process:
+      discard
+    of LcnPackagePinEntryPlacementChoiceKind.Sandbox:
+      discard
+
   LcnPackagePinEntry* = object
     expected_manifest_root*: Opt[seq[byte]]
     module*: string
     package*: string
+    placement*: Opt[LcnPackagePinEntryPlacementChoice]
     recorded_at_ms*: uint64
     requested_by*: LcnPackagePinPeer
     version*: string
@@ -45,6 +57,10 @@ type
 
 proc toCbor*(x: LcnPackagePinEntry): CborValue
 proc fromChecked*(T: type LcnPackagePinEntry, v: CborValue): LcnPackagePinEntry
+proc toCbor*(x: LcnPackagePinEntryPlacementChoice): CborValue
+proc fromChecked*(T: type LcnPackagePinEntryPlacementChoice, v: CborValue): LcnPackagePinEntryPlacementChoice
+proc stepEncLcnPackagePinEntryPlacementChoice*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnPackagePinEntryPlacementChoice*(w: var DecWork, v: CborValue, dst: pointer)
 proc stepEncLcnPackagePinEntry*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnPackagePinEntry*(w: var DecWork, v: CborValue, dst: pointer)
 proc toCbor*(x: LcnPackagePinPeer): CborValue
@@ -56,10 +72,38 @@ proc fromChecked*(T: type LcnPackagePins, v: CborValue): LcnPackagePins
 proc stepEncLcnPackagePins*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnPackagePins*(w: var DecWork, v: CborValue, dst: pointer)
 
+proc stepEncLcnPackagePinEntryPlacementChoice*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnPackagePinEntryPlacementChoice](src)
+  case x.kind
+  of LcnPackagePinEntryPlacementChoiceKind.Process:
+    dst[] = cbor("process")
+  of LcnPackagePinEntryPlacementChoiceKind.Sandbox:
+    dst[] = cbor("sandbox")
+
+proc stepDecLcnPackagePinEntryPlacementChoice*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnPackagePinEntryPlacementChoice](dst)
+  case generatedSchema().arm("lcn.package_pin_entry#placement", v)
+  of 0:
+    r[] = LcnPackagePinEntryPlacementChoice(kind: LcnPackagePinEntryPlacementChoiceKind.Process)
+  of 1:
+    r[] = LcnPackagePinEntryPlacementChoice(kind: LcnPackagePinEntryPlacementChoiceKind.Sandbox)
+  else:
+    raiseAssert "a checked value selects a known arm"
+
+proc toCbor*(x: LcnPackagePinEntryPlacementChoice): CborValue =
+  runEnc(stepEncLcnPackagePinEntryPlacementChoice, addr x)
+
+proc fromChecked*(T: type LcnPackagePinEntryPlacementChoice, v: CborValue): LcnPackagePinEntryPlacementChoice =
+  var r: LcnPackagePinEntryPlacementChoice
+  runDec(stepDecLcnPackagePinEntryPlacementChoice, v, addr r)
+  r
+
 proc stepEncLcnPackagePinEntry*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnPackagePinEntry](src)
   var n = 5
   if x.expected_manifest_root.isSome:
+    inc n
+  if x.placement.isSome:
     inc n
   let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
   dst[] = node
@@ -74,6 +118,10 @@ proc stepEncLcnPackagePinEntry*(w: var EncWork, src: pointer, dst: ptr CborValue
   node.entries[k].key = cbor("package")
   node.entries[k].value = cbor(x.package)
   inc k
+  if x.placement.isSome:
+    node.entries[k].key = cbor("placement")
+    w.later(stepEncLcnPackagePinEntryPlacementChoice, addr x.placement.get, addr node.entries[k].value)
+    inc k
   node.entries[k].key = cbor("recorded_at_ms")
   node.entries[k].value = cbor(uint64(x.recorded_at_ms))
   inc k
@@ -92,9 +140,13 @@ proc stepDecLcnPackagePinEntry*(w: var DecWork, v: CborValue, dst: pointer) =
     r.expected_manifest_root = Opt.some(f1.get.bytes)
   r.module = v.lookup("module").get.text
   r.package = v.lookup("package").get.text
+  let f2 = v.lookup("placement")
+  if f2.isSome:
+    r.placement = Opt.some(default(LcnPackagePinEntryPlacementChoice))
+    w.later(stepDecLcnPackagePinEntryPlacementChoice, f2.get, addr r.placement.get)
   r.recorded_at_ms = uint64(v.lookup("recorded_at_ms").get.uint)
-  let f2 = v.lookup("requested_by").get
-  w.later(stepDecLcnPackagePinPeer, f2, addr r.requested_by)
+  let f3 = v.lookup("requested_by").get
+  w.later(stepDecLcnPackagePinPeer, f3, addr r.requested_by)
   r.version = v.lookup("version").get.text
 
 proc toCbor*(x: LcnPackagePinEntry): CborValue =
@@ -140,10 +192,10 @@ proc stepEncLcnPackagePins*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   node.entries[k].value = cbor("logos-core-nim.package-pins.v1")
   inc k
   node.entries[k].key = cbor("pins")
-  let a3 = newCborArray(x.pins.len)
-  node.entries[k].value = a3
-  for i4 in 0 ..< x.pins.len:
-    w.later(stepEncLcnPackagePinEntry, addr x.pins[i4], addr a3.items[i4])
+  let a4 = newCborArray(x.pins.len)
+  node.entries[k].value = a4
+  for i5 in 0 ..< x.pins.len:
+    w.later(stepEncLcnPackagePinEntry, addr x.pins[i5], addr a4.items[i5])
   inc k
   node.entries[k].key = cbor("revision")
   node.entries[k].value = cbor(uint64(x.revision))
@@ -152,10 +204,10 @@ proc stepEncLcnPackagePins*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnPackagePins*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnPackagePins](dst)
   r[] = LcnPackagePins()
-  let f5 = v.lookup("pins").get
-  r.pins.setLen(f5.items.len)
-  for i6 in 0 ..< f5.items.len:
-    w.later(stepDecLcnPackagePinEntry, f5.items[i6], addr r.pins[i6])
+  let f6 = v.lookup("pins").get
+  r.pins.setLen(f6.items.len)
+  for i7 in 0 ..< f6.items.len:
+    w.later(stepDecLcnPackagePinEntry, f6.items[i7], addr r.pins[i7])
   r.revision = uint64(v.lookup("revision").get.uint)
 
 proc toCbor*(x: LcnPackagePins): CborValue =

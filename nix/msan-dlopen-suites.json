@@ -9,6 +9,7 @@
   "test_lcn_call",
   "test_local_store",
   "test_logosd",
+  "test_logosd_installs",
   "test_logosd_pkg_selection",
   "test_logosd_pkg_ui",
   "test_logosd_pm",

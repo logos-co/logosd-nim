@@ -25,6 +25,8 @@ from logos_core/orchestration/prepare import
   DefaultPrepareGraceMs, Preparation, PreparationUndo, entryName, validatePreparations,
   validatePrepareGrace
 from logos_core/runtime/host_config import checkProgramFile, PackageManagerModule
+from logos_core/runtime/plumbing import isValidHostChannelName
+from logos_core/permissions import ProfileV3, isNormalizedAbsPath
 from ./cli/callsettings import LcnCallArtifactId
 from ./ui_views/viewsettings import BasecampViewArtifactId
 import ./[daemon_config_types, evkey, session, trustfile]
@@ -246,6 +248,13 @@ func isReservedInstance*(id: string): bool =
 
 func isReservedModule*(name: string): bool =
   name in ReservedModules
+
+func effectiveRequireHostAssignment*(dc: LcnDaemonConfig): bool =
+  ## [G1127; G1191] Defaults to true whenever `runtime.host_programs` is
+  ## configured; an explicit `runtime.require_host_assignment` overrides it.
+  if dc.runtime.require_host_assignment.isSome:
+    return dc.runtime.require_host_assignment.get
+  dc.runtime.host_programs.isSome and dc.runtime.host_programs.get.len > 0
 
 func builtinPairOf*(app: string): string =
   ## [G984] A built-in app's pair id: the first 4 bytes of BLAKE3 over the
@@ -479,6 +488,111 @@ proc checkNames(dc: LcnDaemonConfig): Result[void, string] =
         return err(
           "permissions.initial: an entry names a system instance or module " &
             "(logosd provisions those itself)"
+        )
+  var definedPrograms = initHashSet[string]()
+  if dc.runtime.host_programs.isSome:
+    let progs = dc.runtime.host_programs.get
+    if progs.len == 0:
+      return err("runtime.host_programs is present but empty")
+    for p in progs:
+      let what = "runtime.host_programs " & p.name
+      if definedPrograms.containsOrIncl(p.name):
+        return err("runtime.host_programs names " & p.name & " twice")
+      ?checkProgramFile(what, p.path)
+      if p.env.isSome:
+        if p.env.get.len == 0:
+          return err(what & ": env is present but empty")
+        var envSeen = initHashSet[string]()
+        for n in p.env.get:
+          if '=' in n or envSeen.containsOrIncl(n):
+            return err(what & ": env names " & n & " badly or twice")
+      when not (defined(macosx) and not defined(ios)):
+        if p.disclaim_responsibility.get(false):
+          return err(what & ": disclaim_responsibility is macOS only")
+  if dc.host_program_assignments.isSome:
+    let assigns = dc.host_program_assignments.get
+    if assigns.len == 0:
+      return err("host_program_assignments is present but empty")
+    for e in assigns:
+      if e.module.isReservedModule or e.module.startsWith(SystemPrefix):
+        return err(
+          "host_program_assignments: module " & e.module &
+            " uses a reserved module name or prefix"
+        )
+      if e.instance.isSome and e.instance.get.isReservedInstance:
+        return err(
+          "host_program_assignments: instance " & e.instance.get &
+            " uses a reserved instance id"
+        )
+      if e.program notin definedPrograms:
+        return err(
+          "host_program_assignments names program " & e.program &
+            ", which runtime.host_programs does not define"
+        )
+  if dc.host_channels.isSome:
+    let chans = dc.host_channels.get
+    if chans.len == 0:
+      return err("host_channels is present but empty")
+    when not defined(posix):
+      return err("host_channels is only supported on POSIX platforms")
+    else:
+      let isV3 =
+        dc.permissions.isSome and dc.permissions.get.profile.isSome and
+        dc.permissions.get.profile.get.kind == LcnDcPermissionsProfileChoiceKind.Case2
+      for e in chans:
+        if not isValidHostChannelName(e.name):
+          return
+            err("host_channels entry name must be 1..64 bytes matching [a-z0-9._-]")
+        if e.module.isReservedModule or e.module.startsWith(SystemPrefix):
+          return err(
+            "host_channels: module " & e.module &
+              " uses a reserved module name or prefix"
+          )
+        if e.target_module.isReservedModule or e.target_module.startsWith(SystemPrefix):
+          return err(
+            "host_channels: target_module " & e.target_module &
+              " uses a reserved module name or prefix"
+          )
+        if e.instance.isSome and e.instance.get.isReservedInstance:
+          return err(
+            "host_channels: instance " & e.instance.get & " uses a reserved instance id"
+          )
+        if e.target_instance.isSome and e.target_instance.get.isReservedInstance:
+          return err(
+            "host_channels: target_instance " & e.target_instance.get &
+              " uses a reserved instance id"
+          )
+        let sameInst =
+          (e.instance.isNone and e.target_instance.isNone) or (
+            e.instance.isSome and e.target_instance.isSome and
+            e.instance.get == e.target_instance.get
+          )
+        if e.module == e.target_module and sameInst:
+          return
+            err("host_channels entry " & e.name & " cannot connect a module to itself")
+        if e.require_display.get(false) and not isV3:
+          return err(
+            "host_channels entry " & e.name &
+              " sets require_display, which requires permissions.profile " & ProfileV3
+          )
+  if dc.resource_folders.isSome:
+    let folders = dc.resource_folders.get
+    if folders.len == 0:
+      return err("resource_folders is present but empty")
+    for e in folders:
+      if e.module.isReservedModule or e.module.startsWith(SystemPrefix):
+        return err(
+          "resource_folders: module " & e.module &
+            " uses a reserved module name or prefix"
+        )
+      if e.instance.isSome and e.instance.get.isReservedInstance:
+        return err(
+          "resource_folders: instance " & e.instance.get & " uses a reserved instance id"
+        )
+      if not isNormalizedAbsPath(e.path) or e.path == "/":
+        return err(
+          "resource_folders for " & e.module &
+            ": path must be a normalized absolute non-root path"
         )
   ok()
 

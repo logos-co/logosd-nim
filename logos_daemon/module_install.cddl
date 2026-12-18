@@ -1,0 +1,41 @@
+; logos-core-nim.module-install-config.v1: logosd's durable generic per-module
+; install records (G1190-G1197; D1). One Logos deterministic-CBOR
+; lcn.module_install_config value in <session>/state/module-install-config.cbor
+; (mode 0600). docs/DAEMON.md documents each field.
+
+lcn.module_install_config = {
+  format: "logos-core-nim.module-install-config.v1",
+  revision: uint64,
+  entries: [* lcn.module_install_entry],
+}
+
+; Entries are stored strictly ascending by module name; host_channels within
+; each entry are canonically sorted ascending by (name, target_module,
+; target_instance). resource_package records the verified package identity that
+; owns resource_folder so held-packages protects it from premature removal.
+lcn.module_install_entry = {
+  module: tstr .size (1..64),
+  ? host_program: tstr .size (1..64),
+  ? resource_folder: tstr .size (1..4096),
+  ? resource_package: lcn.module_install_package,
+  ? host_channels: [* lcn.module_install_channel],
+  requested_by: lcn.module_install_peer,
+  updated_at_ms: uint64,
+}
+
+lcn.module_install_package = {
+  package: tstr .size (1..128),
+  version: tstr .size (1..128),
+}
+
+lcn.module_install_channel = {
+  name: tstr .size (1..64),
+  target_module: tstr .size (1..64),
+  ? target_instance: tstr .size (1..128),
+  ? require_display: bool,
+}
+
+lcn.module_install_peer = {
+  uid: uint32,
+  pid: int32,
+}

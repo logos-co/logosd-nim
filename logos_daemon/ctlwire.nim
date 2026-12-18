@@ -229,10 +229,13 @@ func infoMessage*(): LcnCtlMessage =
   )
 
 func pinMessage*(
-    module, package, version: string, expectedRoot = Opt.none(seq[byte])
+    module, package, version: string,
+    expectedRoot = Opt.none(seq[byte]),
+    placement = Opt.none(LcnCtlPinCommandPlacementChoice),
 ): LcnCtlMessage =
-  ## [5-8] `set-package-pin`: records a durable runtime package pin before a
-  ## subsequent `create_module`; [G967 on] with the approved manifest root.
+  ## [5-8; G967 on; G1139; D1-C1] `set-package-pin`: records a durable runtime
+  ## package pin before a subsequent `create_module`, with optional approved
+  ## manifest root and placement (`"process"` default or `"sandbox"`).
   LcnCtlMessage(
     command: LcnCtlCommand(
       kind: LcnCtlCommandKind.lcn_Ctl_pin_command,
@@ -240,6 +243,7 @@ func pinMessage*(
         module: module,
         package: package,
         version: version,
+        placement: placement,
         expected_manifest_root: expectedRoot,
       ),
     )
@@ -314,6 +318,42 @@ func reloadCatalogMessage*(storage: string, obj, digest: seq[byte]): LcnCtlMessa
       kind: LcnCtlCommandKind.lcn_Ctl_reload_catalog_command,
       arm_lcn_Ctl_reload_catalog_command:
         LcnCtlReloadCatalogCommand(storage: storage, `object`: obj, digest: digest),
+    )
+  )
+
+func configureInstallMessage*(cmd: LcnCtlConfigureInstallCommand): LcnCtlMessage =
+  ## [D1-4] `configure-module-install`: ordered host_program -> resource/channels
+  ## -> permissions transaction.
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_configure_install_command,
+      arm_lcn_Ctl_configure_install_command: cmd,
+    )
+  )
+
+func clearInstallMessage*(module: string, instance = Opt.none(string)): LcnCtlMessage =
+  ## [D1-4] `clear-module-install`: reverse permissions -> channels/resource
+  ## -> host_program teardown.
+  var cmd: LcnCtlClearInstallCommand
+  cmd.module = module
+  if instance.isSome:
+    cmd.instance = Opt.some(instance.get)
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_clear_install_command,
+      arm_lcn_Ctl_clear_install_command: cmd,
+    )
+  )
+
+func installConfigMessage*(module = Opt.none(string)): LcnCtlMessage =
+  ## [D1-4] `module-install-config`: inspects durable generic install records.
+  var cmd: LcnCtlInstallConfigCommand
+  if module.isSome:
+    cmd.module = Opt.some(module.get)
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_install_config_command,
+      arm_lcn_Ctl_install_config_command: cmd,
     )
   )
 

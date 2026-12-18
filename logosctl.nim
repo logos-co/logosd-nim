@@ -83,8 +83,9 @@ when defined(posix) or defined(windows):
     logos_core/runtime/stateadmin
   import
     ./logos_daemon/[
-      compose, credential, ctlwire, evexport, evkey, evstore, packagepins,
-      remoteexposure, remotetrust, render, session, sessioninit, signsvc, trustfile,
+      compose, credential, ctlwire, evexport, evkey, evstore, moduleinstall,
+      packagepins, remoteexposure, remotetrust, render, session, sessioninit, signsvc,
+      trustfile,
     ]
   import ./logos_daemon/cli/[cli_types, daemonstart, launcher, startwait]
   from logos_core/orchestration/prepare import DefaultPrepareGraceMs, HandoffMs
@@ -112,7 +113,13 @@ online (through logosd's socket):
   module status|readiness MODULE [--instance I | --provider P]
   module wait MODULE [--instance I | --provider P] [--state unloaded|loaded|ready|stopping]
   module summary INSTANCE
-  module create MODULE [--package NAME@VERSION [--expect-commitment HEX]] [--request-key K]
+  module create MODULE [--package NAME@VERSION [--placement process|sandbox] [--expect-commitment HEX]] [--request-key K]
+  module configure-install MODULE [--instance I] [--host-program NAME]
+         [--resource-subdir REL [--resource-config-field KEY]]
+         [--host-channel NAME:TARGET_MOD[:TARGET_INST][+display]]... [--clear-host-channels]
+         [--permission NAME[=@FILE|=CBOR_HEX]]...
+  module clear-install MODULE [--instance I]
+  module install-config [MODULE]
   module start|stop MODULE [--instance I | --provider P] [--if-revision N]
   module recover|retire INSTANCE [--revision N]
   route ls [--module M]
@@ -221,6 +228,7 @@ fields); --provider names an export of that listener."""
     NoValue = [
       "json", "text", "wait", "development", "remove", "print-template", "help",
       "version", "yes", "all", "progress", "wait-ready", "clear", "even-if-held",
+      "clear-host-channels",
     ]
 
   type
@@ -762,6 +770,8 @@ fields); --provider names an export of that listener."""
       let pkgFlag = c.opt("package")
       if pkgFlag.isNone and c.opt("expect-commitment").isSome:
         return err(usage("--expect-commitment needs --package"))
+      if pkgFlag.isNone and c.opt("placement").isSome:
+        return err(usage("--placement needs --package"))
       if pkgFlag.isSome:
         let spec = pkgFlag.get
         let atPos = spec.rfind('@')
@@ -769,6 +779,24 @@ fields); --provider names an export of that listener."""
           return err(usage("--package expects NAME@VERSION (exact SemVer 2.0.0)"))
         let pkgName = spec[0 ..< atPos]
         let pkgVer = spec[atPos + 1 .. ^1]
+        var placement = Opt.none(LcnCtlPinCommandPlacementChoice)
+        let plOpt = c.opt("placement")
+        if plOpt.isSome:
+          case plOpt.get
+          of "process":
+            placement = Opt.some(
+              LcnCtlPinCommandPlacementChoice(
+                kind: LcnCtlPinCommandPlacementChoiceKind.Process
+              )
+            )
+          of "sandbox":
+            placement = Opt.some(
+              LcnCtlPinCommandPlacementChoice(
+                kind: LcnCtlPinCommandPlacementChoiceKind.Sandbox
+              )
+            )
+          else:
+            return err(usage("--placement must be process or sandbox"))
         # [G967 on; plan §2.6] The approved manifest commitment's value root, 64
         # hex digits: a package that changed after the approval creates nothing.
         var expected = Opt.none(seq[byte])
@@ -779,7 +807,7 @@ fields); --provider names an export of that listener."""
           if b.len != 32:
             return err(usage("--expect-commitment expects 64 hex digits"))
           expected = Opt.some(b)
-        let pr = cl.exchange(pinMessage(module, pkgName, pkgVer, expected)).valueOr:
+        let pr = cl.exchange(pinMessage(module, pkgName, pkgVer, expected, placement)).valueOr:
           return err(error[0])
         discard ?outcomeOf(pr)
       let req =
@@ -933,6 +961,155 @@ fields); --provider names an export of that listener."""
             instance & ": retired; its state directory is kept",
           )
         )
+    of "configure-install":
+      let module = ?c.arg(2, "MODULE")
+      var cmd: LcnCtlConfigureInstallCommand
+      cmd.module = module
+      let instOpt = c.opt("instance")
+      if instOpt.isSome:
+        cmd.instance = Opt.some(instOpt.get)
+      let hpOpt = c.opt("host-program")
+      if hpOpt.isSome:
+        cmd.host_program = Opt.some(hpOpt.get)
+      let resSubdir = c.opt("resource-subdir")
+      let resField = c.opt("resource-config-field")
+      if resField.isSome and resSubdir.isNone:
+        return err(usage("--resource-config-field requires --resource-subdir"))
+      if resSubdir.isSome:
+        var rb: LcnCtlResourceBinding
+        rb.subdir = resSubdir.get
+        if resField.isSome:
+          rb.config_field = Opt.some(resField.get)
+        cmd.resource = Opt.some(rb)
+      let chanSpecs = c.optAll("host-channel")
+      let clearChans = "clear-host-channels" in c.flags
+      if clearChans and chanSpecs.len > 0:
+        return err(usage("--clear-host-channels and --host-channel exclude each other"))
+      if clearChans:
+        cmd.host_channels = Opt.some(newSeq[LcnCtlHostChannelSpec]())
+      elif chanSpecs.len > 0:
+        var chans: seq[LcnCtlHostChannelSpec]
+        for rawSpec in chanSpecs:
+          var s = rawSpec
+          var reqDisp = false
+          if s.endsWith("+display"):
+            reqDisp = true
+            s = s[0 ..< s.len - "+display".len]
+          let parts = s.split(':')
+          if parts.len < 2 or parts.len > 3 or parts[0].len == 0 or parts[1].len == 0 or
+              (parts.len == 3 and parts[2].len == 0):
+            return err(
+              usage(
+                "--host-channel expects NAME:TARGET_MOD[:TARGET_INST][+display], got " &
+                  rawSpec
+              )
+            )
+          var spec: LcnCtlHostChannelSpec
+          spec.name = parts[0]
+          spec.target_module = parts[1]
+          if parts.len == 3:
+            spec.target_instance = Opt.some(parts[2])
+          if reqDisp:
+            spec.require_display = Opt.some(true)
+          chans.add(spec)
+        cmd.host_channels = Opt.some(chans)
+      let permSpecs = c.optAll("permission")
+      if permSpecs.len > 0:
+        var perms: seq[LcnCtlPermissionSetting]
+        for spec in permSpecs:
+          let eq = spec.find('=')
+          var name: string
+          var constraints: seq[byte]
+          if eq < 0:
+            name = spec
+            constraints = @AmbientConstraints
+          else:
+            name = spec[0 ..< eq]
+            let rhs = spec[eq + 1 .. ^1]
+            if rhs.startsWith("@"):
+              constraints = ?readValue(rhs)
+            else:
+              constraints = hex.fromHex(rhs).valueOr:
+                return err(
+                  usage(
+                    "--permission expects NAME, NAME=@FILE, or NAME=<cbor_hex>, got " &
+                      spec
+                  )
+                )
+              discard decodeCbor(constraints).valueOr:
+                return err(
+                  usage(
+                    "--permission constraints hex is not deterministic CBOR: " &
+                      error.msg
+                  )
+                )
+          if name.len == 0:
+            return err(usage("--permission requires a non-empty permission name"))
+          perms.add(LcnCtlPermissionSetting(permission: name, constraints: constraints))
+        cmd.permissions = Opt.some(perms)
+      let r = cl.exchange(configureInstallMessage(cmd)).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlConfigureInstallResult.decode(bytes).valueOr:
+        return err(
+          fail(
+            ExitRc,
+            "configure-module-install response does not decode: " & error,
+            $ecModule,
+          )
+        )
+      var lines = @[res.module & ": install configured"]
+      if res.host_program.isSome:
+        lines.add("host_program: " & res.host_program.get)
+      if res.resource_folder.isSome:
+        lines.add("resource_folder: " & res.resource_folder.get)
+      lines.add("channels_set: " & $res.channels_set)
+      lines.add("permissions_applied: " & $res.permissions_applied)
+      ok(cl.done("module configure-install", jsonOfBytes(bytes), lines.join("\n")))
+    of "clear-install":
+      let module = ?c.arg(2, "MODULE")
+      let instOpt = c.opt("instance")
+      let r = cl.exchange(clearInstallMessage(module, instOpt)).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlClearInstallResult.decode(bytes).valueOr:
+        return err(
+          fail(
+            ExitRc, "clear-module-install response does not decode: " & error, $ecModule
+          )
+        )
+      let text =
+        res.module & ": cleared=" & $res.cleared & ", permissions_revoked=" &
+        $res.permissions_revoked
+      ok(cl.done("module clear-install", jsonOfBytes(bytes), text))
+    of "install-config":
+      let modOpt =
+        if c.args.len > 2:
+          Opt.some(c.args[2])
+        else:
+          Opt.none(string)
+      let r = cl.exchange(installConfigMessage(modOpt)).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlInstallConfigResult.decode(bytes).valueOr:
+        return err(
+          fail(
+            ExitRc,
+            "module-install-config response does not decode: " & error,
+            $ecModule,
+          )
+        )
+      var lines = @["revision " & $res.revision]
+      for e in res.entries:
+        var desc = e.module
+        if e.host_program.isSome:
+          desc.add(" host_program=" & e.host_program.get)
+        if e.resource_folder.isSome:
+          desc.add(" resource_folder=" & e.resource_folder.get)
+        if e.host_channels.len > 0:
+          desc.add(" channels=" & $e.host_channels.len)
+        lines.add(desc)
+      ok(cl.done("module install-config", jsonOfBytes(bytes), lines.join("\n")))
     else:
       err(usage("unknown module command " & sub))
 
@@ -2303,11 +2480,19 @@ fields); --provider names an export of that listener."""
   proc check(s: Session, bytes: openArray[byte]): Result[Prepared, Fail] =
     let t = readTrust(s).valueOr:
       return err(fail(ExitUsage, "the trust file: " & error))
+    let installDoc = validateModuleInstallStore(s).valueOr:
+      return err(fail(ExitUsage, "the module install config: " & error))
     # [IMPL] Whether logosd was built with test hooks is logosd's to say at
     # start; the shell checks everything else, the development switch included.
     # [G491] So is whether it has the companion Package Manager library.
     prepareDaemon(
-      s, bytes, t, hooksBuild = true, exe = getAppFilename(), pmCompanion = true
+      s,
+      bytes,
+      t,
+      hooksBuild = true,
+      exe = getAppFilename(),
+      pmCompanion = true,
+      installs = installDoc.entries,
     )
       .mapErr(
         proc(e: string): Fail =
@@ -3207,6 +3392,7 @@ fields); --provider names an export of that listener."""
             ?withRemoteNode(curDc, nodeName, peerRuntime, nodeHost, nodePort)
           let nextBytes = ?updated.encode
           let t = ?readTrust(s)
+          let installDoc = ?validateModuleInstallStore(s)
           discard ?prepareDaemon(
             s,
             nextBytes,
@@ -3214,6 +3400,7 @@ fields); --provider names an export of that listener."""
             hooksBuild = true,
             exe = getAppFilename(),
             pmCompanion = true,
+            installs = installDoc.entries,
           )
           writeAtomic(s.dir, DaemonConfigName, nextBytes)
 

@@ -57,8 +57,9 @@ from logos_sdk_common/abi/host import AppConfigFormat
 from logos_core/runtime/authscopes import AuthorityModule
 from logos_core/authority/scopes import rcContractInfo
 from logos_core/runtime/host_config import parseHostConfig
+from logos_core/runtime/plumbing import isValidHostChannelName
 from logos_core/permissions import
-  EnforcementPoint, HostAmbient, ProfileV1, ProfileV2, profileV2
+  EnforcementPoint, HostAmbient, ProfileV1, ProfileV2, ProfileV3, profileV2, profileV3
 from logos_core/transport/tls/trustsnap import TrustSnapshot, newTrustSnapshot
 import logos_core/remote/carrier
 from logos_sdk_common/pins import CommitmentModelId, HashProfileId, HashSuiteId
@@ -68,7 +69,7 @@ import ./cli/callsettings
 import ./ui_views/viewsettings
 from ./ui_views/pairs import viewSocketPath
 from logos_core/pm/contractset import pmContractSet
-import ./[config, remoteexposure, session, trustfile]
+import ./[config, module_install_types, remoteexposure, session, trustfile]
 
 when defined(posix):
   import std/posix
@@ -81,6 +82,7 @@ const
   PolicyFormat* = "logos-core-nim.authority-policy.v1"
   PermissionProfileId* = ProfileV1
   PermissionProfileV2Id* = ProfileV2
+  PermissionProfileV3Id* = ProfileV3
   DefaultPolicySource* = "logosd-default" ## [G295] `logosctl init`'s policy source
   AmbientConstraints* = [0xA0'u8] ## host-ambient's constraints: the empty map
   OrchestratorState* = "orchestrator"
@@ -249,14 +251,20 @@ func sandboxStartScope(): CborValue =
     (t("placements"), texts(["sandbox"])),
   )
 
-proc sandboxPermissionNames*(): seq[string] =
-  ## [G973; Fable's stage-2 points §6 condition 3] Profile v2's OS-enforced
-  ## permissions, read from the profile when the policy is written: a name the
-  ## profile gains later is covered only once `daemon config set` writes the
-  ## policy again, and a start that carries it is denied until then.
-  for d in profileV2().definitions:
-    if d.enforcement == EnforcementPoint.epOperatingSystem:
-      result.add(d.name)
+proc sandboxPermissionNames*(profileName: string = ProfileV2): seq[string] =
+  ## [G973; G1134; D1-C2] The active profile's OS-enforced permissions, read
+  ## from the profile when the policy is written so S19 always matches
+  ## `permissions.profile` (`ProfileV1` yields `@[]`, `ProfileV2` yields v2's
+  ## OS-enforced permissions, `ProfileV3` yields v3's including
+  ## `logos-core-nim.display`).
+  if profileName == ProfileV2:
+    for d in profileV2().definitions:
+      if d.enforcement == EnforcementPoint.epOperatingSystem:
+        result.add(d.name)
+  elif profileName == ProfileV3:
+    for d in profileV3().definitions:
+      if d.enforcement == EnforcementPoint.epOperatingSystem:
+        result.add(d.name)
 
 func ambientScope(): CborValue =
   ## [G207; G110] host-ambient, with any conforming constraints.
@@ -398,6 +406,7 @@ proc systemRules*(
     prep: openArray[PrepGrant] = [],
     views = Opt.none(UiViewsSettings),
     sandboxStarts = false,
+    profileName: string = ProfileV2,
 ): Result[seq[CborValue], string] =
   ## [G295] S1 to S5 (DAEMON.md §5), and S6 to S8 when the lcn_call instance
   ## is composed (`cli`; G345, G346). Every start rule holds its execution scope and
@@ -969,20 +978,18 @@ proc systemRules*(
           Opt.some(subjectOf("modules", [views.get.intents.get.module.get])),
         ),
       )
-    # S19 [G973; Fable's stage-2 points §6]: S3's counterpart for `sandbox`.
-    # The logosctl instance may start any local instance into `sandbox` with
-    # any of profile v2's OS-enforced permissions: what an instance holds is
-    # its settings', which the owner's approval sets within its manifest's
-    # requests (G970). `start` only, `sandbox` only, never `host-ambient` (a
-    # sandbox refuses it, PERMISSIONS.md l.196); names no instance, module or
-    # signer, so an app installed later is covered; S3 covers the stop.
-    if sandboxStarts:
-      var sandboxPatterns = @[sandboxStartScope()]
-      for name in sandboxPermissionNames():
-        sandboxPatterns.add(
-          cborMap((t("kind"), t("permission")), (t("permission"), t(name)))
-        )
-      rules.add rule("allow", ctlSubject, sandboxPatterns)
+  # S19 [G973; D1-C2]: S3's counterpart for `sandbox`, independent of `ui_views`.
+  # The logosctl instance may start any local instance into `sandbox` with any
+  # of the active profile's OS-enforced permissions (or `[]` under v1): what an
+  # instance holds is its settings', which the owner's approval sets within its
+  # manifest's requests (G970). `start` only, `sandbox` only, never `host-ambient`.
+  if sandboxStarts:
+    var sandboxPatterns = @[sandboxStartScope()]
+    for name in sandboxPermissionNames(profileName):
+      sandboxPatterns.add(
+        cborMap((t("kind"), t("permission")), (t("permission"), t(name)))
+      )
+    rules.add rule("allow", ctlSubject, sandboxPatterns)
   ok(rules)
 
 proc mergedPolicy*(
@@ -993,10 +1000,11 @@ proc mergedPolicy*(
     prep: openArray[PrepGrant] = [],
     views = Opt.none(UiViewsSettings),
     sandboxStarts = false,
+    profileName: string = ProfileV2,
 ): Result[LcnAuthorityPolicy, string] =
   ## [G295] The operator's rules and options with the system rules, as one
   ## `lcn.authority_policy`, every array canonical.
-  var rules = ?systemRules(orch, cli, pm, prep, views, sandboxStarts)
+  var rules = ?systemRules(orch, cli, pm, prep, views, sandboxStarts, profileName)
   for r in p.rules:
     rules.add(toCbor(r))
   var entries: seq[CborEntry] = @[
@@ -1106,14 +1114,16 @@ proc orchestratorValue*(dc: LcnDaemonConfig): Result[OrchestratorSettings, strin
 # Permissions ------------------------------------------------------------------------
 
 func permissionProfileChoice*(dc: LcnDaemonConfig): LcnAppPermissionsProfileChoice =
-  ## [G294; decision 3; Track B] The selected permission profile: `v1` when
-  ## absent, or the configured profile (`v1` or `v2`).
+  ## [G294; decision 3; Track B; G1134] The selected permission profile: `v1`
+  ## when absent, or the configured profile (`v1`, `v2`, or `v3`).
   if dc.permissions.isSome and dc.permissions.get.profile.isSome:
     case dc.permissions.get.profile.get.kind
     of LcnDcPermissionsProfileChoiceKind.Case0:
       LcnAppPermissionsProfileChoice(kind: LcnAppPermissionsProfileChoiceKind.Case0)
     of LcnDcPermissionsProfileChoiceKind.Case1:
       LcnAppPermissionsProfileChoice(kind: LcnAppPermissionsProfileChoiceKind.Case1)
+    of LcnDcPermissionsProfileChoiceKind.Case2:
+      LcnAppPermissionsProfileChoice(kind: LcnAppPermissionsProfileChoiceKind.Case2)
   else:
     LcnAppPermissionsProfileChoice(kind: LcnAppPermissionsProfileChoiceKind.Case0)
 
@@ -1121,6 +1131,7 @@ func permissionProfileName*(p: LcnAppPermissionsProfileChoice): string =
   case p.kind
   of LcnAppPermissionsProfileChoiceKind.Case0: ProfileV1
   of LcnAppPermissionsProfileChoiceKind.Case1: ProfileV2
+  of LcnAppPermissionsProfileChoiceKind.Case2: ProfileV3
 
 func ambient(): LcnAppPermissionSetting =
   LcnAppPermissionSetting(permission: HostAmbient, constraints: @AmbientConstraints)
@@ -1226,8 +1237,14 @@ func permissionsOf(dc: LcnDaemonConfig, cli: bool, shell = false): LcnAppPermiss
           )
   let allowPins =
     dc.package_manager.isSome and dc.package_manager.get.allow_runtime_pins.get(false)
+  let reqHostAssign = effectiveRequireHostAssignment(dc)
   let defaultPkgPerms =
-    if allowPins or hasProcessPackageBacked(dc):
+    if reqHostAssign:
+      # [G1127; G1191] Default-deny empty initial permissions when
+      # require_host_assignment is active so package-backed instances never
+      # start with implicit host-ambient before explicit host assignment.
+      Opt.none(seq[LcnAppPermissionSetting])
+    elif allowPins or hasProcessPackageBacked(dc):
       Opt.some(@[ambient()])
     else:
       Opt.none(seq[LcnAppPermissionSetting])
@@ -1704,6 +1721,7 @@ proc compose*(
     pmCompanion = PmCompanion,
     viewCompanion = ViewCompanion,
     cliCompanion = false,
+    installs: openArray[LcnModuleInstallEntry] = [],
 ): Result[Composition, string] =
   ## [G294] The derived host configuration. `exe` is logosd's executable, for
   ## the default `module_host` and `remote_program`; empty: none. `remote` is
@@ -1745,6 +1763,10 @@ proc compose*(
     decls.add(viewDeclaration(art.get))
     declarations = Opt.some(decls)
     shellComposed = true
+  let profName = permissionProfileName(permissionProfileChoice(dc))
+  let allowPins = c.pm.isSome and dc.package_manager.get.allow_runtime_pins.get(false)
+  let enableSandboxStarts =
+    (c.uiViews.isSome and profName in [ProfileV2, ProfileV3]) or allowPins
   var policy = LcnAppPolicy(kind: LcnAppPolicyKind.Allow_all)
   if dc.policy.kind == LcnDcPolicyKind.Capability_authority:
     let p = dc.policy.arm_Capability_authority
@@ -1758,9 +1780,8 @@ proc compose*(
       c.pm,
       preparationGrants(c),
       c.uiViews,
-      sandboxStarts =
-        c.uiViews.isSome and
-        permissionProfileName(permissionProfileChoice(dc)) == ProfileV2,
+      sandboxStarts = enableSandboxStarts,
+      profileName = profName,
     )
     policy = LcnAppPolicy(
       kind: LcnAppPolicyKind.Capability_authority,
@@ -1819,6 +1840,127 @@ proc compose*(
     builtinInputs,
     cliCompanion = cliCompanion and cliArt.isNone,
   )
+  # [D1-C3] Merge offline host_program_assignments, resource_folders, and
+  # host_channels with durable module-install-config entries, failing closed on
+  # collisions, removed host_programs, non-POSIX host_channels, or
+  # require_display without ProfileV3, and omitting empty arrays.
+  var definedProgs = initHashSet[string]()
+  if r.host_programs.isSome:
+    for p in r.host_programs.get:
+      definedProgs.incl(p.name)
+  let offlineMods = configuredModuleNames(dc)
+  var offlineAssignMods = initHashSet[string]()
+  var mergedAssignments: seq[LcnAppHostProgramAssignment]
+  if dc.host_program_assignments.isSome:
+    for e in dc.host_program_assignments.get:
+      if e.instance.isNone:
+        offlineAssignMods.incl(e.module)
+      mergedAssignments.add(e)
+  var offlineResMods = initHashSet[string]()
+  var mergedResFolders: seq[LcnAppResourceFolder]
+  if dc.resource_folders.isSome:
+    for e in dc.resource_folders.get:
+      if e.instance.isNone:
+        offlineResMods.incl(e.module)
+      mergedResFolders.add(e)
+  var seenChanKeys = initHashSet[string]()
+  var mergedChannels: seq[LcnAppHostChannel]
+  if dc.host_channels.isSome:
+    for e in dc.host_channels.get:
+      let inst = if e.instance.isSome: e.instance.get else: ""
+      let tInst = if e.target_instance.isSome: e.target_instance.get else: ""
+      seenChanKeys.incl(
+        e.name & "\0" & e.module & "\0" & inst & "\0" & e.target_module & "\0" & tInst
+      )
+      mergedChannels.add(e)
+  var seenInstallMods = initHashSet[string]()
+  for entry in installs:
+    if entry.module.isReservedModule or entry.module.startsWith(SystemPrefix):
+      return err("module-install-config entry names reserved module " & entry.module)
+    if seenInstallMods.containsOrIncl(entry.module):
+      return err("module-install-config names module " & entry.module & " twice")
+    if entry.module in offlineMods:
+      return err(
+        "module-install-config entry for " & entry.module &
+          " collides with an offline configured module or declaration"
+      )
+    if entry.host_program.isSome:
+      let prog = entry.host_program.get
+      if prog notin definedProgs:
+        return err(
+          "module-install-config entry for " & entry.module & " references host_program " &
+            prog & ", which runtime.host_programs does not define"
+        )
+      if entry.module in offlineAssignMods:
+        return err(
+          "module-install-config entry for " & entry.module &
+            " collides with daemon-config host_program_assignments"
+        )
+      var a: LcnAppHostProgramAssignment
+      a.module = entry.module
+      a.program = prog
+      mergedAssignments.add(a)
+    if entry.resource_folder.isSome:
+      if entry.module in offlineResMods:
+        return err(
+          "module-install-config entry for " & entry.module &
+            " collides with daemon-config resource_folders"
+        )
+      var rf: LcnAppResourceFolder
+      rf.module = entry.module
+      rf.path = entry.resource_folder.get
+      mergedResFolders.add(rf)
+    if entry.host_channels.isSome:
+      let chans = entry.host_channels.get
+      if chans.len > 0:
+        when not defined(posix):
+          return err(
+            "module-install-config entry for " & entry.module &
+              " defines host_channels, which is only supported on POSIX platforms"
+          )
+      for ch in chans:
+        if not isValidHostChannelName(ch.name):
+          return err(
+            "module-install-config entry for " & entry.module &
+              ": invalid host channel name " & ch.name
+          )
+        if ch.target_module.isReservedModule or ch.target_module.startsWith(
+          SystemPrefix
+        ):
+          return err(
+            "module-install-config entry for " & entry.module &
+              ": channel targets reserved module " & ch.target_module
+          )
+        if ch.target_instance.isSome and ch.target_instance.get.isReservedInstance:
+          return err(
+            "module-install-config entry for " & entry.module &
+              ": channel targets reserved instance " & ch.target_instance.get
+          )
+        let reqDisp = ch.require_display.get(false)
+        if reqDisp and profName != ProfileV3:
+          return err(
+            "module-install-config entry for " & entry.module & " channel " & ch.name &
+              " sets require_display, which requires permissions.profile " & ProfileV3
+          )
+        let tInst = if ch.target_instance.isSome: ch.target_instance.get else: ""
+        let key =
+          ch.name & "\0" & entry.module & "\0" & "" & "\0" & ch.target_module & "\0" &
+          tInst
+        if seenChanKeys.containsOrIncl(key):
+          return err(
+            "module-install-config entry for " & entry.module & " repeats channel " &
+              ch.name
+          )
+        var hc: LcnAppHostChannel
+        hc.name = ch.name
+        hc.module = entry.module
+        hc.target_module = ch.target_module
+        if ch.target_instance.isSome:
+          hc.target_instance = Opt.some(ch.target_instance.get)
+        if ch.require_display.isSome:
+          hc.require_display = ch.require_display
+        mergedChannels.add(hc)
+  let reqHostAssign = effectiveRequireHostAssignment(dc)
   var app = LcnAppConfig(
     runtime: LcnAppRuntime(
       work_dir: s.workDir,
@@ -1835,6 +1977,9 @@ proc compose*(
       module_host_env: r.module_host_env,
       remote_program: remoteProgram,
       allow_core_dumps: r.allow_core_dumps,
+      host_programs: r.host_programs,
+      require_host_assignment: (if reqHostAssign: Opt.some(true)
+      else: Opt.none(bool)),
     ),
     policy: policy,
     orchestration: OrchestratorInstance,
@@ -1855,6 +2000,18 @@ proc compose*(
     artifact_adoption:
       (if adoption.len > 0: Opt.some(adoption)
       else: Opt.none(seq[string])),
+    host_program_assignments: (
+      if mergedAssignments.len > 0: Opt.some(mergedAssignments)
+      else: Opt.none(seq[LcnAppHostProgramAssignment])
+    ),
+    host_channels: (
+      if mergedChannels.len > 0: Opt.some(mergedChannels)
+      else: Opt.none(seq[LcnAppHostChannel])
+    ),
+    resource_folders: (
+      if mergedResFolders.len > 0: Opt.some(mergedResFolders)
+      else: Opt.none(seq[LcnAppResourceFolder])
+    ),
   )
   if dc.call_audit.isSome:
     let a = dc.call_audit.get
@@ -1877,11 +2034,13 @@ proc prepareDaemon*(
     exe = "",
     remote = Opt.none(RemoteSeen),
     pmCompanion = PmCompanion,
+    installs: openArray[LcnModuleInstallEntry] = [],
 ): Result[Prepared, string] =
   ## DAEMON.md §3's checks 1 to 5 on daemon-config bytes, before anything
   ## starts; `logosctl daemon config check` runs the same. `remote` is what
   ## the start read of the remote inputs (G408), passed on to the remote
-  ## processes. `pmCompanion` as for `compose`.
+  ## processes. `pmCompanion` as for `compose`. `installs`: validated durable
+  ## `state/module-install-config.cbor` entries merged before `parseHostConfig`.
   let dc = ?decodeDaemonConfig(bytes)
   let c = ?checkDaemonConfig(dc, trust, hooksBuild, checkKey)
   let viewComp = if pmCompanion and not PmCompanion: true else: ViewCompanion
@@ -1895,6 +2054,7 @@ proc prepareDaemon*(
     pmCompanion,
     viewCompanion = viewComp,
     cliCompanion = pmCompanion and not PmCompanion,
+    installs = installs,
   )
   let hc = parseHostConfig(AppConfigFormat, comp.bytes).valueOr:
     return err("the derived host configuration is refused: " & error.message)

@@ -161,11 +161,17 @@ lcn.daemon_config = {
   ? cli: lcn.dc_cli,
   ? ui_views: lcn.dc_ui_views,
   ? package_manager: lcn.dc_package_manager,
+  ? host_program_assignments: [* lcn.app_host_program_assignment],
+  ? host_channels: [* lcn.app_host_channel],
+  ? resource_folders: [* lcn.app_resource_folder],
   ? test_hooks: lcn.dc_test_hooks,
 }
 
 ; runtime_instance_id: assigned by logosctl init (RUNTIME l.2586) and fixed for
 ; the session's life. The directories come from the session layout.
+; host_programs [G1121]: named Module Host programs for host_program_assignments
+; and online module install records. require_host_assignment [G1127]: defaults
+; to true whenever host_programs is present; set explicitly to false to disable.
 lcn.dc_runtime = {
   runtime_instance_id: tstr .size (1..128),
   ? startup_deadline_ms: uint32,
@@ -177,6 +183,8 @@ lcn.dc_runtime = {
   ? module_host_env: [* lcn.app_env_name],
   ? remote_program: lcn.app_path,
   ? allow_core_dumps: bool,
+  ? host_programs: [* lcn.app_host_program],
+  ? require_host_assignment: bool,
 }
 
 ; allow_core_dumps: logosd, its Module Hosts and its remote processes may dump
@@ -282,11 +290,12 @@ lcn.dc_evidence_store = {
 
 ; profile: absent selects the reference profile (v1), since logosd always selects
 ; one (decision 3). v2 adds OS-enforced sandbox permissions for placement "sandbox".
+; v3 [G1134] adds logos-core-nim.display for sandboxed display-capable modules.
 ; initial: the operator instances' settings; logosd adds the system instances'
 ; settings (host-ambient for process/direct, empty default-deny for a sandboxed
 ; Package Manager).
 lcn.dc_permissions = {
-  ? profile: "logos-core-nim.permission-profile.v1" / "logos-core-nim.permission-profile.v2",
+  ? profile: "logos-core-nim.permission-profile.v1" / "logos-core-nim.permission-profile.v2" / "logos-core-nim.permission-profile.v3",
   ? initial: [* lcn.app_initial_settings],
 }
 
@@ -1419,10 +1428,12 @@ lcn.package_pins = {
 }
 
 ; expected_manifest_root [G967 on]: set-package-pin's, kept with the pin.
+; placement [G1139; D1-C1]: absent defaults to "process".
 lcn.package_pin_entry = {
   module: tstr .size (1..64),
   package: tstr .size (1..128),
   version: tstr .size (1..128),
+  ? placement: "process" / "sandbox",
   ? expected_manifest_root: bstr .size 32,
   requested_by: lcn.package_pin_peer,
   recorded_at_ms: uint64,
@@ -1529,20 +1540,24 @@ lcn.ctl_command =
   lcn.ctl_view_pairs_command /
   lcn.ctl_held_packages_command /
   lcn.ctl_reload_trust_command /
-  lcn.ctl_reload_catalog_command
+  lcn.ctl_reload_catalog_command /
+  lcn.ctl_configure_install_command /
+  lcn.ctl_clear_install_command /
+  lcn.ctl_install_config_command
 
 lcn.ctl_info_command = { op: "daemon-info" }
 
-; [G967 on; plan §2.6] expected_manifest_root: the value_root of the manifest
-; commitment the owner approved (inspect_package's manifest_commitment). With
-; it, a create_module of this module whose verified handoff carries another
+; [G967 on; plan §2.6; G1139] expected_manifest_root: the value_root of the
+; manifest commitment the owner approved (inspect_package's manifest_commitment).
+; With it, a create_module of this module whose verified handoff carries another
 ; commitment is refused: logosd retires the instance it made and issues none of
-; its automatic grants.
+; its automatic grants. placement: "process" (default when absent) or "sandbox".
 lcn.ctl_pin_command = {
   op: "set-package-pin",
   module: tstr .size (1..64),
   package: tstr .size (1..128),
   version: tstr .size (1..128),
+  ? placement: "process" / "sandbox",
   ? expected_manifest_root: bstr .size 32,
 }
 
@@ -1577,6 +1592,46 @@ lcn.ctl_reload_catalog_command = {
   storage: tstr .size (1..128),
   object: bstr .size (1..4096),
   digest: bstr .size 32,
+}
+
+; Generic per-module install binding operations (D1): ordered host-program,
+; server-derived resource folder, host channels, and approved permissions.
+lcn.ctl_configure_install_command = {
+  op: "configure-module-install",
+  module: tstr .size (1..64),
+  ? instance: tstr .size (1..128),
+  ? host_program: tstr .size (1..64),
+  ? resource: lcn.ctl_resource_binding,
+  ? host_channels: [* lcn.ctl_host_channel_spec],
+  ? permissions: [* lcn.ctl_permission_setting],
+}
+
+lcn.ctl_resource_binding = {
+  subdir: tstr .size (1..512),
+  ? config_field: tstr .size (1..128),
+}
+
+lcn.ctl_host_channel_spec = {
+  name: tstr .size (1..64),
+  target_module: tstr .size (1..64),
+  ? target_instance: tstr .size (1..128),
+  ? require_display: bool,
+}
+
+lcn.ctl_permission_setting = {
+  permission: tstr .size (1..128),
+  constraints: bstr .size (1..1048576),
+}
+
+lcn.ctl_clear_install_command = {
+  op: "clear-module-install",
+  module: tstr .size (1..64),
+  ? instance: tstr .size (1..128),
+}
+
+lcn.ctl_install_config_command = {
+  op: "module-install-config",
+  ? module: tstr .size (1..64),
 }
 
 lcn.ctl_rc_command = {
@@ -1711,6 +1766,32 @@ lcn.ctl_reload_catalog_result = {
   storage: tstr .size (1..128),
   object: bstr .size (1..4096),
   digest: bstr .size 32,
+}
+
+lcn.ctl_configure_install_result = {
+  module: tstr .size (1..64),
+  ? host_program: tstr .size (1..64),
+  ? resource_folder: tstr .size (1..4096),
+  channels_set: uint32,
+  permissions_applied: bool,
+}
+
+lcn.ctl_clear_install_result = {
+  module: tstr .size (1..64),
+  cleared: bool,
+  permissions_revoked: uint32,
+}
+
+lcn.ctl_install_config_entry = {
+  module: tstr .size (1..64),
+  ? host_program: tstr .size (1..64),
+  ? resource_folder: tstr .size (1..4096),
+  host_channels: [* lcn.ctl_host_channel_spec],
+}
+
+lcn.ctl_install_config_result = {
+  revision: uint64,
+  entries: [* lcn.ctl_install_config_entry],
 }
 ```
 
@@ -2366,8 +2447,67 @@ Besides one Runtime Control call per command (§7), the `logosctl` instance serv
     children.
   - `view-pairs` (with `ui_views`; G975): the UI apps' view pairs as this run sees them, each with its
     view's socket path and whether that view may start (§7c).
-  - `held-packages` (G1034): the installed versions a durable package pin or an instance's retained
-    selection names, which `logosctl package remove|update` refuses to take away (§7c).
+  - `held-packages` (G1034): the installed versions a durable package pin, a durable module install
+    `resource_package`, or an instance's retained selection names, which `logosctl package remove|update`
+    refuses to take away (§7c).
+  - `configure-module-install`, `clear-module-install`, and `module-install-config` (Phase 2 Step D1):
+    generic per-module install bindings persisted in `<session>/state/module-install-config.cbor`
+    (mode `0600`, `logos-core-nim.module-install-config.v1`). `configure-module-install` requires target
+    instances to be `unloaded`, validates server-derived packaged `resource_folder` paths under
+    `<pmStateDir>/install/r/<rid>/a/<subdir>` against the verified `InstalledRecord` (segment-exact
+    matching, zero `module-binary` artifacts, symlink-free traversal, signed BLAKE3-256 verification),
+    stages `config_field` via `update_configuration` without `apply_configuration`, and applies
+    `host_program` first, `resource_folder` / `host_channels` second, and approved `permissions` last
+    with full rollback on failure. `clear-module-install` reverses the order (permissions revoked first,
+    then channels and resource folder, then `host_program` last) and refuses partial `--instance`
+    clearing when other instances of the module still exist. `runtime.host_programs` defaults
+    `runtime.require_host_assignment` to `true` (omitting `default_package_permissions`), and
+    `checkPermissionUpdate` refuses `host-ambient` for `sandbox` instances or unassigned hosts while
+    `require_host_assignment` is active.
+
+```cddl
+; logos-core-nim.module-install-config.v1: logosd's durable generic per-module
+; install records (G1190-G1197; D1). One Logos deterministic-CBOR
+; lcn.module_install_config value in <session>/state/module-install-config.cbor
+; (mode 0600). docs/DAEMON.md documents each field.
+
+lcn.module_install_config = {
+  format: "logos-core-nim.module-install-config.v1",
+  revision: uint64,
+  entries: [* lcn.module_install_entry],
+}
+
+; Entries are stored strictly ascending by module name; host_channels within
+; each entry are canonically sorted ascending by (name, target_module,
+; target_instance). resource_package records the verified package identity that
+; owns resource_folder so held-packages protects it from premature removal.
+lcn.module_install_entry = {
+  module: tstr .size (1..64),
+  ? host_program: tstr .size (1..64),
+  ? resource_folder: tstr .size (1..4096),
+  ? resource_package: lcn.module_install_package,
+  ? host_channels: [* lcn.module_install_channel],
+  requested_by: lcn.module_install_peer,
+  updated_at_ms: uint64,
+}
+
+lcn.module_install_package = {
+  package: tstr .size (1..128),
+  version: tstr .size (1..128),
+}
+
+lcn.module_install_channel = {
+  name: tstr .size (1..64),
+  target_module: tstr .size (1..64),
+  ? target_instance: tstr .size (1..128),
+  ? require_display: bool,
+}
+
+lcn.module_install_peer = {
+  uid: uint32,
+  pid: int32,
+}
+```
   - `reload-package-trust`: owner-only **monotonically additive** trust update (`revision > cur`, the
     development switch and the catalog and provenance selections unchanged, zero anchor/key/package
     withdrawals — withdrawals require a full `logosd` restart per `[I179]`), refreshing

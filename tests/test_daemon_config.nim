@@ -18,8 +18,8 @@ import logos_sdk_common/base/hex
 import logos_sdk_common/crypto/blake3
 import
   ../logos_daemon/[
-    compose, daemon_config_types, evkey, packagepins, session, sessioninit, trust_types,
-    trustfile,
+    compose, daemon_config_types, evkey, moduleinstall, packagepins, session,
+    sessioninit, trust_types, trustfile,
   ]
 import logos_core/runtime/authz
 from logos_core/runtime/store import openStore, close
@@ -31,7 +31,8 @@ from logos_sdk_common/contracts/rc_types import LogosNSRuntimeControlRouteAccess
 from logos_sdk_common/cbor/encode import cmpBytes
 import logos_sdk_common/contracts/generated/lcn_storage_fetch_root
 import logos_sdk_common/testing/specdata
-from logos_core/permissions import PermissionSetting, HostAmbient, profileV1
+from logos_core/permissions import
+  PermissionSetting, HostAmbient, ProfileV1, ProfileV2, ProfileV3, profileV1, profileV3
 from logos_core/loader/contract import LoaderInstanceId, LoaderModuleName
 from logos_core/orchestration/settings import OrchestratorModule
 import logos_sdk_common/base/clock
@@ -3740,6 +3741,7 @@ suite "dc.docs: docs/DAEMON.md carries the schemas and the system rules verbatim
       own / "ctl.cddl",
       own / "logosctl.cddl",
       own / "package_pins.cddl",
+      own / "module_install.cddl",
       own / "evstore.cddl",
       own / "cli" / "cli.cddl",
       own / "remote_trust.cddl",
@@ -3776,3 +3778,168 @@ suite "dc.docs: docs/DAEMON.md carries the schemas and the system rules verbatim
     check preset in doc
     check "`package_manager: <instance> gets resolver limits partial_closure_names N, dependency_depth N, candidates_per_name N, assignment_attempts N (logosd's preset)`" in
       doc
+
+suite "dc.d1: host_programs, require_host_assignment, ProfileV3, S19, and pure compose install merge (D1-C2, D1-C3)":
+  test "runtime.host_programs defaults require_host_assignment to true and omits default_package_permissions":
+    let s = freshSession()
+    let hostProg = getAppFilename()
+    let raw = dcBytes(
+      "{\"format\": \"logos-core-nim.daemon-config.v1\", " &
+        "\"runtime\": {\"runtime_instance_id\": \"rt-d1\", " & "\"module_host\": \"" &
+        dq(hostProg) & "\", " & "\"host_programs\": [{\"name\": \"plain\", \"path\": \"" &
+        dq(hostProg) & "\"}]}, " & "\"policy\": " & CaPolicy & ", " & "\"modules\": [" &
+        hostedModule("store-1", "storage_mod").withState("s1") & "], " &
+        "\"package_manager\": {\"state\": \"pm\", \"storage\": [{\"binding\": \"main\", \"instance\": \"store-1\"}], " &
+        "\"catalog\": {\"storage\": \"main\", \"object\": h'01', \"digest\": " & Zero32 &
+        "}, " & "\"allow_runtime_pins\": true}}"
+    )
+    let prep = prepareDaemon(s, raw, prod, pmCompanion = true).expect("prepares")
+    check prep.composition.appConfig.runtime.require_host_assignment == Opt.some(true)
+    check prep.composition.appConfig.permissions.get.default_package_permissions.isNone
+    # Empty merged lists must be emitted as Opt.none (D1-C3)
+    check prep.composition.appConfig.host_program_assignments.isNone
+    check prep.composition.appConfig.host_channels.isNone
+    check prep.composition.appConfig.resource_folders.isNone
+
+    # Explicit require_host_assignment: false overrides the default
+    let rawFalse = dcBytes(
+      "{\"format\": \"logos-core-nim.daemon-config.v1\", " &
+        "\"runtime\": {\"runtime_instance_id\": \"rt-d1\", " & "\"module_host\": \"" &
+        dq(hostProg) & "\", " & "\"host_programs\": [{\"name\": \"plain\", \"path\": \"" &
+        dq(hostProg) & "\"}], " & "\"require_host_assignment\": false}, " &
+        "\"policy\": " & CaPolicy & ", " & "\"modules\": [" &
+        hostedModule("store-1", "storage_mod").withState("s1") & "], " &
+        "\"package_manager\": {\"state\": \"pm\", \"storage\": [{\"binding\": \"main\", \"instance\": \"store-1\"}], " &
+        "\"catalog\": {\"storage\": \"main\", \"object\": h'01', \"digest\": " & Zero32 &
+        "}, " & "\"allow_runtime_pins\": true}}"
+    )
+    let prepFalse =
+      prepareDaemon(s, rawFalse, prod, pmCompanion = true).expect("prepares false")
+    check prepFalse.composition.appConfig.runtime.require_host_assignment.isNone
+    check prepFalse.composition.appConfig.permissions.get.default_package_permissions.isSome
+
+  test "D1-C2: S19 is emitted outside ui_views for allow_runtime_pins and matches ProfileV1/V2/V3":
+    check sandboxPermissionNames(ProfileV1).len == 0
+    check "logos-core-nim.fs-read" in sandboxPermissionNames(ProfileV2)
+    check "logos-core-nim.display" notin sandboxPermissionNames(ProfileV2)
+    check "logos-core-nim.display" in sandboxPermissionNames(ProfileV3)
+    let s = freshSession()
+    let hostProg = getAppFilename()
+    let rawV3 = dcBytes(
+      "{\"format\": \"logos-core-nim.daemon-config.v1\", " &
+        "\"runtime\": {\"runtime_instance_id\": \"rt-v3\", " & "\"module_host\": \"" &
+        dq(hostProg) & "\"}, " & "\"policy\": " & CaPolicy & ", " &
+        "\"permissions\": {\"profile\": \"logos-core-nim.permission-profile.v3\"}, " &
+        "\"modules\": [" & hostedModule("store-1", "storage_mod").withState("s1") & "], " &
+        "\"package_manager\": {\"state\": \"pm\", \"storage\": [{\"binding\": \"main\", \"instance\": \"store-1\"}], " &
+        "\"catalog\": {\"storage\": \"main\", \"object\": h'01', \"digest\": " & Zero32 &
+        "}, " & "\"allow_runtime_pins\": true}}"
+    )
+    let prep = prepareDaemon(s, rawV3, prod, pmCompanion = true).expect("prepares v3")
+    check prep.composition.appConfig.permissions.get.profile.kind ==
+      LcnAppPermissionsProfileChoiceKind.Case2
+    # S19 must authorize logosctl starting a sandboxed module with logos-core-nim.display
+    # even without ui_views!
+    let polBytes =
+      prep.composition.appConfig.policy.arm_Capability_authority.policy.encode.get
+    let caDir = freshDir("ca-v3")
+    privateDir(caDir)
+    var env =
+      PolicyEnv(facts: daemonFacts(), clock: newTestClock(), sink: newChannelSink())
+    doAssert env.facts.putInstance("app_inst", InstanceFacts(module: "app_mod")).isOk
+    env.a = openTest(
+      caDir, polBytes, env.facts, env.clock, env.sink.sink, profile = profileV3
+    )
+    check env.allows(
+      AuthzRequest(
+        action: aaExecute,
+        operation: "start_module",
+        consumer: CtlInstance,
+        target: "app_inst",
+        instance: "app_inst",
+        module: "app_mod",
+        hosted: true,
+        placement: "sandbox",
+        permissions: @[
+          PermissionSetting(
+            permission: "logos-core-nim.display", constraints: @[0xA0'u8]
+          )
+        ],
+      )
+    )
+    env.close()
+
+  test "D1-C3: pure compose merges durable install entries and fails closed on removed host_program or collision":
+    let s = freshSession()
+    let hostProg = getAppFilename()
+    let raw = dcBytes(
+      "{\"format\": \"logos-core-nim.daemon-config.v1\", " &
+        "\"runtime\": {\"runtime_instance_id\": \"rt-merge\", " & "\"module_host\": \"" &
+        dq(hostProg) & "\", " & "\"host_programs\": [{\"name\": \"plain\", \"path\": \"" &
+        dq(hostProg) & "\"}]}, " & "\"policy\": " & CaPolicy & ", " &
+        "\"permissions\": {\"profile\": \"logos-core-nim.permission-profile.v3\"}, " &
+        "\"modules\": [" & hostedModule("store-1", "storage_mod").withState("s1") & "], " &
+        "\"package_manager\": {\"state\": \"pm\", \"storage\": [{\"binding\": \"main\", \"instance\": \"store-1\"}], " &
+        "\"catalog\": {\"storage\": \"main\", \"object\": h'01', \"digest\": " & Zero32 &
+        "}, " & "\"allow_runtime_pins\": true}}"
+    )
+    let pmRes = s.modulesDir / "pm" / "install" / "r" / repeat("a", 32) / "a" / "assets"
+    var entry: LcnModuleInstallEntry
+    entry.module = "dyn_mod"
+    entry.host_program = Opt.some("plain")
+    entry.resource_folder = Opt.some(pmRes)
+    when defined(posix):
+      var ch: LcnModuleInstallChannel
+      ch.name = "surface"
+      ch.target_module = "target_mod"
+      ch.require_display = Opt.some(true)
+      entry.host_channels = Opt.some(@[ch])
+    entry.requested_by = LcnModuleInstallPeer(uid: 0'u32, pid: 1'i32)
+    entry.updated_at_ms = 1'u64
+    let prep = prepareDaemon(s, raw, prod, pmCompanion = true, installs = @[entry])
+      .expect("merged")
+    check prep.composition.appConfig.host_program_assignments.isSome
+    check prep.composition.appConfig.host_program_assignments.get.len == 1
+    check prep.composition.appConfig.host_program_assignments.get[0].module == "dyn_mod"
+    check prep.composition.appConfig.host_program_assignments.get[0].program == "plain"
+    check prep.composition.appConfig.resource_folders.isSome
+    check prep.composition.appConfig.resource_folders.get[0].path == pmRes
+    when defined(posix):
+      check prep.composition.appConfig.host_channels.isSome
+      check prep.composition.appConfig.host_channels.get[0].name == "surface"
+
+    # Removed host_program fails closed
+    var badProg = entry
+    badProg.host_program = Opt.some("removed_host")
+    let rBadProg =
+      prepareDaemon(s, raw, prod, pmCompanion = true, installs = @[badProg])
+    check rBadProg.isErr and "removed_host" in rBadProg.error
+
+    # Offline configured module collision fails closed
+    var coll = entry
+    coll.module = "storage_mod"
+    let rColl = prepareDaemon(s, raw, prod, pmCompanion = true, installs = @[coll])
+    check rColl.isErr and "collides" in rColl.error
+
+    # Reserved module rejected in daemon_config host_program_assignments
+    let badRes = dcBytes(
+      "{\"format\": \"logos-core-nim.daemon-config.v1\", " &
+        "\"runtime\": {\"runtime_instance_id\": \"rt-res\", " & "\"module_host\": \"" &
+        dq(hostProg) & "\", " & "\"host_programs\": [{\"name\": \"plain\", \"path\": \"" &
+        dq(hostProg) & "\"}]}, " & "\"policy\": " & CaPolicy & ", " &
+        "\"host_program_assignments\": [{\"module\": \"logos_package_manager\", \"program\": \"plain\"}]}"
+    )
+    let rRes = prepareDaemon(s, badRes, prod, pmCompanion = true)
+    check rRes.isErr and "reserved" in rRes.error
+
+    # host_channels require_display without ProfileV3 rejected
+    when defined(posix):
+      let badDisp = dcBytes(
+        "{\"format\": \"logos-core-nim.daemon-config.v1\", " &
+          "\"runtime\": {\"runtime_instance_id\": \"rt-disp\", " & "\"module_host\": \"" &
+          dq(hostProg) & "\"}, " & "\"policy\": " & CaPolicy & ", " &
+          "\"permissions\": {\"profile\": \"logos-core-nim.permission-profile.v2\"}, " &
+          "\"host_channels\": [{\"name\": \"surface\", \"module\": \"m1\", \"target_module\": \"m2\", \"require_display\": true}]}"
+      )
+      let rDisp = prepareDaemon(s, badDisp, prod, pmCompanion = true)
+      check rDisp.isErr and ProfileV3 in rDisp.error

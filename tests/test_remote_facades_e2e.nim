@@ -38,7 +38,6 @@ when defined(posix) or defined(windows):
   from logos_core/durable import release
   import logos_core/runtime/[engine, host]
   from logos_core/runtime/hostsup import traceMarkers, traced
-  from logos_core/runtime/remotesrc import setOpenTimeoutForTests, setRefreshCapForTests
   import
     logos_core/testing/
       [kittree, modulehostbuild, remotebuild, sanitizerenv, shortdir, slowdown]
@@ -61,11 +60,10 @@ when defined(posix) or defined(windows):
       ("TRANSPORT_ERROR", "timed out waiting for remote Hello response"),
       ("NOT_READY", "timed out waiting for remote Hello response"),
     ]
-      ## [IMPL; G797, G951] the answers of two bounds core keeps unscaled: a
-      ## facade refresh call past G797's 5 s cap (raised by this process's hooks
-      ## for its own daemon only), and a Hello past the remote process's 10 s TLS
-      ## handshake bound (`defaultTlsConfig`, remote/target_core.nim), which no
-      ## daemon or host configuration sets and no hook reaches. A Hello timeout is
+      ## [IMPL; G797, G951, G1200] the answers of bounds core keeps at default
+      ## unless configured in `lcn.app_remote`: a facade refresh call past G797's
+      ## 5 s cap and a Hello past the remote process's 10 s TLS handshake bound
+      ## (`defaultTlsConfig`, remote/target_core.nim). A Hello timeout is
       ## TRANSPORT_ERROR on a route's session or `connect_remote`, and NOT_READY on
       ## the Runtime Control connection a facade's refresh opens at each hop
       ## (core remotesrc `connectRefused`). Core keeps other limits unscaled too
@@ -738,15 +736,6 @@ when defined(posix) or defined(windows):
       endCaseBases(testStatusIMPL == TestStatus.FAILED)
 
     test "2-daemon facade lifecycle, logosctl/lcn_call call & subscribe, hosted consumer and zero-payload proof":
-      # [IMPL; G797] as the remote pair: a facade refresh's calls wait 5 s at most,
-      # and the open of a connection 15 s; a sanitized build on a slow host gets
-      # those times `Slow`, never more than three and four times. They reach the
-      # daemon this process runs (step 6), not a logosd child.
-      setRefreshCapForTests(5_000 * min(Slow, 3))
-      setOpenTimeoutForTests(15_000 * min(Slow, 4))
-      defer:
-        setRefreshCapForTests(0)
-        setOpenTimeoutForTests(0)
       var p =
         buildTwoNode(facadeId = "fac-meter", facadeStarted = false, withConsumer = true)
       let dB = startLogosd(p.sB, p.base, "logosd-b")
@@ -942,8 +931,7 @@ when defined(posix) or defined(windows):
         check ctl(
           p.sA, p.base, "module", "start", "meter_module", "--provider", "fac-meter"
         ).code == 0
-        # [IMPL; G951] A in this process: the hooks raise its refresh cap and
-        # open, but no hook reaches the Hello.
+        # [IMPL; G951, G1200] A in this process: retry bound timeouts on refresh/Hello.
         let (h1Code, _, h1Raw) = triedOnBound(
           "step 6's consumer call, A in this process",
           proc(): (int, JsonNode, string) =

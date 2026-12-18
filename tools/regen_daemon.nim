@@ -17,6 +17,8 @@ proc main() =
   echo remoteExposureTypesPath
   writeFile(packagePinsTypesPath, generatedPackagePinsTypes().get)
   echo packagePinsTypesPath
+  writeFile(moduleInstallTypesPath, generatedModuleInstallTypes().get)
+  echo moduleInstallTypesPath
   writeFile(viewPairsTypesPath, generatedViewPairsTypes().get)
   echo viewPairsTypesPath
   writeFile(evstoreTypesPath, generatedEvstoreTypes().get)

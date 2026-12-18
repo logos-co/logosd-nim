@@ -36,20 +36,24 @@ lcn.ctl_command =
   lcn.ctl_view_pairs_command /
   lcn.ctl_held_packages_command /
   lcn.ctl_reload_trust_command /
-  lcn.ctl_reload_catalog_command
+  lcn.ctl_reload_catalog_command /
+  lcn.ctl_configure_install_command /
+  lcn.ctl_clear_install_command /
+  lcn.ctl_install_config_command
 
 lcn.ctl_info_command = { op: "daemon-info" }
 
-; [G967 on; plan §2.6] expected_manifest_root: the value_root of the manifest
-; commitment the owner approved (inspect_package's manifest_commitment). With
-; it, a create_module of this module whose verified handoff carries another
+; [G967 on; plan §2.6; G1139] expected_manifest_root: the value_root of the
+; manifest commitment the owner approved (inspect_package's manifest_commitment).
+; With it, a create_module of this module whose verified handoff carries another
 ; commitment is refused: logosd retires the instance it made and issues none of
-; its automatic grants.
+; its automatic grants. placement: "process" (default when absent) or "sandbox".
 lcn.ctl_pin_command = {
   op: "set-package-pin",
   module: tstr .size (1..64),
   package: tstr .size (1..128),
   version: tstr .size (1..128),
+  ? placement: "process" / "sandbox",
   ? expected_manifest_root: bstr .size 32,
 }
 
@@ -84,6 +88,46 @@ lcn.ctl_reload_catalog_command = {
   storage: tstr .size (1..128),
   object: bstr .size (1..4096),
   digest: bstr .size 32,
+}
+
+; Generic per-module install binding operations (D1): ordered host-program,
+; server-derived resource folder, host channels, and approved permissions.
+lcn.ctl_configure_install_command = {
+  op: "configure-module-install",
+  module: tstr .size (1..64),
+  ? instance: tstr .size (1..128),
+  ? host_program: tstr .size (1..64),
+  ? resource: lcn.ctl_resource_binding,
+  ? host_channels: [* lcn.ctl_host_channel_spec],
+  ? permissions: [* lcn.ctl_permission_setting],
+}
+
+lcn.ctl_resource_binding = {
+  subdir: tstr .size (1..512),
+  ? config_field: tstr .size (1..128),
+}
+
+lcn.ctl_host_channel_spec = {
+  name: tstr .size (1..64),
+  target_module: tstr .size (1..64),
+  ? target_instance: tstr .size (1..128),
+  ? require_display: bool,
+}
+
+lcn.ctl_permission_setting = {
+  permission: tstr .size (1..128),
+  constraints: bstr .size (1..1048576),
+}
+
+lcn.ctl_clear_install_command = {
+  op: "clear-module-install",
+  module: tstr .size (1..64),
+  ? instance: tstr .size (1..128),
+}
+
+lcn.ctl_install_config_command = {
+  op: "module-install-config",
+  ? module: tstr .size (1..64),
 }
 
 lcn.ctl_rc_command = {
@@ -218,4 +262,30 @@ lcn.ctl_reload_catalog_result = {
   storage: tstr .size (1..128),
   object: bstr .size (1..4096),
   digest: bstr .size 32,
+}
+
+lcn.ctl_configure_install_result = {
+  module: tstr .size (1..64),
+  ? host_program: tstr .size (1..64),
+  ? resource_folder: tstr .size (1..4096),
+  channels_set: uint32,
+  permissions_applied: bool,
+}
+
+lcn.ctl_clear_install_result = {
+  module: tstr .size (1..64),
+  cleared: bool,
+  permissions_revoked: uint32,
+}
+
+lcn.ctl_install_config_entry = {
+  module: tstr .size (1..64),
+  ? host_program: tstr .size (1..64),
+  ? resource_folder: tstr .size (1..4096),
+  host_channels: [* lcn.ctl_host_channel_spec],
+}
+
+lcn.ctl_install_config_result = {
+  revision: uint64,
+  entries: [* lcn.ctl_install_config_entry],
 }
