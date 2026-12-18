@@ -44,8 +44,8 @@ requires "stew == 0.5.2"
 requires "httputils == 0.5.1"
 requires "bearssl == 0.2.13"
 requires "chronos == 4.4.1"
-requires "https://github.com/logos-co/logos-sdk-common == 0.1.11"
-requires "https://github.com/logos-co/logos-sdk-nim == 0.2.12"
+requires "https://github.com/logos-co/logos-sdk-common == 0.1.13"
+requires "https://github.com/logos-co/logos-sdk-nim == 0.2.14"
 # [IMPL] [v0.6.1 review L1] Core v0.6.1 at least: the daemon reads InstanceHandoffInfo's
 # requestedPermissions (packagepins.nim) and its generated configuration carries
 # trust_reestablish_revision, both new in v0.6.1.
