@@ -24,7 +24,9 @@ import
 import logos_core/runtime/authz
 from logos_core/runtime/store import openStore, close
 from logos_core/runtime/authscopes import evaluateRequest, AuthorityModule
-from logos_core/authority/scopes import caContractInfo
+from logos_core/authority/scopes import
+  caContractInfo, skProvider, skControl, rcMethodRoot
+from logos_core/runtime/host import InstanceHandoffInfo
 from logos_core/authority/facts import
   InstanceFacts, putInstance, putProvider, putFacade
 from logos_sdk_common/contracts/rc_types import LogosNSRuntimeControlRouteAccess, encode
@@ -3943,3 +3945,108 @@ suite "dc.d1: host_programs, require_host_assignment, ProfileV3, S19, and pure c
       )
       let rDisp = prepareDaemon(s, badDisp, prod, pmCompanion = true)
       check rDisp.isErr and ProfileV3 in rDisp.error
+
+  test "GPA-C3: providerGrantScopes least-privilege scopes, publish-event refusal, and contract filter":
+    var d1, d2, dBad: array[32, byte]
+    d1[0] = 0x11'u8
+    d2[0] = 0x22'u8
+    dBad[0] = 0x99'u8
+    let h = InstanceHandoffInfo(
+      instance: "prov-1",
+      module: "prov_mod",
+      package: "org.prov",
+      version: "1.0.0",
+      providerId: "prov-rec-1",
+      resolved: true,
+      primaryContract: Opt.some(d1),
+      implements: @[d2],
+    )
+    # publish-event and empty actions are refused
+    check providerGrantScopes(
+      "rt-1", h, @[PaActionKind.Publish_event], false, Opt.none(seq[seq[byte]])
+    ).isErr
+    check providerGrantScopes(
+      "rt-1", h, newSeq[PaActionKind](), false, Opt.none(seq[seq[byte]])
+    ).isErr
+    # empty or unknown contract filter is refused
+    check providerGrantScopes(
+      "rt-1", h, DefaultProviderGrantActions, false, Opt.some(newSeq[seq[byte]]())
+    ).isErr
+    check providerGrantScopes(
+      "rt-1", h, DefaultProviderGrantActions, false, Opt.some(@[@dBad])
+    ).isErr
+
+    # describeProvider = false: untargeted discover, targeted actions, untargeted route RC (no describe_provider, no list_modules)
+    let scNoDesc = providerGrantScopes(
+        "rt-1", h, DefaultProviderGrantActions, false, Opt.some(@[@d1])
+      )
+      .expect("scNoDesc")
+    var sawDiscover, sawTargeted, sawRouteRc, sawDescribe = false
+    let descRoot = rcMethodRoot("describe_provider")
+    let listRoot = rcMethodRoot("list_modules")
+    for sc in scNoDesc:
+      case sc.kind
+      of skProvider:
+        if sc.pa.actions.len == 1 and sc.pa.actions[0].kind == PaActionKind.Discover:
+          check sc.pa.providers.isNone
+          sawDiscover = true
+        else:
+          check sc.pa.providers.isSome and sc.pa.providers.get.len == 1
+          check sc.pa.providers.get[0].provider == "prov-rec-1"
+          for a in sc.pa.actions:
+            check a.kind != PaActionKind.Publish_event
+          sawTargeted = true
+      of skControl:
+        check sc.rc.methods.isSome
+        check listRoot notin sc.rc.methods.get
+        if descRoot in sc.rc.methods.get:
+          sawDescribe = true
+        else:
+          check sc.rc.providers.isNone
+          check sc.rc.methods.get.len == 3
+          sawRouteRc = true
+      else:
+        check false
+    check sawDiscover and sawTargeted and sawRouteRc and not sawDescribe
+
+    # describeProvider = true: targeted describe_provider on prov-rec-1, still no list_modules
+    let scDesc = providerGrantScopes(
+        "rt-1", h, DefaultProviderGrantActions, true, Opt.some(@[@d1])
+      )
+      .expect("scDesc")
+    var sawDescTargeted = false
+    for sc in scDesc:
+      if sc.kind == skControl and sc.rc.methods.isSome:
+        check listRoot notin sc.rc.methods.get
+        if descRoot in sc.rc.methods.get:
+          check sc.rc.providers.isSome and sc.rc.providers.get.len == 1
+          check sc.rc.providers.get[0].provider == "prov-rec-1"
+          sawDescTargeted = true
+    check sawDescTargeted
+
+  test "GPA-C4: recordAutoGrants appends/deduplicates and preserves provider_grants":
+    let s = freshSession()
+    check s.recordAutoGrants("cons-1", @["g-pub", "g-cli"], "pkg.cons").isOk
+    let pg1 = ProviderGrantRecord(
+      consumer: "cons-1",
+      consumerPackage: "pkg.cons",
+      provider: "prov-1",
+      providerPackage: "pkg.prov1",
+      scopeHash: newSeq[byte](32),
+      grantId: "g-cp1",
+    )
+    check s.recordAutoGrants("cons-1", @["g-cp1"], "pkg.cons", Opt.some(pg1)).isOk
+    var h2 = newSeq[byte](32)
+    h2[0] = 1'u8
+    let pg2 = ProviderGrantRecord(
+      consumer: "cons-1",
+      consumerPackage: "pkg.cons",
+      provider: "prov-2",
+      providerPackage: "pkg.prov2",
+      scopeHash: h2,
+      grantId: "g-cp2",
+    )
+    check s.recordAutoGrants("cons-1", @["g-cp2", "g-pub"], "pkg.cons", Opt.some(pg2)).isOk
+    let doc = s.readAutoGrantsFull.expect("doc")
+    check doc.entries.getOrDefault("cons-1") == @["g-pub", "g-cli", "g-cp1", "g-cp2"]
+    check doc.providerGrants.len == 2

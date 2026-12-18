@@ -13,10 +13,13 @@
 
 when defined(posix) or defined(windows):
   include ./support/pkgselcase
+  import std/tables
+  import logos_sdk_common/base/hex as sdkhex
   import logos_sdk_common/commitment
+  import logos_sdk_common/iface/accept
   import logos_core/sandbox
   import logos_core/pm/store
-  import ../logos_daemon/moduleinstall
+  import ../logos_daemon/[ctlwire, moduleinstall, packagepins]
 
   when defined(posix):
     import std/posix
@@ -33,6 +36,7 @@ when defined(posix) or defined(windows):
       reqPerms: seq[(string, seq[byte])],
       extra: seq[(string, string, string, seq[byte])] = @[],
       withConfig = false,
+      implements: seq[seq[byte]] = @[],
   ): seq[byte] =
     let binRel =
       when defined(macosx):
@@ -56,6 +60,11 @@ when defined(posix) or defined(windows):
       (cbor("primary_contract"), commitmentCbor(primaryRoot)),
       (cbor("requested_permissions"), CborValue(kind: ckArray, items: rpItems)),
     ]
+    if implements.len > 0:
+      var implItems: seq[CborValue]
+      for r in implements:
+        implItems.add(commitmentCbor(r))
+      modEntries.add((cbor("implements"), CborValue(kind: ckArray, items: implItems)))
     var artList = @[
       cborMap(
         (cbor("id"), cbor(artId)),
@@ -147,10 +156,32 @@ when defined(posix) or defined(windows):
   let
     resProbeLib = buildKitLibraryIn(pkgTree, "res_probe_impl.nim", "lpsresprobe")
     resProbeBytes = fileBytes(resProbeLib)
+    pkgConsLib = buildKitLibraryIn(pkgTree, "pkg_consumer_impl.nim", "lpspkgcons")
+    pkgConsBytes = fileBytes(pkgConsLib)
     beaconRoot = @(
       acceptContractSet(readFile(fixtureDir / "beacon_module.cddl"))
       .expect("beacon contract").primary.root
     )
+    sensorPrimaryDoc =
+      "; -- metadata --\n_module = \"sensor_module\"\n_implements = [\n" &
+      "  h'6abd62efd7835d78114f988733977d9d766c9cce56aef7e8b117c45b2955fc22',\n]\n\n" &
+      "sensor.control.settings = {\n  kind: \"sensor\",\n  limit: metrics_types.counter,\n}\n\n" &
+      "sensor.control.configure_request = {\n  settings: sensor.control.settings,\n}\n\n" &
+      "sensor.control.configure_response = {}\n"
+    metricsIfaceDoc =
+      "; -- metadata --\n_interface = \"metrics_provider\"\n\n" &
+      "metrics_provider.snapshot_request = {}\n\n" &
+      "metrics_provider.snapshot_response = {\n  count: uint64,\n}\n"
+    metricsTypesDoc = "metrics_types.counter = uint64\n"
+    sensorBinding = acceptBinding(
+        "sensor_module",
+        Opt.some(sensorPrimaryDoc),
+        @[metricsIfaceDoc],
+        @[metricsTypesDoc],
+      )
+      .expect("sensor binding")
+    sensorRoot = @(sensorBinding.primary.get.root)
+    metricsRoot = @(sensorBinding.interfaces[0].root)
     emptyMapCbor = encodeCbor(cborMap())
     resProbe100 = buildConfigurableLgx(
       "logos.resprobe",
@@ -171,12 +202,26 @@ when defined(posix) or defined(windows):
       ],
       withConfig = true,
     )
-    d1Objects = baseObjects & @[("resprobe-1.0.0", resProbe100)]
+    pkgCons100 = buildConfigurableLgx(
+      "logos.pkgcons",
+      "1.0.0",
+      "sensor_module",
+      "pkgcons",
+      pkgConsBytes,
+      sensorRoot,
+      "org1",
+      orgKey1,
+      reqPerms = @[("logos-core-nim.host-ambient", emptyMapCbor)],
+      implements = @[metricsRoot],
+    )
+    d1Objects =
+      baseObjects & @[("resprobe-1.0.0", resProbe100), ("pkgcons-1.0.0", pkgCons100)]
     d1Catalog = catalogBytes(
       [
         entryOf("logos.meter", "1.0.0", locator = "fetch-fake/state/meter-1.0.0"),
         entryOf("logos.meter", "2.0.0", locator = "fetch-fake/state/meter-2.0.0"),
         entryOf("logos.resprobe", "1.0.0", locator = "fetch-fake/state/resprobe-1.0.0"),
+        entryOf("logos.pkgcons", "1.0.0", locator = "fetch-fake/state/pkgcons-1.0.0"),
       ]
     )
 
@@ -185,6 +230,36 @@ when defined(posix) or defined(windows):
       if kind == pcDir and fileExists(path / "probe.out"):
         return readFile(path / "probe.out")
     ""
+
+  proc findConsumerStateDir(modulesDir: string): string =
+    for kind, path in walkDir(modulesDir):
+      if kind == pcDir and fileExists(path / "consumer.ready"):
+        return path
+    ""
+
+  proc providerIdOf(c: Case, instId: string): string =
+    let (code, j, raw) = c.ctlJson("module", "ls")
+    doAssert code == 0, raw
+    for m in j{"result"}{"modules"}:
+      if m{"instance"}.getStr == instId:
+        return m{"provider"}{"provider"}.getStr
+    ""
+
+  proc driveConsumer(c: Case, instId: string, limit: int): (int, JsonNode, string) =
+    c.ctlJson(
+      "call",
+      "sensor_module",
+      "configure",
+      "--instance",
+      instId,
+      "--request",
+      "{\"settings\": {\"kind\": \"sensor\", \"limit\": " & $limit & "}}",
+    )
+
+  proc readConsumerSnapshot(c: Case, instId: string): (int, JsonNode, string) =
+    c.ctlJson(
+      "call", "sensor_module", "snapshot", "--instance", instId, "--request", "{}"
+    )
 
   proc permUpdateRule(): LcnApRule =
     ## Operator rule allowing logosctl to call `update_permission_settings`
@@ -627,3 +702,319 @@ when defined(posix) or defined(windows):
         check ic2Code == 0
         check ic2J{"result"}{"entries"}[0]{"host_channels"}.len == 0
         check stopDaemonProc(d) == 0
+
+    test "Test 5: Option A2 grant-provider-access live route/call, describe_provider, idempotency, and GPA-C2/GPA-C3 refusals":
+      let c = newCase()
+      check c.initWith(d1Config(withHostPrograms = false)).code == 0
+      c.stock(d1Catalog, d1Objects)
+      c.addAnchor("org1", orgPub1, "logos.meter", "logos.resprobe", "logos.pkgcons")
+
+      var d = c.readyWithCatalog("logos.pkgcons", "1.0.0")
+      c.installPackage(d, "logos.pkgcons", "1.0.0")
+      c.installPackage(d, "logos.meter", "1.0.0")
+
+      let (cc, cj, craw) = c.ctlJson(
+        "module", "create", "sensor_module", "--package", "logos.pkgcons@1.0.0",
+        "--request-key", "gpa-t5-cons",
+      )
+      checkpoint craw
+      check cc == 0
+      let consInst = cj{"result"}{"instance"}.getStr
+
+      let (p1c, p1j, p1raw) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+        "--request-key", "gpa-t5-p1",
+      )
+      checkpoint p1raw
+      check p1c == 0
+      let p1Inst = p1j{"result"}{"instance"}.getStr
+
+      check c.ctl("module", "start", "sensor_module", "--instance", consInst).code == 0
+      check c.ctl("module", "start", "meter_module", "--instance", p1Inst).code == 0
+      check c.reaches(d, consInst, "ready")
+      check c.reaches(d, p1Inst, "ready")
+
+      let consDir = findConsumerStateDir(c.s.modulesDir)
+      check consDir.len > 0
+      let p1Prov = providerIdOf(c, p1Inst)
+      check p1Prov.len > 0
+      writeFile(consDir / "target.txt", p1Prov)
+
+      # Before grant: route/call and describe_provider are denied.
+      let (preCallCode, _, preCallRaw) = driveConsumer(c, consInst, 1)
+      checkpoint preCallRaw
+      check preCallCode != 0
+      let (preDescCode, _, preDescRaw) = driveConsumer(c, consInst, 2)
+      checkpoint preDescRaw
+      check preDescCode != 0
+
+      # Issue grant-provider-access (default describe_provider=false)
+      let (g1c, g1j, g1raw) = c.ctlJson("module", "grant-provider", consInst, p1Inst)
+      checkpoint g1raw
+      check g1c == 0
+      check g1j{"result"}{"grants"}.len == 1
+      let gid1 = g1j{"result"}{"grants"}[0].getStr
+      check gid1.len > 0
+
+      # Idempotent replay returns the exact same grant ID without duplicating.
+      let (g1rCode, g1rJ, g1rRaw) =
+        c.ctlJson("module", "grant-provider", consInst, p1Inst)
+      checkpoint g1rRaw
+      check g1rCode == 0
+      check g1rJ{"result"}{"grants"}.len == 1
+      check g1rJ{"result"}{"grants"}[0].getStr == gid1
+
+      # Live route + call succeeds; describe_provider and list_modules remain denied.
+      let (callCode, _, callRaw) = driveConsumer(c, consInst, 1)
+      checkpoint callRaw
+      check callCode == 0
+      let (snapCode, snapJ, snapRaw) = readConsumerSnapshot(c, consInst)
+      checkpoint snapRaw
+      check snapCode == 0
+      check snapJ{"result"}{"count"}.getBiggestInt == 70
+
+      let (noDescCode, _, noDescRaw) = driveConsumer(c, consInst, 2)
+      checkpoint noDescRaw
+      check noDescCode != 0
+      let (noListCode, _, noListRaw) = driveConsumer(c, consInst, 3)
+      checkpoint noListRaw
+      check noListCode != 0
+
+      # Re-grant with --describe-provider: describe_provider now succeeds, list_modules stays denied.
+      let (gdc, gdj, gdraw) =
+        c.ctlJson("module", "grant-provider", consInst, p1Inst, "--describe-provider")
+      checkpoint gdraw
+      check gdc == 0
+      check gdj{"result"}{"grants"}.len == 1
+      let gidDesc = gdj{"result"}{"grants"}[0].getStr
+      check gidDesc.len > 0
+      check gidDesc != gid1
+
+      let (descOkCode, _, descOkRaw) = driveConsumer(c, consInst, 2)
+      checkpoint descOkRaw
+      check descOkCode == 0
+      let (stillNoList, _, stillNoListRaw) = driveConsumer(c, consInst, 3)
+      checkpoint stillNoListRaw
+      check stillNoList != 0
+
+      # GPA-C2 refusals: non-package-backed provider & consumer (daemon-config modules), self, unknown.
+      let badProvFetch = c.ctl("module", "grant-provider", consInst, FakeInstance)
+      checkpoint badProvFetch.stdout & "\n" & badProvFetch.stderr
+      check badProvFetch.code != 0
+      check "not a package-backed instance" in badProvFetch.stderr
+      let badProvPm = c.ctl("module", "grant-provider", consInst, PmInstance)
+      checkpoint badProvPm.stdout & "\n" & badProvPm.stderr
+      check badProvPm.code != 0
+      check "not a package-backed instance" in badProvPm.stderr
+      let badProvCtl = c.ctl("module", "grant-provider", consInst, CtlInstance)
+      checkpoint badProvCtl.stdout & "\n" & badProvCtl.stderr
+      check badProvCtl.code != 0
+      check "not a package-backed instance" in badProvCtl.stderr
+      let badConsFetch = c.ctl("module", "grant-provider", FakeInstance, p1Inst)
+      checkpoint badConsFetch.stdout & "\n" & badConsFetch.stderr
+      check badConsFetch.code != 0
+      check "not a package-backed instance" in badConsFetch.stderr
+      let badSelf = c.ctl("module", "grant-provider", consInst, consInst)
+      check badSelf.code != 0
+      check "distinct" in badSelf.stderr
+      let badMissing = c.ctl("module", "grant-provider", consInst, "no-such-instance")
+      check badMissing.code != 0
+      check "not a package-backed instance" in badMissing.stderr
+
+      # GPA-C3 refusals: publish-event action, unknown contract filter, empty actions.
+      let badPub =
+        c.ctl("module", "grant-provider", consInst, p1Inst, "--action", "publish-event")
+      check badPub.code != 0
+      let zeroDigest = sdkhex.toHex(newSeq[byte](32))
+      let badContract =
+        c.ctl("module", "grant-provider", consInst, p1Inst, "--contract", zeroDigest)
+      checkpoint badContract.stdout & "\n" & badContract.stderr
+      check badContract.code != 0
+
+      # Valid contract filter succeeds and returns a grant.
+      let (goodFilterCode, goodFilterJ, goodFilterRaw) = c.ctlJson(
+        "module",
+        "grant-provider",
+        consInst,
+        p1Inst,
+        "--action",
+        "discover",
+        "--action",
+        "call",
+        "--contract",
+        sdkhex.toHex(meterRoot),
+      )
+      checkpoint goodFilterRaw
+      check goodFilterCode == 0
+      check goodFilterJ{"result"}{"grants"}.len == 1
+
+      # GPA-C2 TOCTOU check: mismatched pin expected_manifest_root on provider module fails closed.
+      let origPins = readPackagePins(c.s).expect("readPackagePins")
+      var badPins = origPins
+      for i in 0 ..< badPins.pins.len:
+        if badPins.pins[i].module == "meter_module":
+          var wrongRoot = newSeq[byte](32)
+          for j in 0 ..< 32:
+            wrongRoot[j] = 0xAA'u8
+          badPins.pins[i].expected_manifest_root = Opt.some(wrongRoot)
+      check writePackagePins(c.s, badPins).isOk
+      let badPinRoot = c.ctl("module", "grant-provider", consInst, p1Inst)
+      checkpoint badPinRoot.stdout & "\n" & badPinRoot.stderr
+      check badPinRoot.code != 0
+      check "manifest commitment" in badPinRoot.stderr
+      check writePackagePins(c.s, origPins).isOk
+
+      check stopDaemonProc(d) == 0
+
+    test "Test 6: GPA-C4 recordAutoGrants preservation and dual consumer/provider uninstall revocation":
+      let c = newCase()
+      check c.initWith(d1Config(withHostPrograms = false)).code == 0
+      c.stock(d1Catalog, d1Objects)
+      c.addAnchor("org1", orgPub1, "logos.meter", "logos.resprobe", "logos.pkgcons")
+
+      var d = c.readyWithCatalog("logos.pkgcons", "1.0.0")
+      c.installPackage(d, "logos.pkgcons", "1.0.0")
+      c.installPackage(d, "logos.meter", "1.0.0")
+      c.installPackage(d, "logos.resprobe", "1.0.0")
+
+      let (cc, cj, craw) = c.ctlJson(
+        "module", "create", "sensor_module", "--package", "logos.pkgcons@1.0.0",
+        "--request-key", "gpa-t6-cons",
+      )
+      checkpoint craw
+      check cc == 0
+      let consInst = cj{"result"}{"instance"}.getStr
+
+      let (p1c, p1j, p1raw) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+        "--request-key", "gpa-t6-p1",
+      )
+      checkpoint p1raw
+      check p1c == 0
+      let p1Inst = p1j{"result"}{"instance"}.getStr
+
+      let (p2c, p2j, p2raw) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+        "--request-key", "gpa-t6-p2",
+      )
+      checkpoint p2raw
+      check p2c == 0
+      let p2Inst = p2j{"result"}{"instance"}.getStr
+
+      let (p3c, p3j, p3raw) = c.ctlJson(
+        "module", "create", "beacon_module", "--package", "logos.resprobe@1.0.0",
+        "--request-key", "gpa-t6-p3",
+      )
+      checkpoint p3raw
+      check p3c == 0
+      let p3Inst = p3j{"result"}{"instance"}.getStr
+
+      check c.ctl("module", "start", "sensor_module", "--instance", consInst).code == 0
+      check c.ctl("module", "start", "meter_module", "--instance", p1Inst).code == 0
+      check c.ctl("module", "start", "meter_module", "--instance", p2Inst).code == 0
+      check c.reaches(d, consInst, "ready")
+      check c.reaches(d, p1Inst, "ready")
+      check c.reaches(d, p2Inst, "ready")
+
+      let consDir = findConsumerStateDir(c.s.modulesDir)
+      check consDir.len > 0
+      let p1Prov = providerIdOf(c, p1Inst)
+      let p2Prov = providerIdOf(c, p2Inst)
+      check p1Prov.len > 0 and p2Prov.len > 0 and p1Prov != p2Prov
+
+      # Capture consumer's initial onInstanceCreated grants.
+      let baseDoc = readAutoGrants(c.s).expect("baseDoc")
+      let baseConsGrants = baseDoc.getOrDefault(consInst)
+      check baseConsGrants.len >= 2
+
+      # Grant consumer -> p1, p2, and p3 (distinct package).
+      let (g1c, g1j, g1raw) = c.ctlJson("module", "grant-provider", consInst, p1Inst)
+      checkpoint g1raw
+      check g1c == 0
+      let g1 = g1j{"result"}{"grants"}[0].getStr
+
+      let (g2c, g2j, g2raw) = c.ctlJson("module", "grant-provider", consInst, p2Inst)
+      checkpoint g2raw
+      check g2c == 0
+      let g2 = g2j{"result"}{"grants"}[0].getStr
+
+      let (g3c, g3j, g3raw) = c.ctlJson("module", "grant-provider", consInst, p3Inst)
+      checkpoint g3raw
+      check g3c == 0
+      let g3 = g3j{"result"}{"grants"}[0].getStr
+
+      # GPA-C4: ALL grants (base onInstanceCreated + g1 + g2 + g3) MUST be preserved!
+      let afterGrants = readAutoGrants(c.s).expect("afterGrants")
+      let consAll = afterGrants.getOrDefault(consInst)
+      check consAll.len == baseConsGrants.len + 3
+      for bg in baseConsGrants:
+        check bg in consAll
+      check g1 in consAll
+      check g2 in consAll
+      check g3 in consAll
+
+      # Both p1 and p2 are callable by consInst.
+      writeFile(consDir / "target.txt", p1Prov)
+      check driveConsumer(c, consInst, 1)[0] == 0
+      writeFile(consDir / "target.txt", p2Prov)
+      check driveConsumer(c, consInst, 1)[0] == 0
+
+      # Revoke on provider1 (--instance p1Inst): revokes p1Inst's grants + g1 ONLY;
+      # consInst's onInstanceCreated grants, g2, and g3 remain intact!
+      let (rp1Code, rp1J, rp1Raw) =
+        c.ctlJson("revoke-auto-grants", "--instance", p1Inst)
+      checkpoint rp1Raw
+      check rp1Code == 0
+      check rp1J{"result"}{"revoked_grants"}.getInt >= 3
+
+      let afterP1 = readAutoGrants(c.s).expect("afterP1")
+      check not afterP1.hasKey(p1Inst)
+      let consAfterP1 = afterP1.getOrDefault(consInst)
+      check consAfterP1.len == baseConsGrants.len + 2
+      for bg in baseConsGrants:
+        check bg in consAfterP1
+      check g1 notin consAfterP1
+      check g2 in consAfterP1
+      check g3 in consAfterP1
+
+      # Live verification: p1 route/call NOW FAILS, while p2 STILL SUCCEEDS!
+      writeFile(consDir / "target.txt", p1Prov)
+      check driveConsumer(c, consInst, 1)[0] != 0
+      writeFile(consDir / "target.txt", p2Prov)
+      check driveConsumer(c, consInst, 1)[0] == 0
+
+      # Revoke on provider3 by PACKAGE (--package logos.resprobe): revokes p3Inst + g3.
+      let (rp3Code, rp3J, rp3Raw) =
+        c.ctlJson("revoke-auto-grants", "--package", "logos.resprobe")
+      checkpoint rp3Raw
+      check rp3Code == 0
+      check rp3J{"result"}{"revoked_grants"}.getInt >= 2
+      let afterP3 = readAutoGrants(c.s).expect("afterP3")
+      check not afterP3.hasKey(p3Inst)
+      let consAfterP3 = afterP3.getOrDefault(consInst)
+      check consAfterP3.len == baseConsGrants.len + 1
+      for bg in baseConsGrants:
+        check bg in consAfterP3
+      check g2 in consAfterP3
+      check g3 notin consAfterP3
+
+      # Revoke on consumer (--instance consInst): revokes ALL remaining grants (base + g2) cleanly!
+      let (rcCode, rcJ, rcRaw) = c.ctlJson("revoke-auto-grants", "--instance", consInst)
+      checkpoint rcRaw
+      check rcCode == 0
+      check rcJ{"result"}{"revoked_grants"}.getInt == baseConsGrants.len + 1
+
+      let afterCons = readAutoGrantsFull(c.s).expect("afterCons")
+      check not afterCons.entries.hasKey(consInst)
+      check afterCons.providerGrants.len == 0
+      check afterCons.entries.hasKey(p2Inst)
+
+      # Live verification: p2 route/call NOW FAILS; second-side uninstall on p2Inst is clean & idempotent!
+      writeFile(consDir / "target.txt", p2Prov)
+      check driveConsumer(c, consInst, 1)[0] != 0
+      let (rp2Code, _, rp2Raw) = c.ctlJson("revoke-auto-grants", "--instance", p2Inst)
+      checkpoint rp2Raw
+      check rp2Code == 0
+      check readAutoGrantsFull(c.s).expect("final").entries.len == 0
+
+      check stopDaemonProc(d) == 0

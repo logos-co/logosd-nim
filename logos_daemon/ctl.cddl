@@ -39,7 +39,8 @@ lcn.ctl_command =
   lcn.ctl_reload_catalog_command /
   lcn.ctl_configure_install_command /
   lcn.ctl_clear_install_command /
-  lcn.ctl_install_config_command
+  lcn.ctl_install_config_command /
+  lcn.ctl_grant_provider_access_command
 
 lcn.ctl_info_command = { op: "daemon-info" }
 
@@ -128,6 +129,23 @@ lcn.ctl_clear_install_command = {
 lcn.ctl_install_config_command = {
   op: "module-install-config",
   ? module: tstr .size (1..64),
+}
+
+; [IMPL; SPEC CA §8.1 l.688] Owner-authenticated protected grant from one
+; package-backed instance (`consumer`) to another (`provider`), with contract
+; commitments derived strictly from `provider`'s verified handoff. `actions`
+; defaults to all five read/route/call/subscribe actions and never includes
+; `publish-event`; when present, `actions` and `contracts` must be non-empty.
+lcn.ctl_grant_provider_action =
+  "discover" / "establish-route" / "renew-route" / "call" / "subscribe-event"
+
+lcn.ctl_grant_provider_access_command = {
+  op: "grant-provider-access",
+  consumer: tstr .size (1..128),
+  provider: tstr .size (1..128),
+  ? actions: [* lcn.ctl_grant_provider_action],
+  ? describe_provider: bool,
+  ? contracts: [* bstr .size 32],
 }
 
 lcn.ctl_rc_command = {
@@ -288,4 +306,10 @@ lcn.ctl_install_config_entry = {
 lcn.ctl_install_config_result = {
   revision: uint64,
   entries: [* lcn.ctl_install_config_entry],
+}
+
+lcn.ctl_grant_provider_access_result = {
+  consumer: tstr .size (1..128),
+  provider: tstr .size (1..128),
+  grants: [* tstr .size (1..128)],
 }

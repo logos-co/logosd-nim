@@ -120,6 +120,7 @@ online (through logosd's socket):
          [--permission NAME[=@FILE|=CBOR_HEX]]...
   module clear-install MODULE [--instance I]
   module install-config [MODULE]
+  module grant-provider CONSUMER PROVIDER [--describe-provider] [--action ACT]... [--contract HEX]...
   module start|stop MODULE [--instance I | --provider P] [--if-revision N]
   module recover|retire INSTANCE [--revision N]
   route ls [--module M]
@@ -228,7 +229,7 @@ fields); --provider names an export of that listener."""
     NoValue = [
       "json", "text", "wait", "development", "remove", "print-template", "help",
       "version", "yes", "all", "progress", "wait-ready", "clear", "even-if-held",
-      "clear-host-channels",
+      "clear-host-channels", "describe-provider",
     ]
 
   type
@@ -1110,6 +1111,76 @@ fields); --provider names an export of that listener."""
           desc.add(" channels=" & $e.host_channels.len)
         lines.add(desc)
       ok(cl.done("module install-config", jsonOfBytes(bytes), lines.join("\n")))
+    of "grant-provider":
+      let consumer = ?c.arg(2, "CONSUMER")
+      let provider = ?c.arg(3, "PROVIDER")
+      var cmd: LcnCtlGrantProviderAccessCommand
+      cmd.consumer = consumer
+      cmd.provider = provider
+      if "describe-provider" in c.flags:
+        cmd.describe_provider = Opt.some(true)
+      let actSpecs = c.optAll("action")
+      if actSpecs.len > 0:
+        var acts: seq[LcnCtlGrantProviderAction]
+        for a in actSpecs:
+          case a
+          of "discover":
+            acts.add(
+              LcnCtlGrantProviderAction(kind: LcnCtlGrantProviderActionKind.Discover)
+            )
+          of "establish-route":
+            acts.add(
+              LcnCtlGrantProviderAction(
+                kind: LcnCtlGrantProviderActionKind.Establish_route
+              )
+            )
+          of "renew-route":
+            acts.add(
+              LcnCtlGrantProviderAction(kind: LcnCtlGrantProviderActionKind.Renew_route)
+            )
+          of "call":
+            acts.add(
+              LcnCtlGrantProviderAction(kind: LcnCtlGrantProviderActionKind.Call)
+            )
+          of "subscribe-event":
+            acts.add(
+              LcnCtlGrantProviderAction(
+                kind: LcnCtlGrantProviderActionKind.Subscribe_event
+              )
+            )
+          else:
+            return err(
+              usage(
+                "--action must be one of discover, establish-route, renew-route, " &
+                  "call, subscribe-event; got " & a
+              )
+            )
+        cmd.actions = Opt.some(acts)
+      let contractSpecs = c.optAll("contract")
+      if contractSpecs.len > 0:
+        var roots: seq[seq[byte]]
+        for h in contractSpecs:
+          let raw = hex.fromHex(h).valueOr:
+            return err(usage("--contract expects 64 hex chars (32 bytes), got " & h))
+          if raw.len != 32:
+            return err(usage("--contract expects 64 hex chars (32 bytes), got " & h))
+          roots.add(raw)
+        cmd.contracts = Opt.some(roots)
+      let r = cl.exchange(grantProviderAccessMessage(cmd)).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlGrantProviderAccessResult.decode(bytes).valueOr:
+        return err(
+          fail(
+            ExitRc,
+            "grant-provider-access response does not decode: " & error,
+            $ecModule,
+          )
+        )
+      let text =
+        res.consumer & " -> " & res.provider & ": grants=" &
+        (if res.grants.len == 0: "(none)" else: res.grants.join(","))
+      ok(cl.done("module grant-provider", jsonOfBytes(bytes), text))
     else:
       err(usage("unknown module command " & sub))
 

@@ -2937,6 +2937,54 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
         s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
       )
       outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_grant_provider_access_command:
+    let gp = m.command.arm_lcn_Ctl_grant_provider_access_command
+    what = "grant-provider-access"
+    var acts = Opt.none(seq[PaActionKind])
+    if gp.actions.isSome:
+      var mapped: seq[PaActionKind]
+      for a in gp.actions.get:
+        case a.kind
+        of LcnCtlGrantProviderActionKind.Discover:
+          mapped.add(PaActionKind.Discover)
+        of LcnCtlGrantProviderActionKind.Establish_route:
+          mapped.add(PaActionKind.Establish_route)
+        of LcnCtlGrantProviderActionKind.Renew_route:
+          mapped.add(PaActionKind.Renew_route)
+        of LcnCtlGrantProviderActionKind.Call:
+          mapped.add(PaActionKind.Call)
+        of LcnCtlGrantProviderActionKind.Subscribe_event:
+          mapped.add(PaActionKind.Subscribe_event)
+      acts = Opt.some(mapped)
+    let gr = grantProviderAccess(
+      currentPinManager(),
+      gp.consumer,
+      gp.provider,
+      acts,
+      gp.describe_provider.get(false),
+      gp.contracts,
+      c.uid,
+      c.pid,
+    )
+    if gr.isOk:
+      let res =
+        LcnCtlGrantProviderAccessResult(
+          consumer: gp.consumer, provider: gp.provider, grants: gr.get
+        ).encode
+      if res.isOk:
+        result = okReply(s.production, Opt.some(res.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(res.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = gr.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
   of LcnCtlCommandKind.lcn_Ctl_rc_command:
     let rc = m.command.arm_lcn_Ctl_rc_command
     let kind = rc.`method`.kind

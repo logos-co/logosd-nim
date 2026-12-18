@@ -1543,7 +1543,8 @@ lcn.ctl_command =
   lcn.ctl_reload_catalog_command /
   lcn.ctl_configure_install_command /
   lcn.ctl_clear_install_command /
-  lcn.ctl_install_config_command
+  lcn.ctl_install_config_command /
+  lcn.ctl_grant_provider_access_command
 
 lcn.ctl_info_command = { op: "daemon-info" }
 
@@ -1632,6 +1633,23 @@ lcn.ctl_clear_install_command = {
 lcn.ctl_install_config_command = {
   op: "module-install-config",
   ? module: tstr .size (1..64),
+}
+
+; [IMPL; SPEC CA §8.1 l.688] Owner-authenticated protected grant from one
+; package-backed instance (`consumer`) to another (`provider`), with contract
+; commitments derived strictly from `provider`'s verified handoff. `actions`
+; defaults to all five read/route/call/subscribe actions and never includes
+; `publish-event`; when present, `actions` and `contracts` must be non-empty.
+lcn.ctl_grant_provider_action =
+  "discover" / "establish-route" / "renew-route" / "call" / "subscribe-event"
+
+lcn.ctl_grant_provider_access_command = {
+  op: "grant-provider-access",
+  consumer: tstr .size (1..128),
+  provider: tstr .size (1..128),
+  ? actions: [* lcn.ctl_grant_provider_action],
+  ? describe_provider: bool,
+  ? contracts: [* bstr .size 32],
 }
 
 lcn.ctl_rc_command = {
@@ -1792,6 +1810,12 @@ lcn.ctl_install_config_entry = {
 lcn.ctl_install_config_result = {
   revision: uint64,
   entries: [* lcn.ctl_install_config_entry],
+}
+
+lcn.ctl_grant_provider_access_result = {
+  consumer: tstr .size (1..128),
+  provider: tstr .size (1..128),
+  grants: [* tstr .size (1..128)],
 }
 ```
 
@@ -2440,7 +2464,24 @@ Besides one Runtime Control call per command (§7), the `logosctl` instance serv
 
 - **Online `logosctl.sock` extensions (DECISIONS G979, G966, the owner's O-BC1):**
   - `revoke-auto-grants`: revokes persisted Option 2 protected grants (`state/package-auto-grants.cbor`)
-    via `runtimeRevokeProtectedGrant` (`CAP-0155`) on package uninstall.
+    via `runtimeRevokeProtectedGrant` (`CAP-0155`) on package uninstall (including both consumer-side and
+    provider-side cross-package grants while preserving unrelated grants).
+  - `grant-provider-access` (`logosctl module grant-provider CONSUMER PROVIDER [--describe-provider] [--action ACT]... [--contract HEX]...`; `[IMPL]` under `[SPEC CA §8.1 l.688]`):
+    owner-authenticated issuance of a protected grant (`Authority.issueProtected`) letting one local,
+    non-reserved, package-backed instance (`consumer`) route to and call another (`provider`). Both
+    instances must hold verified (`resolved == true`) package handoffs and must not be reserved, system,
+    or `daemon-config`/`policy.rules`-configured modules, and `consumer != provider`; if `provider`'s
+    module pin carries `expected_manifest_root`, the provider's verified manifest commitment must match
+    before any grant is issued. Contract commitments are derived strictly from `provider`'s verified
+    handoff (optionally filtered by a non-empty `contracts` subset); `actions` defaults to
+    `["discover", "establish-route", "renew-route", "call", "subscribe-event"]` (never `publish-event`,
+    with `discover` untargeted per `[I148]` and the remaining actions bound strictly to `provider`).
+    The grant always includes untargeted Runtime Control `{close_route, establish_route, renew_route}`
+    on `consumer` and, when `describe_provider: true`, targeted `describe_provider` on `provider` (never
+    `list_modules`). Issued grants are appended (never overwriting prior grants) to `consumer`'s list in
+    `state/package-auto-grants.cbor` and dual-indexed in `provider_grants`, making identical replays
+    idempotent and letting `revoke-auto-grants` on either `consumer` (or its package) or `provider` (or
+    its package) revoke the cross-package grant cleanly without disturbing unrelated grants.
   - `clear-package-pin`: clears a live runtime package pin (`runtimeClearPackagePin`) and removes it
     from `state/package-pins.cbor`.
   - `host-stats`: reports OS PID, RSS bytes, and CPU time (ms) of live supervised `logos-module-host`

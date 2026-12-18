@@ -17,6 +17,7 @@
 import std/[algorithm, locks, sequtils, sets, strutils, tables, times]
 import results
 import logos_sdk_common/cbor
+import logos_sdk_common/crypto/blake3
 import logos_sdk_common/iface/[names, outcome]
 from logos_sdk_common/pins import CommitmentModelId, HashProfileId, HashSuiteId
 import logos_core/durable
@@ -28,7 +29,7 @@ import ./[config, logging, moduleinstall, package_pins_types, session]
 import ./ui_views/uiresource
 from logos_core/pm/installed import InstalledRecord
 
-export results, package_pins_types
+export results, package_pins_types, PaActionKind
 
 const
   PackagePinsFormat* = "logos-core-nim.package-pins.v1"
@@ -42,6 +43,22 @@ type
     allowRuntimePins*: bool
     configuredModules*: HashSet[string]
     policyModules*: HashSet[string]
+
+  ProviderGrantRecord* = object
+    ## [IMPL; SPEC CA §8.1 l.688; GPA-C4] Cross-package protected grant record
+    ## persisted in `state/package-auto-grants.cbor` for idempotent replay and
+    ## dual-side (consumer or provider) uninstall cleanup.
+    consumer*: string
+    consumerPackage*: string
+    provider*: string
+    providerPackage*: string
+    scopeHash*: seq[byte]
+    grantId*: string
+
+  AutoGrantsDoc* = object
+    entries*: Table[string, seq[string]]
+    packages*: Table[string, string]
+    providerGrants*: seq[ProviderGrantRecord]
 
   SharedBuf = object
     data: ptr UncheckedArray[byte]
@@ -281,15 +298,33 @@ proc removePackagePin*(
 
 # Durable auto-grant index (`state/package-auto-grants.cbor`) -----------------
 
-proc readAutoGrantsWithPackages*(
-    s: Session
-): Result[(Table[string, seq[string]], Table[string, string]), string] =
-  ## Each instance's grant ids and optional package association.
-  var res = initTable[string, seq[string]]()
-  var pkgs = initTable[string, string]()
+proc cmpProviderGrant(a, b: ProviderGrantRecord): int =
+  result = cmp(a.consumer, b.consumer)
+  if result != 0:
+    return
+  result = cmp(a.provider, b.provider)
+  if result != 0:
+    return
+  let n = min(a.scopeHash.len, b.scopeHash.len)
+  for i in 0 ..< n:
+    if a.scopeHash[i] != b.scopeHash[i]:
+      return cmp(a.scopeHash[i], b.scopeHash[i])
+  result = cmp(a.scopeHash.len, b.scopeHash.len)
+  if result != 0:
+    return
+  result = cmp(a.grantId, b.grantId)
+
+proc readAutoGrantsFull*(s: Session): Result[AutoGrantsDoc, string] =
+  ## Full durable auto-grant document: per-instance grant lists, optional
+  ## package associations, and optional cross-package `provider_grants`.
+  var doc = AutoGrantsDoc(
+    entries: initTable[string, seq[string]](),
+    packages: initTable[string, string](),
+    providerGrants: @[],
+  )
   let raw = ?readSessionFile(s.packageAutoGrantsPath, MaxAutoGrantsBytes)
   if raw.isNone:
-    return ok((res, pkgs))
+    return ok(doc)
   let v = decodeCbor(raw.get).valueOr:
     return err("package-auto-grants.cbor is not deterministic CBOR: " & $error)
   if v.kind != ckMap:
@@ -308,7 +343,7 @@ proc readAutoGrantsWithPackages*(
         return err("package-auto-grants.cbor has malformed grant id")
       gids.add(item.text)
     if gids.len > 0:
-      res[entry.key.text] = gids
+      doc.entries[entry.key.text] = gids
   let pMap = v.lookup("packages")
   if pMap.isSome:
     if pMap.get.kind != ckMap:
@@ -317,28 +352,61 @@ proc readAutoGrantsWithPackages*(
       if entry.key.kind != ckText or entry.value.kind != ckText:
         return err("package-auto-grants.cbor has malformed package entry")
       if entry.value.text.len > 0:
-        pkgs[entry.key.text] = entry.value.text
-  ok((res, pkgs))
+        doc.packages[entry.key.text] = entry.value.text
+  let pgArr = v.lookup("provider_grants")
+  if pgArr.isSome:
+    if pgArr.get.kind != ckArray:
+      return err("package-auto-grants.cbor has malformed provider_grants")
+    for item in pgArr.get.items:
+      if item.kind != ckMap:
+        return err("package-auto-grants.cbor has malformed provider_grant entry")
+      let c = item.lookup("consumer")
+      let cp = item.lookup("consumer_package")
+      let p = item.lookup("provider")
+      let pp = item.lookup("provider_package")
+      let sh = item.lookup("scope_hash")
+      let gid = item.lookup("grant_id")
+      if c.isNone or c.get.kind != ckText or c.get.text.len == 0 or cp.isNone or
+          cp.get.kind != ckText or cp.get.text.len == 0 or p.isNone or
+          p.get.kind != ckText or p.get.text.len == 0 or pp.isNone or
+          pp.get.kind != ckText or pp.get.text.len == 0 or sh.isNone or
+          sh.get.kind != ckBytes or sh.get.bytes.len != 32 or gid.isNone or
+          gid.get.kind != ckText or gid.get.text.len == 0:
+        return err("package-auto-grants.cbor has invalid provider_grant fields")
+      doc.providerGrants.add(
+        ProviderGrantRecord(
+          consumer: c.get.text,
+          consumerPackage: cp.get.text,
+          provider: p.get.text,
+          providerPackage: pp.get.text,
+          scopeHash: sh.get.bytes,
+          grantId: gid.get.text,
+        )
+      )
+  ok(doc)
+
+proc readAutoGrantsWithPackages*(
+    s: Session
+): Result[(Table[string, seq[string]], Table[string, string]), string] =
+  ## Each instance's grant ids and optional package association.
+  let doc = ?readAutoGrantsFull(s)
+  ok((doc.entries, doc.packages))
 
 proc readAutoGrants*(s: Session): Result[Table[string, seq[string]], string] =
   ## Each instance's grant ids; empty when the file is absent; an error for a
   ## file it cannot take whole.
-  let (entries, _) = ?readAutoGrantsWithPackages(s)
-  ok(entries)
+  let doc = ?readAutoGrantsFull(s)
+  ok(doc.entries)
 
-proc writeAutoGrants*(
-    s: Session,
-    entries: Table[string, seq[string]],
-    packages: Table[string, string] = initTable[string, string](),
-): Result[void, string] =
-  ## [IMPL-DECISION G728] Refuses a document over `MaxAutoGrantsBytes`, so a
-  ## file that was written can be read: logosd does not start with one it
-  ## cannot.
-  var keys = entries.keys.toSeq
+proc writeAutoGrantsFull*(s: Session, doc: AutoGrantsDoc): Result[void, string] =
+  ## [IMPL-DECISION G728; GPA-C4] Refuses a document over `MaxAutoGrantsBytes`,
+  ## so a file that was written can be read: logosd does not start with one it
+  ## cannot. Omits optional `packages` and `provider_grants` when empty.
+  var keys = doc.entries.keys.toSeq
   keys.sort()
   var mapEntries: seq[CborEntry]
   for k in keys:
-    let gids = entries.getOrDefault(k)
+    let gids = doc.entries.getOrDefault(k)
     if gids.len == 0:
       continue
     var items: seq[CborValue]
@@ -349,13 +417,29 @@ proc writeAutoGrants*(
     @[(cbor("format"), cbor(AutoGrantsFormat)), (cbor("entries"), cborMap(mapEntries))]
   var pkgEntries: seq[CborEntry]
   for k in keys:
-    let pkg = packages.getOrDefault(k)
-    if entries.getOrDefault(k).len > 0 and pkg.len > 0:
+    let pkg = doc.packages.getOrDefault(k)
+    if doc.entries.getOrDefault(k).len > 0 and pkg.len > 0:
       pkgEntries.add((cbor(k), cbor(pkg)))
   if pkgEntries.len > 0:
     topEntries.add((cbor("packages"), cborMap(pkgEntries)))
-  let doc = cborMap(topEntries)
-  let bytes = encodeCbor(doc)
+  if doc.providerGrants.len > 0:
+    var sortedPg = doc.providerGrants
+    sortedPg.sort(cmpProviderGrant)
+    var pgItems: seq[CborValue]
+    for pg in sortedPg:
+      pgItems.add(
+        cborMap(
+          (cbor("consumer"), cbor(pg.consumer)),
+          (cbor("consumer_package"), cbor(pg.consumerPackage)),
+          (cbor("provider"), cbor(pg.provider)),
+          (cbor("provider_package"), cbor(pg.providerPackage)),
+          (cbor("scope_hash"), cbor(pg.scopeHash)),
+          (cbor("grant_id"), cbor(pg.grantId)),
+        )
+      )
+    topEntries.add((cbor("provider_grants"), CborValue(kind: ckArray, items: pgItems)))
+  let cborDoc = cborMap(topEntries)
+  let bytes = encodeCbor(cborDoc)
   if bytes.len > MaxAutoGrantsBytes:
     return err(
       "package-auto-grants.cbor would be larger than " & $MaxAutoGrantsBytes & " bytes"
@@ -364,15 +448,44 @@ proc writeAutoGrants*(
     return err("state directory: " & error)
   writeAtomic(s.stateDir, PackageAutoGrantsName, bytes)
 
-proc recordAutoGrants*(
-    s: Session, instance: string, grantIds: seq[string], package = ""
+proc writeAutoGrants*(
+    s: Session,
+    entries: Table[string, seq[string]],
+    packages: Table[string, string] = initTable[string, string](),
 ): Result[void, string] =
-  ## Adds `instance` to the index. A file that cannot be read stays as it is.
-  var (entries, pkgs) = ?readAutoGrantsWithPackages(s)
-  entries[instance] = grantIds
+  writeAutoGrantsFull(
+    s, AutoGrantsDoc(entries: entries, packages: packages, providerGrants: @[])
+  )
+
+proc recordAutoGrants*(
+    s: Session,
+    instance: string,
+    grantIds: seq[string],
+    package = "",
+    providerGrant = Opt.none(ProviderGrantRecord),
+): Result[void, string] =
+  ## [GPA-C4] Appends/merges `grantIds` (deduplicated) into `instance`'s entry
+  ## without overwriting prior tracked grants, preserving existing entries and
+  ## `provider_grants`. A file that cannot be read stays as it is.
+  var doc = ?readAutoGrantsFull(s)
+  var merged = doc.entries.getOrDefault(instance)
+  for gid in grantIds:
+    if gid.len > 0 and gid notin merged:
+      merged.add(gid)
+  if merged.len > 0:
+    doc.entries[instance] = merged
   if package.len > 0:
-    pkgs[instance] = package
-  writeAutoGrants(s, entries, pkgs)
+    doc.packages[instance] = package
+  if providerGrant.isSome:
+    let pg = providerGrant.get
+    var exists = false
+    for cur in doc.providerGrants:
+      if cur.grantId == pg.grantId:
+        exists = true
+        break
+    if not exists:
+      doc.providerGrants.add(pg)
+  writeAutoGrantsFull(s, doc)
 
 # Option 2 auto-grant construction --------------------------------------------
 
@@ -927,10 +1040,12 @@ proc clearRuntimePin*(
 proc revokeAutoGrants*(
     mgr: PinManager, instance, package: string, uid: uint32, pid: int32
 ): Result[(uint32, seq[string]), (ErrorCode, string)] =
-  ## [G979; CAP-0155] Iterates persisted `state/package-auto-grants.cbor`
-  ## entries matching `instance` and/or `package`, calls
-  ## `runtimeRevokeProtectedGrant` for each tracked protected grant, and
-  ## removes revoked entries from `state/package-auto-grants.cbor`.
+  ## [G979; CAP-0155; GPA-C4] Iterates persisted `state/package-auto-grants.cbor`
+  ## entries and cross-package `provider_grants` matching `instance` and/or
+  ## `package` (on either consumer or provider side), calls
+  ## `runtimeRevokeProtectedGrant` for each tracked protected grant, and removes
+  ## revoked entries from `state/package-auto-grants.cbor` while keeping all
+  ## unrelated grants intact.
   if mgr == nil:
     return err((ecNotReady, "package auto-grant manager is not available"))
   if instance.len == 0 and package.len == 0:
@@ -938,26 +1053,23 @@ proc revokeAutoGrants*(
       err((ecInvalidParams, "specify instance and/or package to revoke auto-grants"))
   let s = Session(dir: $mgr.sessionDir)
   var revokedCount = 0'u32
-  var affectedInstances: seq[string]
+  var affectedSet = initHashSet[string]()
   withLock mgr.issueLock:
-    var entries: Table[string, seq[string]]
-    var pkgs: Table[string, string]
+    var doc: AutoGrantsDoc
     withLock mgr.lock:
-      let readRes = readAutoGrantsWithPackages(s).valueOr:
+      doc = readAutoGrantsFull(s).valueOr:
         return err((ecModule, error))
-      entries = readRes[0]
-      pkgs = readRes[1]
-    if entries.len == 0:
-      return ok((0'u32, affectedInstances))
+    if doc.entries.len == 0 and doc.providerGrants.len == 0:
+      return ok((0'u32, newSeq[string]()))
     var matched: seq[string]
-    var allKeys = entries.keys.toSeq
+    var allKeys = doc.entries.keys.toSeq
     allKeys.sort()
     for inst in allKeys:
       var hit = false
       if instance.len > 0 and inst == instance:
         hit = true
       if not hit and package.len > 0:
-        if pkgs.getOrDefault(inst) == package:
+        if doc.packages.getOrDefault(inst) == package:
           hit = true
         else:
           let hRes = runtimeInstanceHandoff(mgr.rt, inst)
@@ -965,18 +1077,21 @@ proc revokeAutoGrants*(
             hit = true
       if hit:
         matched.add(inst)
-    if matched.len == 0:
-      return ok((0'u32, affectedInstances))
-    var remaining = entries
-    var remainingPkgs = pkgs
+    var remaining = doc.entries
+    var remainingPkgs = doc.packages
+    var cleanedGids = initHashSet[string]()
     var firstErr = ""
     for inst in matched:
-      let gids = entries.getOrDefault(inst)
+      let gids = doc.entries.getOrDefault(inst)
       var keptGids: seq[string]
       var anyRevoked = false
       for gid in gids:
+        if gid in cleanedGids:
+          anyRevoked = true
+          continue
         if not mgr.authorityEnabled:
           inc revokedCount
+          cleanedGids.incl(gid)
           anyRevoked = true
           continue
         let rr = runtimeRevokeProtectedGrant(
@@ -984,12 +1099,14 @@ proc revokeAutoGrants*(
         )
         if rr.isOk:
           inc revokedCount
+          cleanedGids.incl(gid)
           anyRevoked = true
         else:
           let codeText = ($rr.error.code).toLowerAscii()
           if "not_found" in codeText or "not-found" in codeText or "already" in codeText or
               "revoked" in codeText:
             # Already absent or revoked: safe to clean from persisted index.
+            cleanedGids.incl(gid)
             anyRevoked = true
           else:
             keptGids.add(gid)
@@ -998,21 +1115,374 @@ proc revokeAutoGrants*(
       if keptGids.len == 0:
         remaining.del(inst)
         remainingPkgs.del(inst)
-        affectedInstances.add(inst)
+        affectedSet.incl(inst)
       else:
         remaining[inst] = keptGids
         if anyRevoked:
-          affectedInstances.add(inst)
+          affectedSet.incl(inst)
+    var remainingPg: seq[ProviderGrantRecord]
+    var changedPg = false
+    for pg in doc.providerGrants:
+      if pg.grantId in cleanedGids:
+        changedPg = true
+        if remaining.hasKey(pg.consumer):
+          var kept: seq[string]
+          for gid in remaining.getOrDefault(pg.consumer):
+            if gid != pg.grantId:
+              kept.add(gid)
+          if kept.len == 0:
+            remaining.del(pg.consumer)
+            remainingPkgs.del(pg.consumer)
+          else:
+            remaining[pg.consumer] = kept
+        continue
+      var hit = false
+      if instance.len > 0 and (pg.provider == instance or pg.consumer == instance):
+        hit = true
+      if not hit and package.len > 0 and
+          (pg.providerPackage == package or pg.consumerPackage == package):
+        hit = true
+      if not hit:
+        remainingPg.add(pg)
+        continue
+      var cleaned = false
+      if not mgr.authorityEnabled:
+        inc revokedCount
+        cleaned = true
+      else:
+        let rr = runtimeRevokeProtectedGrant(
+          mgr.rt,
+          AutoGrantSource,
+          pg.grantId,
+          Opt.some("package uninstall cleanup (G979)"),
+        )
+        if rr.isOk:
+          inc revokedCount
+          cleaned = true
+        else:
+          let codeText = ($rr.error.code).toLowerAscii()
+          if "not_found" in codeText or "not-found" in codeText or "already" in codeText or
+              "revoked" in codeText:
+            cleaned = true
+          else:
+            if firstErr.len == 0:
+              firstErr = $rr.error.code & ": " & rr.error.detail
+      if cleaned:
+        cleanedGids.incl(pg.grantId)
+        changedPg = true
+        affectedSet.incl(pg.consumer)
+        if remaining.hasKey(pg.consumer):
+          var kept: seq[string]
+          for gid in remaining.getOrDefault(pg.consumer):
+            if gid != pg.grantId:
+              kept.add(gid)
+          if kept.len == 0:
+            remaining.del(pg.consumer)
+            remainingPkgs.del(pg.consumer)
+          else:
+            remaining[pg.consumer] = kept
+      else:
+        remainingPg.add(pg)
+    if matched.len == 0 and not changedPg and firstErr.len == 0:
+      return ok((0'u32, newSeq[string]()))
     withLock mgr.lock:
-      writeAutoGrants(s, remaining, remainingPkgs).isOkOr:
+      writeAutoGrantsFull(
+        s,
+        AutoGrantsDoc(
+          entries: remaining, packages: remainingPkgs, providerGrants: remainingPg
+        ),
+      ).isOkOr:
         return err((ecModule, "failed to persist package-auto-grants.cbor: " & error))
     if firstErr.len > 0:
       return err((ecModule, "partial auto-grant revocation failure: " & firstErr))
+    var affectedInstances = affectedSet.toSeq
+    affectedInstances.sort()
     logInfo(
       "package auto-grants revoked: " & $revokedCount & " grant(s) across " &
         $affectedInstances.len & " instance(s) from uid " & $uid & " pid " & $pid
     )
-  ok((revokedCount, affectedInstances))
+    return ok((revokedCount, affectedInstances))
+
+# Cross-package protected provider-access grants (Option A2; GPA-C1..GPA-C4) --
+
+const DefaultProviderGrantActions* = [
+  PaActionKind.Discover, PaActionKind.Establish_route, PaActionKind.Renew_route,
+  PaActionKind.Call, PaActionKind.Subscribe_event,
+]
+
+proc providerGrantScopes*(
+    runtimeId: string,
+    providerHandoff: InstanceHandoffInfo,
+    actions: openArray[PaActionKind],
+    describeProvider: bool,
+    contractsFilter: Opt[seq[seq[byte]]],
+): Result[seq[Scope], (ErrorCode, string)] =
+  ## [IMPL; SPEC CA §8.1 l.688; GPA-C3] Least-privilege protected scopes for a
+  ## package-backed consumer accessing a package-backed provider. Contract
+  ## commitments are derived strictly from `providerHandoff`.
+  if providerHandoff.providerId.len == 0:
+    return err(
+      (
+        ecNotReady,
+        "provider instance " & providerHandoff.instance &
+          " has no registered provider record",
+      )
+    )
+  if actions.len == 0:
+    return err((ecInvalidParams, "actions must be non-empty"))
+  var wantDiscover = false
+  var targetedKinds: HashSet[PaActionKind]
+  for a in actions:
+    case a
+    of PaActionKind.Discover:
+      wantDiscover = true
+    of PaActionKind.Call, PaActionKind.Establish_route, PaActionKind.Renew_route,
+        PaActionKind.Subscribe_event:
+      targetedKinds.incl(a)
+    of PaActionKind.Publish_event:
+      return err(
+        (ecInvalidParams, "publish-event is not permitted in grant-provider-access")
+      )
+  let available = uniqueContracts(providerHandoff)
+  if available.len == 0:
+    return err(
+      (
+        ecInvalidParams,
+        "provider instance " & providerHandoff.instance & " declares no contracts",
+      )
+    )
+  var selected: seq[Digest]
+  if contractsFilter.isSome:
+    let reqContracts = contractsFilter.get
+    if reqContracts.len == 0:
+      return err((ecInvalidParams, "contracts filter must be non-empty when present"))
+    var availSet = initHashSet[Digest]()
+    for d in available:
+      availSet.incl(d)
+    var seen = initHashSet[Digest]()
+    for raw in reqContracts:
+      if raw.len != 32:
+        return err((ecInvalidParams, "contract digest must be 32 bytes"))
+      var d: Digest
+      for i in 0 ..< 32:
+        d[i] = raw[i]
+      if d notin availSet:
+        return err(
+          (
+            ecInvalidParams,
+            "requested contract is not declared by provider " & providerHandoff.instance,
+          )
+        )
+      if not seen.containsOrIncl(d):
+        selected.add(d)
+  else:
+    selected = available
+  let provAddr = ProviderAddress(
+    runtime_instance_id: Opt.some(runtimeId), provider: providerHandoff.providerId
+  )
+  var targetedActions: seq[PaAction]
+  for k in [
+    PaActionKind.Call, PaActionKind.Establish_route, PaActionKind.Renew_route,
+    PaActionKind.Subscribe_event,
+  ]:
+    if k in targetedKinds:
+      targetedActions.add(PaAction(kind: k))
+  var scopes: seq[Scope]
+  for d in selected:
+    let c = commitmentOf(d)
+    if wantDiscover:
+      # [I148] `discover` carries no `providers`.
+      scopes.add(
+        toScope(
+          ProviderAccessScope(
+            contract: c, actions: @[PaAction(kind: PaActionKind.Discover)]
+          )
+        )
+      )
+    if targetedActions.len > 0:
+      scopes.add(
+        toScope(
+          ProviderAccessScope(
+            contract: c, actions: targetedActions, providers: Opt.some(@[provAddr])
+          )
+        )
+      )
+  # Untargeted route-lifecycle Runtime Control methods (matching S16, never
+  # `list_modules`).
+  scopes.add(
+    toScope(
+      RuntimeControlScope(
+        runtime: runtimeId,
+        contract: rcContract(),
+        methods: Opt.some(
+          @[
+            rcMethodRoot("close_route"),
+            rcMethodRoot("establish_route"),
+            rcMethodRoot("renew_route"),
+          ]
+        ),
+      )
+    )
+  )
+  if describeProvider:
+    scopes.add(
+      toScope(
+        RuntimeControlScope(
+          runtime: runtimeId,
+          contract: rcContract(),
+          methods: Opt.some(@[rcMethodRoot("describe_provider")]),
+          providers: Opt.some(@[provAddr]),
+        )
+      )
+    )
+  canonicalOrder(scopes)
+  ok(scopes)
+
+proc checkPackageBackedInstance(
+    mgr: PinManager, ctx: PinValidationContext, role, instance: string
+): Result[InstanceHandoffInfo, (ErrorCode, string)] =
+  ## [GPA-C2] Verifies `instance` is a local, existing, non-reserved,
+  ## non-system, non-daemon-config, package-backed instance with a verified
+  ## handoff.
+  if instance.len == 0 or instance.len > 128:
+    return err((ecInvalidParams, "invalid " & role & " instance id"))
+  let hRes = runtimeInstanceHandoff(mgr.rt, instance)
+  if hRes.isErr:
+    return err(
+      (
+        ecNotAuthorised,
+        role & " instance " & instance & " is not a package-backed instance: " &
+          hRes.error.message,
+      )
+    )
+  let h = hRes.get
+  if not h.resolved:
+    return err(
+      (
+        ecNotReady,
+        role & " instance " & instance & "'s package handoff is not verified",
+      )
+    )
+  if h.package.len == 0 or h.module.len == 0:
+    return err(
+      (
+        ecNotAuthorised,
+        role & " instance " & instance & " has no verified package metadata",
+      )
+    )
+  if h.module.isReservedModule or h.module.startsWith(SystemPrefix):
+    return err(
+      (
+        ecNotAuthorised,
+        role & " module " & h.module & " uses a reserved module name or prefix",
+      )
+    )
+  if h.module in ctx.configuredModules or h.module in ctx.policyModules:
+    return err(
+      (
+        ecNotAuthorised,
+        role & " module " & h.module &
+          " is configured in daemon-config or policy.rules, not a runtime package module",
+      )
+    )
+  ok(h)
+
+proc grantProviderAccess*(
+    mgr: PinManager,
+    consumer, provider: string,
+    actions: Opt[seq[PaActionKind]],
+    describeProvider: bool,
+    contractsFilter: Opt[seq[seq[byte]]],
+    uid: uint32,
+    pid: int32,
+): Result[seq[string], (ErrorCode, string)] =
+  ## [IMPL; SPEC CA §8.1 l.688; GPA-C1..GPA-C4] Issues (or idempotently
+  ## returns) a protected grant letting package-backed `consumer` access
+  ## package-backed `provider`, recorded for both consumer and provider cleanup.
+  if mgr == nil:
+    return err((ecNotReady, "package auto-grant manager is not available"))
+  if consumer.len == 0 or consumer.len > 128 or provider.len == 0 or provider.len > 128:
+    return err((ecInvalidParams, "consumer and provider instance ids are required"))
+  if consumer == provider:
+    return err((ecInvalidParams, "consumer and provider must be distinct instances"))
+  var ctx: PinValidationContext
+  withLock mgr.lock:
+    ctx = decodeContext(bytesOf(mgr.ctxCbor)).valueOr:
+      return err((ecModule, error))
+  let effectiveActions =
+    if actions.isSome:
+      if actions.get.len == 0:
+        return err((ecInvalidParams, "actions must be non-empty when present"))
+      actions.get
+    else:
+      @DefaultProviderGrantActions
+  let cHandoff = ?checkPackageBackedInstance(mgr, ctx, "consumer", consumer)
+  let pHandoff = ?checkPackageBackedInstance(mgr, ctx, "provider", provider)
+  # [GPA-C2] TOCTOU pin commitment check on provider module.
+  let expectedRoot = mgr.expectedRootOf(pHandoff.module).valueOr:
+    return err((ecModule, error))
+  if expectedRoot.isSome:
+    checkRoot(pHandoff, expectedRoot.get).isOkOr:
+      return err((ecNotAuthorised, "provider " & provider & ": " & error))
+  let runtimeId = $mgr.runtimeId
+  let scopes = ?providerGrantScopes(
+    runtimeId, pHandoff, effectiveActions, describeProvider, contractsFilter
+  )
+  if not mgr.authorityEnabled:
+    return ok(newSeq[string]())
+  var scopeItems: seq[CborValue]
+  for sc in scopes:
+    scopeItems.add(toCbor(sc))
+  let scopeHash = @(blake3(encodeCbor(CborValue(kind: ckArray, items: scopeItems))))
+  let s = Session(dir: $mgr.sessionDir)
+  withLock mgr.issueLock:
+    var existingGid = ""
+    withLock mgr.lock:
+      let curDoc = readAutoGrantsFull(s).valueOr:
+        return err((ecModule, error))
+      let consumerGids = curDoc.entries.getOrDefault(consumer)
+      for pg in curDoc.providerGrants:
+        if pg.consumer == consumer and pg.provider == provider and
+            pg.scopeHash == scopeHash and pg.grantId in consumerGids:
+          existingGid = pg.grantId
+          break
+    if existingGid.len > 0:
+      return ok(@[existingGid])
+    let target = Address(runtime_instance_id: runtimeId, module_instance_id: consumer)
+    let g = runtimeIssueProtectedGrant(mgr.rt, AutoGrantSource, target, scopes)
+    if g.isErr:
+      return err(
+        (
+          ecNotAuthorised,
+          "provider-access grant failed: " & $g.error.code & " " & g.error.detail,
+        )
+      )
+    let gid = g.get.grant_id
+    let pg = ProviderGrantRecord(
+      consumer: consumer,
+      consumerPackage: cHandoff.package,
+      provider: provider,
+      providerPackage: pHandoff.package,
+      scopeHash: scopeHash,
+      grantId: gid,
+    )
+    var recRes: Result[void, string]
+    withLock mgr.lock:
+      recRes = recordAutoGrants(s, consumer, @[gid], cHandoff.package, Opt.some(pg))
+    if recRes.isErr:
+      discard runtimeRevokeProtectedGrant(
+        mgr.rt,
+        AutoGrantSource,
+        gid,
+        Opt.some("rollback: failed to persist provider-access grant"),
+      )
+      return err((ecModule, "failed to persist provider-access grant: " & recRes.error))
+    logInfo(
+      "package provider-access grant: issued " & gid & " for " & consumer & " -> " &
+        provider & " (describe_provider=" & $describeProvider & ") from uid " & $uid &
+        " pid " & $pid
+    )
+    return ok(@[gid])
 
 # UI apps' view pairs (G975, G977) ------------------------------------------------
 

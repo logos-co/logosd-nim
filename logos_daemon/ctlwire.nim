@@ -357,6 +357,17 @@ func installConfigMessage*(module = Opt.none(string)): LcnCtlMessage =
     )
   )
 
+func grantProviderAccessMessage*(cmd: LcnCtlGrantProviderAccessCommand): LcnCtlMessage =
+  ## [IMPL; SPEC CA §8.1 l.688; GPA-C1] `grant-provider-access`: issues an
+  ## owner-authenticated protected grant from one package-backed instance to
+  ## another.
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_grant_provider_access_command,
+      arm_lcn_Ctl_grant_provider_access_command: cmd,
+    )
+  )
+
 func rcMessage*(
     m: LcnCtlMethodKind, params: seq[byte], deadlineMs = Opt.none(uint32)
 ): LcnCtlMessage =
