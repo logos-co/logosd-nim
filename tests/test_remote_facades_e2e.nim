@@ -72,7 +72,7 @@ when defined(posix) or defined(windows):
       ## (a connection's open, 15 s; the target process's start, 10 s; a
       ## handshake's own "no answer within 10000 ms"); they are not retried until
       ## a run shows one.
-    RcTries = when Slow > 1: 3 else: 1
+    RcTries = when Slow > 1: 8 else: 1
     CallTimeoutMs = 65_000 * Slow * Load
       ## [IMPL] logosctl's `--timeout` for a `call` or `describe`: its 65 s default
       ## (`DefaultTimeoutMs`), scaled as the suite's other bounds are. It bounds

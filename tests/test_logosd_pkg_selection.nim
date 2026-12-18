@@ -370,7 +370,7 @@ when defined(posix) or defined(windows):
         ["--session-dir", c.s.dir],
         c.dir,
         "logosd-hold",
-        env = [("LCN_TEST_CTL_CREATE_HOLD_MS", $(3000 * Slow))],
+        env = [("LCN_TEST_CTL_CREATE_HOLD_MS", $(15_000 * Slow))],
       )
       children.add(d)
       c.expectReady(d)
