@@ -49,7 +49,7 @@ requires "https://github.com/logos-co/logos-sdk-nim == 0.2.14"
 # [IMPL] [v0.6.1 review L1] Core v0.6.1 at least: the daemon reads InstanceHandoffInfo's
 # requestedPermissions (packagepins.nim) and its generated configuration carries
 # trust_reestablish_revision, both new in v0.6.1.
-requires "https://github.com/logos-co/logos-core-nim >= 0.6.1 & < 0.7.0"
+requires "https://github.com/logos-co/logos-core-nim >= 0.6.2 & < 0.7.0"
 
 import std/[algorithm, os, strutils]
 
