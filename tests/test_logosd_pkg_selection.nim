@@ -361,15 +361,16 @@ when defined(posix) or defined(windows):
       check pinned() == "logos.meter@2.0.0"
       check stopDaemonProc(d) == 0
 
-      # In flight: a test build holds each create_module 3 s once it is in
-      # flight. A pin of the version every instance runs is refused while a
-      # create of the module is held, and passes once it answered.
+      # In flight: a test build holds each create_module 3 s (* Slow under
+      # sanitizers, CI 50285065070) once it is in flight. A pin of the version
+      # every instance runs is refused while a create of the module is held, and
+      # passes once it answered.
       d = spawnChild(
         dExe,
         ["--session-dir", c.s.dir],
         c.dir,
         "logosd-hold",
-        env = [("LCN_TEST_CTL_CREATE_HOLD_MS", "3000")],
+        env = [("LCN_TEST_CTL_CREATE_HOLD_MS", $(3000 * Slow))],
       )
       children.add(d)
       c.expectReady(d)

@@ -956,25 +956,26 @@ const ViewInputRetryMs = 100
 when defined(lcnTestHooks):
   var viewRaceDone: Atomic[bool]
 
-  proc raceViewInputForTests(s: ptr Server, view: string) =
+  proc raceViewInputForTests(s: ptr Server, view: string): bool =
     ## [IMPL; v0.6.2 CI] With `LCN_TEST_VIEW_INPUT_RACE=1`, a test build's
     ## first view input set comes right after a start of the view, made here,
     ## that fails for want of that input. The view is then `error`, not
     ## `unloaded`, as when the orchestrator's recovery of a view that ran at
     ## the last stop overlaps the check between its state read and its set.
-    ## Once per process.
+    ## Once per process. Returns true when the hook injected the start.
     if getEnv("LCN_TEST_VIEW_INPUT_RACE") != "1" or viewRaceDone.exchange(true):
-      return
+      return false
     let req = LogosNSRuntimeControlStartModuleRequest(
       module: ViewModule, instance: Opt.some(view)
     ).encode.valueOr:
-      return
-    let o = rcCall(s, "start_module", req, 30_000)
+      return false
+    let o = rcCall(s, "start_module", req, 60_000)
     let st = stateOf(s, ViewModule, view)
     logInfo(
       "test hook: started " & view & " before its input was set: code " & $o.code &
         ", now " & (if st.isOk: $st.get else: st.error)
     )
+    true
 
 proc provisionView(
     s: ptr Server, mgr: PinManager, pair: LcnViewPair, waitMs: int
@@ -1011,13 +1012,16 @@ proc provisionView(
     return err("its view " & view & " has no recorded grant")
   let settings = ?viewSettings(s, mgr, pair.pair, h)
   ?ensureViewsDir(mgr.sessionOf)
-  let deadline = getMonoTime() + initDuration(milliseconds = waitMs)
+  var deadline = getMonoTime() + initDuration(milliseconds = waitMs)
   var told = false
   while true:
     let left = int((deadline - getMonoTime()).inMilliseconds)
     ?stopToUnloaded(s, ViewModule, view, max(left, 1))
     when defined(lcnTestHooks):
-      raceViewInputForTests(s, view)
+      if raceViewInputForTests(s, view):
+        # Reset deadline so the test hook's injected start+init-failure does
+        # not eat the real retry stop budget under sanitizers (CI 50285065070).
+        deadline = getMonoTime() + initDuration(milliseconds = waitMs)
     let set = mgr.trySetViewInput(view, settings)
     if set.isOk:
       return ok()
