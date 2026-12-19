@@ -572,6 +572,8 @@ when defined(posix) or defined(windows):
       let origHello = readFile(derivedPath / "hello.txt")
       when defined(posix):
         discard chmod(cstring(derivedPath / "hello.txt"), Mode(0o600))
+      else:
+        setFilePermissions(derivedPath / "hello.txt", {fpUserRead, fpUserWrite})
       writeFile(derivedPath / "hello.txt", "tampered!\n")
       let tamperRes = c.ctl(
         "module", "configure-install", "beacon_module", "--instance", instId,
@@ -584,6 +586,8 @@ when defined(posix) or defined(windows):
       writeFile(derivedPath / "hello.txt", origHello)
       when defined(posix):
         discard chmod(cstring(derivedPath / "hello.txt"), Mode(0o400))
+      else:
+        setFilePermissions(derivedPath / "hello.txt", {fpUserRead})
 
       # Symlink escape test on POSIX
       when defined(posix):
@@ -612,96 +616,99 @@ when defined(posix) or defined(windows):
       check stopDaemonProc(d) == 0
 
     test "Test 4: generic permission-profile.v3 (logos-core-nim.display), S19 without ui_views, sandboxed runtime-pinned module, read-only resource_folder (G1139), and host_channels replacement (D1-C1, D1-C2, D1-C6)":
-      when not defined(posix):
+      when not defined(linux):
         skip()
       else:
         if not sandboxSupported():
           skip()
-        let c = newCase()
-        check c.initWith(d1Config(withHostPrograms = true, profileV3 = true)).code == 0
-        c.stock(d1Catalog, d1Objects)
-        c.addAnchor("org1", orgPub1, "logos.meter", "logos.resprobe")
+        else:
+          let c = newCase()
+          check c.initWith(d1Config(withHostPrograms = true, profileV3 = true)).code == 0
+          c.stock(d1Catalog, d1Objects)
+          c.addAnchor("org1", orgPub1, "logos.meter", "logos.resprobe")
 
-        var d = c.readyWithCatalog("logos.resprobe", "1.0.0")
-        c.installPackage(d, "logos.resprobe", "1.0.0")
+          var d = c.readyWithCatalog("logos.resprobe", "1.0.0")
+          c.installPackage(d, "logos.resprobe", "1.0.0")
 
-        # Create runtime-pinned SANDBOX module (D1-C1(b))
-        let (cc, cj, craw) = c.ctlJson(
-          "module", "create", "beacon_module", "--package", "logos.resprobe@1.0.0",
-          "--placement", "sandbox", "--request-key", "d1-t4-k1",
-        )
-        checkpoint craw
-        check cc == 0
-        let instId = cj{"result"}{"instance"}.getStr
+          # Create runtime-pinned SANDBOX module (D1-C1(b))
+          let (cc, cj, craw) = c.ctlJson(
+            "module", "create", "beacon_module", "--package", "logos.resprobe@1.0.0",
+            "--placement", "sandbox", "--request-key", "d1-t4-k1",
+          )
+          checkpoint craw
+          check cc == 0
+          let instId = cj{"result"}{"instance"}.getStr
 
-        # D1-C6 #3: checkPermissionUpdate MUST refuse host-ambient on sandbox instance!
-        let badAmb = c.ctl(
-          "permissions", "set", instId, "--permission", "logos-core-nim.host-ambient"
-        )
-        checkpoint badAmb.stdout & "\n" & badAmb.stderr
-        check badAmb.code != 0
-        check "sandbox" in badAmb.stderr
+          # D1-C6 #3: checkPermissionUpdate MUST refuse host-ambient on sandbox instance!
+          let badAmb = c.ctl(
+            "permissions", "set", instId, "--permission", "logos-core-nim.host-ambient"
+          )
+          checkpoint badAmb.stdout & "\n" & badAmb.stderr
+          check badAmb.code != 0
+          check "sandbox" in badAmb.stderr
 
-        # Configure resource_folder + host_channel (require_display) + logos-core-nim.display
-        let (cfgCode, cfgJ, cfgRaw) = c.ctlJson(
-          "module", "configure-install", "beacon_module", "--instance", instId,
-          "--resource-subdir", "assets", "--resource-config-field", "resource_folder",
-          "--host-channel", "surface:meter_module+display", "--permission",
-          "logos-core-nim.display",
-        )
-        checkpoint cfgRaw
-        check cfgCode == 0
-        check cfgJ{"result"}{"channels_set"}.getInt == 1
-        check cfgJ{"result"}{"permissions_applied"}.getBool == true
-        let derivedPath = cfgJ{"result"}{"resource_folder"}.getStr
+          # Configure resource_folder + host_channel (require_display) + logos-core-nim.display
+          let (cfgCode, cfgJ, cfgRaw) = c.ctlJson(
+            "module", "configure-install", "beacon_module", "--instance", instId,
+            "--resource-subdir", "assets", "--resource-config-field", "resource_folder",
+            "--host-channel", "surface:meter_module+display", "--permission",
+            "logos-core-nim.display",
+          )
+          checkpoint cfgRaw
+          check cfgCode == 0
+          check cfgJ{"result"}{"channels_set"}.getInt == 1
+          check cfgJ{"result"}{"permissions_applied"}.getBool == true
+          let derivedPath = cfgJ{"result"}{"resource_folder"}.getStr
 
-        # Start sandboxed module holding logos-core-nim.display -> authorized by S19 without ui_views (D1-C2)!
-        let st = c.ctl("module", "start", "beacon_module", "--instance", instId)
-        checkpoint st.stdout & "\n" & st.stderr
-        check st.code == 0
-        check c.reaches(d, instId, "ready")
+          # Start sandboxed module holding logos-core-nim.display -> authorized by S19 without ui_views (D1-C2)!
+          let st = c.ctl("module", "start", "beacon_module", "--instance", instId)
+          checkpoint st.stdout & "\n" & st.stderr
+          check st.code == 0
+          check c.reaches(d, instId, "ready")
 
-        # Verify inside-sandbox read-only resource folder (G1133 + G1139): read OK, write DENIED!
-        let probeText = findProbeOut(c.s.modulesDir)
-        checkpoint "sandbox probe.out:\n" & probeText
-        check ("config=" & derivedPath) in probeText
-        check "read=ok:hello-d1" in probeText
-        check "write=err" in probeText
+          # Verify inside-sandbox read-only resource folder (G1133 + G1139): read OK, write DENIED!
+          let probeText = findProbeOut(c.s.modulesDir)
+          checkpoint "sandbox probe.out:\n" & probeText
+          check ("config=" & derivedPath) in probeText
+          check "read=ok:hello-d1" in probeText
+          check "write=err" in probeText
 
-        # Verify module install-config inspection & restart persistence
-        let (icCode, icJ, icRaw) =
-          c.ctlJson("module", "install-config", "beacon_module")
-        checkpoint icRaw
-        check icCode == 0
-        check icJ{"result"}{"entries"}.len == 1
-        check icJ{"result"}{"entries"}[0]{"host_channels"}.len == 1
-        check icJ{"result"}{"entries"}[0]{"host_channels"}[0]{"name"}.getStr == "surface"
-        check icJ{"result"}{"entries"}[0]{"host_channels"}[0]{"require_display"}.getBool ==
-          true
+          # Verify module install-config inspection & restart persistence
+          let (icCode, icJ, icRaw) =
+            c.ctlJson("module", "install-config", "beacon_module")
+          checkpoint icRaw
+          check icCode == 0
+          check icJ{"result"}{"entries"}.len == 1
+          check icJ{"result"}{"entries"}[0]{"host_channels"}.len == 1
+          check icJ{"result"}{"entries"}[0]{"host_channels"}[0]{"name"}.getStr ==
+            "surface"
+          check icJ{"result"}{"entries"}[0]{"host_channels"}[0]{"require_display"}.getBool ==
+            true
 
-        check stopDaemonProc(d) == 0
+          check stopDaemonProc(d) == 0
 
-        # Restart persists profile v3, resource_folder, and host_channels!
-        d = c.startDaemonProc()
-        c.expectReady(d)
-        let st2 = c.ctl("module", "start", "beacon_module", "--instance", instId)
-        checkpoint st2.stdout & "\n" & st2.stderr
-        check st2.code == 0
-        check c.reaches(d, instId, "ready")
+          # Restart persists profile v3, resource_folder, and host_channels!
+          d = c.startDaemonProc()
+          c.expectReady(d)
+          let st2 = c.ctl("module", "start", "beacon_module", "--instance", instId)
+          checkpoint st2.stdout & "\n" & st2.stderr
+          check st2.code == 0
+          check c.reaches(d, instId, "ready")
 
-        # Stop and replace host_channels with empty set via --clear-host-channels (D1-C6 #1)
-        check c.ctl("module", "stop", "beacon_module", "--instance", instId).code == 0
-        check c.reaches(d, instId, "unloaded")
-        let (clrChCode, clrChJ, clrChRaw) = c.ctlJson(
-          "module", "configure-install", "beacon_module", "--clear-host-channels"
-        )
-        checkpoint clrChRaw
-        check clrChCode == 0
-        check clrChJ{"result"}{"channels_set"}.getInt == 0
-        let (ic2Code, ic2J, _) = c.ctlJson("module", "install-config", "beacon_module")
-        check ic2Code == 0
-        check ic2J{"result"}{"entries"}[0]{"host_channels"}.len == 0
-        check stopDaemonProc(d) == 0
+          # Stop and replace host_channels with empty set via --clear-host-channels (D1-C6 #1)
+          check c.ctl("module", "stop", "beacon_module", "--instance", instId).code == 0
+          check c.reaches(d, instId, "unloaded")
+          let (clrChCode, clrChJ, clrChRaw) = c.ctlJson(
+            "module", "configure-install", "beacon_module", "--clear-host-channels"
+          )
+          checkpoint clrChRaw
+          check clrChCode == 0
+          check clrChJ{"result"}{"channels_set"}.getInt == 0
+          let (ic2Code, ic2J, _) =
+            c.ctlJson("module", "install-config", "beacon_module")
+          check ic2Code == 0
+          check ic2J{"result"}{"entries"}[0]{"host_channels"}.len == 0
+          check stopDaemonProc(d) == 0
 
     test "Test 5: Option A2 grant-provider-access live route/call, describe_provider, idempotency, and GPA-C2/GPA-C3 refusals":
       let c = newCase()
