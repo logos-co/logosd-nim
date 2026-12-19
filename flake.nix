@@ -100,15 +100,16 @@
       );
 
       # CI's groups (the SDK's nix/ci-layout.nix), split into shards across runners. [DECISIONS G951]
-      # On Linux 2 for orc-spec, refc and tsan, 3 for asan and msan, and for orc-release 2 on
-      # x86_64 and 1 on aarch64; on macOS 2 for orc-spec, refc and orc-release. A check of
-      # 25 minutes or more heads its shard on Linux, so it starts with the job, as in core's flake.
+      # On Linux 2 for orc-spec, refc, orc-release and tsan, 3 for asan and msan; on macOS 2 for
+      # orc-spec, refc and orc-release. A check of 25 minutes or more heads its shard on Linux,
+      # so it starts with the job, as in core's flake.
       # The weights (nix/ci-weights.json) are run 47365409037's (32a5d44), measured by the SDK's
       # tools/ci_weights.py. The counts match .github/workflows/ci.yml's.
       # [IMPL] x86_64's orc-release ran into its 120-minute limit in runs 47440782215 and
       # 47473516117 (01d0ffca: 20 of 21 checks done, about 409 check-minutes against the
-      # weights' 304), where aarch64's took 80 minutes and macOS's 90. Two shards of those
-      # minutes, with a head and a tail on three slots, come to about 60 to 78 minutes each.
+      # weights' 304), where aarch64's took 80 minutes and macOS's 90. After D1/D2/WS6-2 added
+      # host-group and install suites, aarch64's orc-release also hit the 120-minute limit twice
+      # in run 50467262963 (f926a1a). Two shards for Linux orc-release on both x86_64 and aarch64.
       # [IMPL] macOS's refc took 92 minutes at d5d7f2b (run 47664561047), 112 at ca32ede
       # (47720759918), and was cut off at its 120-minute limit at 9382d47 and 56f666e (47917511137,
       # 48144135716), the remote suites twice as long after the relock to core v0.6.0. Two shards.
@@ -129,7 +130,7 @@
               {
                 orc-spec = 2;
                 refc = 2;
-                orc-release = if system == "x86_64-linux" then 2 else 1;
+                orc-release = 2;
                 asan = 3;
                 tsan = 2;
                 msan = 3;
