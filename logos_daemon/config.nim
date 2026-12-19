@@ -26,7 +26,9 @@ from logos_core/orchestration/prepare import
   validatePrepareGrace
 from logos_core/runtime/host_config import checkProgramFile, PackageManagerModule
 from logos_core/runtime/plumbing import isValidHostChannelName
-from logos_core/permissions import ProfileV3, isNormalizedAbsPath
+from logos_core/permissions import
+  HostAmbient, HostAmbientConstraints, ProfileV3, isNormalizedAbsPath
+from logos_sdk_common/iface/names import checkModuleName
 from ./cli/callsettings import LcnCallArtifactId
 from ./ui_views/viewsettings import BasecampViewArtifactId
 import ./[daemon_config_types, evkey, session, trustfile]
@@ -113,6 +115,25 @@ const
   DefaultMaxContinuationHops* = 4'u8 ## [5-7b; G356] continuation resolution bound
   MinContinuationHops* = 1'u8
   MaxContinuationHops* = 16'u8
+  # [AMEND BCP §5.4; G1240, G1245, G1246] Generic host-group recovery defaults & bounds
+  DefaultGroupSettleMs* = 5_000'u32
+  MinGroupSettleMs* = 100'u32
+  MaxGroupSettleMs* = 300_000'u32
+  DefaultGroupCrashWindowMs* = 60_000'u32
+  MinGroupCrashWindowMs* = 1_000'u32
+  MaxGroupCrashWindowMs* = 3_600_000'u32
+  DefaultGroupMaxRestarts* = 5'u32
+  MinGroupMaxRestarts* = 1'u32
+  MaxGroupMaxRestarts* = 100'u32
+  DefaultGroupQuarantineAfter* = 2'u32
+  MaxGroupQuarantineAfter* = 50'u32
+  DefaultGroupBackoffInitialMs* = 500'u32
+  MaxGroupBackoffInitialMs* = 60_000'u32
+  DefaultGroupBackoffMaxMs* = 30_000'u32
+  MinGroupBackoffMaxMs* = 100'u32
+  MaxGroupBackoffMaxMs* = 600_000'u32
+  MaxHostGroupNameBytes* = 128
+  BootstrapDigestLen* = 32
 
 type
   CtlSettings* = object ## [G296] the logosctl instance's socket
@@ -229,6 +250,34 @@ type
     entries*: seq[Preparation]
     graceMs*: int64
 
+  GroupRecoveryMode* = enum
+    ## [AMEND BCP §5.4; G1245] Shared-failure recovery mode for one host group.
+    grmBootstrapOnly = "bootstrap-only"
+    grmBootstrapThenSerial = "bootstrap-then-serial"
+    grmBootstrapThenAll = "bootstrap-then-all"
+    grmDisabled = "disabled"
+
+  GroupRecoverySettings* = object
+    ## [AMEND BCP §5.4; G1245, G1246] Checked shared-failure recovery settings.
+    mode*: GroupRecoveryMode
+    settleMs*: uint32
+    crashWindowMs*: uint32
+    maxGroupRestarts*: uint32
+    quarantineAfter*: uint32
+    backoffInitialMs*: uint32
+    backoffMaxMs*: uint32
+
+  HostGroupSettings* = object
+    ## [AMEND LOADER §6.1, RUNTIME §5.3, BCP §5.4; G1240] Checked host-group config.
+    name*: string
+    program*: Opt[string]
+    controls*: seq[LcnAppPermissionSetting]
+    bootstrapMember*: Opt[string]
+    members*: seq[LcnAppHostGroupMember]
+    allowSoloFallback*: bool
+    allowRuntimeAdmission*: bool
+    recovery*: GroupRecoverySettings
+
   DaemonConfig* = object ## A decoded daemon-config that passed checks 1 to 4.
     value*: LcnDaemonConfig
     prep*: PrepSettings ## [G568] `orchestration.preparations`, `prepare_grace_ms`
@@ -240,6 +289,7 @@ type
     store*: Opt[StoreSettings]
     hooks*: HookSelection
     remote*: RemoteSettings
+    hostGroups*: seq[HostGroupSettings] ## [G1240] checked `host_groups` entries
 
 func isReservedInstance*(id: string): bool =
   ## [G975] No prefix: a view instance's id is the Runtime's (RUNTIME l.3492),
@@ -1441,6 +1491,326 @@ proc checkRemote*(
       )
   ok(r)
 
+func daemonHostEnvNames*(dc: LcnDaemonConfig): seq[string] =
+  ## [G560; D1/D2] The deduplicated union of environment variable names `logosd`
+  ## must inherit from `logosctl daemon start`: `runtime.module_host_env` plus
+  ## every configured `runtime.host_programs[*].env`. Programs that omit `env`
+  ## still receive zero forwarded variables when `logosd` spawns them.
+  result = dc.runtime.module_host_env.get(@[])
+  if dc.runtime.host_programs.isSome:
+    for hp in dc.runtime.host_programs.get:
+      if hp.env.isSome:
+        for name in hp.env.get:
+          if name notin result:
+            result.add(name)
+
+func isValidHostGroupName*(name: string): bool =
+  ## [G1240] 1..128 bytes, no NUL or ASCII control characters.
+  if name.len == 0 or name.len > MaxHostGroupNameBytes:
+    return false
+  for ch in name:
+    if ord(ch) < 0x20 or ord(ch) == 0x7F:
+      return false
+  true
+
+func hostGroupMemberKey*(
+    module: string, isSigner: bool, idBytes: openArray[byte]
+): string =
+  result = module
+  result.add(if isSigner: "\0S:" else: "\0B:")
+  for b in idBytes:
+    result.add(char(b))
+
+proc checkHostGroups(
+    dc: LcnDaemonConfig, uiViews: Opt[UiViewsSettings]
+): Result[seq[HostGroupSettings], string] =
+  ## [AMEND LOADER §6.1, RUNTIME §5.3, BCP §5.4; G1240, G1245, G1246, G1311-G1314; D2-C1, D2-C6]
+  ## Validates generic `host_groups` configuration (POSIX and Windows).
+  if dc.host_groups.isNone:
+    return ok(newSeq[HostGroupSettings]())
+  when not (defined(posix) or defined(windows)):
+    return err("host_groups is only supported on POSIX and Windows platforms")
+  let rawGroups = dc.host_groups.get
+  if rawGroups.len == 0:
+    return err("host_groups is present but empty")
+  var definedPrograms = initHashSet[string]()
+  if dc.runtime.host_programs.isSome:
+    for p in dc.runtime.host_programs.get:
+      definedPrograms.incl(p.name)
+  var modulesById = initTable[string, LcnAppModule]()
+  for m in dc.modules.get(@[]):
+    modulesById[m.instance] = m
+  var offlineAssignByMod = initTable[string, string]()
+  var offlineAssignByInst = initTable[string, string]()
+  if dc.host_program_assignments.isSome:
+    for a in dc.host_program_assignments.get:
+      if a.instance.isSome:
+        offlineAssignByInst[a.instance.get] = a.program
+      else:
+        offlineAssignByMod[a.module] = a.program
+  var intentsMod = Opt.none(string)
+  if uiViews.isSome and uiViews.get.intents.isSome and
+      uiViews.get.intents.get.module.isSome:
+    intentsMod = Opt.some(uiViews.get.intents.get.module.get)
+  let allowPins =
+    dc.package_manager.isSome and dc.package_manager.get.allow_runtime_pins.get(false)
+
+  var seenNames = initHashSet[string]()
+  var seenMemberOwners = initTable[string, string]()
+  var seenBootstraps = initHashSet[string]()
+  var groupedInstances = initHashSet[string]()
+  var outGroups: seq[HostGroupSettings]
+
+  for g in rawGroups:
+    if not isValidHostGroupName(g.name):
+      return err(
+        "host_groups entry name must be 1..128 bytes with no ASCII control characters"
+      )
+    let what = "host_groups " & g.name
+    if seenNames.containsOrIncl(g.name):
+      return err("host_groups names " & g.name & " twice")
+    if g.placement != "process":
+      return err(what & ": placement must be \"process\"")
+    if g.program.isSome:
+      let prog = g.program.get
+      if prog notin definedPrograms:
+        return
+          err(what & ": program " & prog & " is not defined in runtime.host_programs")
+    # [D2-C1] Assert controls only uses logos-core-nim.host-ambient ({}), matching
+    # ProfileV1-ProfileV3's sole process-active runtime-admission permission so
+    # ambientScope() on S2/S3 is provably sufficient.
+    var normControls: seq[LcnAppPermissionSetting]
+    if g.controls.isSome:
+      let ctrls = g.controls.get
+      if ctrls.len == 0:
+        return err(what & ": controls is present but empty")
+      var prev = ""
+      for i, c in ctrls:
+        if i > 0 and c.permission <= prev:
+          return err(what & ": controls must be strictly ascending by permission name")
+        prev = c.permission
+        if c.permission != HostAmbient or c.constraints != @HostAmbientConstraints:
+          return err(
+            what & ": controls may only specify " & HostAmbient &
+              " with empty map constraints"
+          )
+        normControls.add(c)
+    if g.members.len == 0:
+      return err(what & ": members must be non-empty")
+    var groupDigestMatches = initHashSet[string]()
+    var groupSignerMods = initHashSet[string]()
+    var memberList: seq[LcnAppHostGroupMember]
+    for m in g.members:
+      if m.module.isReservedModule or m.module.startsWith(SystemPrefix):
+        return err(
+          what & ": member module " & m.module &
+            " uses a reserved module name or prefix (BCP-A001)"
+        )
+      checkModuleName(m.module, system = false).isOkOr:
+        return err(what & ": invalid member module " & m.module & ": " & error)
+      # [D2-C6; BCP-A001] Approval presentation SHOULD NOT be a member of a host group.
+      if intentsMod.isSome and m.module == intentsMod.get:
+        return err(
+          what & ": approval presentation module " & m.module &
+            " cannot be admitted to a host group (BCP-A001)"
+        )
+      if m.signer.isSome == m.bootstrap_digest.isSome:
+        return err(
+          what & ": member " & m.module &
+            " must specify exactly one of signer or bootstrap_digest"
+        )
+      var mk: string
+      if m.signer.isSome:
+        let sk = m.signer.get
+        if sk.len != PackageSignerKeyLen:
+          return err(
+            what & ": member " & m.module & " signer must be " & $PackageSignerKeyLen &
+              " bytes"
+          )
+        mk = hostGroupMemberKey(m.module, true, sk)
+        groupSignerMods.incl(m.module)
+      else:
+        let bd = m.bootstrap_digest.get
+        if bd.len != BootstrapDigestLen:
+          return err(
+            what & ": member " & m.module & " bootstrap_digest must be " &
+              $BootstrapDigestLen & " bytes"
+          )
+        mk = hostGroupMemberKey(m.module, false, bd)
+        groupDigestMatches.incl(mk)
+      if mk in seenMemberOwners:
+        let prevG = seenMemberOwners.getOrDefault(mk)
+        if prevG == g.name:
+          return err(what & ": duplicate member entry for " & m.module)
+        return err(
+          what & ": member " & m.module & " is already admitted by host_groups " & prevG
+        )
+      seenMemberOwners[mk] = g.name
+      if g.program.isSome and m.module in offlineAssignByMod and
+          offlineAssignByMod.getOrDefault(m.module) != g.program.get:
+        return err(
+          what & ": member " & m.module & " has offline host_program_assignments \"" &
+            offlineAssignByMod.getOrDefault(m.module) &
+            "\", conflicting with group program \"" & g.program.get & "\""
+        )
+      var nm: LcnAppHostGroupMember
+      nm.module = m.module
+      if m.signer.isSome:
+        nm.signer = Opt.some(m.signer.get)
+      if m.bootstrap_digest.isSome:
+        nm.bootstrap_digest = Opt.some(m.bootstrap_digest.get)
+      memberList.add(nm)
+
+    # Check bootstrap_member
+    if g.bootstrap_member.isSome:
+      let bm = g.bootstrap_member.get
+      if bm.isReservedInstance:
+        return err(what & ": bootstrap_member " & bm & " uses a reserved instance id")
+      if seenBootstraps.containsOrIncl(bm):
+        return
+          err(what & ": bootstrap_member " & bm & " is named by another host group")
+      if bm notin modulesById:
+        return err(
+          what & ": bootstrap_member " & bm & " is not an operator instance in modules"
+        )
+      let me = modulesById.getOrDefault(bm)
+      case me.implementation.kind
+      of LcnAppImplementationKind.Process_hosted_dynamic:
+        let dk = hostGroupMemberKey(
+          me.module, false, me.implementation.arm_Process_hosted_dynamic.artifact.hash
+        )
+        if dk notin groupDigestMatches:
+          return err(
+            what & ": bootstrap_member " & bm & " (" & me.module &
+              ") artifact hash is not admitted by a bootstrap_digest entry in members"
+          )
+      of LcnAppImplementationKind.Process_package:
+        if me.module notin groupSignerMods:
+          return err(
+            what & ": package-backed bootstrap_member " & bm & " (" & me.module &
+              ") is not admitted by a signer entry in members"
+          )
+      else:
+        return err(
+          what & ": bootstrap_member " & bm &
+            " must use hosted_dynamic or package in placement \"process\""
+        )
+      groupedInstances.incl(bm)
+
+    # Identify all configured modules entries belonging to this group and check
+    # host_program_assignments consistency.
+    for me in dc.modules.get(@[]):
+      var belongs = false
+      if g.bootstrap_member.isSome and me.instance == g.bootstrap_member.get:
+        belongs = true
+      elif me.implementation.kind == LcnAppImplementationKind.Process_hosted_dynamic:
+        let dk = hostGroupMemberKey(
+          me.module, false, me.implementation.arm_Process_hosted_dynamic.artifact.hash
+        )
+        if dk in groupDigestMatches:
+          belongs = true
+      elif me.implementation.kind == LcnAppImplementationKind.Process_package:
+        if me.module in groupSignerMods:
+          belongs = true
+      if belongs:
+        groupedInstances.incl(me.instance)
+        if g.program.isSome and me.instance in offlineAssignByInst and
+            offlineAssignByInst.getOrDefault(me.instance) != g.program.get:
+          return err(
+            what & ": instance " & me.instance &
+              " has offline host_program_assignments \"" &
+              offlineAssignByInst.getOrDefault(me.instance) &
+              "\", conflicting with group program \"" & g.program.get & "\""
+          )
+
+    let allowRuntime = g.allow_runtime_admission.get(false)
+    if allowRuntime and not allowPins:
+      return err(
+        what &
+          ": allow_runtime_admission requires package_manager.allow_runtime_pins: true"
+      )
+
+    # Recovery settings validation & defaults [AMEND BCP §5.4; G1245, G1246]
+    var rec: GroupRecoverySettings
+    if g.recovery.isSome:
+      let r = g.recovery.get
+      rec.mode =
+        case r.mode.kind
+        of LcnDcGroupRecoveryModeChoiceKind.Bootstrap_only:
+          grmBootstrapOnly
+        of LcnDcGroupRecoveryModeChoiceKind.Bootstrap_then_serial:
+          grmBootstrapThenSerial
+        of LcnDcGroupRecoveryModeChoiceKind.Bootstrap_then_all:
+          grmBootstrapThenAll
+        of LcnDcGroupRecoveryModeChoiceKind.Disabled:
+          grmDisabled
+      rec.settleMs = r.settle_ms.get(DefaultGroupSettleMs)
+      rec.crashWindowMs = r.crash_window_ms.get(DefaultGroupCrashWindowMs)
+      rec.maxGroupRestarts = r.max_group_restarts.get(DefaultGroupMaxRestarts)
+      rec.quarantineAfter = r.quarantine_after.get(DefaultGroupQuarantineAfter)
+      rec.backoffInitialMs = r.backoff_initial_ms.get(DefaultGroupBackoffInitialMs)
+      let defaultMax = max(DefaultGroupBackoffMaxMs, rec.backoffInitialMs)
+      rec.backoffMaxMs = r.backoff_max_ms.get(defaultMax)
+    else:
+      rec.mode =
+        if g.bootstrap_member.isSome: grmBootstrapOnly else: grmBootstrapThenSerial
+      rec.settleMs = DefaultGroupSettleMs
+      rec.crashWindowMs = DefaultGroupCrashWindowMs
+      rec.maxGroupRestarts = DefaultGroupMaxRestarts
+      rec.quarantineAfter = DefaultGroupQuarantineAfter
+      rec.backoffInitialMs = DefaultGroupBackoffInitialMs
+      rec.backoffMaxMs = DefaultGroupBackoffMaxMs
+
+    if rec.mode == grmBootstrapOnly and g.bootstrap_member.isNone:
+      return err(what & ": recovery.mode \"bootstrap-only\" requires bootstrap_member")
+    if rec.settleMs < MinGroupSettleMs or rec.settleMs > MaxGroupSettleMs:
+      return err(what & ": recovery.settle_ms must be 100 to 300000")
+    if rec.crashWindowMs < MinGroupCrashWindowMs or
+        rec.crashWindowMs > MaxGroupCrashWindowMs:
+      return err(what & ": recovery.crash_window_ms must be 1000 to 3600000")
+    if rec.maxGroupRestarts < MinGroupMaxRestarts or
+        rec.maxGroupRestarts > MaxGroupMaxRestarts:
+      return err(what & ": recovery.max_group_restarts must be 1 to 100")
+    if rec.quarantineAfter > MaxGroupQuarantineAfter:
+      return err(what & ": recovery.quarantine_after must be 0 to 50")
+    if rec.backoffInitialMs > MaxGroupBackoffInitialMs:
+      return err(what & ": recovery.backoff_initial_ms must be 0 to 60000")
+    let minBackoffMax = max(MinGroupBackoffMaxMs, rec.backoffInitialMs)
+    if rec.backoffMaxMs < minBackoffMax or rec.backoffMaxMs > MaxGroupBackoffMaxMs:
+      return
+        err(what & ": recovery.backoff_max_ms must be " & $minBackoffMax & " to 600000")
+    if rec.mode == grmBootstrapThenSerial and rec.quarantineAfter > 0'u32 and
+        rec.maxGroupRestarts < rec.quarantineAfter + 1'u32:
+      return err(
+        what & ": recovery.max_group_restarts (" & $rec.maxGroupRestarts &
+          ") must be >= quarantine_after + 1 (" & $(rec.quarantineAfter + 1'u32) &
+          ") in bootstrap-then-serial mode"
+      )
+
+    var hs: HostGroupSettings
+    hs.name = g.name
+    if g.program.isSome:
+      hs.program = Opt.some(g.program.get)
+    hs.controls = normControls
+    if g.bootstrap_member.isSome:
+      hs.bootstrapMember = Opt.some(g.bootstrap_member.get)
+    hs.members = memberList
+    hs.allowSoloFallback = g.allow_solo_fallback.get(false)
+    hs.allowRuntimeAdmission = allowRuntime
+    hs.recovery = rec
+    outGroups.add(hs)
+
+  # Refuse orchestration.overrides entries naming host-group instances
+  if dc.orchestration.isSome and dc.orchestration.get.overrides.isSome:
+    for ov in dc.orchestration.get.overrides.get:
+      if ov.instance in groupedInstances:
+        return err(
+          "orchestration.overrides: " & ov.instance &
+            " belongs to a configured host group; use host_groups[].recovery instead of orchestration.overrides"
+        )
+
+  ok(outGroups)
+
 proc checkDaemonConfig*(
     dc: LcnDaemonConfig, trust: TrustFileState, hooksBuild = HooksBuild, checkKey = true
 ): Result[DaemonConfig, string] =
@@ -1457,6 +1827,7 @@ proc checkDaemonConfig*(
   let store = ?checkAudit(dc, checkKey)
   let remote = ?checkRemote(dc)
   let prep = ?checkPreparations(dc)
+  let hostGroups = ?checkHostGroups(dc, uiViews)
   ok(
     DaemonConfig(
       value: dc,
@@ -1469,6 +1840,7 @@ proc checkDaemonConfig*(
       store: store,
       hooks: hooks,
       remote: remote,
+      hostGroups: hostGroups,
     )
   )
 

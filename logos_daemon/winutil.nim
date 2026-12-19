@@ -22,6 +22,10 @@ when defined(windows):
     WIN_FILE_ATTRIBUTE_DIRECTORY* = 0x0000_0010'i32
     WIN_FILE_ATTRIBUTE_REPARSE_POINT* = 0x0000_0400'i32
     WIN_FILE_FLAG_OPEN_REPARSE_POINT* = 0x0020_0000'i32
+    WIN_FILE_BASIC_INFO_CLASS* = 0'i32
+    WIN_FILE_READ_ATTRIBUTES* = 0x0080'u32
+    WIN_FILE_TYPE_DISK* = 1'u32
+    WIN_PROCESS_TERMINATE* = 0x0001'i32
     WIN_PROCESS_QUERY_LIMITED_INFORMATION* = 0x1000'i32
     WIN_TOKEN_QUERY* = 0x0008'i32
     WIN_TOKEN_USER* = 1'i32
@@ -81,6 +85,13 @@ when defined(windows):
       offset: DWORD
       offsetHigh: DWORD
       hEvent: Handle
+
+    WinFileBasicInfo* = object
+      creationTime*: int64
+      lastAccessTime*: int64
+      lastWriteTime*: int64
+      changeTime*: int64
+      fileAttributes*: DWORD
 
   const
     WIN_SE_FILE_OBJECT = 1'i32
@@ -184,6 +195,10 @@ when defined(windows):
   proc cGetFileType(
     hFile: Handle
   ): DWORD {.stdcall, dynlib: "kernel32", importc: "GetFileType".}
+
+  proc cGetFileInformationByHandleEx(
+    hFile: Handle, fileInfoClass: int32, lpFileInformation: pointer, dwBufferSize: DWORD
+  ): WINBOOL {.stdcall, dynlib: "kernel32", importc: "GetFileInformationByHandleEx".}
 
   proc cGetCurrentThread(): Handle {.
     stdcall, dynlib: "kernel32", importc: "GetCurrentThread"
@@ -919,6 +934,118 @@ when defined(windows):
     for _ in 0 ..< backslashes * 2:
       result.add('\\')
     result.add('"')
+
+  proc winTerminatePid*(pid: int, exitCode = 1'i32): bool =
+    ## Force-terminates process `pid` via `TerminateProcess`.
+    if pid <= 0 or pid > int(high(int32)):
+      return false
+    let h = openProcess(DWORD(WIN_PROCESS_TERMINATE), 0, DWORD(pid))
+    if h == 0 or h == INVALID_HANDLE_VALUE:
+      return false
+    defer:
+      discard closeHandle(h)
+    terminateProcess(h, exitCode) != 0
+
+  proc winCloseFileHandle*(h: Handle) =
+    if h != 0 and h != INVALID_HANDLE_VALUE:
+      discard closeHandle(h)
+
+  proc winFinalPathOfHandle*(h: Handle): Result[string, string] =
+    ## Resolves the normalized DOS final path for an already-open Win32 handle,
+    ## stripping `\\?\` and rejecting network UNC paths.
+    var buf: array[4096, Utf16Char]
+    let n = cGetFinalPathNameByHandleW(h, addr buf[0], DWORD(buf.len), 0)
+    if n == 0 or n >= DWORD(buf.len):
+      return err("GetFinalPathNameByHandleW failed: Windows error " & $getLastError())
+    var s = $cast[WideCString](addr buf[0])
+    if s.startsWith("\\\\?\\UNC\\") or s.startsWith("\\\\"):
+      if s.startsWith("\\\\?\\") and not s.startsWith("\\\\?\\UNC\\"):
+        s.removePrefix("\\\\?\\")
+      else:
+        return err("network UNC path is not allowed")
+    ok(s)
+
+  proc winCheckNoReparseDir*(path: string): Result[void, string] =
+    ## [P6-C5] Verifies `path` is a real non-reparse directory using BOTH
+    ## `GetFileAttributesW` and `CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT |
+    ## FILE_FLAG_BACKUP_SEMANTICS)` + `GetFileInformationByHandleEx(FileBasicInfo)`,
+    ## rejecting NTFS symlinks, junctions, and mount points fail-closed.
+    let wpath = newWideCString(path)
+    let attrs = getFileAttributesW(wpath)
+    if attrs == WIN_INVALID_FILE_ATTRIBUTES:
+      return err(path & ": Windows error " & $getLastError())
+    if (attrs and WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0:
+      return err(path & " is a reparse point (symlink or junction)")
+    if (attrs and WIN_FILE_ATTRIBUTE_DIRECTORY) == 0:
+      return err(path & " is not a directory")
+    let h = createFileW(
+      wpath,
+      DWORD(WIN_FILE_READ_ATTRIBUTES),
+      FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE,
+      nil,
+      OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS or WIN_FILE_FLAG_OPEN_REPARSE_POINT,
+      0,
+    )
+    if h == INVALID_HANDLE_VALUE:
+      return err("cannot open directory " & path & ": Windows error " & $getLastError())
+    defer:
+      discard closeHandle(h)
+    var basic: WinFileBasicInfo
+    if cGetFileInformationByHandleEx(
+      h, WIN_FILE_BASIC_INFO_CLASS, addr basic, DWORD(sizeof(WinFileBasicInfo))
+    ) == 0:
+      return err(
+        "GetFileInformationByHandleEx(FileBasicInfo) failed for " & path &
+          ": Windows error " & $getLastError()
+      )
+    let hAttrs = int32(basic.fileAttributes)
+    if (hAttrs and WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0:
+      return err(path & " is a reparse point (symlink or junction)")
+    if (hAttrs and WIN_FILE_ATTRIBUTE_DIRECTORY) == 0:
+      return err(path & " is not a directory")
+    ok()
+
+  proc winOpenRegularNoReparse*(path: string): Result[Handle, string] =
+    ## [P6-C5] Opens `path` for streaming read using `GetFileAttributesW` +
+    ## `CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT)` +
+    ## `GetFileInformationByHandleEx(FileBasicInfo)` + `FILE_TYPE_DISK`,
+    ## rejecting reparse points, directories, and non-disk handles fail-closed.
+    let wpath = newWideCString(path)
+    let attrs = getFileAttributesW(wpath)
+    if attrs == WIN_INVALID_FILE_ATTRIBUTES:
+      return err(path & ": Windows error " & $getLastError())
+    if (attrs and WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0:
+      return err(path & " is a reparse point (symlink)")
+    if (attrs and WIN_FILE_ATTRIBUTE_DIRECTORY) != 0:
+      return err(path & " is a directory, not a regular file")
+    let h = createFileW(
+      wpath, GENERIC_READ, FILE_SHARE_READ, nil, OPEN_EXISTING,
+      WIN_FILE_FLAG_OPEN_REPARSE_POINT, 0,
+    )
+    if h == INVALID_HANDLE_VALUE:
+      return err("cannot open " & path & ": Windows error " & $getLastError())
+    var basic: WinFileBasicInfo
+    if cGetFileInformationByHandleEx(
+      h, WIN_FILE_BASIC_INFO_CLASS, addr basic, DWORD(sizeof(WinFileBasicInfo))
+    ) == 0:
+      let e = getLastError()
+      discard closeHandle(h)
+      return err(
+        "GetFileInformationByHandleEx(FileBasicInfo) failed for " & path &
+          ": Windows error " & $e
+      )
+    let hAttrs = int32(basic.fileAttributes)
+    if (hAttrs and WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0:
+      discard closeHandle(h)
+      return err(path & " is a reparse point (symlink)")
+    if (hAttrs and WIN_FILE_ATTRIBUTE_DIRECTORY) != 0:
+      discard closeHandle(h)
+      return err(path & " is a directory, not a regular file")
+    if cGetFileType(h) != DWORD(WIN_FILE_TYPE_DISK):
+      discard closeHandle(h)
+      return err(path & " is not a disk regular file")
+    ok(h)
 
   proc winQuoteCmdLine*(args: openArray[string]): string =
     var parts: seq[string]

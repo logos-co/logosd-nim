@@ -25,7 +25,7 @@ import logos_core/authority/scopes
 import logos_core/runtime/[host, records]
 from logos_core/permissions import HostAmbient, HostAmbientConstraints
 import logos_sdk_common/contracts/rc_types
-import ./[config, logging, moduleinstall, package_pins_types, session]
+import ./[config, hostgroups, logging, moduleinstall, package_pins_types, session]
 import ./ui_views/uiresource
 from logos_core/pm/installed import InstalledRecord
 
@@ -909,17 +909,21 @@ proc instanceKnown*(mgr: PinManager, instance: string): bool =
   h.isOk or h.error.message != NotPackageBacked[0]
 
 proc checkPermissionUpdate*(
-    mgr: PinManager, params: seq[byte], installMgr: ModuleInstallManager = nil
+    mgr: PinManager,
+    params: seq[byte],
+    installMgr: ModuleInstallManager = nil,
+    groupMgr: HostGroupManager = nil,
 ): Result[void, string] =
-  ## [G970; D1-5; D1-C6] An `update_permission_settings` request that reaches
-  ## the Runtime through `logosctl` for a package-backed instance of this
-  ## Runtime may set only permissions its verified handoff requests, each with
-  ## the requested constraints byte for byte (PKG-0335: the request is kept as
-  ## declared), and the profile's minimum `host-ambient` ONLY when the instance
-  ## is not in `sandbox` placement AND (when `require_host_assignment` is active)
-  ## has an active `host_program` assignment in offline config or
-  ## `state/module-install-config.cbor` (read lock-inversion-free from
-  ## `installMgr`'s leaf snapshot).
+  ## [G970; D1-5; D1-C6; D2-C5 #1] An `update_permission_settings` request that
+  ## reaches the Runtime through `logosctl` for a package-backed instance of
+  ## this Runtime may set only permissions its verified handoff requests, each
+  ## with the requested constraints byte for byte (PKG-0335: the request is kept
+  ## as declared), and the profile's minimum `host-ambient` ONLY when the
+  ## instance is not in `sandbox` placement AND (when `require_host_assignment`
+  ## is active) has an active `host_program` assignment in offline config or
+  ## `state/module-install-config.cbor` OR is admitted (by exact 48-byte signer)
+  ## to a host group with a configured `program` (read lock-inversion-free from
+  ## `installMgr`'s / `groupMgr`'s leaf snapshots).
   if mgr == nil:
     return ok()
   let q = LogosNSRuntimeControlUpdatePermissionSettingsRequest.decode(params).valueOr:
@@ -939,7 +943,10 @@ proc checkPermissionUpdate*(
       if h.placement == "sandbox":
         return err("sandbox instance " & instance & " may not hold " & HostAmbient)
       if installMgr != nil and installMgr.requiresHostAssignment() and
-          not installMgr.hasHostAssignment(h.module, instance):
+          not (
+            installMgr.hasHostAssignment(h.module, instance) or
+            groupMgr.hasGroupHostProgram(h.module, h.signerPublicKey)
+          ):
         return err(
           h.module & " has no host_program assignment while require_host_assignment " &
             "is enabled, so " & instance & " may not hold " & HostAmbient

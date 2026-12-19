@@ -43,7 +43,6 @@ export results, module_install_types
 const
   ModuleInstallConfigFormat* = "logos-core-nim.module-install-config.v1"
   MaxModuleInstallConfigBytes* = 4 * 1024 * 1024
-  MaxWindowsResourceBytes = 64 * 1024 * 1024
 
 when defined(posix):
   proc cOpenat(
@@ -80,6 +79,7 @@ type
     definedProgramsCbor: SharedBuf
     configuredModulesCbor: SharedBuf
     offlineAssignModsCbor: SharedBuf
+    offlineAssignPairsCbor: SharedBuf
     offlineAssignInstsCbor: SharedBuf
     offlineResModsCbor: SharedBuf
     offlineChanKeysCbor: SharedBuf
@@ -185,6 +185,14 @@ func validateConfigField*(field: string): Result[void, string] =
       return err("resource config_field must be printable ASCII without whitespace")
   ok()
 
+func isRootPath(p: string): bool =
+  if p == "/":
+    return true
+  when defined(windows):
+    if p.len == 3 and p[0] in {'A' .. 'Z', 'a' .. 'z'} and p[1] == ':' and p[2] == '\\':
+      return true
+  false
+
 func checkInstallDoc*(doc: LcnModuleInstallConfig): Result[void, string] =
   if doc.format != ModuleInstallConfigFormat:
     return err("unexpected module install config format " & doc.format)
@@ -197,7 +205,7 @@ func checkInstallDoc*(doc: LcnModuleInstallConfig): Result[void, string] =
       return err("module install entries are not strictly ascending by module name")
     if e.resource_folder.isSome:
       let rf = e.resource_folder.get
-      if not isNormalizedAbsPath(rf) or rf == "/":
+      if not isNormalizedAbsPath(rf) or isRootPath(rf):
         return err(
           "module install entry " & e.module &
             ": resource_folder must be a normalized absolute non-root path"
@@ -318,6 +326,7 @@ proc newModuleInstallManager*(
     for p in dc.runtime.host_programs.get:
       defProgs.incl(p.name)
   var offMods = initHashSet[string]()
+  var offPairs: seq[CborValue]
   var offInsts = initHashSet[string]()
   if dc.host_program_assignments.isSome:
     for e in dc.host_program_assignments.get:
@@ -325,6 +334,7 @@ proc newModuleInstallManager*(
         offInsts.incl(e.instance.get)
       else:
         offMods.incl(e.module)
+        offPairs.add(cborArray([cbor(e.module), cbor(e.program)]))
   var offResMods = initHashSet[string]()
   if dc.resource_folders.isSome:
     for e in dc.resource_folders.get:
@@ -367,6 +377,7 @@ proc newModuleInstallManager*(
   mgr.definedProgramsCbor = allocBuf(encodeTextSet(defProgs))
   mgr.configuredModulesCbor = allocBuf(encodeTextSet(configuredModuleNames(dc)))
   mgr.offlineAssignModsCbor = allocBuf(encodeTextSet(offMods))
+  mgr.offlineAssignPairsCbor = allocBuf(encodeCbor(cborArray(offPairs)))
   mgr.offlineAssignInstsCbor = allocBuf(encodeTextSet(offInsts))
   mgr.offlineResModsCbor = allocBuf(encodeTextSet(offResMods))
   mgr.offlineChanKeysCbor = allocBuf(encodeTextSet(offChanKeys))
@@ -379,6 +390,7 @@ proc freeModuleInstallManager*(mgr: ModuleInstallManager) =
   freeBuf(mgr.definedProgramsCbor)
   freeBuf(mgr.configuredModulesCbor)
   freeBuf(mgr.offlineAssignModsCbor)
+  freeBuf(mgr.offlineAssignPairsCbor)
   freeBuf(mgr.offlineAssignInstsCbor)
   freeBuf(mgr.offlineResModsCbor)
   freeBuf(mgr.offlineChanKeysCbor)
@@ -437,6 +449,21 @@ proc offlineAssignModsOf*(mgr: ModuleInstallManager): HashSet[string] =
     decodeTextSet(bytesOf(mgr.offlineAssignModsCbor))
   else:
     initHashSet[string]()
+
+proc offlineAssignProgramOf*(mgr: ModuleInstallManager, module: string): Opt[string] =
+  if mgr == nil:
+    return Opt.none(string)
+  let raw = bytesOf(mgr.offlineAssignPairsCbor)
+  if raw.len == 0:
+    return Opt.none(string)
+  let v = decodeCbor(raw)
+  if v.isErr or v.get.kind != ckArray:
+    return Opt.none(string)
+  for item in v.get.items:
+    if item.kind == ckArray and item.items.len == 2 and
+        item.items[0].getText.get("") == module:
+      return Opt.some(item.items[1].getText.get(""))
+  Opt.none(string)
 
 proc offlineAssignInstsOf*(mgr: ModuleInstallManager): HashSet[string] =
   if mgr != nil:
@@ -513,9 +540,19 @@ proc realPathOf(p: string): Result[string, string] =
       return err("realpath(" & p & "): " & $strerror(errno))
     ok($cast[cstring](addr buf[0]))
   elif defined(windows):
-    winFinalPath(p)
+    var fp = ?winFinalPath(p)
+    if fp.startsWith("\\\\?\\UNC\\") or fp.startsWith("UNC\\"):
+      return err("network UNC path is not allowed: " & p)
+    fp.removePrefix("\\\\?\\")
+    ok(fp)
   else:
     err("unsupported platform for canonical path resolution")
+
+func samePath(a, b: string): bool =
+  when defined(windows):
+    a.replace('/', '\\').toLowerAscii == b.replace('/', '\\').toLowerAscii
+  else:
+    a == b
 
 func withinDir(path, root: string): bool =
   if root.len == 0:
@@ -628,6 +665,73 @@ when defined(posix):
       hasher.update(buf.toOpenArray(0, int(n) - 1))
     let got = hasher.finish()
     if @(got) != @(expected):
+      return err("artifact " & relPath & " does not match its signed BLAKE3-256 hash")
+    ok()
+
+elif defined(windows):
+  proc verifySubdirDirsNoFollowWin(aDirPath, normSubdir: string): Result[void, string] =
+    ## [P6-C5] Walks `aDirPath` and EVERY intermediate/leaf segment of
+    ## `normSubdir` on Windows rejecting `FILE_ATTRIBUTE_REPARSE_POINT` via
+    ## `GetFileAttributesW` + `CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT |
+    ## FILE_FLAG_BACKUP_SEMANTICS)` + `GetFileInformationByHandleEx(FileBasicInfo)`.
+    ?winCheckNoReparseDir(aDirPath)
+    var cur = aDirPath
+    for seg in normSubdir.split('/'):
+      if seg.len == 0 or seg == "." or seg == "..":
+        return err("invalid resource subdir segment: " & seg)
+      cur = cur / seg
+      winCheckNoReparseDir(cur).isOkOr:
+        return err(
+          "resource subdir component " & seg & " is not a real non-reparse directory: " &
+            error
+        )
+    ok()
+
+  proc verifyArtifactHashStreamingWin(
+      aDirPath, canonADir, relPath: string, expected: Digest
+  ): Result[void, string] =
+    ## [P6-C5] Walks EVERY intermediate directory segment of `relPath` rejecting
+    ## `FILE_ATTRIBUTE_REPARSE_POINT`, opens the leaf without following reparse
+    ## points, checks `GetFinalPathNameByHandleW` against `canonADir / relPath`,
+    ## and streams BLAKE3-256 in 64 KiB chunks (no arbitrary file-size cap).
+    let parts = relPath.split('/')
+    if parts.len == 0:
+      return err("empty artifact path")
+    var cur = aDirPath
+    for i in 0 ..< parts.len - 1:
+      let seg = parts[i]
+      if seg.len == 0 or seg == "." or seg == ".." or '\\' in seg:
+        return err("invalid artifact path segment in " & relPath)
+      cur = cur / seg
+      winCheckNoReparseDir(cur).isOkOr:
+        return
+          err("artifact directory " & relPath & " failed no-reparse check: " & error)
+    let leaf = parts[^1]
+    if leaf.len == 0 or leaf == "." or leaf == ".." or '\\' in leaf:
+      return err("invalid artifact leaf segment in " & relPath)
+    let h = winOpenRegularNoReparse(cur / leaf).valueOr:
+      return err("artifact " & relPath & " failed no-reparse open: " & error)
+    defer:
+      winCloseFileHandle(h)
+    let finalFile = winFinalPathOfHandle(h).valueOr:
+      return err("artifact " & relPath & " final path check failed: " & error)
+    let expectedFile = (canonADir / relPath.replace('/', '\\')).normalizedPath
+    if not samePath(finalFile, expectedFile):
+      return err(
+        "artifact " & relPath &
+          " escaped its package artifact root (canonical path mismatch)"
+      )
+    var hasher: Blake3Hasher
+    hasher.init()
+    var buf: array[65536, byte]
+    while true:
+      let got = winReadRaw(h, addr buf[0], buf.len).valueOr:
+        return err("artifact " & relPath & " read failed: Windows error " & $error)
+      if got == 0:
+        break
+      hasher.update(buf.toOpenArray(0, got - 1))
+    let gotHash = hasher.finish()
+    if @(gotHash) != @(expected):
       return err("artifact " & relPath & " does not match its signed BLAKE3-256 hash")
     ok()
 
@@ -752,10 +856,8 @@ proc deriveResourceFolder*(
       closeFd(aDir)
     when defined(posix):
       ?verifySubdirDirsNoFollow(aDir, normSubdir)
-    else:
-      let subDirHandle = openDir(aDirPath / normSubdir).valueOr:
-        return err("resource subdir " & normSubdir & ": " & error)
-      closeFd(subDirHandle)
+    elif defined(windows):
+      ?verifySubdirDirsNoFollowWin(aDirPath, normSubdir)
     let canonADir = ?realPathOf(aDirPath)
     let canonTarget = ?realPathOf(aDirPath / normSubdir)
     let expectedCanon =
@@ -763,12 +865,12 @@ proc deriveResourceFolder*(
         (canonADir / normSubdir.replace('/', '\\')).normalizedPath
       else:
         (canonADir / normSubdir).normalizedPath
-    if canonTarget != expectedCanon:
+    if not samePath(canonTarget, expectedCanon):
       return err(
         "resource subdir " & normSubdir &
           " escaped its package artifact root (canonical path mismatch)"
       )
-    if not isNormalizedAbsPath(canonTarget) or canonTarget == "/":
+    if not isNormalizedAbsPath(canonTarget) or isRootPath(canonTarget):
       return err("derived resource path is not a normalized absolute non-root path")
     let canonWork = realPathOf($mgr.workDir).get($mgr.workDir)
     let canonStore = realPathOf($mgr.storeDir).get($mgr.storeDir)
@@ -791,24 +893,17 @@ proc deriveResourceFolder*(
           validRid = false
       if not (
         validRid and withinDir(canonTarget, canonStateRoot) and
-        canonTarget != canonStateRoot and withinDir(canonTarget, expectedArtifactsRoot) and
-        canonTarget != expectedArtifactsRoot
+        not samePath(canonTarget, canonStateRoot) and
+        withinDir(canonTarget, expectedArtifactsRoot) and
+        not samePath(canonTarget, expectedArtifactsRoot)
       ):
         return
           err("derived resource folder overlaps state_root outside package artifacts")
     for a in matched:
       when defined(posix):
         ?verifyArtifactHashStreaming(aDir, a.path, a.hash)
-      else:
-        let data = readBelow(aDir, a.path, MaxWindowsResourceBytes).valueOr:
-          return err("resource artifact " & a.id & ": " & error.detail)
-        var hasher: Blake3Hasher
-        hasher.init()
-        hasher.update(data)
-        if @(hasher.finish()) != @(a.hash):
-          return err(
-            "resource artifact " & a.id & " does not match its signed BLAKE3-256 hash"
-          )
+      elif defined(windows):
+        ?verifyArtifactHashStreamingWin(aDirPath, canonADir, a.path, a.hash)
     ok(
       DerivedResource(
         canonicalPath: canonTarget,

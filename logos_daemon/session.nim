@@ -57,6 +57,8 @@ const
     ## [5-8] durable auto-grant index for package-backed instances under `state/`
   ModuleInstallConfigName* = "module-install-config.cbor"
     ## [G1190] durable generic per-module install records under `state/`
+  HostGroupsName* = "host-groups.cbor"
+    ## [G1241] durable runtime host-group admissions, recovery episodes, and quarantine under `state/`
   ViewPairsName* = "view-pairs.cbor" ## [G967 on] the per-app view pairs
   LogsName* = "logs" ## [G560] `logosctl daemon start`'s logs
   LogName* = "logosd.log" ## [G560] under `logs/`, the current start's
@@ -129,6 +131,10 @@ func moduleInstallConfigPath*(s: Session): string =
   ## [G1190] `state/module-install-config.cbor`, durable generic install records (0600).
   s.dir / StateName / ModuleInstallConfigName
 
+func hostGroupsPath*(s: Session): string =
+  ## [G1241] `state/host-groups.cbor`, durable runtime host-group store (0600).
+  s.dir / StateName / HostGroupsName
+
 func logsDir*(s: Session): string =
   ## [G560] `logs/`, made by `logosctl daemon start`.
   s.dir / LogsName
@@ -173,6 +179,9 @@ proc resolveSession*(flag = ""): Result[Session, string] =
         err("no session directory: set --session-dir, " & SessionEnv & " or " & envHint)
     dir = home / DefaultSessionName
   try:
+    when defined(windows):
+      if dir.startsWith("\\\\?\\") and not dir.startsWith("\\\\?\\UNC\\"):
+        dir = dir[4 .. ^1]
     dir = absolutePath(dir).normalizedPath
   except CatchableError as e:
     return err("the session directory cannot be resolved: " & e.msg)

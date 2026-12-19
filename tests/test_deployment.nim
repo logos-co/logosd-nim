@@ -411,7 +411,7 @@ when defined(posix) or defined(windows):
       # The case's directories: kept if it failed (`shortdir`).
       endCaseBases(testStatusIMPL == TestStatus.FAILED)
 
-    test "[BCP-0043] the Module Loader, wired as logosd wires it, advertises the facts' strategies and placements and never force_release; unadvertised placements are unsupported-strategy before anything is read":
+    test "[BCP-0043] the Module Loader, wired as logosd wires it, advertises the facts' strategies, placements, force_release, and host_groups; unadvertised placements are unsupported-strategy before anything is read":
       let f = facts["loader"]
       let work = makeShortBase("dplldr", perCase = true)
       var h = openHarness(@[], work, hosted = true).expect("the Loader")
@@ -446,6 +446,12 @@ when defined(posix) or defined(windows):
         wantUnsupported.add(f["conditional_placements"].strings)
       check placements == wantHosted
       check c.force_release.isSome == f["force_release"].getBool
+      let wantGroups =
+        when defined(posix) or defined(windows):
+          f["host_groups"].getBool
+        else:
+          false
+      check p.host_groups.get(false) == wantGroups
       for name in wantUnsupported:
         let placement =
           if name == "sandbox":

@@ -22,15 +22,14 @@ import logos_sdk_common/abi/types
 import logos_sdk_common/iface/outcome
 import logos_core/orchestration
 import logos_core/runtime/host
-from logos_core/runtime/plumbing import DefaultShutdownGrace
 from logos_core/runtime/store import SnapshotName
 from logos_core/transport/io/sock import fitsSunPath, sunPathMax
 from logos_core/durable import ensurePrivateDir
 import
   ./[
-    compose, credential, ctlmodule, diagdrain, evstore, logging, moduleinstall,
-    packagepins, pmreload, preparing, remoteexposure, remoteside, remotetrust, session,
-    signsvc, supervise, trustfile,
+    compose, credential, ctlmodule, diagdrain, evstore, grouprecovery, hostgroups,
+    logging, moduleinstall, packagepins, pmreload, preparing, remoteexposure,
+    remoteside, remotetrust, session, signsvc, supervise, trustfile,
   ]
 
 when defined(posix):
@@ -41,8 +40,10 @@ elif defined(windows):
   from ./ctlwire import checkSocketParents
 
 when defined(lcnTestHooks):
-  from logos_core/runtime/plumbing import LoaderFaults
+  from logos_core/runtime/plumbing import DefaultShutdownGrace, LoaderFaults
   from logos_core/runtime/engine import setLoaderFaultsForTests, diagnoseForTests
+else:
+  from logos_core/runtime/plumbing import DefaultShutdownGrace
 
 export results, compose, diagdrain, supervise
 
@@ -97,6 +98,10 @@ type
       ## [5-8] durable runtime package pins and Option 2 auto-grants
     installManager*: ModuleInstallManager
       ## [D1] durable generic per-module install records & resource validation
+    hostGroupManager*: HostGroupManager
+      ## [D2; G1241] durable runtime host-group admissions, recovery & quarantine
+    groupRecovery*: GroupRecoveryCoordinator
+      ## [D2; G1245] single-owner host-group shared-failure recovery coordinator
     pmReloader*: PmReloader
       ## [IMPL-DECISION G966] online package_manager trust & catalog reloader
 
@@ -120,6 +125,15 @@ proc ok(r: LogosResult): bool =
 
 proc orchestratorSink(line: string) {.nimcall, gcsafe, raises: [].} =
   logInfo("orchestrator: " & line)
+
+proc externalGroupRecoveryPredicate(
+    runtimeId, module, instance: string
+): bool {.nimcall, gcsafe, raises: [].} =
+  ## [G1245, G1248; D2-C4] `P8` predicate handed to `lcn_orchestrator`: returns
+  ## true for every instance belonging to ANY configured host group (including
+  ## `recovery.mode == disabled`) so `lcn_orchestrator` never races
+  ## `GroupRecoveryCoordinator`.
+  isManagedGroupInstance(currentHostGroupManager(), runtimeId, module, instance)
 
 proc storeLog(line: string) {.nimcall, gcsafe, raises: [].} =
   logWarn(line)
@@ -266,6 +280,10 @@ proc assembleDaemon*(
   # removed host_programs or collisions fail closed before any mark advances.
   let installDoc = validateModuleInstallStore(s).valueOr:
     return err(startError(ExitRefused, "the module install config: " & error))
+  # [G1241] Validate durable state/host-groups.cbor before compose() so
+  # removed host_groups or disabled allow_runtime_admission fail closed.
+  let groupDoc = validateHostGroupsStore(s).valueOr:
+    return err(startError(ExitRefused, "the host groups store: " & error))
   let prepared = prepareDaemon(
     s,
     bytes,
@@ -279,6 +297,7 @@ proc assembleDaemon*(
       else:
         Opt.none(RemoteSeen),
     installs = installDoc.entries,
+    groupAdmissions = groupDoc.admissions,
   ).valueOr:
     return err(startError(ExitRefused, error))
   validatePinStore(s).isOkOr:
@@ -537,6 +556,44 @@ proc assembleDaemon*(
       signer.close()
     return err(startError(ExitRefused, "the module install manager: " & error))
   setModuleInstallManager(installMgr)
+  let groupMgr = newHostGroupManager(s, rt, c).valueOr:
+    clearModuleInstallManager()
+    freeModuleInstallManager(installMgr)
+    clearPinManager()
+    freePinManager(pinMgr)
+    discard runtimeDestroy(rt)
+    closeRemoteSide(side)
+    closeStore(store)
+    freeSupervisor(sv)
+    if signer != nil:
+      signer.close()
+    return err(startError(ExitRefused, "the host group manager: " & error))
+  setHostGroupManager(groupMgr)
+  let groupRec = newGroupRecoveryCoordinator(groupMgr, ctlRcInvoke)
+  setGroupRecoveryCoordinator(groupRec)
+  if c.hostGroups.len > 0:
+    let hgHookRes = runtimeSetHostGroupHook(rt, hostGroupEventCallback, groupRec)
+    if hgHookRes.isErr:
+      clearGroupRecoveryCoordinator()
+      freeGroupRecoveryCoordinator(groupRec)
+      clearHostGroupManager()
+      freeHostGroupManager(groupMgr)
+      clearModuleInstallManager()
+      freeModuleInstallManager(installMgr)
+      clearPinManager()
+      freePinManager(pinMgr)
+      discard runtimeDestroy(rt)
+      closeRemoteSide(side)
+      closeStore(store)
+      freeSupervisor(sv)
+      if signer != nil:
+        signer.close()
+      return err(
+        startError(ExitStartFailed, "the host group hook: " & hgHookRes.error.message)
+      )
+    setExternalRecoveryPredicate(
+      c.value.runtime.runtime_instance_id, externalGroupRecoveryPredicate
+    )
   var pmRel: PmReloader = nil
   if c.pm.isSome and comp.appConfig.protected_inputs.isSome:
     var pmProtectedBytes: seq[byte]
@@ -546,6 +603,12 @@ proc assembleDaemon*(
         break
     if pmProtectedBytes.len > 0:
       pmRel = newPmReloader(s, rt, trust, pmProtectedBytes, evidenceKeys).valueOr:
+        setExternalRecoveryPredicate(c.value.runtime.runtime_instance_id, nil)
+        discard runtimeSetHostGroupHook(rt, nil, nil)
+        clearGroupRecoveryCoordinator()
+        freeGroupRecoveryCoordinator(groupRec)
+        clearHostGroupManager()
+        freeHostGroupManager(groupMgr)
         clearModuleInstallManager()
         freeModuleInstallManager(installMgr)
         clearPinManager()
@@ -600,6 +663,8 @@ proc assembleDaemon*(
       remoteSide: side,
       pinManager: pinMgr,
       installManager: installMgr,
+      hostGroupManager: groupMgr,
+      groupRecovery: groupRec,
       pmReloader: pmRel,
       graceMs:
         if grace.isSome:
@@ -614,6 +679,11 @@ proc destroyRuntime*(d: var Daemon): Result[void, string] =
   ## running, for at most the grace plus `DestroyExtraMs`.
   if d.rt == nil:
     return ok()
+  # [G1245] Stop and join GroupRecoveryCoordinator and clear P8 / host-group
+  # hook before `runtimeDestroy` and `freeHostGroupManager`.
+  stopGroupRecovery(d.groupRecovery)
+  setExternalRecoveryPredicate(d.prepared.config.value.runtime.runtime_instance_id, nil)
+  discard runtimeSetHostGroupHook(d.rt, nil, nil)
   let until = getMonoTime() + initDuration(milliseconds = d.graceMs + DestroyExtraMs)
   var pause = 1
   var r = runtimeDestroy(d.rt)
@@ -635,6 +705,10 @@ proc release*(d: var Daemon) =
   ## remote side and the signing service are kept, for its sign thread.
   clearPresentation()
   clearPrepInput()
+  stopGroupRecovery(d.groupRecovery)
+  setExternalRecoveryPredicate(d.prepared.config.value.runtime.runtime_instance_id, nil)
+  clearGroupRecoveryCoordinator()
+  clearHostGroupManager()
   clearModuleInstallManager()
   clearPinManager()
   clearPmReloader()
@@ -642,6 +716,10 @@ proc release*(d: var Daemon) =
   if d.rt == nil:
     freePmReloader(d.pmReloader)
     d.pmReloader = nil
+    freeGroupRecoveryCoordinator(d.groupRecovery)
+    d.groupRecovery = nil
+    freeHostGroupManager(d.hostGroupManager)
+    d.hostGroupManager = nil
     freeModuleInstallManager(d.installManager)
     d.installManager = nil
     freePinManager(d.pinManager)
@@ -670,6 +748,10 @@ proc startDaemon*(
   let r = runtimeStart(d.rt)
   if r.ok:
     ensureReplayed(d.pinManager)
+    # [G1245; D2-C4 #3] Start GroupRecoveryCoordinator immediately after
+    # `runtimeStart` so its initial resync recovers persisted group members.
+    startGroupRecovery(d.groupRecovery).isOkOr:
+      logWarn("group recovery coordinator failed to start: " & error)
     logInfo(
       "ready: runtime " & d.prepared.config.value.runtime.runtime_instance_id &
         ", socket " & d.socketPath & ", trust revision " & $d.trust.file.revision & ", " &

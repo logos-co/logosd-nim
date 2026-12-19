@@ -17,8 +17,10 @@
 ##   session lock, so a start refused because logosd runs never moves that
 ##   logosd's log.
 ## - **The environment.** Only what logosd reads: `HOME`, the names the
-##   session's daemon-config gives its Module Hosts (`runtime.module_host_env`,
-##   R4), and the sanitizer settings logosd passes on to its remote program
+##   session's daemon-config gives its Module Hosts (`runtime.module_host_env`
+##   and any `runtime.host_programs[*].env`, R4; programs without `env` still
+##   receive zero forwarded variables when `logosd` spawns them), and the
+##   sanitizer settings logosd passes on to its remote program
 ##   (`sanitizervars`, G442), each when set here. Not `LOGOSCTL_SESSION_DIR`:
 ##   `--session-dir=` names the session. Nothing else, `PATH` and every
 ##   test-hook variable included.

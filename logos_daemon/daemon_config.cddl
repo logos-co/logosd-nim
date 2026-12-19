@@ -35,6 +35,7 @@ lcn.daemon_config = {
   ? host_program_assignments: [* lcn.app_host_program_assignment],
   ? host_channels: [* lcn.app_host_channel],
   ? resource_folders: [* lcn.app_resource_folder],
+  ? host_groups: [* lcn.dc_host_group],
   ? test_hooks: lcn.dc_test_hooks,
 }
 
@@ -357,3 +358,29 @@ lcn.dc_remote_node = {
 }
 
 lcn.dc_remote_signing = "logosd" / "key-holder" / "process-copy"
+
+; [AMEND LOADER §6.1, RUNTIME §5.3, BCP §5.4; G1240]
+; Generic protected host-group definition in daemon-config (POSIX only in Phase 4).
+; Reuses lcn.app_host_group_member and lcn.app_permission_setting from host_config.cddl.
+lcn.dc_host_group = {
+  name: tstr .size (1..128),
+  placement: "process",
+  ? program: tstr .size (1..64),
+  ? controls: [* lcn.app_permission_setting],
+  ? bootstrap_member: lcn.app_instance_id,
+  members: [* lcn.app_host_group_member],
+  ? allow_solo_fallback: bool,
+  ? allow_runtime_admission: bool,
+  ? recovery: lcn.dc_group_recovery,
+}
+
+; [AMEND BCP §5.4; G1245, G1246] Shared-failure recovery policy for one host group.
+lcn.dc_group_recovery = {
+  mode: "bootstrap-only" / "bootstrap-then-serial" / "bootstrap-then-all" / "disabled",
+  ? settle_ms: uint32,
+  ? crash_window_ms: uint32,
+  ? max_group_restarts: uint32,
+  ? quarantine_after: uint32,
+  ? backoff_initial_ms: uint32,
+  ? backoff_max_ms: uint32,
+}

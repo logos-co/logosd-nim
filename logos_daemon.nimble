@@ -1,6 +1,6 @@
 # Package
 
-version = "0.6.2"
+version = "0.7.0"
 author = "Logos Core Team"
 description = "The Logos Core daemon and its shell: logosd, logosctl and the key holder"
 license = "MIT OR Apache-2.0"
@@ -44,12 +44,10 @@ requires "stew == 0.5.2"
 requires "httputils == 0.5.1"
 requires "bearssl == 0.2.13"
 requires "chronos == 4.4.1"
-requires "https://github.com/logos-co/logos-sdk-common == 0.1.13"
-requires "https://github.com/logos-co/logos-sdk-nim == 0.2.14"
-# [IMPL] [v0.6.1 review L1] Core v0.6.1 at least: the daemon reads InstanceHandoffInfo's
-# requestedPermissions (packagepins.nim) and its generated configuration carries
-# trust_reestablish_revision, both new in v0.6.1.
-requires "https://github.com/logos-co/logos-core-nim == 0.6.2"
+requires "https://github.com/logos-co/logos-sdk-common >= 0.2.0 & < 0.3.0"
+requires "https://github.com/logos-co/logos-sdk-nim >= 0.3.0 & < 0.4.0"
+# [IMPL; D32; Q-A; G1247] Core v0.7.0+ with shared-module-host overlay and G1248 helpers.
+requires "https://github.com/logos-co/logos-core-nim >= 0.7.0 & < 0.8.0"
 
 import std/[algorithm, os, strutils]
 

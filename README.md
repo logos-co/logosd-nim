@@ -1,5 +1,8 @@
 # logosd-nim
 
+> [!WARNING]
+> **Provisional Spec Overlay (`D32` — `shared-module-host`):** `master` (`v0.7.0-rc`) builds against the published Logos Core specifications at `6cac8335` plus `logos-sdk-common`'s provisional overlay `spec/overlay/shared-module-host.patch` (awaiting spec-owner acceptance). Builds from `master` do **not** conform to the published `6cac8335` Loader, Capability Authority, or Runtime Control contracts until the amendment is accepted; conformant `6cac8335` builds live on `release/v0.6.x`. See [docs/SPEC-STATUS.md](docs/SPEC-STATUS.md) for the clean-start requirement (`Q-E` Option 1) and details.
+
 The Logos Core daemon (`logosd`), shell (`logosctl`), hosted CLI provider (`lcn_call`), and remote key holder (`logos_keyholder`) in Nim, for Linux, macOS and the Windows builds of DECISIONS G333 (docs/DEPLOYMENT.md).
 
 Depends on `logos-sdk-nim` and `logos-core-nim`.
@@ -45,3 +48,4 @@ nimble --useSystemNim regen
 - [docs/RUN-A-NODE.md](docs/RUN-A-NODE.md) — building and running a Storage + Delivery + RLN + Blockchain node with Nix, `logosd`, and `logosctl`.
 - [docs/DAEMON.md](docs/DAEMON.md) — `logosd` and `logosctl` architecture, configuration, and shell commands.
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — BCP §5.4 deployment profile.
+- [docs/SPEC-STATUS.md](docs/SPEC-STATUS.md) — spec revision, provisional `D32` overlay status, and daemon conformance claims.

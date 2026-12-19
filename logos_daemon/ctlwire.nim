@@ -368,6 +368,90 @@ func grantProviderAccessMessage*(cmd: LcnCtlGrantProviderAccessCommand): LcnCtlM
     )
   )
 
+func admitGroupMemberMessage*(
+    group, module: string,
+    signer: seq[byte],
+    instance = Opt.none(string),
+    expectedRoot = Opt.none(seq[byte]),
+): LcnCtlMessage =
+  ## [D2; G1243] `admit-group-member`: cryptographically verified runtime group admission.
+  var cmd: LcnCtlAdmitGroupMemberCommand
+  cmd.group = group
+  cmd.module = module
+  cmd.signer = signer
+  if instance.isSome:
+    cmd.instance = Opt.some(instance.get)
+  if expectedRoot.isSome:
+    cmd.expected_manifest_root = Opt.some(expectedRoot.get)
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_admit_group_member_command,
+      arm_lcn_Ctl_admit_group_member_command: cmd,
+    )
+  )
+
+func removeGroupMemberMessage*(
+    group, module: string, signer = Opt.none(seq[byte]), stopRemoved = Opt.none(bool)
+): LcnCtlMessage =
+  ## [D2; G1243] `remove-group-member`: revokes durable runtime group admission.
+  var cmd: LcnCtlRemoveGroupMemberCommand
+  cmd.group = group
+  cmd.module = module
+  if signer.isSome:
+    cmd.signer = Opt.some(signer.get)
+  if stopRemoved.isSome:
+    cmd.stop_removed = stopRemoved
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_remove_group_member_command,
+      arm_lcn_Ctl_remove_group_member_command: cmd,
+    )
+  )
+
+func stopGroupMessage*(
+    group: string, force = Opt.none(bool), deadlineMs = Opt.none(uint32)
+): LcnCtlMessage =
+  ## [D2; G1244] `stop-group`: ordered non-bootstrap-first teardown of a host group.
+  var cmd: LcnCtlStopGroupCommand
+  cmd.group = group
+  if force.isSome:
+    cmd.force = force
+  if deadlineMs.isSome:
+    cmd.deadline_ms = deadlineMs
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_stop_group_command,
+      arm_lcn_Ctl_stop_group_command: cmd,
+    )
+  )
+
+func hostGroupsMessage*(group = Opt.none(string)): LcnCtlMessage =
+  ## [D2; G1243] `host-groups`: inspects host groups, admissions, liveness, and quarantine.
+  var cmd: LcnCtlHostGroupsCommand
+  if group.isSome:
+    cmd.group = Opt.some(group.get)
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_host_groups_command,
+      arm_lcn_Ctl_host_groups_command: cmd,
+    )
+  )
+
+func clearGroupQuarantineMessage*(
+    group: string, instance = Opt.none(string)
+): LcnCtlMessage =
+  ## [D2; G1246] `clear-group-quarantine`: clears quarantine and resets exhausted state.
+  var cmd: LcnCtlClearGroupQuarantineCommand
+  cmd.group = group
+  if instance.isSome:
+    cmd.instance = Opt.some(instance.get)
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_clear_group_quarantine_command,
+      arm_lcn_Ctl_clear_group_quarantine_command: cmd,
+    )
+  )
+
 func rcMessage*(
     m: LcnCtlMethodKind, params: seq[byte], deadlineMs = Opt.none(uint32)
 ): LcnCtlMessage =

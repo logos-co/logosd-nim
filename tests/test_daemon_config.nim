@@ -18,8 +18,8 @@ import logos_sdk_common/base/hex
 import logos_sdk_common/crypto/blake3
 import
   ../logos_daemon/[
-    compose, daemon_config_types, evkey, moduleinstall, packagepins, session,
-    sessioninit, trust_types, trustfile,
+    compose, daemon_config_types, evkey, host_groups_types, moduleinstall, packagepins,
+    session, sessioninit, trust_types, trustfile,
   ]
 import logos_core/runtime/authz
 from logos_core/runtime/store import openStore, close
@@ -37,6 +37,7 @@ from logos_core/permissions import
   PermissionSetting, HostAmbient, ProfileV1, ProfileV2, ProfileV3, profileV1, profileV3
 from logos_core/loader/contract import LoaderInstanceId, LoaderModuleName
 from logos_core/orchestration/settings import OrchestratorModule
+import logos_core/orchestration/lcn_orchestrator_configuration_types
 import logos_sdk_common/base/clock
 from logos_core/durable import release, writeAtomic
 from ../logos_daemon/cli/lcn_call_configuration_types import
@@ -148,6 +149,7 @@ const
     "lcn.dc_remote_endpoint", "lcn.dc_remote_node", "lcn.dc_remote_signing",
     "lcn.dc_preparation", "lcn.dc_preparation_undo", "lcn.dc_ui_views",
     "lcn.dc_ui_views_intents", "lcn.dc_builtin_app", "lcn.dc_in_process_package",
+    "lcn.dc_host_group", "lcn.dc_group_recovery",
   ]
   TrustRules = ["lcn.trust_mark", "lcn.ev_key_binding"]
   TrustdocRules = [
@@ -3744,6 +3746,7 @@ suite "dc.docs: docs/DAEMON.md carries the schemas and the system rules verbatim
       own / "logosctl.cddl",
       own / "package_pins.cddl",
       own / "module_install.cddl",
+      own / "host_groups.cddl",
       own / "evstore.cddl",
       own / "cli" / "cli.cddl",
       own / "remote_trust.cddl",
@@ -4050,3 +4053,445 @@ suite "dc.d1: host_programs, require_host_assignment, ProfileV3, S19, and pure c
     let doc = s.readAutoGrantsFull.expect("doc")
     check doc.entries.getOrDefault("cons-1") == @["g-pub", "g-cli", "g-cp1", "g-cp2"]
     check doc.providerGrants.len == 2
+
+suite "dc.d2: host_groups validation, pure compose merge, D2-C1 S2/S3/deny rules, and BCP-A001 (G1240, G1241, G1249)":
+  test "host_groups config checks: POSIX gate, names, program, D2-C1 controls, members, BCP-A001, recovery bounds, and overrides conflict":
+    let hostProg = getAppFilename()
+    let sig48 = "h'" & repeat("11", 48) & "'"
+    let dig32 = Zero32
+    proc hgRaw(groupsJson: string, extra = ""): string =
+      "{\"format\": \"logos-core-nim.daemon-config.v1\", " &
+        "\"runtime\": {\"runtime_instance_id\": \"rt-hg\", \"module_host\": \"" &
+        dq(hostProg) & "\", \"host_programs\": [{\"name\": \"plain\", \"path\": \"" &
+        dq(hostProg) & "\"}, {\"name\": \"other\", \"path\": \"" & dq(hostProg) &
+        "\"}]}, \"policy\": " & CaPolicy & ", \"host_groups\": [" & groupsJson & "]" &
+        (if extra.len > 0: ", " & extra else: "") & "}"
+
+    let validGroup =
+      "{\"name\": \"grp_a\", \"placement\": \"process\", \"program\": \"plain\", \"controls\": [{\"permission\": \"logos-core-nim.host-ambient\", \"constraints\": h'a0'}], " &
+      "\"bootstrap_member\": \"m1\", \"members\": [{\"module\": \"mod_a\", \"bootstrap_digest\": " &
+      dig32 & "}, {\"module\": \"mod_b\", \"signer\": " & sig48 & "}], " &
+      "\"allow_solo_fallback\": false, \"allow_runtime_admission\": false}"
+    let s = freshSession()
+    when defined(posix) or defined(windows):
+      let okPrep = prepareDaemon(
+        s,
+        dcBytes(hgRaw(validGroup, "\"modules\": [" & hostedModule("m1", "mod_a") & "]")),
+        prod,
+      )
+      if okPrep.isErr:
+        checkpoint okPrep.error
+      check okPrep.isOk
+      if okPrep.isOk:
+        check okPrep.get.composition.appConfig.host_groups.isSome
+        check okPrep.get.composition.appConfig.host_groups.get.len == 1
+        check okPrep.get.composition.appConfig.host_groups.get[0].name == "grp_a"
+
+      # Duplicate group name refused
+      check "names grp_a twice" in
+        prepareDaemon(
+          s,
+          dcBytes(
+            hgRaw(
+              validGroup & ", " & validGroup,
+              "\"modules\": [" & hostedModule("m1", "mod_a") & "]",
+            )
+          ),
+          prod,
+        ).error
+      # Unknown program refused
+      check "is not defined in runtime.host_programs" in
+        prepareDaemon(
+          s,
+          dcBytes(
+            hgRaw(
+              "{\"name\": \"g\", \"placement\": \"process\", \"program\": \"no_such\", \"members\": [{\"module\": \"mod_a\", \"signer\": " &
+                sig48 & "}]}"
+            )
+          ),
+          prod,
+        ).error
+      # D2-C1: non-host-ambient control refused
+      check "controls may only specify logos-core-nim.host-ambient" in
+        prepareDaemon(
+          s,
+          dcBytes(
+            hgRaw(
+              "{\"name\": \"g\", \"placement\": \"process\", \"controls\": [{\"permission\": \"logos-core-nim.display\", \"constraints\": h'a0'}], \"members\": [{\"module\": \"mod_a\", \"signer\": " &
+                sig48 & "}]}"
+            )
+          ),
+          prod,
+        ).error
+      # Non-empty host-ambient constraints refused
+      check "empty map constraints" in
+        prepareDaemon(
+          s,
+          dcBytes(
+            hgRaw(
+              "{\"name\": \"g\", \"placement\": \"process\", \"controls\": [{\"permission\": \"logos-core-nim.host-ambient\", \"constraints\": h'a1616101'}], \"members\": [{\"module\": \"mod_a\", \"signer\": " &
+                sig48 & "}]}"
+            )
+          ),
+          prod,
+        ).error
+      # BCP-A001: basecamp_view refused in host_groups
+      check "BCP-A001" in
+        prepareDaemon(
+          s,
+          dcBytes(
+            hgRaw(
+              "{\"name\": \"g\", \"placement\": \"process\", \"members\": [{\"module\": \"basecamp_view\", \"signer\": " &
+                sig48 & "}]}"
+            )
+          ),
+          prod,
+        ).error
+      # Reserved system module refused
+      check "BCP-A001" in
+        prepareDaemon(
+          s,
+          dcBytes(
+            hgRaw(
+              "{\"name\": \"g\", \"placement\": \"process\", \"members\": [{\"module\": \"logos_package_manager\", \"signer\": " &
+                sig48 & "}]}"
+            )
+          ),
+          prod,
+        ).error
+      # Exclusive signer vs bootstrap_digest
+      check "exactly one of signer or bootstrap_digest" in
+        prepareDaemon(
+          s,
+          dcBytes(
+            hgRaw(
+              "{\"name\": \"g\", \"placement\": \"process\", \"members\": [{\"module\": \"mod_a\", \"signer\": " &
+                sig48 & ", \"bootstrap_digest\": " & dig32 & "}]}"
+            )
+          ),
+          prod,
+        ).error
+      check "exactly one of signer or bootstrap_digest" in
+        prepareDaemon(
+          s,
+          dcBytes(
+            hgRaw(
+              "{\"name\": \"g\", \"placement\": \"process\", \"members\": [{\"module\": \"mod_a\"}]}"
+            )
+          ),
+          prod,
+        ).error
+      # allow_runtime_admission requires package_manager.allow_runtime_pins
+      check "allow_runtime_pins" in
+        prepareDaemon(
+          s,
+          dcBytes(
+            hgRaw(
+              "{\"name\": \"g\", \"placement\": \"process\", \"members\": [{\"module\": \"mod_a\", \"signer\": " &
+                sig48 & "}], \"allow_runtime_admission\": true}"
+            )
+          ),
+          prod,
+        ).error
+      # max_group_restarts < quarantine_after + 1 refused
+      check "quarantine_after" in
+        prepareDaemon(
+          s,
+          dcBytes(
+            hgRaw(
+              "{\"name\": \"g\", \"placement\": \"process\", \"members\": [{\"module\": \"mod_a\", \"signer\": " &
+                sig48 &
+                "}], \"recovery\": {\"mode\": \"bootstrap-then-serial\", \"quarantine_after\": 3, \"max_group_restarts\": 3}}"
+            )
+          ),
+          prod,
+        ).error
+      # bootstrap_member must reference a declared modules entry whose module is a group member
+      check "is not an operator instance in modules" in
+        prepareDaemon(
+          s,
+          dcBytes(
+            hgRaw(
+              "{\"name\": \"g\", \"placement\": \"process\", \"bootstrap_member\": \"missing_inst\", \"members\": [{\"module\": \"mod_a\", \"signer\": " &
+                sig48 & "}]}"
+            )
+          ),
+          prod,
+        ).error
+      # Conflicting host_program_assignments refused
+      check "host_program_assignments" in
+        prepareDaemon(
+          s,
+          dcBytes(
+            hgRaw(
+              "{\"name\": \"g\", \"placement\": \"process\", \"program\": \"plain\", \"members\": [{\"module\": \"mod_a\", \"signer\": " &
+                sig48 & "}]}",
+              "\"host_program_assignments\": [{\"module\": \"mod_a\", \"program\": \"other\"}]",
+            )
+          ),
+          prod,
+        ).error
+      # orchestration.overrides conflict with group member refused
+      check "orchestration.overrides" in
+        prepareDaemon(
+          s,
+          dcBytes(
+            hgRaw(
+              "{\"name\": \"g\", \"placement\": \"process\", \"members\": [{\"module\": \"mod_a\", \"bootstrap_digest\": " &
+                dig32 & "}]}",
+              "\"modules\": [" & hostedModule("m1", "mod_a") &
+                "], \"orchestration\": {\"overrides\": [{\"instance\": \"m1\", \"restart\": {\"kind\": \"backoff\", \"initial_delay_ms\": 100, \"max_delay_ms\": 500, \"multiplier\": 2, \"max_attempts\": 3, \"stable_ms\": 1000}}]}",
+            )
+          ),
+          prod,
+        ).error
+    else:
+      let rOther = prepareDaemon(s, dcBytes(hgRaw(validGroup)), prod)
+      check rOther.isErr
+
+  when defined(posix) or defined(windows):
+    test "D2-C1: S2 starts/stops & S3 allow rules carry host_groups; deny rules (S4, S5, S7, S16) and S19 omit host_groups":
+      let s = freshSession()
+      let hostProg = getAppFilename()
+      let sig48 = "h'" & repeat("33", 48) & "'"
+      let raw = dcBytes(
+        "{\"format\": \"logos-core-nim.daemon-config.v1\", " &
+          "\"runtime\": {\"runtime_instance_id\": \"rt-d2c1\", \"module_host\": \"" &
+          dq(hostProg) & "\", \"host_programs\": [{\"name\": \"plain\", \"path\": \"" &
+          dq(hostProg) & "\"}]}, \"policy\": " & CaPolicy & ", " &
+          "\"permissions\": {\"profile\": \"logos-core-nim.permission-profile.v3\"}, " &
+          "\"modules\": [" & hostedModule("store-1", "storage_mod").withState("s1") &
+          ", " & hostedModule("m1", "mod_a") & ", " & hostedModule("m2", "mod_b") & "], " &
+          "\"package_manager\": {\"state\": \"pm\", \"storage\": [{\"binding\": \"main\", \"instance\": \"store-1\"}], " &
+          "\"catalog\": {\"storage\": \"main\", \"object\": h'01', \"digest\": " & Zero32 &
+          "}, \"allow_runtime_pins\": true}, " &
+          "\"orchestration\": {\"start\": [\"m1\"], \"restart\": {\"kind\": \"backoff\", \"initial_delay_ms\": 100, \"max_delay_ms\": 500, \"multiplier\": 2, \"max_attempts\": 2, \"stable_ms\": 1000}}, " &
+          "\"host_groups\": [{\"name\": \"grp_z\", \"placement\": \"process\", \"program\": \"plain\", \"members\": [{\"module\": \"mod_a\", \"signer\": " &
+          sig48 &
+          "}]}, {\"name\": \"grp_a\", \"placement\": \"process\", \"members\": [{\"module\": \"mod_b\", \"signer\": " &
+          sig48 & "}]}]}"
+      )
+      let prep = prepareDaemon(s, raw, prod, pmCompanion = true).expect("prepared")
+      let polBytes =
+        prep.composition.appConfig.policy.arm_Capability_authority.policy.encode.get
+      let caDir = freshDir("ca-d2c1")
+      privateDir(caDir)
+      var env =
+        PolicyEnv(facts: daemonFacts(), clock: newTestClock(), sink: newChannelSink())
+      doAssert env.facts.putInstance("m1", InstanceFacts(module: "mod_a")).isOk
+      env.a = openTest(
+        caDir, polBytes, env.facts, env.clock, env.sink.sink, profile = profileV3
+      )
+      defer:
+        env.close()
+
+      # Inspect composed policy rules directly for D2-C1 invariant:
+      let polCbor = decodeCbor(polBytes).expect("policy cbor")
+      let rulesNode = polCbor.lookup("rules").expect("rules")
+      var sawS2Start = false
+      var sawS2Stop = false
+      var sawS3 = false
+      var sawS19 = false
+      for rule in rulesNode.items:
+        let kind = rule.lookup("kind").expect("kind").getText.get("")
+        let subj = rule.lookup("subject").expect("subject")
+        let insts = subj.lookup("instances")
+        var subjInst = ""
+        if insts.isSome and insts.get.items.len == 1:
+          subjInst = insts.get.items[0].getText.get("")
+        for sc in rule.lookup("scopes").expect("scopes").items:
+          if sc.lookup("kind").expect("sk").getText.get("") != "module-execution":
+            continue
+          let hgField = sc.lookup("host_groups")
+          if kind == "deny":
+            # D2-C1 CRITICAL: NO deny rule may ever narrow on host_groups!
+            check hgField.isNone
+          else:
+            let plc = sc.lookup("placements")
+            if plc.isSome and plc.get.items.len == 1 and
+                plc.get.items[0].getText.get("") == "sandbox":
+              # S19 sandbox rule must NOT carry host_groups
+              sawS19 = true
+              check hgField.isNone
+            elif subjInst == OrchestratorInstance and hgField.isSome:
+              let acts = sc.lookup("actions").expect("acts")
+              if acts.items.len == 1 and acts.items[0].getText.get("") == "start":
+                sawS2Start = true
+                check hgField.get.items.len == 2
+                check hgField.get.items[0].getText.get("") == "grp_a"
+                check hgField.get.items[1].getText.get("") == "grp_z"
+              elif acts.items.len == 1 and acts.items[0].getText.get("") == "stop":
+                sawS2Stop = true
+                check hgField.get.items.len == 2
+            elif subjInst == CtlInstance and hgField.isSome:
+              sawS3 = true
+              check hgField.get.items.len == 2
+              check hgField.get.items[0].getText.get("") == "grp_a"
+              check hgField.get.items[1].getText.get("") == "grp_z"
+      check sawS2Start
+      check sawS3
+      check sawS19
+      # Also verify S2 `stops` carries `host_groups` directly via `systemRules` (`D2-C1`)
+      var stopOrch = orchestratorValue(defaultDaemonConfig("x")).get
+      var defs = stopOrch.defaults.get(@[])
+      defs.add(
+        LcnOrchestratorDefault(
+          module: "mod_b",
+          instance: "m2",
+          action: Opt.some(
+            LcnOrchestratorDefaultActionChoice(
+              kind: LcnOrchestratorDefaultActionChoiceKind.Stop
+            )
+          ),
+        )
+      )
+      stopOrch.defaults = Opt.some(defs)
+      let rulesWithStops = systemRules(stopOrch, hostGroupNames = @["grp_a", "grp_z"])
+        .expect("rulesWithStops")
+      for rule in rulesWithStops:
+        let kind = rule.lookup("kind").expect("kind").getText.get("")
+        let subj = rule.lookup("subject").expect("subject")
+        let insts = subj.lookup("instances")
+        var subjInst = ""
+        if insts.isSome and insts.get.items.len == 1:
+          subjInst = insts.get.items[0].getText.get("")
+        for sc in rule.lookup("scopes").expect("scopes").items:
+          if sc.lookup("kind").expect("sk").getText.get("") != "module-execution":
+            continue
+          if kind == "deny":
+            check sc.lookup("host_groups").isNone
+          elif subjInst == OrchestratorInstance and sc.lookup("host_groups").isSome:
+            let acts = sc.lookup("actions").expect("acts")
+            if acts.items.len == 1 and acts.items[0].getText.get("") == "stop":
+              sawS2Stop = true
+              check sc.lookup("host_groups").get.items.len == 2
+      check sawS2Stop
+
+      # Evaluate CA directly:
+      # - S3 allows grouped start/stop for grp_a
+      check env.allows(
+        AuthzRequest(
+          action: aaExecute,
+          operation: "start_module",
+          consumer: CtlInstance,
+          target: "m1",
+          instance: "m1",
+          module: "mod_a",
+          hosted: true,
+          placement: "process",
+          hostGroup: "grp_a",
+          permissions:
+            @[PermissionSetting(permission: HostAmbient, constraints: @[0xA0'u8])],
+        )
+      )
+      # - S3 denies unknown host group
+      check not env.allows(
+        AuthzRequest(
+          action: aaExecute,
+          operation: "start_module",
+          consumer: CtlInstance,
+          target: "m1",
+          instance: "m1",
+          module: "mod_a",
+          hosted: true,
+          placement: "process",
+          hostGroup: "unconfigured_grp",
+          permissions:
+            @[PermissionSetting(permission: HostAmbient, constraints: @[0xA0'u8])],
+        )
+      )
+      # - D2-C1: S4 still denies logosctl stopping system targets BOTH solo AND with host_group!
+      for (isHosted, plc, hgName) in [(false, "", ""), (true, "process", "grp_a")]:
+        check not env.allows(
+          AuthzRequest(
+            action: aaStop,
+            operation: "stop_module",
+            consumer: CtlInstance,
+            target: AuthorityInstance,
+            instance: AuthorityInstance,
+            module: "logos_capability_authority",
+            hosted: isHosted,
+            placement: plc,
+            hostGroup: hgName,
+          )
+        )
+        # - D2-C1: S5 still denies logosctl stopping orchestrator BOTH solo AND with host_group!
+        check not env.allows(
+          AuthzRequest(
+            action: aaStop,
+            operation: "stop_module",
+            consumer: CtlInstance,
+            target: OrchestratorInstance,
+            instance: OrchestratorInstance,
+            module: "lcn_orchestrator",
+            hosted: isHosted,
+            placement: plc,
+            hostGroup: hgName,
+          )
+        )
+
+    test "G1241: pure compose merges durable host-group admissions and fails closed on stale group, disabled admission, or collision":
+      let s = freshSession()
+      let hostProg = getAppFilename()
+      let sig1 = newSeqWith(48, 0x41'u8)
+      let sig2 = newSeqWith(48, 0x42'u8)
+      let sig1Hex = "h'" & repeat("41", 48) & "'"
+      let raw = dcBytes(
+        "{\"format\": \"logos-core-nim.daemon-config.v1\", " &
+          "\"runtime\": {\"runtime_instance_id\": \"rt-hgm\", \"module_host\": \"" &
+          dq(hostProg) & "\", \"host_programs\": [{\"name\": \"plain\", \"path\": \"" &
+          dq(hostProg) & "\"}]}, \"policy\": " & CaPolicy & ", " & "\"modules\": [" &
+          hostedModule("store-1", "storage_mod").withState("s1") & "], " &
+          "\"package_manager\": {\"state\": \"pm\", \"storage\": [{\"binding\": \"main\", \"instance\": \"store-1\"}], " &
+          "\"catalog\": {\"storage\": \"main\", \"object\": h'01', \"digest\": " & Zero32 &
+          "}, \"allow_runtime_pins\": true}, " &
+          "\"host_groups\": [{\"name\": \"grp_dyn\", \"placement\": \"process\", \"program\": \"plain\", \"members\": [{\"module\": \"mod_a\", \"signer\": " &
+          sig1Hex & "}], \"allow_runtime_admission\": true}, " &
+          "{\"name\": \"grp_closed\", \"placement\": \"process\", \"members\": [{\"module\": \"mod_b\", \"signer\": " &
+          sig1Hex & "}], \"allow_runtime_admission\": false}]}"
+      )
+      var adm: LcnHostGroupAdmission
+      adm.group = "grp_dyn"
+      adm.module = "mod_c"
+      adm.signer = sig2
+      adm.requested_by = LcnHostGroupPeer(uid: 0'u32, pid: 1'i32)
+      adm.admitted_at_ms = 1'u64
+      let prep = prepareDaemon(
+          s, raw, prod, pmCompanion = true, groupAdmissions = @[adm]
+        )
+        .expect("merged")
+      check prep.composition.appConfig.host_groups.isSome
+      check prep.composition.appConfig.host_groups.get[0].members.len == 2
+
+      # Stale group fails closed
+      var stale = adm
+      stale.group = "removed_grp"
+      check "is not defined in daemon-config" in
+        prepareDaemon(s, raw, prod, pmCompanion = true, groupAdmissions = @[stale]).error
+      # Disabled allow_runtime_admission fails closed
+      var closed = adm
+      closed.group = "grp_closed"
+      check "does not enable allow_runtime_admission" in
+        prepareDaemon(s, raw, prod, pmCompanion = true, groupAdmissions = @[closed]).error
+      # Cross-group (module, signer) collision fails closed
+      var coll = adm
+      coll.group = "grp_dyn"
+      coll.module = "mod_b"
+      coll.signer = sig1
+      check "collides" in
+        prepareDaemon(s, raw, prod, pmCompanion = true, groupAdmissions = @[coll]).error
+
+  test "daemonHostEnvNames unions module_host_env and host_programs[*].env without mutating env-less programs":
+    let dc = dcOf(
+      "{\"format\": \"logos-core-nim.daemon-config.v1\", " &
+        "\"runtime\": {\"runtime_instance_id\": \"rt-env\", " &
+        "\"module_host_env\": [\"BASE_A\", \"SHARED_V\"], " &
+        "\"host_programs\": [{\"name\": \"prog_with_env\", \"path\": \"/bin/true\", " &
+        "\"env\": [\"SHARED_V\", \"LD_LIBRARY_PATH\", \"DISPLAY\"]}, " &
+        "{\"name\": \"prog_no_env\", \"path\": \"/bin/true\"}]}, \"policy\": " & CaPolicy &
+        "}"
+    )
+    check daemonHostEnvNames(dc) == @[
+      "BASE_A", "SHARED_V", "LD_LIBRARY_PATH", "DISPLAY"
+    ]
+    check dc.runtime.host_programs.get[1].env.isNone

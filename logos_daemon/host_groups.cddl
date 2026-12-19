@@ -1,0 +1,63 @@
+; logos-core-nim.host-groups.v1: logosd's durable runtime host-group admissions,
+; shared-failure recovery accounting, and quarantine records (G1241, G1246;
+; RUNTIME §10.1 l.3648; AMEND BCP §5.4). Mode 0600, atomic write + fsync.
+
+lcn.host_groups_store = {
+  format: "logos-core-nim.host-groups.v1",
+  revision: uint64,
+  admissions: [* lcn.host_group_admission],
+  ? recovery_episodes: [* lcn.host_group_episode],
+  ? quarantined: [* lcn.host_group_quarantine],
+}
+
+; Strictly ascending by (group, module, signer).
+; Runtime admission admits ONLY verified package-backed modules by SLH-DSA-SHA2-192s
+; 48-byte signer key — never bootstrap_digest (offline-only in daemon-config).
+lcn.host_group_admission = {
+  group: tstr .size (1..128),
+  module: tstr .size (1..64),
+  signer: bstr .size 48,
+  ? package: lcn.host_group_package,
+  requested_by: lcn.host_group_peer,
+  admitted_at_ms: uint64,
+}
+
+lcn.host_group_package = {
+  package: tstr .size (1..128),
+  version: tstr .size (1..128),
+}
+
+lcn.host_group_peer = {
+  uid: uint32,
+  pid: int32,
+}
+
+; Durable shared-failure retry accounting (survives daemon/orchestrator restart, RUN-0686).
+lcn.host_group_episode = {
+  group: tstr .size (1..128),
+  crash_timestamps_ms: [* uint64],
+  consecutive_crashes: uint32,
+  bootstrap_crashes: uint32,
+  ? last_recover_at_ms: uint64,
+  exhausted: bool,
+  suspects: [* lcn.host_group_suspect],
+}
+
+lcn.host_group_suspect = {
+  instance: tstr .size (1..128),
+  module: tstr .size (1..64),
+  attributed_crashes: uint32,
+  co_present_crashes: uint32,
+}
+
+; Durable quarantine record (G1246): suppresses automatic recovery of a repeatedly
+; crashing non-bootstrap member until operator clears quarantine or manually starts
+; it cleanly past settle_ms.
+lcn.host_group_quarantine = {
+  group: tstr .size (1..128),
+  instance: tstr .size (1..128),
+  module: tstr .size (1..64),
+  crashes_attributed: uint32,
+  quarantined_at_ms: uint64,
+  reason: tstr .size (1..512),
+}

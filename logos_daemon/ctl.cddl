@@ -40,7 +40,12 @@ lcn.ctl_command =
   lcn.ctl_configure_install_command /
   lcn.ctl_clear_install_command /
   lcn.ctl_install_config_command /
-  lcn.ctl_grant_provider_access_command
+  lcn.ctl_grant_provider_access_command /
+  lcn.ctl_admit_group_member_command /
+  lcn.ctl_remove_group_member_command /
+  lcn.ctl_stop_group_command /
+  lcn.ctl_host_groups_command /
+  lcn.ctl_clear_group_quarantine_command
 
 lcn.ctl_info_command = { op: "daemon-info" }
 
@@ -146,6 +151,42 @@ lcn.ctl_grant_provider_access_command = {
   ? actions: [* lcn.ctl_grant_provider_action],
   ? describe_provider: bool,
   ? contracts: [* bstr .size 32],
+}
+
+; Generic host-group runtime admission, teardown, status, and quarantine commands (D2; G1243, G1244, G1246).
+lcn.ctl_admit_group_member_command = {
+  op: "admit-group-member",
+  group: tstr .size (1..128),
+  module: tstr .size (1..64),
+  signer: bstr .size 48,
+  ? instance: tstr .size (1..128),
+  ? expected_manifest_root: bstr .size 32,
+}
+
+lcn.ctl_remove_group_member_command = {
+  op: "remove-group-member",
+  group: tstr .size (1..128),
+  module: tstr .size (1..64),
+  ? signer: bstr .size 48,
+  ? stop_removed: bool,
+}
+
+lcn.ctl_stop_group_command = {
+  op: "stop-group",
+  group: tstr .size (1..128),
+  ? force: bool,
+  ? deadline_ms: uint32,
+}
+
+lcn.ctl_host_groups_command = {
+  op: "host-groups",
+  ? group: tstr .size (1..128),
+}
+
+lcn.ctl_clear_group_quarantine_command = {
+  op: "clear-group-quarantine",
+  group: tstr .size (1..128),
+  ? instance: tstr .size (1..128),
 }
 
 lcn.ctl_rc_command = {
@@ -312,4 +353,82 @@ lcn.ctl_grant_provider_access_result = {
   consumer: tstr .size (1..128),
   provider: tstr .size (1..128),
   grants: [* tstr .size (1..128)],
+}
+
+lcn.ctl_admit_group_member_result = {
+  group: tstr .size (1..128),
+  module: tstr .size (1..64),
+  signer: bstr .size 48,
+  already_admitted: bool,
+  store_revision: uint64,
+  runtime_group_revision: uint64,
+  restart_required: bool,
+}
+
+lcn.ctl_remove_group_member_result = {
+  group: tstr .size (1..128),
+  module: tstr .size (1..64),
+  removed: bool,
+  store_revision: uint64,
+  runtime_group_revision: uint64,
+  stopped_instances: [* tstr .size (1..128)],
+}
+
+lcn.ctl_stop_group_result = {
+  group: tstr .size (1..128),
+  stopped: [* tstr .size (1..128)],
+  forced: bool,
+  host_ended: bool,
+}
+
+lcn.ctl_host_groups_result = {
+  store_revision: uint64,
+  groups: [* lcn.ctl_host_group_info],
+}
+
+lcn.ctl_host_group_info = {
+  name: tstr .size (1..128),
+  ? program: tstr .size (1..64),
+  ? bootstrap_member: tstr .size (1..128),
+  allow_solo_fallback: bool,
+  allow_runtime_admission: bool,
+  recovery_mode: "bootstrap-only" / "bootstrap-then-serial" / "bootstrap-then-all" / "disabled",
+  definition_revision: uint64,
+  host_alive: bool,
+  host_generation: uint64,
+  ? host_pid: uint32,
+  exhausted: bool,
+  offline_members: uint32,
+  runtime_admissions: [* lcn.ctl_host_group_admission_info],
+  live_members: [* lcn.ctl_host_group_live_member],
+  quarantined: [* lcn.ctl_host_group_quarantine_info],
+}
+
+lcn.ctl_host_group_admission_info = {
+  module: tstr .size (1..64),
+  signer: bstr .size 48,
+  ? package: tstr .size (1..128),
+  ? version: tstr .size (1..128),
+}
+
+lcn.ctl_host_group_live_member = {
+  instance: tstr .size (1..128),
+  module: tstr .size (1..64),
+  state: tstr .size (1..32),
+  realization_live: bool,
+  pending_force: bool,
+}
+
+lcn.ctl_host_group_quarantine_info = {
+  instance: tstr .size (1..128),
+  module: tstr .size (1..64),
+  crashes_attributed: uint32,
+  quarantined_at_ms: uint64,
+  reason: tstr .size (1..512),
+}
+
+lcn.ctl_clear_group_quarantine_result = {
+  group: tstr .size (1..128),
+  cleared: uint32,
+  exhausted_reset: bool,
 }

@@ -1,0 +1,1515 @@
+## End-to-end daemon tests for Phase 4 Step D2 (`logosd-groups`, G1240–G1249,
+## provisional D32 shared-module-host overlay):
+## - GRP-01 & [BCP-A001]: offline `host_groups`, shared `GroupHost` PID,
+##   `shared_host: true`, D2-C1 S2/S3/deny-rule CA invariants, and UI-view
+##   isolation (`basecamp_view` and `ui_views.intents` refused offline & online)
+## - GRP-02, GRP-03 & GRP-07 (D2-C5): runtime `admit-group-member` + 48-byte
+##   SLH-DSA signer & `--expect-commitment` verification, persistence across
+##   `logosd` restart, D2-C5 #1 `hasGroupHostProgram` without redundant solo
+##   `host_program` + cross-signer refusal, D2-C5 #2 `held-packages`, D2-C5 #3
+##   `clear-module-install`/`clear-package-pin` guard, D2-C5 #4 live-instance
+##   refusal, and `logosctl group` CLI text + `--json`
+## - GRP-04: live `restart_required: true`, atomic rollback on injected
+##   `runtimeUpdateHostGroup` failure, live `remove-group-member --stop-removed`
+##   (Rule 8 `authority-revoked`), and `logosctl group remove --offline`
+## - GRP-05 (D2-C3): `stop-group` graceful non-bootstrap-first /
+##   `bootstrap_member`-last ordering trace + `--force` hung-destroy termination
+##   via `runtimeForceStopHostGroup` ending cleanly in `unloaded` with confirmed
+##   OS reap
+## - GRP-06 (D2-C4): `[AMEND BCP §5.4]` shared-failure recovery:
+##   `bootstrap-then-serial` canary attribution + persistent quarantine across
+##   restart (initial resync pass) + zero collateral penalty + `clear-quarantine`,
+##   `disabled` mode suppressing `lcn_orchestrator` via P8, and `bootstrap-only`
+## - GRP-08: `Q-E` Option 1 clean-start refusal on synthetic pre-overlay v0.6.x
+##   CA `meta.cbor` + offline `daemon config set` fail-closed on stale admissions
+## - GRP-09: Windows `host_groups` + `require_host_assignment` (`G1127`, `O11`)
+##   with `host_channels` (`G1129`), `logos-core-nim.display` (`G1135`), and
+##   `sandbox` (`G998`) still refused
+
+when defined(posix) or defined(windows):
+  include ./support/pkgselcase
+  when defined(posix):
+    import std/posix
+  elif defined(windows):
+    import ../logos_daemon/winutil
+  import logos_core/runtime/host
+  import
+    ../logos_daemon/[
+      assemble, ctlmodule, ctlwire, host_groups_types, hostgroups, moduleinstall,
+      trustfile,
+    ]
+
+  let
+    probeLib = buildKitLibraryIn(pkgTree, "group_probe_impl.nim", "lpsgprobe")
+    probeBytes = fileBytes(probeLib)
+    probeDigest = digestOfFile(probeLib)
+    meterDigest = digestOfFile(meterLib)
+    watchDigest = digestOfFile(watchLib)
+    beaconRoot = @(
+      acceptContractSet(readFile(fixtureDir / "beacon_module.cddl"))
+      .expect("beacon contract").primary.root
+    )
+    meterAlt100 = buildModuleLgx(
+      "logos.meter.alt", "1.0.0", "meter_module", "meter", meterBytes, meterRoot,
+      "org2", orgKey2,
+    )
+    probe100 = buildModuleLgx(
+      "logos.probe", "1.0.0", "beacon_module", "probe", probeBytes, beaconRoot, "org1",
+      orgKey1,
+    )
+    grpObjects =
+      baseObjects & @[("meter-alt-1.0.0", meterAlt100), ("probe-1.0.0", probe100)]
+    grpCatalog = catalogBytes(
+      [
+        entryOf("logos.meter", "1.0.0", locator = "fetch-fake/state/meter-1.0.0"),
+        entryOf("logos.meter", "2.0.0", locator = "fetch-fake/state/meter-2.0.0"),
+        entryOf(
+          "logos.meter.alt", "1.0.0", locator = "fetch-fake/state/meter-alt-1.0.0"
+        ),
+        entryOf("logos.watch", "1.0.0", locator = "fetch-fake/state/watch-1.0.0"),
+        entryOf("logos.probe", "1.0.0", locator = "fetch-fake/state/probe-1.0.0"),
+      ]
+    )
+
+  proc permUpdateRule(): LcnApRule =
+    LcnApRule(
+      kind: LcnApRuleKind.lcn_Ap_allow,
+      arm_lcn_Ap_allow: LcnApAllow(
+        subject: LcnApSubject(instances: Opt.some(@[CtlInstance])),
+        scopes: @[
+          LcnApScope(
+            kind: LcnApScopeKind.lcn_Ap_runtime_control,
+            arm_lcn_Ap_runtime_control: LcnApRuntimeControl(
+              methods: Opt.some(
+                @[
+                  LcnApDecl(
+                    kind: LcnApDeclKind.Tstr, arm_Tstr: "update_permission_settings"
+                  )
+                ]
+              )
+            ),
+          )
+        ],
+      ),
+    )
+
+  proc memberByDigest(module: string, digest: seq[byte]): LcnAppHostGroupMember =
+    LcnAppHostGroupMember(module: module, bootstrap_digest: Opt.some(digest))
+
+  proc memberBySigner(module: string, pub: seq[byte]): LcnAppHostGroupMember =
+    LcnAppHostGroupMember(module: module, signer: Opt.some(pub))
+
+  proc makeHostGroup(
+      name: string,
+      members: seq[LcnAppHostGroupMember],
+      program = Opt.some("plain"),
+      bootstrapMember = Opt.none(string),
+      allowSoloFallback = false,
+      allowRuntimeAdmission = false,
+      recovery = Opt.none(LcnDcGroupRecovery),
+  ): LcnDcHostGroup =
+    LcnDcHostGroup(
+      name: name,
+      program: program,
+      bootstrap_member: bootstrapMember,
+      members: members,
+      allow_solo_fallback: Opt.some(allowSoloFallback),
+      allow_runtime_admission: Opt.some(allowRuntimeAdmission),
+      recovery: recovery,
+    )
+
+  proc grpConfig(
+      groups: seq[LcnDcHostGroup],
+      extraModules: seq[LcnAppModule] = @[],
+      startList: seq[string] = @[],
+      restart = Opt.none(LcnDcRestart),
+      allowPins = true,
+      withHostPrograms = true,
+      extraRules: seq[LcnApRule] = @[permUpdateRule()],
+  ): LcnDaemonConfig =
+    result = baseConfig(
+      allowPins = allowPins, catalogDoc = grpCatalog, extraRules = extraRules
+    )
+    if withHostPrograms:
+      result.runtime.host_programs = Opt.some(
+        @[
+          LcnAppHostProgram(name: "plain", path: hostExe, env: Opt.some(@SanitizerEnv)),
+          LcnAppHostProgram(name: "other", path: hostExe, env: Opt.some(@SanitizerEnv)),
+        ]
+      )
+    if extraModules.len > 0:
+      var mods = result.modules.get(@[])
+      mods.add(extraModules)
+      result.modules = Opt.some(mods)
+    if startList.len > 0 or restart.isSome:
+      var orch = result.orchestration.get(LcnDcOrchestration())
+      if startList.len > 0:
+        var st = orch.start.get(@[])
+        st.add(startList)
+        orch.start = Opt.some(st)
+      if restart.isSome:
+        orch.restart = restart
+      result.orchestration = Opt.some(orch)
+    result.host_groups = Opt.some(groups)
+
+  proc waitState(c: Case, inst, want: string, timeoutMs = ReadyMs): bool =
+    let stop = getMonoTime() + initDuration(milliseconds = timeoutMs)
+    while getMonoTime() < stop:
+      if c.stateOf(inst) == want:
+        return true
+      sleep(50)
+    c.stateOf(inst) == want
+
+  proc stop(c: Case, d: Child) =
+    discard stopDaemonProc(d)
+
+  proc startFast(c: Case): Child =
+    result = c.startDaemonProc()
+    c.expectReady(result)
+
+  proc groupInfoOf(c: Case, name: string): JsonNode =
+    let (code, j, _) = c.ctlJson("group", "ls", name)
+    if code != 0 or j.kind != JObject:
+      return nil
+    for g in j{"result"}{"groups"}.getElems:
+      if g{"name"}.getStr == name:
+        return g
+    nil
+
+  proc waitGroupAlive(
+      c: Case, name: string, wantAlive: bool, timeoutMs = ReadyMs
+  ): JsonNode =
+    let stop = getMonoTime() + initDuration(milliseconds = timeoutMs)
+    while getMonoTime() < stop:
+      let g = c.groupInfoOf(name)
+      if g != nil and g{"host_alive"}.getBool == wantAlive:
+        return g
+      sleep(50)
+    c.groupInfoOf(name)
+
+  proc waitQuarantined(
+      c: Case, groupName, instName: string, timeoutMs = ReadyMs
+  ): JsonNode =
+    let stop = getMonoTime() + initDuration(milliseconds = timeoutMs)
+    while getMonoTime() < stop:
+      let g = c.groupInfoOf(groupName)
+      if g != nil:
+        for q in g{"quarantined"}.getElems:
+          if q{"instance"}.getStr == instName:
+            return g
+      sleep(80)
+    c.groupInfoOf(groupName)
+
+  proc inspectValueRoot(c: Case, pkg, ver: string): string =
+    let (code, j, raw) = c.ctlJson("package", "inspect", pkg, ver)
+    checkpoint raw
+    check code == 0
+    j{"result"}{"inspection"}{"manifest_commitment"}{"value_root"}.getStr
+
+  proc probeStateDir(c: Case, stateName: string): string =
+    c.s.modulesDir / stateName
+
+  proc pidGone(pid: int, timeoutMs = 15_000 * Slow): bool =
+    let stop = getMonoTime() + initDuration(milliseconds = timeoutMs)
+    while getMonoTime() < stop:
+      when defined(posix):
+        if kill(Pid(pid), 0) != 0 and errno == ESRCH:
+          return true
+      elif defined(windows):
+        if not winProcessAlive(pid):
+          return true
+      sleep(25)
+    when defined(posix):
+      kill(Pid(pid), 0) != 0 and errno == ESRCH
+    elif defined(windows):
+      not winProcessAlive(pid)
+
+  proc forceKillPid(pid: int) =
+    when defined(posix):
+      discard kill(Pid(pid), SIGKILL)
+    elif defined(windows):
+      discard winTerminatePid(pid)
+
+  suite "logosd host groups (Phase 4 Step D2: G1240-G1249, D2-C1..C6)":
+    teardown:
+      cleanupAll()
+      check hostsGone()
+
+    test "GRP-01 [BCP-A001] [D2-C1]: offline host_groups share one host PID, report shared_host, and refuse basecamp_view & ui_views.intents":
+      let c = newCase()
+      let bootMod =
+        hostedEntry("grp_boot", "beacon_module", probeLib, beaconRoot, "grp_boot")
+      let sibMod =
+        hostedEntry("grp_meter", "meter_module", meterLib, meterRoot, "grp_meter")
+      let cfg = grpConfig(
+        groups = @[
+          makeHostGroup(
+            "shared_a",
+            members = @[
+              memberByDigest("beacon_module", probeDigest),
+              memberByDigest("meter_module", meterDigest),
+            ],
+            bootstrapMember = Opt.some("grp_boot"),
+          )
+        ],
+        extraModules = @[bootMod, sibMod],
+      )
+      check c.initWith(cfg).code == 0
+      c.stock(grpCatalog, grpObjects)
+      c.addAnchor("org1", orgPub1, "logos.meter", "logos.watch", "logos.probe")
+
+      # [BCP-A001] Offline config validation refuses `basecamp_view` AND `ui_views.intents` module
+      let badViewCfg = grpConfig(
+        groups = @[
+          makeHostGroup(
+            "bad_view", members = @[memberBySigner("basecamp_view", @orgPub1)]
+          )
+        ]
+      )
+      let trust = TrustFileState(file: floorTrust())
+      let badViewPrep =
+        prepareDaemon(c.s, badViewCfg.encode.get, trust, pmCompanion = true)
+      check badViewPrep.isErr and "BCP-A001" in badViewPrep.error
+
+      var badIntentsCfg = grpConfig(
+        groups = @[
+          makeHostGroup(
+            "bad_intents", members = @[memberByDigest("beacon_module", probeDigest)]
+          )
+        ],
+        extraModules = @[bootMod],
+      )
+      badIntentsCfg.ui_views = Opt.some(
+        LcnDcUiViews(
+          artifact: Opt.some(
+            LcnAppArtifact(id: "basecamp_view", local_path: probeLib, hash: probeDigest)
+          ),
+          intents: Opt.some(
+            LcnDcUiViewsIntents(
+              instance: "grp_boot",
+              contract_root: beaconRoot,
+              presenter_methods: @[newSeqWith(32, 0x01'u8)],
+            )
+          ),
+        )
+      )
+      let badIntentsPrep =
+        prepareDaemon(c.s, badIntentsCfg.encode.get, trust, pmCompanion = true)
+      check badIntentsPrep.isErr and "BCP-A001" in badIntentsPrep.error
+
+      var d = c.readyWithCatalog()
+      let (s1, _, r1) =
+        c.ctlJson("module", "start", "beacon_module", "--instance", "grp_boot")
+      checkpoint r1
+      require s1 == 0
+      check c.waitState("grp_boot", "ready")
+      let (s2, _, r2) =
+        c.ctlJson("module", "start", "meter_module", "--instance", "grp_meter")
+      checkpoint r2
+      require s2 == 0
+      check c.waitState("grp_meter", "ready")
+
+      let g = c.groupInfoOf("shared_a")
+      check g != nil
+      check g{"host_alive"}.getBool
+      let hostPid = g{"host_pid"}.getInt
+      check hostPid > 0
+      check g{"live_members"}.getElems.len == 2
+      check readFile(c.probeStateDir("grp_boot") / "pid.txt").strip == $hostPid
+      # Verify text CLI output (GRP-07)
+      let txt = c.ctl("group", "ls")
+      check txt.code == 0 and "shared_a" in txt.stdout and
+        ("pid=" & $hostPid) in txt.stdout
+
+      # Runtime `logosctl group admit` also refuses `basecamp_view` ([BCP-A001])
+      let (bc, _, braw) = c.ctlJson(
+        "group", "admit", "shared_a", "basecamp_view", "--signer", hexOf(orgPub1)
+      )
+      checkpoint braw
+      check bc != 0
+      c.stop(d)
+
+    test "GRP-02, GRP-03 & GRP-07 [D2-C5]: runtime admission, signer & commitment verification, require_host_assignment, held-packages, live-instance refusal, and restart persistence":
+      let c = newCase()
+      let bootMod =
+        hostedEntry("grp_boot", "beacon_module", probeLib, beaconRoot, "grp_boot")
+      let cfg = grpConfig(
+        groups = @[
+          makeHostGroup(
+            "dyn_grp",
+            members = @[memberByDigest("beacon_module", probeDigest)],
+            bootstrapMember = Opt.some("grp_boot"),
+            allowRuntimeAdmission = true,
+            recovery = Opt.some(
+              LcnDcGroupRecovery(
+                mode: LcnDcGroupRecoveryModeChoice(
+                  kind: LcnDcGroupRecoveryModeChoiceKind.Bootstrap_then_serial
+                ),
+                settle_ms: Opt.some(uint32(300 * Slow)),
+              )
+            ),
+          ),
+          makeHostGroup(
+            "closed_grp",
+            members = @[memberByDigest("watch_module", watchDigest)],
+            allowRuntimeAdmission = false,
+          ),
+        ],
+        extraModules = @[bootMod],
+      )
+      check c.initWith(cfg).code == 0
+      c.stock(grpCatalog, grpObjects)
+      c.addAnchor("org1", orgPub1, "logos.meter", "logos.watch", "logos.probe")
+      c.addAnchor("org2", orgPub2, "logos.meter.alt")
+
+      var d = c.readyWithCatalog()
+      c.installPackage(d, "logos.meter", "1.0.0")
+      c.installPackage(d, "logos.meter.alt", "1.0.0")
+      c.installPackage(d, "logos.probe", "1.0.0")
+
+      # Refused before any active pin exists
+      let (noPinCode, _, noPinRaw) = c.ctlJson(
+        "group", "admit", "dyn_grp", "meter_module", "--signer", hexOf(orgPub1)
+      )
+      checkpoint noPinRaw
+      check noPinCode != 0 and "no active runtime package pin" in noPinRaw
+
+      # Create package-backed instance of meter_module (creates active process pin)
+      let (cc, cj, craw) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+        "--request-key", "d2-t2-k1",
+      )
+      checkpoint craw
+      check cc == 0
+      let meterInst = cj{"result"}{"instance"}.getStr
+
+      # Refused on closed_grp (`allow_runtime_admission: false`)
+      let (clCode, _, clRaw) = c.ctlJson(
+        "group", "admit", "closed_grp", "meter_module", "--signer", hexOf(orgPub1)
+      )
+      checkpoint clRaw
+      check clCode != 0
+
+      # [D2-R1] Conflicting solo `host_program` ("other" vs dyn_grp's "plain") MUST be refused
+      let (miBad, _, miBadRaw) = c.ctlJson(
+        "module", "configure-install", "meter_module", "--host-program", "other"
+      )
+      checkpoint miBadRaw
+      check miBad == 0
+      let (conflictCode, _, conflictRaw) = c.ctlJson(
+        "group", "admit", "dyn_grp", "meter_module", "--signer", hexOf(orgPub1)
+      )
+      checkpoint conflictRaw
+      check conflictCode != 0 and "conflicting host_program" in conflictRaw
+      # Clear conflicting solo install so meter_module has NO solo host_program
+      check c.ctlJson("module", "clear-install", "meter_module")[0] == 0
+
+      # Refused on wrong signer (orgPub2 does not match installed orgPub1 package)
+      let (wsCode, _, wsRaw) = c.ctlJson(
+        "group",
+        "admit",
+        "dyn_grp",
+        "meter_module",
+        "--signer",
+        hexOf(orgPub2),
+        "--instance",
+        meterInst,
+      )
+      checkpoint wsRaw
+      check wsCode != 0 and "signer" in wsRaw
+
+      # Refused on wrong `--expect-commitment`
+      let wrongRoot = repeat("ff", 32)
+      let (wrCode, _, wrRaw) = c.ctlJson(
+        "group",
+        "admit",
+        "dyn_grp",
+        "meter_module",
+        "--signer",
+        hexOf(orgPub1),
+        "--expect-commitment",
+        wrongRoot,
+      )
+      checkpoint wrRaw
+      check wrCode != 0 and "manifest" in wrRaw
+
+      # D2-C5 #4: admitting a module while any instance of it is running/ready MUST be refused!
+      check c.ctlJson(
+        "module", "configure-install", "meter_module", "--host-program", "plain"
+      )[0] == 0
+      let (permCode, _, permRaw) = c.ctlJson(
+        "permissions", "set", meterInst, "--permission", "logos-core-nim.host-ambient"
+      )
+      checkpoint permRaw
+      check permCode == 0
+      let (stSolo, _, rawSolo) =
+        c.ctlJson("module", "start", "meter_module", "--instance", meterInst)
+      checkpoint rawSolo
+      check stSolo == 0
+      check c.waitState(meterInst, "ready")
+      let (liveAdCode, _, liveAdRaw) = c.ctlJson(
+        "group", "admit", "dyn_grp", "meter_module", "--signer", hexOf(orgPub1)
+      )
+      checkpoint liveAdRaw
+      check liveAdCode != 0 and "stop" in liveAdRaw
+      check c.ctlJson("module", "stop", "meter_module", "--instance", meterInst)[0] == 0
+      check c.waitState(meterInst, "unloaded")
+      # Clear solo install again so runtime admission runs with ZERO solo host_program (`D2-R1`)
+      check c.ctlJson("module", "clear-install", "meter_module")[0] == 0
+
+      let meterRootHex = c.inspectValueRoot("logos.meter", "1.0.0")
+      # [D2-R1] Runtime admission into a group with `program: "plain"` succeeds WITHOUT solo `host_program`!
+      let (adCode, adJ, adRaw) = c.ctlJson(
+        "group",
+        "admit",
+        "dyn_grp",
+        "meter_module",
+        "--signer",
+        hexOf(orgPub1),
+        "--expect-commitment",
+        meterRootHex,
+      )
+      checkpoint adRaw
+      check adCode == 0
+      check not adJ{"result"}{"already_admitted"}.getBool
+      check adJ{"result"}{"store_revision"}.getInt >= 1
+      check adJ{"result"}{"runtime_group_revision"}.getInt >= 1
+      check not adJ{"result"}{"restart_required"}.getBool
+
+      # [D2-R1] Post-admission `configure-module-install` on unloaded member:
+      # 1. Conflicting `--host-program other` is refused
+      let (postBadCode, _, postBadRaw) = c.ctlJson(
+        "module", "configure-install", "meter_module", "--host-program", "other"
+      )
+      checkpoint postBadRaw
+      check postBadCode != 0 and "conflicts with host_program" in postBadRaw
+      # 2. Post-admission permission approval WITHOUT solo `--host-program` succeeds via `hasGroupHostProgram`
+      let (postPermCode, _, postPermRaw) = c.ctlJson(
+        "module", "configure-install", "meter_module", "--instance", meterInst,
+        "--permission", "logos-core-nim.host-ambient",
+      )
+      checkpoint postPermRaw
+      check postPermCode == 0
+      # 3. Post-admission matching `--host-program plain` succeeds
+      let (postOkCode, _, postOkRaw) = c.ctlJson(
+        "module", "configure-install", "meter_module", "--host-program", "plain"
+      )
+      checkpoint postOkRaw
+      check postOkCode == 0
+
+      # Idempotent re-admission returns `already_admitted: true`
+      let (ad2Code, ad2J, ad2Raw) = c.ctlJson(
+        "group",
+        "admit",
+        "dyn_grp",
+        "meter_module",
+        "--signer",
+        hexOf(orgPub1),
+        "--expect-commitment",
+        meterRootHex,
+      )
+      checkpoint ad2Raw
+      check ad2Code == 0
+      check ad2J{"result"}{"already_admitted"}.getBool
+
+      # D2-C5 #3: `clear-module-install` and `clear-package-pin` are refused while admitted
+      let (cmiCode, _, cmiRaw) = c.ctlJson("module", "clear-install", "meter_module")
+      checkpoint cmiRaw
+      check cmiCode != 0 and "remove meter_module from host group" in cmiRaw
+      let (cpinCode, _, cpinRaw) = c.ctlJson("clear-package-pin", "meter_module")
+      checkpoint cpinRaw
+      check cpinCode != 0 and "remove meter_module from host group" in cpinRaw
+
+      # D2-C5 #2: `held-packages` includes `logos.meter@1.0.0` (package remove refused)
+      let (rmPkgCode, _, rmPkgRaw) =
+        c.ctlJson("package", "remove", "logos.meter", "1.0.0")
+      checkpoint rmPkgRaw
+      check rmPkgCode != 0
+
+      # Start both bootstrap and admitted runtime member -> same host PID!
+      check c.ctlJson("module", "start", "beacon_module", "--instance", "grp_boot")[0] ==
+        0
+      check c.waitState("grp_boot", "ready")
+      check c.ctlJson("module", "start", "meter_module", "--instance", meterInst)[0] == 0
+      check c.waitState(meterInst, "ready")
+
+      let gLive = c.groupInfoOf("dyn_grp")
+      check gLive != nil and gLive{"host_alive"}.getBool
+      check gLive{"live_members"}.getElems.len == 2
+      let firstPid = gLive{"host_pid"}.getInt
+      check readFile(c.probeStateDir("grp_boot") / "pid.txt").strip == $firstPid
+
+      # Check file mode 0600 (POSIX) / self-only DACL (Windows) on state/host-groups.cbor
+      when defined(posix):
+        var stBuf: Stat
+        check stat(c.s.hostGroupsPath.cstring, stBuf) == 0
+        check (stBuf.st_mode.uint32 and 0o777'u32) == 0o600'u32
+      elif defined(windows):
+        check winCheckSelfOnlyFile(c.s.hostGroupsPath).get(false)
+      c.stop(d)
+
+      # Restart daemon: admission persists, both members come back in one shared host!
+      d = c.readyWithCatalog()
+      check c.waitState("grp_boot", "ready")
+      check c.waitState(meterInst, "ready")
+      let gAfter = c.groupInfoOf("dyn_grp")
+      check gAfter != nil and gAfter{"host_alive"}.getBool
+      check gAfter{"runtime_admissions"}.getElems.len == 1
+      check gAfter{"live_members"}.getElems.len == 2
+      c.stop(d)
+
+    test "GRP-03b [D2-C5 #1]: group without explicit host_program lets admitted signer pass require_host_assignment while another signer is denied":
+      let c = newCase()
+      let bootMod =
+        hostedEntry("grp_boot", "beacon_module", probeLib, beaconRoot, "grp_boot")
+      # Group has NO `program` (uses default module_host), while `runtime.host_programs`
+      # enables `require_host_assignment = true`!
+      let cfg = grpConfig(
+        groups = @[
+          makeHostGroup(
+            "default_prog_grp",
+            program = Opt.none(string),
+            members = @[memberByDigest("beacon_module", probeDigest)],
+            bootstrapMember = Opt.some("grp_boot"),
+            allowRuntimeAdmission = true,
+          )
+        ],
+        extraModules = @[bootMod],
+      )
+      check c.initWith(cfg).code == 0
+      c.stock(grpCatalog, grpObjects)
+      c.addAnchor("org1", orgPub1, "logos.meter")
+      c.addAnchor("org2", orgPub2, "logos.meter.alt")
+
+      var d = c.readyWithCatalog()
+      c.installPackage(d, "logos.meter", "1.0.0")
+      c.installPackage(d, "logos.meter.alt", "1.0.0")
+
+      let (c1, j1, r1) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+        "--request-key", "d2-t3b-k1",
+      )
+      checkpoint r1
+      check c1 == 0
+      let inst1 = j1{"result"}{"instance"}.getStr
+
+      # Admit org1's meter_module to a group with `program: none`:
+      # first verify `permissions set` fails BEFORE admission because `require_host_assignment = true`
+      let (pBefore, _, pBeforeRaw) = c.ctlJson(
+        "permissions", "set", inst1, "--permission", "logos-core-nim.host-ambient"
+      )
+      checkpoint pBeforeRaw
+      check pBefore != 0 and "host_program" in pBeforeRaw
+
+      # Admit meter_module into `default_prog_grp` (program=none) while require_host_assignment
+      # is enabled and no solo host_program exists -> MUST be refused!
+      let (defAdCode, _, defAdRaw) = c.ctlJson(
+        "group",
+        "admit",
+        "default_prog_grp",
+        "meter_module",
+        "--signer",
+        hexOf(orgPub1),
+        "--instance",
+        inst1,
+      )
+      checkpoint defAdRaw
+      check defAdCode != 0 and "host_program" in defAdRaw
+      c.stop(d)
+
+      # [D2-C5 #1; D2-R1] Runtime-admitting org1's meter_module into `plain_grp` (`program: "plain"`)
+      # WITHOUT any solo host_program lets `instOrg1` pass both `permissions set` AND post-admission
+      # `configure-install --permission ...`, whereas `orgPub2` (`logos.meter.alt`) is still refused!
+      let cfg2 = grpConfig(
+        groups = @[
+          makeHostGroup(
+            "plain_grp",
+            program = Opt.some("plain"),
+            members = @[memberByDigest("beacon_module", probeDigest)],
+            bootstrapMember = Opt.some("grp_boot"),
+            allowRuntimeAdmission = true,
+          )
+        ],
+        extraModules = @[bootMod],
+      )
+      let c2 = newCase()
+      check c2.initWith(cfg2).code == 0
+      c2.stock(grpCatalog, grpObjects)
+      c2.addAnchor("org1", orgPub1, "logos.meter")
+      c2.addAnchor("org2", orgPub2, "logos.meter.alt")
+      var d2 = c2.readyWithCatalog()
+      c2.installPackage(d2, "logos.meter", "1.0.0")
+      c2.installPackage(d2, "logos.meter.alt", "1.0.0")
+
+      let (ca, ja, ra) = c2.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+        "--request-key", "d2-t3b-ka",
+      )
+      checkpoint ra
+      check ca == 0
+      let instOrg1 = ja{"result"}{"instance"}.getStr
+      # Runtime admit WITHOUT solo host_program (`D2-R1`)
+      let (radCode, _, radRaw) = c2.ctlJson(
+        "group",
+        "admit",
+        "plain_grp",
+        "meter_module",
+        "--signer",
+        hexOf(orgPub1),
+        "--instance",
+        instOrg1,
+      )
+      checkpoint radRaw
+      check radCode == 0
+      # D2-C5 #1 + D2-R1: org1 passes require_host_assignment via runtime group admission with ZERO solo host_program!
+      let (ciPerm, _, ciPermRaw) = c2.ctlJson(
+        "module", "configure-install", "meter_module", "--instance", instOrg1,
+        "--permission", "logos-core-nim.host-ambient",
+      )
+      checkpoint ciPermRaw
+      check ciPerm == 0
+      let (pa, _, pra) = c2.ctlJson(
+        "permissions", "set", instOrg1, "--permission", "logos-core-nim.host-ambient"
+      )
+      checkpoint pra
+      check pa == 0
+
+      # Now test a DIFFERENT signer (`org2` / `logos.meter.alt`) in a fresh session with offline
+      # `plain_grp` (admitting ONLY `org1`) -> MUST be refused!
+      c2.stop(d2)
+      let cfg3 = grpConfig(
+        groups = @[
+          makeHostGroup(
+            "plain_grp",
+            program = Opt.some("plain"),
+            members = @[
+              memberByDigest("beacon_module", probeDigest),
+              memberBySigner("meter_module", @orgPub1),
+            ],
+            bootstrapMember = Opt.some("grp_boot"),
+          )
+        ],
+        extraModules = @[bootMod],
+      )
+      let c3 = newCase()
+      check c3.initWith(cfg3).code == 0
+      c3.stock(grpCatalog, grpObjects)
+      c3.addAnchor("org1", orgPub1, "logos.meter")
+      c3.addAnchor("org2", orgPub2, "logos.meter.alt")
+      var d3 = c3.readyWithCatalog()
+      c3.installPackage(d3, "logos.meter.alt", "1.0.0")
+      let (cb, jb, rb) = c3.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.meter.alt@1.0.0",
+        "--request-key", "d2-t3b-kb",
+      )
+      checkpoint rb
+      check cb == 0
+      let instOrg2 = jb{"result"}{"instance"}.getStr
+      let (pb, _, prb) = c3.ctlJson(
+        "permissions", "set", instOrg2, "--permission", "logos-core-nim.host-ambient"
+      )
+      checkpoint prb
+      check pb != 0 and "host_program" in prb
+      c3.stop(d3)
+
+    test "GRP-04: live restart_required, live remove-group-member (Rule 8 authority-revoked + stop_removed), and offline remove":
+      let c = newCase()
+      let bootMod =
+        hostedEntry("grp_boot", "beacon_module", probeLib, beaconRoot, "grp_boot")
+      let cfg = grpConfig(
+        groups = @[
+          makeHostGroup(
+            "live_grp",
+            members = @[memberByDigest("beacon_module", probeDigest)],
+            bootstrapMember = Opt.some("grp_boot"),
+            allowRuntimeAdmission = true,
+          )
+        ],
+        extraModules = @[bootMod],
+      )
+      check c.initWith(cfg).code == 0
+      c.stock(grpCatalog, grpObjects)
+      c.addAnchor("org1", orgPub1, "logos.meter", "logos.watch")
+
+      var d = c.readyWithCatalog()
+      c.installPackage(d, "logos.meter", "1.0.0")
+      c.installPackage(d, "logos.watch", "1.0.0")
+
+      # Start bootstrap so GroupHost is alive
+      let (sb, _, rsb) =
+        c.ctlJson("module", "start", "beacon_module", "--instance", "grp_boot")
+      checkpoint rsb
+      check sb == 0
+      check c.waitState("grp_boot", "ready")
+
+      # Create meter_module and watch_module pins (stopped)
+      let (cm, jm, rm) = c.ctlJson(
+        "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+        "--request-key", "d2-t4-k1",
+      )
+      checkpoint rm
+      check cm == 0
+      let meterInst = jm{"result"}{"instance"}.getStr
+      let (mi4, _, rmi4) = c.ctlJson(
+        "module", "configure-install", "meter_module", "--host-program", "plain"
+      )
+      checkpoint rmi4
+      check mi4 == 0
+
+      # Admit meter_module while host is alive -> `restart_required: true`!
+      let (ad1, ad1J, ad1Raw) = c.ctlJson(
+        "group",
+        "admit",
+        "live_grp",
+        "meter_module",
+        "--signer",
+        hexOf(orgPub1),
+        "--instance",
+        meterInst,
+      )
+      checkpoint ad1Raw
+      check ad1 == 0
+      check ad1J{"result"}{"restart_required"}.getBool
+
+      # Start meter_module BEFORE restarting live_grp -> refused with NOT_READY (Rule 7)!
+      let (p4, _, rp4) = c.ctlJson(
+        "permissions", "set", meterInst, "--permission", "logos-core-nim.host-ambient"
+      )
+      checkpoint rp4
+      check p4 == 0
+      let (staleStart, _, staleRaw) =
+        c.ctlJson("module", "start", "meter_module", "--instance", meterInst)
+      checkpoint staleRaw
+      check staleStart != 0 and "predates" in staleRaw
+
+      # Restart group via `stop-group`, then start both into the updated group revision
+      check c.ctlJson("group", "stop", "live_grp")[0] == 0
+      check c.waitState("grp_boot", "unloaded")
+      check c.ctlJson("module", "start", "beacon_module", "--instance", "grp_boot")[0] ==
+        0
+      check c.waitState("grp_boot", "ready")
+      let (sm4, _, rsm4) =
+        c.ctlJson("module", "start", "meter_module", "--instance", meterInst)
+      checkpoint rsm4
+      check sm4 == 0
+      check c.waitState(meterInst, "ready")
+
+      # Live remove with `--stop-removed` -> Rule 8 revokes membership + stops instance cleanly
+      let (rm1, rm1J, rm1Raw) =
+        c.ctlJson("group", "remove", "live_grp", "meter_module", "--stop-removed")
+      checkpoint rm1Raw
+      check rm1 == 0
+      check rm1J{"result"}{"removed"}.getBool
+      check c.waitState(meterInst, "unloaded")
+
+      # Admit watch_module, stop daemon, then test `logosctl group remove --offline`
+      let (cw, jw, rw) = c.ctlJson(
+        "module", "create", "watch_module", "--package", "logos.watch@1.0.0",
+        "--request-key", "d2-t4-k2",
+      )
+      checkpoint rw
+      check cw == 0
+      let watchInst = jw{"result"}{"instance"}.getStr
+      check c.ctlJson(
+        "module", "configure-install", "watch_module", "--host-program", "plain"
+      )[0] == 0
+      check c.ctlJson(
+        "group",
+        "admit",
+        "live_grp",
+        "watch_module",
+        "--signer",
+        hexOf(orgPub1),
+        "--instance",
+        watchInst,
+      )[0] == 0
+      check c.ctlJson("group", "stop", "live_grp")[0] == 0
+      check c.waitState("grp_boot", "unloaded")
+      c.stop(d)
+
+      let (offCode, offJ, offRaw) =
+        c.ctlJson("group", "remove", "live_grp", "watch_module", "--offline")
+      checkpoint offRaw
+      check offCode == 0
+      check offJ{"result"}{"removed"}.getBool
+      let storeDoc = readHostGroupsStore(c.s).expect("store reads")
+      check storeDoc.admissions.len == 0
+      let revBeforeRollback = storeDoc.revision
+
+      # GRP-04b [NC-D2-4]: injected `runtimeUpdateHostGroup` failure rolls back `state/host-groups.cbor` atomically
+      when defined(lcnTestHooks):
+        var sl = lockSession(c.s).expect("lock session")
+        var ad = assembleDaemon(c.s).expect("assemble in-process")
+        check startDaemon(ad).isOk
+        defer:
+          discard runtimeRequestShutdown(ad.rt)
+          discard runtimeWaitForShutdown(ad.rt)
+          discard destroyRuntime(ad)
+          ad.release()
+          sl.release()
+        let waitSock = getMonoTime() + initDuration(milliseconds = ReadyMs)
+        while getMonoTime() < waitSock:
+          if c.ctlJson("group", "ls")[0] == 0:
+            break
+          sleep(50)
+        failNextGroupUpdateForTests()
+        let (rbCode, _, rbRaw) = c.ctlJson(
+          "group",
+          "admit",
+          "live_grp",
+          "meter_module",
+          "--signer",
+          hexOf(orgPub1),
+          "--instance",
+          meterInst,
+        )
+        checkpoint rbRaw
+        check rbCode != 0 and "injected runtimeUpdateHostGroup failure" in rbRaw
+        let afterRb = readHostGroupsStore(c.s).expect("store reads after rollback")
+        check afterRb.admissions.len == 0
+        check afterRb.revision == revBeforeRollback
+
+    test "GRP-05 [D2-C3]: stop-group stops non-bootstrap before bootstrap_member, and --force terminates hung destroy cleanly to unloaded with OS reap":
+      let c = newCase()
+      let traceFile = c.dir / "stop-order.trace"
+      let bootMod =
+        hostedEntry("probe_boot", "beacon_module", probeLib, beaconRoot, "probe_boot")
+      let workMod =
+        hostedEntry("probe_work", "beacon_module", probeLib, beaconRoot, "probe_work")
+      let cfg = grpConfig(
+        groups = @[
+          makeHostGroup(
+            "stop_grp",
+            members = @[memberByDigest("beacon_module", probeDigest)],
+            bootstrapMember = Opt.some("probe_boot"),
+            recovery = Opt.some(
+              LcnDcGroupRecovery(
+                mode: LcnDcGroupRecoveryModeChoice(
+                  kind: LcnDcGroupRecoveryModeChoiceKind.Disabled
+                )
+              )
+            ),
+          )
+        ],
+        extraModules = @[bootMod, workMod],
+      )
+      check c.initWith(cfg).code == 0
+      c.stock(grpCatalog, grpObjects)
+      createDir(c.probeStateDir("probe_boot"))
+      createDir(c.probeStateDir("probe_work"))
+      writeFile(c.probeStateDir("probe_boot") / "trace_target", traceFile)
+      writeFile(c.probeStateDir("probe_work") / "trace_target", traceFile)
+
+      var d = c.startFast()
+      check c.ctlJson("module", "start", "beacon_module", "--instance", "probe_boot")[0] ==
+        0
+      check c.waitState("probe_boot", "ready")
+      check c.ctlJson("module", "start", "beacon_module", "--instance", "probe_work")[0] ==
+        0
+      check c.waitState("probe_work", "ready")
+
+      let gBefore = c.groupInfoOf("stop_grp")
+      check gBefore != nil and gBefore{"host_alive"}.getBool
+      let gracefulPid = gBefore{"host_pid"}.getInt
+
+      # Graceful stop-group: non-bootstrap `probe_work` destroys BEFORE `probe_boot`
+      let (sgCode, sgJ, sgRaw) = c.ctlJson("group", "stop", "stop_grp")
+      checkpoint sgRaw
+      check sgCode == 0
+      check not sgJ{"result"}{"forced"}.getBool
+      check sgJ{"result"}{"host_ended"}.getBool
+      check c.waitState("probe_work", "unloaded")
+      check c.waitState("probe_boot", "unloaded")
+      check pidGone(gracefulPid)
+
+      let traceLines = readFile(traceFile).splitLines()
+      var workDestroyIdx = -1
+      var bootDestroyIdx = -1
+      for i, line in traceLines:
+        if line.startsWith("destroy:") and line.endsWith(":probe_work"):
+          workDestroyIdx = i
+        elif line.startsWith("destroy:") and line.endsWith(":probe_boot"):
+          bootDestroyIdx = i
+      checkpoint traceLines.join(" | ")
+      check workDestroyIdx >= 0 and bootDestroyIdx >= 0
+      check workDestroyIdx < bootDestroyIdx
+
+      # Now plant `hang_destroy` in `probe_work` and test `--force` with short `--deadline-ms`
+      writeFile(c.probeStateDir("probe_work") / "hang_destroy", "1\n")
+      check c.ctlJson("module", "start", "beacon_module", "--instance", "probe_boot")[0] ==
+        0
+      check c.waitState("probe_boot", "ready")
+      check c.ctlJson("module", "start", "beacon_module", "--instance", "probe_work")[0] ==
+        0
+      check c.waitState("probe_work", "ready")
+
+      let gHung = c.groupInfoOf("stop_grp")
+      check gHung != nil and gHung{"host_alive"}.getBool
+      let hungPid = gHung{"host_pid"}.getInt
+
+      let (fgCode, fgJ, fgRaw) =
+        c.ctlJson("group", "stop", "stop_grp", "--deadline-ms", "1500", "--force")
+      checkpoint fgRaw
+      check fgCode == 0
+      check fgJ{"result"}{"forced"}.getBool
+      check fgJ{"result"}{"host_ended"}.getBool
+      # D2-C2: forced group stop ends members cleanly in `unloaded` (NOT `error`) with OS reap!
+      check c.waitState("probe_work", "unloaded")
+      check c.waitState("probe_boot", "unloaded")
+      check pidGone(hungPid)
+      c.stop(d)
+
+    test "GRP-06a [D2-C4]: bootstrap-then-serial canary attribution quarantines crashing member persistently across restart with zero collateral penalty and clear-quarantine":
+      let c = newCase()
+      let bootMod =
+        hostedEntry("grp_boot", "meter_module", meterLib, meterRoot, "grp_boot")
+      let sibMod =
+        hostedEntry("grp_sib", "meter_module", meterLib, meterRoot, "grp_sib")
+      let canaryMod =
+        hostedEntry("grp_canary", "beacon_module", probeLib, beaconRoot, "grp_canary")
+      let rec = LcnDcGroupRecovery(
+        mode: LcnDcGroupRecoveryModeChoice(
+          kind: LcnDcGroupRecoveryModeChoiceKind.Bootstrap_then_serial
+        ),
+        settle_ms: Opt.some(uint32(500 * Slow)),
+        crash_window_ms: Opt.some(uint32(60_000 * Slow)),
+        max_group_restarts: Opt.some(5'u32),
+        quarantine_after: Opt.some(2'u32),
+        backoff_initial_ms: Opt.some(100'u32),
+        backoff_max_ms: Opt.some(400'u32),
+      )
+      let cfg = grpConfig(
+        groups = @[
+          makeHostGroup(
+            "rec_grp",
+            members = @[
+              memberByDigest("meter_module", meterDigest),
+              memberByDigest("beacon_module", probeDigest),
+            ],
+            bootstrapMember = Opt.some("grp_boot"),
+            recovery = Opt.some(rec),
+          )
+        ],
+        extraModules = @[bootMod, sibMod, canaryMod],
+      )
+      check c.initWith(cfg).code == 0
+      c.stock(grpCatalog, grpObjects)
+      createDir(c.probeStateDir("grp_canary"))
+      writeFile(c.probeStateDir("grp_canary") / "crash_after_ms", "120\n")
+
+      var d = c.startFast()
+      check c.ctlJson("module", "start", "meter_module", "--instance", "grp_boot")[0] ==
+        0
+      check c.waitState("grp_boot", "ready")
+      check c.ctlJson("module", "start", "meter_module", "--instance", "grp_sib")[0] == 0
+      check c.waitState("grp_sib", "ready")
+      # Starting grp_canary triggers 2 in-settle crashes -> coordinator attributes both to
+      # grp_canary, quarantines ONLY grp_canary, and brings grp_boot + grp_sib back to ready!
+      discard c.ctlJson("module", "start", "beacon_module", "--instance", "grp_canary")
+
+      let gQ = c.waitQuarantined("rec_grp", "grp_canary", timeoutMs = 45_000 * Slow)
+      check gQ != nil
+      check gQ{"quarantined"}.getElems.len == 1
+      check gQ{"quarantined"}.getElems[0]{"instance"}.getStr == "grp_canary"
+      check gQ{"quarantined"}.getElems[0]{"crashes_attributed"}.getInt >= 2
+      check not gQ{"exhausted"}.getBool
+      # Healthy bootstrap + sibling recovered cleanly with zero collateral quarantine
+      check c.waitState("grp_boot", "ready")
+      check c.waitState("grp_sib", "ready")
+
+      # Restart daemon: quarantine persists AND D2-C4 #3 initial resync recovers grp_boot + grp_sib
+      # while keeping grp_canary quarantined/unloaded!
+      c.stop(d)
+      d = c.startFast()
+      check c.waitState("grp_boot", "ready")
+      check c.waitState("grp_sib", "ready")
+      let gPersisted = c.groupInfoOf("rec_grp")
+      check gPersisted != nil
+      check gPersisted{"quarantined"}.getElems.len == 1
+      check gPersisted{"quarantined"}.getElems[0]{"instance"}.getStr == "grp_canary"
+      check c.stateOf("grp_canary") != "ready"
+
+      # Clear crash sentinel, run `clear-quarantine`, and start grp_canary cleanly
+      removeFile(c.probeStateDir("grp_canary") / "crash_after_ms")
+      let (cqCode, cqJ, cqRaw) =
+        c.ctlJson("group", "clear-quarantine", "rec_grp", "grp_canary")
+      checkpoint cqRaw
+      check cqCode == 0
+      check cqJ{"result"}{"cleared"}.getInt == 1
+      check c.ctlJson("module", "start", "beacon_module", "--instance", "grp_canary")[0] ==
+        0
+      check c.waitState("grp_canary", "ready")
+      let gHealthy = c.groupInfoOf("rec_grp")
+      check gHealthy != nil and gHealthy{"quarantined"}.getElems.len == 0
+      check gHealthy{"live_members"}.getElems.len == 3
+      c.stop(d)
+
+    test "GRP-06b [D2-C4]: disabled recovery mode suppresses lcn_orchestrator via P8, and bootstrap-only recovers only bootstrap_member":
+      # Subcase 1: recovery.mode == disabled + orchestrator restart enabled -> P8 suppresses restart!
+      let c1 = newCase()
+      let boot1 =
+        hostedEntry("grp_boot", "beacon_module", probeLib, beaconRoot, "grp_boot")
+      let disCfg = grpConfig(
+        groups = @[
+          makeHostGroup(
+            "dis_grp",
+            members = @[memberByDigest("beacon_module", probeDigest)],
+            bootstrapMember = Opt.some("grp_boot"),
+            recovery = Opt.some(
+              LcnDcGroupRecovery(
+                mode: LcnDcGroupRecoveryModeChoice(
+                  kind: LcnDcGroupRecoveryModeChoiceKind.Disabled
+                )
+              )
+            ),
+          )
+        ],
+        extraModules = @[boot1],
+        restart = Opt.some(
+          LcnDcRestart(
+            kind: LcnDcRestartKind.Backoff,
+            arm_Backoff: LcnDcRestartARBackoffMap(
+              initial_delay_ms: 100'u32,
+              max_delay_ms: 500'u32,
+              multiplier: 2'u32,
+              max_attempts: Opt.some(3'u32),
+              stable_ms: 1_000'u32,
+            ),
+          )
+        ),
+      )
+      check c1.initWith(disCfg).code == 0
+      c1.stock(grpCatalog, grpObjects)
+      var d1 = c1.startFast()
+      check c1.ctlJson("module", "start", "beacon_module", "--instance", "grp_boot")[0] ==
+        0
+      check c1.waitState("grp_boot", "ready")
+      let gDis = c1.groupInfoOf("dis_grp")
+      check gDis != nil and gDis{"host_alive"}.getBool
+      let killPid1 = gDis{"host_pid"}.getInt
+      forceKillPid(killPid1)
+      check pidGone(killPid1)
+      # Wait 1.5 s (well past orchestrator 100 ms backoff): MUST NOT auto-restart!
+      sleep(1500 * Slow)
+      let gDisAfter = c1.groupInfoOf("dis_grp")
+      check gDisAfter != nil and not gDisAfter{"host_alive"}.getBool
+      check c1.stateOf("grp_boot") != "ready"
+      c1.stop(d1)
+
+      # Subcase 2: recovery.mode == bootstrap-only -> recovers grp_boot only, leaves grp_sib unloaded!
+      let c2 = newCase()
+      let boot2 =
+        hostedEntry("grp_boot", "meter_module", meterLib, meterRoot, "grp_boot")
+      let sib2 =
+        hostedEntry("grp_sib", "beacon_module", probeLib, beaconRoot, "grp_sib")
+      let boCfg = grpConfig(
+        groups = @[
+          makeHostGroup(
+            "bo_grp",
+            members = @[
+              memberByDigest("meter_module", meterDigest),
+              memberByDigest("beacon_module", probeDigest),
+            ],
+            bootstrapMember = Opt.some("grp_boot"),
+            recovery = Opt.some(
+              LcnDcGroupRecovery(
+                mode: LcnDcGroupRecoveryModeChoice(
+                  kind: LcnDcGroupRecoveryModeChoiceKind.Bootstrap_only
+                ),
+                settle_ms: Opt.some(uint32(300 * Slow)),
+                backoff_initial_ms: Opt.some(100'u32),
+                backoff_max_ms: Opt.some(300'u32),
+              )
+            ),
+          )
+        ],
+        extraModules = @[boot2, sib2],
+      )
+      check c2.initWith(boCfg).code == 0
+      c2.stock(grpCatalog, grpObjects)
+      var d2 = c2.startFast()
+      check c2.ctlJson("module", "start", "meter_module", "--instance", "grp_boot")[0] ==
+        0
+      check c2.waitState("grp_boot", "ready")
+      check c2.ctlJson("module", "start", "beacon_module", "--instance", "grp_sib")[0] ==
+        0
+      check c2.waitState("grp_sib", "ready")
+      let gBo = c2.groupInfoOf("bo_grp")
+      check gBo != nil and gBo{"host_alive"}.getBool
+      let killPid2 = gBo{"host_pid"}.getInt
+      forceKillPid(killPid2)
+      check pidGone(killPid2)
+      # Wait for coordinator to recover bootstrap_member into a new host PID
+      check c2.waitState("grp_boot", "ready")
+      let gBoAfter = c2.waitGroupAlive("bo_grp", true)
+      check gBoAfter != nil and gBoAfter{"host_alive"}.getBool
+      check gBoAfter{"host_pid"}.getInt != int(killPid2)
+      sleep(800 * Slow)
+      check c2.stateOf("grp_sib") != "ready"
+      c2.stop(d2)
+
+      # Subcase 3 [D2-R2]: max_group_restarts = 1 exhaustion + clear-quarantine recovers cleanly with zero phantom crash!
+      let c3 = newCase()
+      let boot3 =
+        hostedEntry("grp_boot", "beacon_module", probeLib, beaconRoot, "grp_boot")
+      let exhCfg = grpConfig(
+        groups = @[
+          makeHostGroup(
+            "exh_grp",
+            members = @[memberByDigest("beacon_module", probeDigest)],
+            bootstrapMember = Opt.some("grp_boot"),
+            recovery = Opt.some(
+              LcnDcGroupRecovery(
+                mode: LcnDcGroupRecoveryModeChoice(
+                  kind: LcnDcGroupRecoveryModeChoiceKind.Bootstrap_only
+                ),
+                settle_ms: Opt.some(uint32(250 * Slow)),
+                max_group_restarts: Opt.some(1'u32),
+                backoff_initial_ms: Opt.some(100'u32),
+                backoff_max_ms: Opt.some(200'u32),
+              )
+            ),
+          )
+        ],
+        extraModules = @[boot3],
+      )
+      check c3.initWith(exhCfg).code == 0
+      c3.stock(grpCatalog, grpObjects)
+      createDir(c3.probeStateDir("grp_boot"))
+      writeFile(c3.probeStateDir("grp_boot") / "crash_on_init", "1")
+      var d3 = c3.startFast()
+      discard c3.ctlJson("module", "start", "beacon_module", "--instance", "grp_boot")
+      # Wait until coordinator marks exh_grp exhausted (max_group_restarts = 1)
+      let exhDeadline = getMonoTime() + initDuration(milliseconds = ReadyMs)
+      var sawExhausted = false
+      while getMonoTime() < exhDeadline:
+        let g = c3.groupInfoOf("exh_grp")
+        if g != nil and g{"exhausted"}.getBool and not g{"host_alive"}.getBool:
+          sawExhausted = true
+          break
+        sleep(100)
+      check sawExhausted
+      # Fix the crash trigger and run `clear-quarantine` -> must recover cleanly with zero phantom crash!
+      removeFile(c3.probeStateDir("grp_boot") / "crash_on_init")
+      let (cq3, cq3J, cq3Raw) = c3.ctlJson("group", "clear-quarantine", "exh_grp")
+      checkpoint cq3Raw
+      check cq3 == 0
+      check cq3J{"result"}{"exhausted_reset"}.getBool
+      check c3.waitState("grp_boot", "ready")
+      let gExhAfter = c3.waitGroupAlive("exh_grp", true)
+      check gExhAfter != nil and gExhAfter{"host_alive"}.getBool
+      check not gExhAfter{"exhausted"}.getBool
+      # Wait past settle_ms and confirm zero phantom crashes persisted in host-groups.cbor
+      sleep(500 * Slow)
+      let docExh =
+        readHostGroupsStore(c3.s).expect("store reads after clear-quarantine")
+      if docExh.recovery_episodes.isSome:
+        for ep in docExh.recovery_episodes.get:
+          if ep.group == "exh_grp":
+            check not ep.exhausted
+            check ep.consecutive_crashes == 0'u32
+            check ep.crash_timestamps_ms.len == 0
+            check ep.bootstrap_crashes == 0'u32
+      c3.stop(d3)
+
+      # Subcase 4 [D2-R2]: NonCrashFailureKinds with hostAlive == false causes zero crash growth / zero exhaustion
+      let c4 = newCase()
+      let boot4 =
+        hostedEntry("grp_boot", "beacon_module", probeLib, beaconRoot, "grp_boot")
+      let ncCfg = grpConfig(
+        groups = @[
+          makeHostGroup(
+            "nc_grp",
+            members = @[memberByDigest("beacon_module", probeDigest)],
+            bootstrapMember = Opt.some("grp_boot"),
+            recovery = Opt.some(
+              LcnDcGroupRecovery(
+                mode: LcnDcGroupRecoveryModeChoice(
+                  kind: LcnDcGroupRecoveryModeChoiceKind.Bootstrap_only
+                ),
+                settle_ms: Opt.some(uint32(200 * Slow)),
+                max_group_restarts: Opt.some(1'u32),
+                backoff_initial_ms: Opt.some(100'u32),
+                backoff_max_ms: Opt.some(200'u32),
+              )
+            ),
+          )
+        ],
+        extraModules = @[boot4],
+      )
+      check c4.initWith(ncCfg).code == 0
+      c4.stock(grpCatalog, grpObjects)
+      var d4 = c4.startFast()
+      check c4.ctlJson("module", "start", "beacon_module", "--instance", "grp_boot")[0] ==
+        0
+      check c4.waitState("grp_boot", "ready")
+      # Clearing `host-ambient` enforces a non-crash `authority-revoked` / `authority-denied` stop
+      # while retaining `intent == requested` and ending the shared host (`host_alive == false`)!
+      let (clrPerm, _, clrPermRaw) =
+        c4.ctlJson("permissions", "set", "grp_boot", "--clear")
+      checkpoint clrPermRaw
+      check clrPerm == 0
+      let ncStopDeadline = getMonoTime() + initDuration(milliseconds = ReadyMs)
+      var hostDown = false
+      while getMonoTime() < ncStopDeadline:
+        let g = c4.groupInfoOf("nc_grp")
+        if g != nil and not g{"host_alive"}.getBool:
+          hostDown = true
+          break
+        sleep(100)
+      check hostDown
+      # Wait until Runtime records `authority-denied` on grp_boot (after the initial
+      # reconciliation probe) with host_alive == false, then snapshot store revision.
+      let failDeadline = getMonoTime() + initDuration(milliseconds = ReadyMs)
+      var sawNonCrashFailure = false
+      while getMonoTime() < failDeadline:
+        if c4.moduleOf("grp_boot"){"failure"}.getStr == "authority-denied":
+          sawNonCrashFailure = true
+          break
+        sleep(100)
+      check sawNonCrashFailure
+      let docNcBefore = readHostGroupsStore(c4.s).expect("store reads before tick")
+      # Wait past SafetyResyncMs (5 s) to verify zero further recovery attempts, zero crash accounting, and zero exhaustion
+      sleep(6_000)
+      let gNcAfter = c4.groupInfoOf("nc_grp")
+      check gNcAfter != nil and not gNcAfter{"host_alive"}.getBool
+      check not gNcAfter{"exhausted"}.getBool
+      let docNc = readHostGroupsStore(c4.s).expect("store reads after non-crash")
+      check docNc.revision == docNcBefore.revision
+      if docNc.recovery_episodes.isSome:
+        for ep in docNc.recovery_episodes.get:
+          if ep.group == "nc_grp":
+            check not ep.exhausted
+            check ep.crash_timestamps_ms.len == 0
+            check ep.consecutive_crashes == 0'u32
+            check ep.bootstrap_crashes == 0'u32
+      c4.stop(d4)
+
+    test "GRP-08 [Q-E Option 1]: clean-start refusal on synthetic pre-overlay v0.6.x CA meta.cbor and offline daemon config set fail-closed on stale admissions":
+      let c = newCase()
+      let bootMod =
+        hostedEntry("grp_boot", "beacon_module", probeLib, beaconRoot, "grp_boot")
+      let cfg = grpConfig(
+        groups = @[
+          makeHostGroup(
+            "cfg_grp",
+            members = @[memberByDigest("beacon_module", probeDigest)],
+            bootstrapMember = Opt.some("grp_boot"),
+            allowRuntimeAdmission = true,
+          )
+        ],
+        extraModules = @[bootMod],
+      )
+      check c.initWith(cfg).code == 0
+      c.stock(grpCatalog, grpObjects)
+
+      # Part 1: Offline `daemon config set` refuses removing `cfg_grp` while a durable admission names it
+      var doc = LcnHostGroupsStore(revision: 1'u64)
+      doc.admissions.add(
+        LcnHostGroupAdmission(
+          group: "cfg_grp",
+          module: "meter_module",
+          signer: @orgPub1,
+          requested_by: LcnHostGroupPeer(uid: 0'u32, pid: 1'i32),
+          admitted_at_ms: 1'u64,
+        )
+      )
+      writeHostGroupsStore(c.s, doc).expect("write host-groups")
+
+      var (noGrpCfg, _) = readDaemonConfig(c.s).expect("read config")
+      noGrpCfg.host_groups = Opt.none(seq[LcnDcHostGroup])
+      let cborPath = c.dir / "no-grp.cbor"
+      writeFile(cborPath, textOf(noGrpCfg.encode.expect("encode")))
+      let setFail = c.ctl("daemon", "config", "set", "@" & cborPath)
+      checkpoint setFail.stdout & "\n" & setFail.stderr
+      check setFail.code != 0
+      check "defines no host_groups" in (setFail.stdout & setFail.stderr)
+
+      # Clearing the stale admission offline unblocks `daemon config set`
+      let offRm = c.ctl("group", "remove", "cfg_grp", "meter_module", "--offline")
+      check offRm.code == 0
+      let setOk = c.ctl("daemon", "config", "set", "@" & cborPath)
+      checkpoint setOk.stdout & "\n" & setOk.stderr
+      check setOk.code == 0
+
+      # Part 2: Q-E Option 1 — synthetic pre-overlay v0.6.x CA store fails closed cleanly on start
+      let c2 = newCase()
+      check c2.initWith(noGrpCfg).code == 0
+      c2.stock(grpCatalog, grpObjects)
+      let caStateDir = c2.s.modulesDir / "authority"
+      createDir(caStateDir)
+      # Pre-overlay 6cac8335 CA contract schema root (7449f26c...) in meta.cbor
+      let oldRoot = hex.fromHex(
+        "7449f26ce015f694fffb6e6c2aacf8c107b93c335540d10803de24435ab2fa0c"
+      ).get
+      let oldMeta = encodeCbor(
+        cborMap(
+          (cbor("format"), cbor("logos-core-nim.authority-state.v1")),
+          (cbor("contract_root"), cbor(oldRoot)),
+          (cbor("revision"), cbor(1'u64)),
+        )
+      )
+      writeFile(caStateDir / "meta.cbor", textOf(oldMeta))
+      when defined(windows):
+        discard winProtectPath(caStateDir, isDir = true)
+        discard winProtectPath(caStateDir / "meta.cbor", isDir = false)
+      let badStart =
+        runOnce(dExe, @["--session-dir", c2.s.dir], c2.dir, timeoutMs = 30_000 * Slow)
+      checkpoint badStart.stdout & "\n" & badStart.stderr
+      check badStart.code != 0
+
+    when defined(windows):
+      test "GRP-09 [G1127; G1129; G1135; G998; O11]: Windows host_groups + explicit plain backend works while unassigned backend, host_channels, display, and sandbox stay refused":
+        let c = newCase()
+        let bootMod =
+          hostedEntry("grp_boot", "beacon_module", probeLib, beaconRoot, "grp_boot")
+        let cfg = grpConfig(
+          groups = @[
+            makeHostGroup(
+              "win_ui",
+              members = @[memberByDigest("beacon_module", probeDigest)],
+              program = Opt.some("plain"),
+              bootstrapMember = Opt.some("grp_boot"),
+              allowRuntimeAdmission = true,
+            )
+          ],
+          extraModules = @[bootMod],
+        )
+        check c.initWith(cfg).code == 0
+        c.stock(grpCatalog, grpObjects)
+        c.addAnchor("org1", orgPub1, "logos.meter", "logos.watch", "logos.probe")
+
+        # G1129: host_channels remains strictly POSIX-only on Windows
+        var chanCfg = cfg
+        chanCfg.host_channels = Opt.some(
+          @[
+            LcnAppHostChannel(
+              name: "disp", module: "meter_module", target_module: "beacon_module"
+            )
+          ]
+        )
+        let chanPrep = prepareDaemon(
+          c.s,
+          chanCfg.encode.expect("encode"),
+          TrustFileState(file: floorTrust()),
+          pmCompanion = true,
+        )
+        check chanPrep.isErr and "POSIX" in chanPrep.error
+
+        # Live Windows 2-module scenario: solo unsandboxed backend ("plain") + grouped member ("win_ui")
+        var d = c.readyWithCatalog()
+        c.installPackage(d, "logos.meter", "1.0.0")
+        c.installPackage(d, "logos.watch", "1.0.0")
+
+        # 1. Backend created as placement: "process"; unassigned start MUST fail (G1127 / NC-P6-5)
+        let (mc, mj, mraw) = c.ctlJson(
+          "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+          "--request-key", "grp09-meter",
+        )
+        checkpoint mraw
+        check mc == 0
+        let meterInst = mj{"result"}{"instance"}.getStr
+        let unassignedStart =
+          c.ctl("module", "start", "meter_module", "--instance", meterInst)
+        checkpoint unassignedStart.stdout & "\n" & unassignedStart.stderr
+        check unassignedStart.code != 0
+
+        # G1129: configure-install with host-channel refused on Windows
+        let badChan = c.ctl(
+          "module", "configure-install", "meter_module", "--instance", meterInst,
+          "--host-program", "plain", "--host-channel", "disp:beacon_module",
+        )
+        check badChan.code != 0 and "POSIX" in (badChan.stdout & badChan.stderr)
+
+        # G1135: logos-core-nim.display refused on Windows (process placement / no display sandbox)
+        let badDisp = c.ctl(
+          "permissions", "set", meterInst, "--permission", "logos-core-nim.display"
+        )
+        check badDisp.code != 0
+
+        # Assign explicit "plain" host program + host-ambient to Windows unsandboxed backend (O11)
+        let (cfgCode, _, cfgRaw) = c.ctlJson(
+          "module", "configure-install", "meter_module", "--instance", meterInst,
+          "--host-program", "plain", "--permission", "logos-core-nim.host-ambient",
+        )
+        checkpoint cfgRaw
+        check cfgCode == 0
+        check c.ctlJson("module", "start", "meter_module", "--instance", meterInst)[0] ==
+          0
+        check c.waitState(meterInst, "ready")
+
+        # 2. Second package module admitted to shared Windows host group "win_ui"
+        let (wc, wj, wraw) = c.ctlJson(
+          "module", "create", "watch_module", "--package", "logos.watch@1.0.0",
+          "--request-key", "grp09-watch",
+        )
+        checkpoint wraw
+        check wc == 0
+        let watchInst = wj{"result"}{"instance"}.getStr
+        let watchStateId = c.moduleOf(watchInst){"state_assignment"}.getStr
+        check watchStateId.len > 0
+        let watchStateDir = c.s.modulesDir / watchStateId
+        check ensurePrivateDir(watchStateDir).isOk
+        let meterSchema = encodeCbor(
+          schemaResponse(meterSet, meterSet.primary.root).expect("meter schema")
+        )
+        writeFile(
+          watchStateDir / "watch.cmd",
+          hexOf(meterRoot) & "\n" & hexOf(meterSchema) & "\nnoopen\n",
+        )
+        let (admCode, _, admRaw) = c.ctlJson(
+          "group",
+          "admit",
+          "win_ui",
+          "watch_module",
+          "--instance",
+          watchInst,
+          "--signer",
+          hexOf(orgPub1),
+        )
+        checkpoint admRaw
+        check admCode == 0
+        check c.ctlJson(
+          "permissions", "set", watchInst, "--permission", "logos-core-nim.host-ambient"
+        )[0] == 0
+        check c.ctlJson("module", "start", "beacon_module", "--instance", "grp_boot")[0] ==
+          0
+        check c.waitState("grp_boot", "ready")
+        check c.ctlJson("module", "start", "watch_module", "--instance", watchInst)[0] ==
+          0
+        check c.waitState(watchInst, "ready")
+
+        let gLive = c.groupInfoOf("win_ui")
+        check gLive != nil and gLive{"host_alive"}.getBool
+        check gLive{"live_members"}.getElems.len == 2
+
+        # Stop group cleanly and clear backend install
+        let (sgCode, sgJ, sgRaw) = c.ctlJson("group", "stop", "win_ui")
+        checkpoint sgRaw
+        check sgCode == 0 and sgJ{"result"}{"host_ended"}.getBool
+        check c.ctlJson("module", "stop", "meter_module", "--instance", meterInst)[0] ==
+          0
+        check c.waitState(meterInst, "unloaded")
+        check c.ctlJson("module", "clear-install", "meter_module")[0] == 0
+        check c.ctlJson("module", "retire", meterInst)[0] == 0
+        check c.ctlJson("clear-package-pin", "meter_module")[0] == 0
+
+        # G998: sandbox placement refused on Windows (unsupported-strategy)
+        let (sc, sj, sraw) = c.ctlJson(
+          "module", "create", "meter_module", "--package", "logos.meter@1.0.0",
+          "--placement", "sandbox", "--request-key", "grp09-meter-sbx",
+        )
+        checkpoint sraw
+        if sc == 0:
+          let sbInst = sj{"result"}{"instance"}.getStr
+          let sbStart = c.ctl("module", "start", "meter_module", "--instance", sbInst)
+          checkpoint sbStart.stdout & "\n" & sbStart.stderr
+          check sbStart.code != 0
+        else:
+          check sc != 0
+        c.stop(d)
+else:
+  import unittest2
+  suite "logosd host groups (unsupported platform)":
+    test "host_groups requires POSIX or Windows":
+      skip()

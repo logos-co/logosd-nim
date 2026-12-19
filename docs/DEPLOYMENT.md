@@ -1,5 +1,8 @@
 # logosd deployment profile (BCP §5.4)
 
+> [!WARNING]
+> **Provisional Spec Overlay (`D32` — `shared-module-host`):** `v0.7.0-rc` builds on published specs at `6cac8335` plus `logos-sdk-common`'s provisional overlay `spec/overlay/shared-module-host.patch`. Builds from `master` do **not** conform to the published `6cac8335` contracts until the spec owner accepts the amendment; conformant `6cac8335` builds live on `release/v0.6.x`. See [SPEC-STATUS.md](SPEC-STATUS.md). **Clean start (`Q-E` Option 1, `G1247`):** pre-overlay `v0.6.x` Capability Authority state stores fail closed on open (`meta.cbor` contract-root mismatch); start a clean session and upgrade remote Runtime Control peers simultaneously.
+
 This page is the deployment document BOOTSTRAP-COMPOSITION-PROFILES (BCP) §5.4 asks for, for the
 deployment that `logosd` is with its documented defaults: one Runtime per user session, composed and
 started by logosd, on Linux and macOS. It also describes the Windows builds logosd runs on (M12), which the
@@ -100,6 +103,7 @@ CONFORMANCE and `conformance/`.
 | 5d | l.367 | remote Runtime enrollment | Supported | — | the remote trust input: anchors and enrollment records under one revision with its mark, administered offline by `logosctl remote trust`, applied at the next start | [§5](#5-trust-inputs) | BCP-0042 |
 | 6a | l.368 | Module Loader mappings; the `process` and `sandbox` mechanisms | Supported | — | `direct_static`, `direct_dynamic`, `hosted_dynamic` with placement `process` or `sandbox` (advertised when the startup OS sandbox probe succeeds; omitted and refused `unsupported-strategy` when unavailable); the CLI module `lcn_call` hosted (`process`) | [§6](#6-module-loader-mappings) | BCP-0043 |
 | 6b | l.368 | `container` mechanism | Not supported | — | not advertised; a request for `container` is `unsupported-strategy`; outside Tier 5 (D16) | [§6](#6-module-loader-mappings) | BCP-0043 |
+| 6c | AMEND §5.2, §5.4 | shared module host groups (`host_groups`), UI-view isolation, and shared-failure recovery | Supported | — | POSIX and Windows (`host_groups: true` on Linux, macOS, and Windows; `G1311`–`G1314`); `basecamp_view` and `ui_views.intents` unconditionally refused offline & online (`BCP-A001`); single-owner `GroupRecoveryCoordinator` with `bootstrap-only`, `bootstrap-then-serial` canary quarantine, `bootstrap-then-all`, or `disabled` | [§6](#6-module-loader-mappings) | BCP-A001 |
 | 7 | l.369 | permission definitions, constraint mappings, enforcers | Supported | — | default `logos-core-nim.permission-profile.v1` (`host-ambient`, Runtime admission); opt-in `logos-core-nim.permission-profile.v2` adds six OS-enforced sandbox permissions (`fs-read`, `fs-write`, `net-outbound`, `net-listen`, `process-spawn`, `resources`) for `placement: "sandbox"` (`CAP-0084`) | [§7](#7-permission-definitions) | BCP-0044 |
 | 8a | l.370 | isolation and process behaviour | Supported | — | separate address spaces for hosted modules, the CLI module included; one OS user, a process group per host; under `placement: "sandbox"` the Module Host confines itself before it loads the module's library (core's tests show the order; logosd's do not) | [§8](#8-isolation-and-the-data-path) | BCP-0045 |
 | 8b | l.370 | filesystem, network, process and resource controls under `placement: "sandbox"` | Supported | — | on Linux and macOS, under `placement: "sandbox"` with `permission-profile.v2`, the Module Host's OS confinement (Landlock, seccomp and rlimits; Seatbelt and rlimits) denies by default; logosd's suite tests default deny for reading, writing and a Unix connect, and one `fs-read` grant; a v2 grant also needs an authority rule the operator writes; not confined on Linux at this revision: signals below Landlock ABI 6, metadata changes by path, terminal input injection; no `sandbox` on Windows | [§8](#8-isolation-and-the-data-path) | BCP-0045 |
@@ -441,7 +445,17 @@ Items 6a and 6b. The Loader is built in, `direct_static`, bound first, never con
   `unsupported-strategy` (`LDR-0067`) without loading module code.
 - `container` is never advertised. A descriptor naming it is refused with `unsupported-strategy`
   before any artifact is read (L l.377); this Runtime never selects another strategy in its place.
-- `force_release` is never advertised.
+- `force_release: true` is advertised whenever `hosted_dynamic` is active (`[AMEND LOADER §4]`, `C3`);
+  `host_groups: true` is advertised on POSIX and Windows (Linux, macOS, and Windows; `G1311`–`G1314`).
+  `host_channels` remains POSIX-only (`G1129`).
+- **Shared module host groups (`host_groups`, `[AMEND BCP §5.2]`, `[AMEND BCP §5.4]`, `G1240`–`G1249`, `G1311`–`G1314`):**
+  on POSIX and Windows, operators may group compatible `placement: "process"` modules into one shared
+  `logos-module-host` process (see [DAEMON.md](DAEMON.md) §7d). UI-view isolation (`BCP-A001`, `[AMEND BCP §5.4]`)
+  unconditionally refuses `basecamp_view` and any configured `ui_views.intents.module` from every host
+  group. Shared-failure recovery is owned by `logosd`'s single-owner `GroupRecoveryCoordinator`
+  (`bootstrap-only`, `bootstrap-then-serial` with `settle_ms` canary attribution and durable
+  quarantine in `state/host-groups.cbor`, `bootstrap-then-all`, or `disabled`), suppressing
+  `lcn_orchestrator` retry on every configured group member (including `disabled`, `D2-C4`).
 - The strategy is required in every entry: logosd chooses none. `logosctl init --print-template`
   writes `hosted_dynamic` with placement `process` for operator modules.
 
@@ -503,9 +517,19 @@ tests show that order; logosd's do not.
   signals, below Landlock ABI 6 (kernels before 6.12), so a sandboxed module can signal any process of
   logosd's user; changes of file metadata by path (`chmod`, `chown`, extended attributes, times) and
   `stat` of any path; and input injected into a terminal logosd was started on (`TIOCSTI`).
-- **Windows.** No `sandbox` placement is claimed there. Its confinement (AppContainer and a Job Object)
-  has no passing live test (logosd's `test_daemon_sandbox` has been red on Windows since `ca32ede`), and
-  the Track B fixes stop offering it until one passes.
+- **Windows — unsandboxed execution (`O11`, `G998`, `G1127`, `G1135`).** No `sandbox` placement is
+  claimed on Windows (`G998`), and `logos-core-nim.display` (`G1135`) and `host_channels` (`G1129`) are
+  refused there. Its confinement (AppContainer and a Job Object) has no passing live test (logosd's
+  `test_daemon_sandbox` has been red on Windows since `ca32ede`), and the Track B fixes stop offering
+  it until one passes. Consequently, on Windows every hosted native module — including third-party
+  package-backed backends and `host_groups` members — runs under `placement: "process"` with
+  `logos-core-nim.host-ambient` (and an explicit `host_program` assignment such as `"plain"` when
+  `runtime.require_host_assignment` is active, `G1127`) **unsandboxed under the current Windows user
+  account**. `logosd` does **not** enforce OS-level filesystem, network, process, or resource
+  restrictions on Windows: a `process`-placed module can read and write the user's files, access the
+  network, inspect or signal other processes of the same user, and reach `logosd`'s own session files.
+  Installers and operators deploying third-party Windows modules must surface this plain-words notice
+  before enabling execution (`O11`).
 
 **Not supported (8c).** Placement `process` is a separate address space, **not a sandbox** (DECISIONS
 G265): a `process`-placed hosted module has the filesystem, network, device, process and credential
@@ -877,6 +901,13 @@ preparation phase's 1 to 600,000:
   for one call (storage_module's longest is 180 s at its defaults), so it catches a provider that broke
   its bound; availability comes from the provider's `unavailable`, never from the deadline
   ([PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md) §4).
+- **Shared module host group waits (`G1244`, `G1245`, `[AMEND BCP §5.4]`):** `logosctl group stop`
+  defaults to a 30 s drain deadline (1 s..300 s) across non-bootstrap members first and
+  `bootstrap_member` last, invoking `runtimeForceStopHostGroup` on `--force` or deadline expiry.
+  Group recovery defaults (`daemon_config.cddl` `host_groups[].recovery`): `mode: "bootstrap-only"`
+  when `bootstrap_member` is set (else `"bootstrap-then-serial"`), `settle_ms: 5000`,
+  `crash_window_ms: 60000`, `max_group_restarts: 5`, `quarantine_after: 2`,
+  `backoff_initial_ms: 1000`, `backoff_max_ms: 30000`.
 - **A payload module's figures** (its stop time, the shutdown grace its profile sets) are in §26.
 - **Large packages and `logosctl --timeout`:** a maximal install or update passes the default 65 s on every host,
   and its client `TIMEOUT` leaves the outcome unknown (§12, "A large reply's passes").
@@ -1045,7 +1076,13 @@ Items 18a–18c and 19.
     selection names (`held-packages`), unless given `--even-if-held`. That is the shell's guard, not a
     boundary: a raw `logosctl call package_manager remove_package` still removes the version. Then the
     instance's next start fails, and a UI app's pair shows not usable in `view-pairs`; installing the same
-    version again (the approved build) recovers both. `reload-package-trust` and `reload-package-catalog` replace the Package Manager's protected
+    version again (the approved build) recovers both. `logosctl group admit`, `remove`, `stop`, `ls`,
+    and `clear-quarantine` administer generic POSIX host groups (`state/host-groups.cbor`, mode `0600`;
+    [DAEMON.md](DAEMON.md) §7d) within offline `host_groups` definitions; runtime admission requires
+    `allow_runtime_admission: true`, `allow_runtime_pins: true`, an active `placement: "process"` pin,
+    and cryptographic SLH-DSA signer verification against the installed package record, and protects
+    admitted packages in `held-packages`. `reload-package-trust` and `reload-package-catalog` replace
+    the Package Manager's protected
     input (§2, "Online replacement").
   - **The `lcn_call` socket** ([DAEMON.md](DAEMON.md) §7a): provider calls under `lcn_call`'s grants only.
   - **The `ui_views` sockets administer nothing.** `basecamp_shell` has the route methods of Runtime
@@ -1451,7 +1488,8 @@ The values `tests/test_deployment.nim` checks against the code. Times are millis
     "hosted_placements": ["process"],
     "conditional_placements": ["sandbox"],
     "unsupported_placements": ["container"],
-    "force_release": false
+    "force_release": true,
+    "host_groups": true
   },
   "transport": {
     "local_profile": "logos.local.unix-stream",

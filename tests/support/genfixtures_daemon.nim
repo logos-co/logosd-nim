@@ -107,6 +107,8 @@ const
   packagePinsPrimary* = "logos_daemon/package_pins.cddl"
   moduleInstallTypesPath* = "logos_daemon/module_install_types.nim"
   moduleInstallPrimary* = "logos_daemon/module_install.cddl"
+  hostGroupsTypesPath* = "logos_daemon/host_groups_types.nim"
+  hostGroupsPrimary* = "logos_daemon/host_groups.cddl"
   viewPairsTypesPath* = "logos_daemon/ui_views/view_pairs_types.nim"
   viewPairsPrimary* = "logos_daemon/ui_views/view_pairs.cddl"
 
@@ -155,6 +157,18 @@ proc generatedModuleInstallTypes*(): Result[string, string] =
     nimModule(
       set,
       NimOptions(importPrefix: CommonImportRoot, schemaAccessor: "moduleInstallSchema"),
+      false,
+    )
+  except IOError as e:
+    err(e.msg)
+
+proc generatedHostGroupsTypes*(): Result[string, string] =
+  ## Durable runtime host-group store (D2; G1241), for `logos_daemon/hostgroups.nim`.
+  try:
+    let set = ?acceptContractSet(readFile(hostGroupsPrimary), [], [], AcceptOptions())
+    nimModule(
+      set,
+      NimOptions(importPrefix: CommonImportRoot, schemaAccessor: "hostGroupsSchema"),
       false,
     )
   except IOError as e:

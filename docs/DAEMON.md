@@ -1,5 +1,8 @@
 # logosd and logosctl
 
+> [!WARNING]
+> **Provisional Spec Overlay (`D32` — `shared-module-host`):** `v0.7.0-rc` builds on published specs at `6cac8335` plus `logos-sdk-common`'s provisional overlay `spec/overlay/shared-module-host.patch`. See [SPEC-STATUS.md](SPEC-STATUS.md). **Clean start (`Q-E` Option 1, `G1247`):** the Capability Authority contract root changed (`tests/facts/daemon.tsv` `daemon.authority`); pre-overlay `v0.6.x` CA state stores fail closed on open and remote Runtime Control peers must be upgraded simultaneously.
+
 `logosd` hosts one Logos Runtime as a long-running process for one user; `logosctl` is its shell.
 For a high-level architectural overview with diagrams and end-to-end walkthroughs of all `logosd-nim` subsystems, see [ARCHITECTURE.md](ARCHITECTURE.md).
 This page is the daemon's chapter of the deployment documentation (BOOTSTRAP-COMPOSITION-PROFILES,
@@ -164,6 +167,7 @@ lcn.daemon_config = {
   ? host_program_assignments: [* lcn.app_host_program_assignment],
   ? host_channels: [* lcn.app_host_channel],
   ? resource_folders: [* lcn.app_resource_folder],
+  ? host_groups: [* lcn.dc_host_group],
   ? test_hooks: lcn.dc_test_hooks,
 }
 
@@ -486,6 +490,32 @@ lcn.dc_remote_node = {
 }
 
 lcn.dc_remote_signing = "logosd" / "key-holder" / "process-copy"
+
+; [AMEND LOADER §6.1, RUNTIME §5.3, BCP §5.4; G1240]
+; Generic protected host-group definition in daemon-config (POSIX only in Phase 4).
+; Reuses lcn.app_host_group_member and lcn.app_permission_setting from host_config.cddl.
+lcn.dc_host_group = {
+  name: tstr .size (1..128),
+  placement: "process",
+  ? program: tstr .size (1..64),
+  ? controls: [* lcn.app_permission_setting],
+  ? bootstrap_member: lcn.app_instance_id,
+  members: [* lcn.app_host_group_member],
+  ? allow_solo_fallback: bool,
+  ? allow_runtime_admission: bool,
+  ? recovery: lcn.dc_group_recovery,
+}
+
+; [AMEND BCP §5.4; G1245, G1246] Shared-failure recovery policy for one host group.
+lcn.dc_group_recovery = {
+  mode: "bootstrap-only" / "bootstrap-then-serial" / "bootstrap-then-all" / "disabled",
+  ? settle_ms: uint32,
+  ? crash_window_ms: uint32,
+  ? max_group_restarts: uint32,
+  ? quarantine_after: uint32,
+  ? backoff_initial_ms: uint32,
+  ? backoff_max_ms: uint32,
+}
 ```
 
 The rules named `lcn.app_*` and `lcn.ap_*` are the host configuration's and the authority policy's, and
@@ -612,7 +642,11 @@ default configuration they are, one per line (S1–S5; S6–S8 below come with `
 - **S2** (the next three): the orchestrator may call the Runtime Control methods it needs, subscribes to
   no event it does not use, and may start the instances in its start list (here `authority` and
   `logosctl`; an operator `orchestration.start` adds its instances, and an enabled restart policy adds
-  `stop`), with `logos-core-nim.host-ambient`.
+  `stop`), with `logos-core-nim.host-ambient`. When `host_groups` is non-empty (`G1241`, `D2-C1`),
+  `compose()` attaches the sorted list of configured group names as `host_groups` to S2's `starts` and
+  `stops` allow rules and to S3's `["start", "stop"]` allow rule. Every `deny` rule (**S4**, **S5**,
+  **S7**, **S16**) and **S19** (`sandbox`) omits `host_groups` so denies match both solo and grouped
+  execution requests unconditionally and sandboxed instances cannot join a host group.
   With `orchestration.preparations` (§7, §13; DECISIONS G568, G562), S2 also lets the orchestrator
   call `describe_provider`, `establish_route` and `close_route` (core's `PreparationRcMethods`), and
   adds one rule per entry, after the stop rule, on the contract the entry resolves to (its own
@@ -1544,7 +1578,12 @@ lcn.ctl_command =
   lcn.ctl_configure_install_command /
   lcn.ctl_clear_install_command /
   lcn.ctl_install_config_command /
-  lcn.ctl_grant_provider_access_command
+  lcn.ctl_grant_provider_access_command /
+  lcn.ctl_admit_group_member_command /
+  lcn.ctl_remove_group_member_command /
+  lcn.ctl_stop_group_command /
+  lcn.ctl_host_groups_command /
+  lcn.ctl_clear_group_quarantine_command
 
 lcn.ctl_info_command = { op: "daemon-info" }
 
@@ -1650,6 +1689,42 @@ lcn.ctl_grant_provider_access_command = {
   ? actions: [* lcn.ctl_grant_provider_action],
   ? describe_provider: bool,
   ? contracts: [* bstr .size 32],
+}
+
+; Generic host-group runtime admission, teardown, status, and quarantine commands (D2; G1243, G1244, G1246).
+lcn.ctl_admit_group_member_command = {
+  op: "admit-group-member",
+  group: tstr .size (1..128),
+  module: tstr .size (1..64),
+  signer: bstr .size 48,
+  ? instance: tstr .size (1..128),
+  ? expected_manifest_root: bstr .size 32,
+}
+
+lcn.ctl_remove_group_member_command = {
+  op: "remove-group-member",
+  group: tstr .size (1..128),
+  module: tstr .size (1..64),
+  ? signer: bstr .size 48,
+  ? stop_removed: bool,
+}
+
+lcn.ctl_stop_group_command = {
+  op: "stop-group",
+  group: tstr .size (1..128),
+  ? force: bool,
+  ? deadline_ms: uint32,
+}
+
+lcn.ctl_host_groups_command = {
+  op: "host-groups",
+  ? group: tstr .size (1..128),
+}
+
+lcn.ctl_clear_group_quarantine_command = {
+  op: "clear-group-quarantine",
+  group: tstr .size (1..128),
+  ? instance: tstr .size (1..128),
 }
 
 lcn.ctl_rc_command = {
@@ -1816,6 +1891,84 @@ lcn.ctl_grant_provider_access_result = {
   consumer: tstr .size (1..128),
   provider: tstr .size (1..128),
   grants: [* tstr .size (1..128)],
+}
+
+lcn.ctl_admit_group_member_result = {
+  group: tstr .size (1..128),
+  module: tstr .size (1..64),
+  signer: bstr .size 48,
+  already_admitted: bool,
+  store_revision: uint64,
+  runtime_group_revision: uint64,
+  restart_required: bool,
+}
+
+lcn.ctl_remove_group_member_result = {
+  group: tstr .size (1..128),
+  module: tstr .size (1..64),
+  removed: bool,
+  store_revision: uint64,
+  runtime_group_revision: uint64,
+  stopped_instances: [* tstr .size (1..128)],
+}
+
+lcn.ctl_stop_group_result = {
+  group: tstr .size (1..128),
+  stopped: [* tstr .size (1..128)],
+  forced: bool,
+  host_ended: bool,
+}
+
+lcn.ctl_host_groups_result = {
+  store_revision: uint64,
+  groups: [* lcn.ctl_host_group_info],
+}
+
+lcn.ctl_host_group_info = {
+  name: tstr .size (1..128),
+  ? program: tstr .size (1..64),
+  ? bootstrap_member: tstr .size (1..128),
+  allow_solo_fallback: bool,
+  allow_runtime_admission: bool,
+  recovery_mode: "bootstrap-only" / "bootstrap-then-serial" / "bootstrap-then-all" / "disabled",
+  definition_revision: uint64,
+  host_alive: bool,
+  host_generation: uint64,
+  ? host_pid: uint32,
+  exhausted: bool,
+  offline_members: uint32,
+  runtime_admissions: [* lcn.ctl_host_group_admission_info],
+  live_members: [* lcn.ctl_host_group_live_member],
+  quarantined: [* lcn.ctl_host_group_quarantine_info],
+}
+
+lcn.ctl_host_group_admission_info = {
+  module: tstr .size (1..64),
+  signer: bstr .size 48,
+  ? package: tstr .size (1..128),
+  ? version: tstr .size (1..128),
+}
+
+lcn.ctl_host_group_live_member = {
+  instance: tstr .size (1..128),
+  module: tstr .size (1..64),
+  state: tstr .size (1..32),
+  realization_live: bool,
+  pending_force: bool,
+}
+
+lcn.ctl_host_group_quarantine_info = {
+  instance: tstr .size (1..128),
+  module: tstr .size (1..64),
+  crashes_attributed: uint32,
+  quarantined_at_ms: uint64,
+  reason: tstr .size (1..512),
+}
+
+lcn.ctl_clear_group_quarantine_result = {
+  group: tstr .size (1..128),
+  cleared: uint32,
+  exhausted_reset: bool,
 }
 ```
 
@@ -2489,8 +2642,9 @@ Besides one Runtime Control call per command (§7), the `logosctl` instance serv
   - `view-pairs` (with `ui_views`; G975): the UI apps' view pairs as this run sees them, each with its
     view's socket path and whether that view may start (§7c).
   - `held-packages` (G1034): the installed versions a durable package pin, a durable module install
-    `resource_package`, or an instance's retained selection names, which `logosctl package remove|update`
-    refuses to take away (§7c).
+    `resource_package`, a durable runtime host-group admission (`state/host-groups.cbor`, `G1242`), or
+    an instance's retained selection names, which `logosctl package remove|update` refuses to take away
+    (§7c, §7d).
   - `configure-module-install`, `clear-module-install`, and `module-install-config` (Phase 2 Step D1):
     generic per-module install bindings persisted in `<session>/state/module-install-config.cbor`
     (mode `0600`, `logos-core-nim.module-install-config.v1`). `configure-module-install` requires target
@@ -2561,6 +2715,77 @@ lcn.module_install_peer = {
   - When either write fails or the swap is refused, the previous input stays in force: logosd starts
     `package_manager` again with it, and the error reply says whether it is running again or left
     stopped.
+
+  - `admit-group-member`, `remove-group-member`, `stop-group`, `host-groups`, and
+    `clear-group-quarantine` (Phase 4 Step D2; `G1240`–`G1246`, extended to Windows in Phase 6 `G1311`–`G1314`): generic
+    shared-module-host group management backed by `<session>/state/host-groups.cbor` (mode `0600`,
+    `logos-core-nim.host-groups.v1`; §7d).
+
+```cddl
+; logos-core-nim.host-groups.v1: logosd's durable runtime host-group admissions,
+; shared-failure recovery accounting, and quarantine records (G1241, G1246;
+; RUNTIME §10.1 l.3648; AMEND BCP §5.4). Mode 0600, atomic write + fsync.
+
+lcn.host_groups_store = {
+  format: "logos-core-nim.host-groups.v1",
+  revision: uint64,
+  admissions: [* lcn.host_group_admission],
+  ? recovery_episodes: [* lcn.host_group_episode],
+  ? quarantined: [* lcn.host_group_quarantine],
+}
+
+; Strictly ascending by (group, module, signer).
+; Runtime admission admits ONLY verified package-backed modules by SLH-DSA-SHA2-192s
+; 48-byte signer key — never bootstrap_digest (offline-only in daemon-config).
+lcn.host_group_admission = {
+  group: tstr .size (1..128),
+  module: tstr .size (1..64),
+  signer: bstr .size 48,
+  ? package: lcn.host_group_package,
+  requested_by: lcn.host_group_peer,
+  admitted_at_ms: uint64,
+}
+
+lcn.host_group_package = {
+  package: tstr .size (1..128),
+  version: tstr .size (1..128),
+}
+
+lcn.host_group_peer = {
+  uid: uint32,
+  pid: int32,
+}
+
+; Durable shared-failure retry accounting (survives daemon/orchestrator restart, RUN-0686).
+lcn.host_group_episode = {
+  group: tstr .size (1..128),
+  crash_timestamps_ms: [* uint64],
+  consecutive_crashes: uint32,
+  bootstrap_crashes: uint32,
+  ? last_recover_at_ms: uint64,
+  exhausted: bool,
+  suspects: [* lcn.host_group_suspect],
+}
+
+lcn.host_group_suspect = {
+  instance: tstr .size (1..128),
+  module: tstr .size (1..64),
+  attributed_crashes: uint32,
+  co_present_crashes: uint32,
+}
+
+; Durable quarantine record (G1246): suppresses automatic recovery of a repeatedly
+; crashing non-bootstrap member until operator clears quarantine or manually starts
+; it cleanly past settle_ms.
+lcn.host_group_quarantine = {
+  group: tstr .size (1..128),
+  instance: tstr .size (1..128),
+  module: tstr .size (1..64),
+  crashes_attributed: uint32,
+  quarantined_at_ms: uint64,
+  reason: tstr .size (1..512),
+}
+```
 
 ## 7c. Per-app UI views (`basecamp_shell` and the view instances)
 
@@ -2811,6 +3036,71 @@ lcn.view_pair = {
 
 lcn.view_pair_state = "creating" / "ready" / "removing"
 ```
+
+## 7d. Generic shared module host groups (`host_groups`, `logosctl group`, and `[AMEND BCP §5.4]`)
+
+On POSIX and Windows platforms (Linux, macOS, and Windows; `G1240`, `G1311`–`G1314`), operators may
+declare generic `host_groups` in `daemon_config.cddl` (`G1240`) to run a set of compatible
+`placement: "process"` modules inside one shared `logos-module-host` process (`[AMEND RUNTIME §5.3]`).
+Each group declares its `name`, optional `program` (a named `runtime.host_programs` entry),
+`controls` (restricted to `logos-core-nim.host-ambient` `{}`), optional `bootstrap_member` instance
+id, offline `members` (each carrying exclusively a 48-byte `signer` or 32-byte `bootstrap_digest`),
+`allow_solo_fallback`, `allow_runtime_admission` (requires `package_manager.allow_runtime_pins`),
+and `recovery` policy (`G1245`).
+
+- **Windows unsandboxed execution (`O11`, `G998`, `G1127`, `G1129`, `G1135`):** Windows supports
+  `host_groups` (`placement: "process"`) with Job Object containment (`G1312`), while `sandbox`
+  placement (`G998`), `logos-core-nim.display` (`G1135`), and `host_channels` (`G1129`) remain
+  refused on Windows. On Windows, both solo native backends (including third-party packages assigned
+  explicitly to a `"plain"` host program under `require_host_assignment`, `G1127`) and `host_groups`
+  members run **unsandboxed under the current Windows user account** with `logos-core-nim.host-ambient`;
+  `logosd` does not enforce OS-level filesystem, network, process, or resource isolation on Windows
+  until a Windows sandbox exists (see [DEPLOYMENT.md](DEPLOYMENT.md) §8).
+
+- **UI-view isolation (`BCP-A001`, `G1249`, `D2-C6`):** Reserved system modules, `basecamp_view`, and
+  any configured `ui_views.intents.module` are unconditionally refused from every host group both at
+  offline validation (`checkHostGroups`) and at runtime (`admit-group-member`).
+- **Offline + durable merge (`G1241`):** `compose()` merges offline `host_groups` with durable
+  runtime admissions in `<session>/state/host-groups.cbor` (`0600`) and fails closed on stale group
+  names, disabled `allow_runtime_admission`, or cross-group `(module, signer)` collisions.
+  `logosctl daemon config set` validates the new configuration against `state/host-groups.cbor`
+  before writing; stale admissions can be cleared offline with `logosctl group remove --offline`.
+- **Runtime admission and D1 integration (`G1242`, `G1243`, `D2-C5`):**
+  - `logosctl group admit <group> <module> --signer <hex> [--expect-commitment <hex>] [--instance <id>]`
+    requires an active `placement: "process"` package pin, verifies the 48-byte SLH-DSA signer (and
+    manifest root) against the installed package record, enforces host-program consistency, refuses
+    live/transitioning instances of `<module>`, persists `state/host-groups.cbor`, and atomically
+    updates the Runtime via `runtimeUpdateHostGroup` (rolling back on failure).
+  - Admitted group members pass `require_host_assignment` (`hasGroupHostProgram`) without a redundant
+    solo `host_program` assignment, are protected in `held-packages`, and block `clear-module-install`
+    / `clear-package-pin` until removed.
+  - `logosctl group remove <group> <module> [--signer <hex>] [--stop-removed]` allows live revocation
+    (triggering Rule 8 `authority-revoked` enforcement stops on live removed members) and optionally
+    clears retained intent with `stop_module`.
+- **Coordinated stop (`G1244`, `D2-C3`):** `logosctl group stop <group> [--deadline-ms <ms>] [--force]`
+  quiesces group recovery, stops non-bootstrap members first and `bootstrap_member` last (running
+  preparations and `undoPreparation` on non-forced refusal, with `cancelAtClose = false` once drain
+  begins), and on `--force` or deadline expiry invokes `runtimeForceStopHostGroup` so members end
+  cleanly in `unloaded` with confirmed OS reap.
+- **Shared-failure recovery (`[AMEND BCP §5.4]`, `G1245`, `G1246`, `D2-C4`):** `logosd` runs a
+  single-owner `GroupRecoveryCoordinator` wired to `runtimeSetHostGroupHook` and
+  `orchestration.setExternalRecoveryPredicate` (suppressing `lcn_orchestrator` retry on every
+  configured host-group member, including `recovery.mode == disabled`, while letting solo fallback
+  instances recover normally). An initial resync pass immediately after `runtimeStart` recovers
+  persisted `intent == requested, life == unloaded` members `bootstrap_member`-first. Supported modes:
+  - `bootstrap-only` (default when `bootstrap_member` is set): recovers only `bootstrap_member` with
+    exponential backoff (`uint64` clamped shift `0..30`).
+  - `bootstrap-then-serial` (default when `bootstrap_member` is omitted): recovers `bootstrap_member`
+    first, waits `settle_ms`, then
+    recovers each non-quarantined member one at a time waiting `settle_ms` per canary. After
+    `quarantine_after` attributed crashes, the crashing member is durably quarantined in
+    `state/host-groups.cbor` without penalizing healthy siblings or the bootstrap member; reaching
+    `max_group_restarts` (enforced `>= quarantine_after + 1`) within `crash_window_ms` marks the
+    episode `exhausted` and degrades to bootstrap-only. Clear with `logosctl group clear-quarantine`
+    or a clean manual start past `settle_ms`.
+  - `bootstrap-then-all`: recovers `bootstrap_member` first, then starts all remaining members once
+    bootstrap settles.
+  - `disabled`: no automatic recovery; operator restarts explicitly.
 
 ## 8. Administration
 

@@ -19,6 +19,8 @@ proc main() =
   echo packagePinsTypesPath
   writeFile(moduleInstallTypesPath, generatedModuleInstallTypes().get)
   echo moduleInstallTypesPath
+  writeFile(hostGroupsTypesPath, generatedHostGroupsTypes().get)
+  echo hostGroupsTypesPath
   writeFile(viewPairsTypesPath, generatedViewPairsTypes().get)
   echo viewPairsTypesPath
   writeFile(evstoreTypesPath, generatedEvstoreTypes().get)

@@ -49,7 +49,7 @@ import std/[algorithm, os, sequtils, sets, strutils, tables]
 import results
 import logos_sdk_common/cbor
 import logos_sdk_common/commitment
-import logos_sdk_common/iface/[accept, surface]
+import logos_sdk_common/iface/[accept, names, surface]
 from logos_sdk_common/cbor/encode import cmpBytes
 import logos_core/loader/contract
 from logos_sdk_common/base/hex import fromHex
@@ -69,7 +69,10 @@ import ./cli/callsettings
 import ./ui_views/viewsettings
 from ./ui_views/pairs import viewSocketPath
 from logos_core/pm/contractset import pmContractSet
-import ./[config, module_install_types, remoteexposure, session, trustfile]
+import
+  ./[
+    config, host_groups_types, module_install_types, remoteexposure, session, trustfile
+  ]
 
 when defined(posix):
   import std/posix
@@ -241,6 +244,21 @@ func execScope(targets: CborValue, actions: openArray[string]): CborValue =
     (t("actions"), texts(actions)),
   )
 
+func groupExecScope(
+    targets: CborValue, actions: openArray[string], groups: openArray[string]
+): CborValue =
+  ## [AMEND CA §3, §3.3; G1242; D2-C1] Hosted process execution scope covering
+  ## configured host groups (`modes: ["local-transport"]`, `placements: ["process"]`,
+  ## `host_groups: <sorted>`).
+  cborMap(
+    (t("kind"), t("module-execution")),
+    (t("targets"), targets),
+    (t("actions"), texts(actions)),
+    (t("modes"), texts(["local-transport"])),
+    (t("placements"), texts(["process"])),
+    (t("host_groups"), texts(groups)),
+  )
+
 func sandboxStartScope(): CborValue =
   ## [G973] A start of any local instance, by a Module Host, into `sandbox`.
   cborMap(
@@ -407,6 +425,7 @@ proc systemRules*(
     views = Opt.none(UiViewsSettings),
     sandboxStarts = false,
     profileName: string = ProfileV2,
+    hostGroupNames: openArray[string] = [],
 ): Result[seq[CborValue], string] =
   ## [G295] S1 to S5 (DAEMON.md §5), and S6 to S8 when the lcn_call instance
   ## is composed (`cli`; G345, G346). Every start rule holds its execution scope and
@@ -468,16 +487,24 @@ proc systemRules*(
       "consumer-denied", orchSubject, rcScope(newSeq[string](), Opt.some(unsubscribed))
     )
   if starts.len > 0:
-    rules.add rule(
-      "allow",
-      orchSubject,
-      execScope(subjectOf("instances", starts), ["start"]),
-      ambientScope(),
-    )
+    # [AMEND CA §3, §3.3; G1242; D2-C1] Include `host_groups` allow scope when
+    # host_groups are configured so `lcn_orchestrator` can start grouped members.
+    var startScopes =
+      @[execScope(subjectOf("instances", starts), ["start"]), ambientScope()]
+    if hostGroupNames.len > 0:
+      startScopes.add(
+        groupExecScope(subjectOf("instances", starts), ["start"], hostGroupNames)
+      )
+    rules.add rule("allow", orchSubject, startScopes)
   if stops.len > 0:
-    rules.add rule(
-      "allow", orchSubject, execScope(subjectOf("instances", stops), ["stop"])
-    )
+    # [AMEND CA §3, §3.3; G1242; D2-C1] Include `host_groups` on S2 `stops`
+    # so `lcn_orchestrator` can stop grouped members (`C3-C2`).
+    var stopScopes = @[execScope(subjectOf("instances", stops), ["stop"])]
+    if hostGroupNames.len > 0:
+      stopScopes.add(
+        groupExecScope(subjectOf("instances", stops), ["stop"], hostGroupNames)
+      )
+    rules.add rule("allow", orchSubject, stopScopes)
   # S2 [IMPL-DECISION G568]: P5's preparations (DECISIONS G562), one rule per
   # entry. A discovery names a contract and no provider, so `discover` is a
   # pattern of its own that names none (I148); `establish-route` and `call` reach
@@ -519,9 +546,13 @@ proc systemRules*(
   rules.add denyRule(
     "consumer-denied", ctlSubject, rcScope(newSeq[string](), Opt.none(seq[string]))
   )
-  rules.add rule(
-    "allow", ctlSubject, execScope(cborMap(), ["start", "stop"]), ambientScope()
-  )
+  # [AMEND CA §3, §3.3; G1242; D2-C1] S3 carries `host_groups` on its allow rule
+  # when host_groups are configured; all deny rules (S4, S5, S7, S16) omit
+  # `host_groups` so they unconditionally deny both solo and grouped execution.
+  var ctlExecScopes = @[execScope(cborMap(), ["start", "stop"]), ambientScope()]
+  if hostGroupNames.len > 0:
+    ctlExecScopes.add(groupExecScope(cborMap(), ["start", "stop"], hostGroupNames))
+  rules.add rule("allow", ctlSubject, ctlExecScopes)
   # S4: the shell cannot stop, restart, retire or reconfigure the bootstrap
   # services or its own instance; the Loader stays a denied target (P6-47).
   # A lifecycle request names its target's module, and the CA contains a
@@ -1001,10 +1032,12 @@ proc mergedPolicy*(
     views = Opt.none(UiViewsSettings),
     sandboxStarts = false,
     profileName: string = ProfileV2,
+    hostGroupNames: openArray[string] = [],
 ): Result[LcnAuthorityPolicy, string] =
   ## [G295] The operator's rules and options with the system rules, as one
   ## `lcn.authority_policy`, every array canonical.
-  var rules = ?systemRules(orch, cli, pm, prep, views, sandboxStarts, profileName)
+  var rules =
+    ?systemRules(orch, cli, pm, prep, views, sandboxStarts, profileName, hostGroupNames)
   for r in p.rules:
     rules.add(toCbor(r))
   var entries: seq[CborEntry] = @[
@@ -1722,6 +1755,7 @@ proc compose*(
     viewCompanion = ViewCompanion,
     cliCompanion = false,
     installs: openArray[LcnModuleInstallEntry] = [],
+    groupAdmissions: openArray[LcnHostGroupAdmission] = [],
 ): Result[Composition, string] =
   ## [G294] The derived host configuration. `exe` is logosd's executable, for
   ## the default `module_host` and `remote_program`; empty: none. `remote` is
@@ -1767,94 +1801,23 @@ proc compose*(
   let allowPins = c.pm.isSome and dc.package_manager.get.allow_runtime_pins.get(false)
   let enableSandboxStarts =
     (c.uiViews.isSome and profName in [ProfileV2, ProfileV3]) or allowPins
-  var policy = LcnAppPolicy(kind: LcnAppPolicyKind.Allow_all)
-  if dc.policy.kind == LcnDcPolicyKind.Capability_authority:
-    let p = dc.policy.arm_Capability_authority
-    var ca = staticModule(AuthorityInstance, AuthorityModule, AuthorityModule)
-    ca.state_assignment = Opt.some(AuthorityState)
-    modules.add(ca)
-    let merged = ?mergedPolicy(
-      p,
-      orch,
-      cliArt.isSome,
-      c.pm,
-      preparationGrants(c),
-      c.uiViews,
-      sandboxStarts = enableSandboxStarts,
-      profileName = profName,
-    )
-    policy = LcnAppPolicy(
-      kind: LcnAppPolicyKind.Capability_authority,
-      arm_Capability_authority: LcnAppPolicyARCapabilityAuthorityMap(
-        authority: AuthorityInstance,
-        policy: merged,
-        evaluation_deadline_ms: p.evaluation_deadline_ms,
-        recovery: p.recovery,
-      ),
-    )
-  for m in dc.modules.get(@[]):
-    modules.add(m)
-  var pmMark = Opt.none(string)
-  if c.pm.isSome:
-    # [G491] With neither `package_manager.artifact` nor a companion library hash,
-    # logosd cannot compose the section. logosctl, built without the hash, checks
-    # with a stand-in at the companion's place: the start decides.
-    var art = pmArtifact(c, exe)
-    if art.isNone and pmCompanion:
-      art = Opt.some(standInPmArtifact(exe))
-    if art.isNone:
-      return err(
-        "package_manager: this logosd has no Package Manager library; give " &
-          "package_manager.artifact"
-      )
-    let contract = pmContractSet().valueOr:
-      return err("package_manager: the pinned Package Manager contract: " & error)
-    modules.add(pmRecord(c.pm.get, art.get, contract.primary.root))
-    pmMark = Opt.some(PmInstance)
-  # [IMPL-DECISION G505] logosd's own composed instances, never an operator's,
-  # may take a new library hash at a start (a logosd upgrade, an override):
-  # each keeps its state and grants. Their ids are checked (`checkCli`,
-  # `checkPackageManager`), and every other fact still has to be equal.
-  var adoption: seq[string]
-  if cliArt.isSome:
-    adoption.add(CliInstance)
-  if shellComposed:
-    adoption.add(ShellInstance)
-    for b in c.uiViews.get.builtinApps:
-      adoption.add(b.view) # [G984] composed like basecamp_shell
-  if pmMark.isSome:
-    adoption.add(PmInstance)
-  var moduleHost = dc.runtime.module_host
-  if moduleHost.isNone:
-    moduleHost = defaultModuleHost(exe)
+  # [D1-C3; G1241] Merge offline host_program_assignments, resource_folders,
+  # host_channels, and host_groups with durable stores before composing policy
+  # so S2/S3 receive the authoritative configured `hostGroupNames` (`D2-C1`).
   let r = dc.runtime
-  var remoteProgram = r.remote_program
-  if c.remote.enabled and remoteProgram.isNone:
-    remoteProgram = defaultRemoteProgram(exe)
-  let protectedInputs = ?protectedInputsOf(
-    c,
-    cliArt.isSome,
-    shellComposed,
-    modules,
-    shellInput,
-    builtinInputs,
-    cliCompanion = cliCompanion and cliArt.isNone,
-  )
-  # [D1-C3] Merge offline host_program_assignments, resource_folders, and
-  # host_channels with durable module-install-config entries, failing closed on
-  # collisions, removed host_programs, non-POSIX host_channels, or
-  # require_display without ProfileV3, and omitting empty arrays.
   var definedProgs = initHashSet[string]()
   if r.host_programs.isSome:
     for p in r.host_programs.get:
       definedProgs.incl(p.name)
   let offlineMods = configuredModuleNames(dc)
   var offlineAssignMods = initHashSet[string]()
+  var assignedProgByMod = initTable[string, string]()
   var mergedAssignments: seq[LcnAppHostProgramAssignment]
   if dc.host_program_assignments.isSome:
     for e in dc.host_program_assignments.get:
       if e.instance.isNone:
         offlineAssignMods.incl(e.module)
+        assignedProgByMod[e.module] = e.program
       mergedAssignments.add(e)
   var offlineResMods = initHashSet[string]()
   var mergedResFolders: seq[LcnAppResourceFolder]
@@ -1896,6 +1859,7 @@ proc compose*(
           "module-install-config entry for " & entry.module &
             " collides with daemon-config host_program_assignments"
         )
+      assignedProgByMod[entry.module] = prog
       var a: LcnAppHostProgramAssignment
       a.module = entry.module
       a.program = prog
@@ -1960,6 +1924,181 @@ proc compose*(
         if ch.require_display.isSome:
           hc.require_display = ch.require_display
         mergedChannels.add(hc)
+
+  # [G1241; D2-C1; D2-C6] Merge offline `host_groups` with durable
+  # `state/host-groups.cbor` admissions, failing closed on stale groups,
+  # disabled `allow_runtime_admission`, collisions, or host_program mismatches.
+  var mergedHostGroups: seq[LcnAppHostGroup]
+  var hostGroupNames: seq[string]
+  var intentsMod = Opt.none(string)
+  if c.uiViews.isSome and c.uiViews.get.intents.isSome and
+      c.uiViews.get.intents.get.module.isSome:
+    intentsMod = Opt.some(c.uiViews.get.intents.get.module.get)
+  if c.hostGroups.len == 0:
+    if groupAdmissions.len > 0:
+      return err(
+        "host-groups.cbor holds runtime admissions for " & groupAdmissions[0].group &
+          ", but daemon-config defines no host_groups; remove admissions offline first"
+      )
+  else:
+    var groupIdxByName = initTable[string, int]()
+    var seenGroupMemberOwners = initTable[string, string]()
+    var membersByGroup = newSeq[seq[LcnAppHostGroupMember]](c.hostGroups.len)
+    for i, g in c.hostGroups:
+      groupIdxByName[g.name] = i
+      hostGroupNames.add(g.name)
+      for m in g.members:
+        let mk =
+          if m.signer.isSome:
+            hostGroupMemberKey(m.module, true, m.signer.get)
+          else:
+            hostGroupMemberKey(m.module, false, m.bootstrap_digest.get)
+        seenGroupMemberOwners[mk] = g.name
+        var nm: LcnAppHostGroupMember
+        nm.module = m.module
+        if m.signer.isSome:
+          nm.signer = Opt.some(m.signer.get)
+        if m.bootstrap_digest.isSome:
+          nm.bootstrap_digest = Opt.some(m.bootstrap_digest.get)
+        membersByGroup[i].add(nm)
+    for a in groupAdmissions:
+      if a.group notin groupIdxByName:
+        return err(
+          "host-groups.cbor admits " & a.module & " to host group " & a.group &
+            ", which is not defined in daemon-config; remove admissions offline first"
+        )
+      let gIdx = groupIdxByName.getOrDefault(a.group)
+      let g = c.hostGroups[gIdx]
+      if not g.allowRuntimeAdmission:
+        return err(
+          "host-groups.cbor admits " & a.module & " to host group " & a.group &
+            ", which does not enable allow_runtime_admission; remove admissions offline first"
+        )
+      if a.module.isReservedModule or a.module.startsWith(SystemPrefix):
+        return err("host-groups.cbor admission names reserved module " & a.module)
+      checkModuleName(a.module, system = false).isOkOr:
+        return err("host-groups.cbor admission " & a.module & ": " & error)
+      if intentsMod.isSome and a.module == intentsMod.get:
+        return err(
+          "host-groups.cbor admits approval presentation module " & a.module &
+            " (BCP-A001)"
+        )
+      if a.module in offlineMods:
+        return err(
+          "host-groups.cbor admission for " & a.module &
+            " collides with an offline configured module or declaration"
+        )
+      if a.signer.len != PackageSignerKeyLen:
+        return err(
+          "host-groups.cbor admission for " & a.module & ": signer must be " &
+            $PackageSignerKeyLen & " bytes"
+        )
+      let mk = hostGroupMemberKey(a.module, true, a.signer)
+      if mk in seenGroupMemberOwners:
+        return err(
+          "host-groups.cbor admission for " & a.module & " in " & a.group &
+            " collides with existing admission in " &
+            seenGroupMemberOwners.getOrDefault(mk)
+        )
+      seenGroupMemberOwners[mk] = a.group
+      if g.program.isSome and a.module in assignedProgByMod and
+          assignedProgByMod.getOrDefault(a.module) != g.program.get:
+        return err(
+          "host-groups.cbor admits " & a.module & " to group " & a.group & " (program \"" &
+            g.program.get & "\"), conflicting with host_program \"" &
+            assignedProgByMod.getOrDefault(a.module) & "\""
+        )
+      var nm: LcnAppHostGroupMember
+      nm.module = a.module
+      nm.signer = Opt.some(a.signer)
+      membersByGroup[gIdx].add(nm)
+    hostGroupNames.sort()
+    for i, g in c.hostGroups:
+      var hg: LcnAppHostGroup
+      hg.name = g.name
+      hg.placement = "process"
+      if g.program.isSome:
+        hg.program = Opt.some(g.program.get)
+      if g.controls.len > 0:
+        hg.controls = Opt.some(g.controls)
+      hg.members = membersByGroup[i]
+      if g.allowSoloFallback:
+        hg.allow_solo_fallback = Opt.some(true)
+      mergedHostGroups.add(hg)
+
+  var policy = LcnAppPolicy(kind: LcnAppPolicyKind.Allow_all)
+  if dc.policy.kind == LcnDcPolicyKind.Capability_authority:
+    let p = dc.policy.arm_Capability_authority
+    var ca = staticModule(AuthorityInstance, AuthorityModule, AuthorityModule)
+    ca.state_assignment = Opt.some(AuthorityState)
+    modules.add(ca)
+    let merged = ?mergedPolicy(
+      p,
+      orch,
+      cliArt.isSome,
+      c.pm,
+      preparationGrants(c),
+      c.uiViews,
+      sandboxStarts = enableSandboxStarts,
+      profileName = profName,
+      hostGroupNames = hostGroupNames,
+    )
+    policy = LcnAppPolicy(
+      kind: LcnAppPolicyKind.Capability_authority,
+      arm_Capability_authority: LcnAppPolicyARCapabilityAuthorityMap(
+        authority: AuthorityInstance,
+        policy: merged,
+        evaluation_deadline_ms: p.evaluation_deadline_ms,
+        recovery: p.recovery,
+      ),
+    )
+  for m in dc.modules.get(@[]):
+    modules.add(m)
+  var pmMark = Opt.none(string)
+  if c.pm.isSome:
+    # [G491] With neither `package_manager.artifact` nor a companion library hash,
+    # logosd cannot compose the section. logosctl, built without the hash, checks
+    # with a stand-in at the companion's place: the start decides.
+    var art = pmArtifact(c, exe)
+    if art.isNone and pmCompanion:
+      art = Opt.some(standInPmArtifact(exe))
+    if art.isNone:
+      return err(
+        "package_manager: this logosd has no Package Manager library; give " &
+          "package_manager.artifact"
+      )
+    let contract = pmContractSet().valueOr:
+      return err("package_manager: the pinned Package Manager contract: " & error)
+    modules.add(pmRecord(c.pm.get, art.get, contract.primary.root))
+    pmMark = Opt.some(PmInstance)
+  # [IMPL-DECISION G505] logosd's own composed instances, never an operator's,
+  # may take a new library hash at a start (a logosd upgrade, an override):
+  # each keeps its state and grants. Their ids are checked (`checkCli`,
+  # `checkPackageManager`), and every other fact still has to be equal.
+  var adoption: seq[string]
+  if cliArt.isSome:
+    adoption.add(CliInstance)
+  if shellComposed:
+    adoption.add(ShellInstance)
+    for b in c.uiViews.get.builtinApps:
+      adoption.add(b.view) # [G984] composed like basecamp_shell
+  if pmMark.isSome:
+    adoption.add(PmInstance)
+  var moduleHost = dc.runtime.module_host
+  if moduleHost.isNone:
+    moduleHost = defaultModuleHost(exe)
+  var remoteProgram = r.remote_program
+  if c.remote.enabled and remoteProgram.isNone:
+    remoteProgram = defaultRemoteProgram(exe)
+  let protectedInputs = ?protectedInputsOf(
+    c,
+    cliArt.isSome,
+    shellComposed,
+    modules,
+    shellInput,
+    builtinInputs,
+    cliCompanion = cliCompanion and cliArt.isNone,
+  )
   let reqHostAssign = effectiveRequireHostAssignment(dc)
   var app = LcnAppConfig(
     runtime: LcnAppRuntime(
@@ -2012,6 +2151,10 @@ proc compose*(
       if mergedResFolders.len > 0: Opt.some(mergedResFolders)
       else: Opt.none(seq[LcnAppResourceFolder])
     ),
+    host_groups: (
+      if mergedHostGroups.len > 0: Opt.some(mergedHostGroups)
+      else: Opt.none(seq[LcnAppHostGroup])
+    ),
   )
   if dc.call_audit.isSome:
     let a = dc.call_audit.get
@@ -2035,12 +2178,14 @@ proc prepareDaemon*(
     remote = Opt.none(RemoteSeen),
     pmCompanion = PmCompanion,
     installs: openArray[LcnModuleInstallEntry] = [],
+    groupAdmissions: openArray[LcnHostGroupAdmission] = [],
 ): Result[Prepared, string] =
   ## DAEMON.md §3's checks 1 to 5 on daemon-config bytes, before anything
   ## starts; `logosctl daemon config check` runs the same. `remote` is what
   ## the start read of the remote inputs (G408), passed on to the remote
   ## processes. `pmCompanion` as for `compose`. `installs`: validated durable
   ## `state/module-install-config.cbor` entries merged before `parseHostConfig`.
+  ## `groupAdmissions`: validated durable `state/host-groups.cbor` admissions.
   let dc = ?decodeDaemonConfig(bytes)
   let c = ?checkDaemonConfig(dc, trust, hooksBuild, checkKey)
   let viewComp = if pmCompanion and not PmCompanion: true else: ViewCompanion
@@ -2055,6 +2200,7 @@ proc prepareDaemon*(
     viewCompanion = viewComp,
     cliCompanion = pmCompanion and not PmCompanion,
     installs = installs,
+    groupAdmissions = groupAdmissions,
   )
   let hc = parseHostConfig(AppConfigFormat, comp.bytes).valueOr:
     return err("the derived host configuration is refused: " & error.message)

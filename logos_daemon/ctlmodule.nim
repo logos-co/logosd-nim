@@ -51,7 +51,7 @@
 
 {.push raises: [], gcsafe.}
 
-import std/[algorithm, atomics, locks, monotimes, os, sets, strutils, times]
+import std/[algorithm, atomics, locks, monotimes, os, sets, strutils, tables, times]
 import results
 import logos_sdk_common/abi/[checks, types]
 import logos_sdk_common/base/[entry, perthread, testhooks]
@@ -66,12 +66,15 @@ from logos_core/orchestration import
 from logos_core/permissions import HostAmbient, HostAmbientConstraints, ProfileV3
 from logos_core/runtime/host import
   runtimeSetHostProgram, runtimeSetHostChannel, runtimeRemoveHostChannel,
-  runtimeSetResourceFolder
-from logos_core/runtime/plumbing import InstanceHandoffInfo, isValidHostChannelName
+  runtimeSetResourceFolder, runtimeUpdateHostGroup, runtimeHostGroupStatus,
+  runtimeForceStopHostGroup
+from logos_core/runtime/plumbing import
+  EngineError, InstanceHandoffInfo, isValidHostChannelName, HostGroupLiveStatus,
+  ModuleState
 import
   ./[
-    config, ctlwire, hoststats, logging, logosctl_kit, moduleinstall, packagepins,
-    pmreload, preparing,
+    config, ctlwire, grouprecovery, hostgroups, hoststats, logging, logosctl_kit,
+    moduleinstall, packagepins, pmreload, preparing,
   ]
 import ./ui_views/[pairs, uiresource, viewsettings]
 
@@ -153,6 +156,8 @@ var
   handoff: Handoff
   pinManagerRef: Atomic[pointer]
   installManagerRef: Atomic[pointer]
+  hostGroupManagerRef: Atomic[pointer]
+  groupRecoveryRef: Atomic[pointer]
   pmReloaderRef: Atomic[pointer]
 
 initLock(handoffLock)
@@ -176,6 +181,26 @@ proc clearModuleInstallManager*() =
 
 proc currentModuleInstallManager(): ModuleInstallManager =
   cast[ModuleInstallManager](installManagerRef.load)
+
+proc setHostGroupManager*(mgr: HostGroupManager) =
+  ## [D2; G1241] logosd's host group manager handoff, before `runtimeStart`.
+  hostGroupManagerRef.store(cast[pointer](mgr))
+
+proc clearHostGroupManager*() =
+  hostGroupManagerRef.store(nil)
+
+proc currentHostGroupManager*(): HostGroupManager =
+  cast[HostGroupManager](hostGroupManagerRef.load)
+
+proc setGroupRecoveryCoordinator*(coord: GroupRecoveryCoordinator) =
+  ## [D2; G1245] logosd's shared-failure recovery coordinator handoff.
+  groupRecoveryRef.store(cast[pointer](coord))
+
+proc clearGroupRecoveryCoordinator*() =
+  groupRecoveryRef.store(nil)
+
+proc currentGroupRecoveryCoordinator*(): GroupRecoveryCoordinator =
+  cast[GroupRecoveryCoordinator](groupRecoveryRef.load)
 
 proc setPmReloader*(rel: PmReloader) =
   ## [IMPL-DECISION G966] logosd's online PM reloader handoff, before `runtimeStart`.
@@ -301,6 +326,9 @@ type
     idleTimeoutMs, workers: int
     queue: ptr UncheckedArray[Conn]
     qHead, qLen, inService: int
+    extCalls: int
+      ## [G1245] active external in-process RC calls (e.g. GroupRecoveryCoordinator)
+      ## awaited before `freeServer` in `stop(s)`
     reading: ptr UncheckedArray[cint]
       ## per worker: a connection awaiting a request, or -1
     serving, closing: bool
@@ -1380,6 +1408,15 @@ proc heldPackagesOf(
       let i = res.entryOf(rp.package, rp.version)
       if modName notin res.packages[i].pins:
         res.packages[i].pins.add(modName)
+  let groupMgr = currentHostGroupManager()
+  if groupMgr != nil:
+    # [D2-C5 #2; G1034] Protect installed packages admitted in state/host-groups.cbor.
+    let grpPkgs = groupMgr.heldGroupPackages().valueOr:
+      return err((ecModule, clipped("the host groups store cannot be read: " & error)))
+    for (modName, gp) in grpPkgs:
+      let i = res.entryOf(gp.package, gp.version)
+      if modName notin res.packages[i].pins:
+        res.packages[i].pins.add(modName)
   for h in res.packages.mitems:
     h.pins.sort()
     h.instances.sort()
@@ -1985,6 +2022,23 @@ proc configureModuleInstall(
     instMgr.lockInstall()
     defer:
       instMgr.unlockInstall()
+    # [G1243; D2-R1] If the module is already admitted to a host group with an
+    # explicit `program`, refuse a conflicting solo `host_program`; otherwise
+    # allow post-admission install updates (permissions, resource_folder,
+    # host_channels, or matching host_program) on `unloaded` instances.
+    let admittedGroup = currentHostGroupManager().isModuleAdmitted(cmd.module)
+    if admittedGroup.isSome and cmd.host_program.isSome:
+      let gCfg = currentHostGroupManager().findGroupConfig(admittedGroup.get)
+      if gCfg.isSome and gCfg.get.program.isSome and
+          cmd.host_program.get != gCfg.get.program.get:
+        return err(
+          (
+            ecInvalidParams,
+            "module " & cmd.module & " is admitted to host group " & admittedGroup.get &
+              " (program \"" & gCfg.get.program.get &
+              "\"), which conflicts with host_program \"" & cmd.host_program.get & "\"",
+          )
+        )
     let sess = instMgr.sessionOf
     let rt = instMgr.rtOf
     let pinOpt = pinMgr.pinOf(cmd.module).valueOr:
@@ -2172,10 +2226,12 @@ proc configureModuleInstall(
     if cmd.permissions.isSome:
       let targetInst = cmd.instance.get
       let h = handoffOpt.get
+      let groupMgr = currentHostGroupManager()
       let effectiveHasHostProg =
         cmd.host_program.isSome or
         (prevEntry.isSome and prevEntry.get.host_program.isSome) or
-        (cmd.module in offAssignMods) or (targetInst in offAssignInsts)
+        (cmd.module in offAssignMods) or (targetInst in offAssignInsts) or
+        groupMgr.hasGroupHostProgram(h.module, h.signerPublicKey)
       var seenPerms = initHashSet[string]()
       for p in cmd.permissions.get:
         if seenPerms.containsOrIncl(p.permission):
@@ -2426,6 +2482,16 @@ proc clearModuleInstall(
     instMgr.lockInstall()
     defer:
       instMgr.unlockInstall()
+    # [G1243; D2-C5] LIFO guard: refuse clearing module install while admitted to a host group.
+    let admittedGroup = currentHostGroupManager().isModuleAdmitted(cmd.module)
+    if admittedGroup.isSome:
+      return err(
+        (
+          ecNotReady,
+          "remove " & cmd.module & " from host group " & admittedGroup.get &
+            " before clearing module install",
+        )
+      )
     let sess = instMgr.sessionOf
     let rt = instMgr.rtOf
     var doc = readModuleInstallConfig(sess).valueOr:
@@ -2527,6 +2593,838 @@ proc moduleInstallConfigOf(
     res.entries.add(outEntry)
   ok(res)
 
+# Generic host-group commands (Phase 4 Step D2; G1243, G1244, G1246; D2-C3, D2-C5, D2-C6)
+
+when defined(lcnTestHooks):
+  var failNextGroupUpdate: Atomic[bool]
+
+  proc failNextGroupUpdateForTests*(enable = true) =
+    ## Test hook for GRP-04 / NC-D2-4: makes the next `runtimeUpdateHostGroup`
+    ## call inside `admitGroupMember` fail so atomic disk+snapshot rollback is tested.
+    failNextGroupUpdate.store(enable)
+
+proc allInstanceModules(s: ptr Server): Result[seq[(string, string)], string] =
+  ## Every `(instance, module)` known to the Runtime via `list_modules`.
+  var cursor = Opt.none(LogosNSRuntimeControlCursor)
+  var found: seq[(string, string)]
+  while true:
+    var req: LogosNSRuntimeControlListModulesRequest
+    if cursor.isSome:
+      req.cursor = cursor
+    let params = req.encode.valueOr:
+      return err(error)
+    let o = rcCall(s, "list_modules", params, MaxDeadlineMs, cancelAtClose = false)
+    if o.code != ecOk:
+      return err("list_modules: " & o.message.get($o.code))
+    let r = LogosNSRuntimeControlListModulesResponse.decode(o.response).valueOr:
+      return err("list_modules does not decode: " & error)
+    for m in r.modules:
+      if m.instance.isSome:
+        found.add((m.instance.get, m.module))
+    if r.next_cursor.isNone:
+      return ok(found)
+    cursor = r.next_cursor
+
+proc admitGroupMember(
+    s: ptr Server, cmd: LcnCtlAdmitGroupMemberCommand, uid: uint32, pid: int32
+): Result[LcnCtlAdmitGroupMemberResult, (ErrorCode, string)] =
+  ## [G1243; D2-C5, D2-C6] Cryptographically verified runtime host-group
+  ## admission with strict lock hierarchy (`pinGate -> installLock -> groupLock
+  ## -> PinManager.lock`), live-instance refusal, D1 host_program consistency,
+  ## and atomic rollback on Runtime refusal. Zero trusted-native list access.
+  when not (defined(posix) or defined(windows)):
+    return err(
+      (ecInvalidParams, "host_groups is only supported on POSIX and Windows platforms")
+    )
+  let groupMgr = currentHostGroupManager()
+  let instMgr = currentModuleInstallManager()
+  let pinMgr = currentPinManager()
+  if groupMgr == nil or instMgr == nil or pinMgr == nil:
+    return err((ecNotReady, "host group management is not available"))
+  if not groupMgr.allowRuntimePinsOf:
+    return err(
+      (
+        ecNotAuthorised,
+        "runtime package pins are disabled; set package_manager.allow_runtime_pins " &
+          "to true offline in daemon-config",
+      )
+    )
+  let cfgOpt = groupMgr.findGroupConfig(cmd.group)
+  if cfgOpt.isNone:
+    return err((ecInvalidParams, "unknown host group: " & cmd.group))
+  let cfg = cfgOpt.get
+  if not cfg.allowRuntimeAdmission:
+    return err(
+      (
+        ecNotAuthorised,
+        "host group " & cmd.group &
+          " does not enable allow_runtime_admission in daemon-config",
+      )
+    )
+  if cmd.module.isReservedModule or cmd.module.startsWith(SystemPrefix):
+    return err(
+      (
+        ecInvalidParams,
+        "module " & cmd.module &
+          " uses a reserved module name or prefix and cannot join a host group (BCP-A001)",
+      )
+    )
+  checkModuleName(cmd.module, system = false).isOkOr:
+    return err((ecInvalidParams, "invalid module name " & cmd.module & ": " & error))
+  # [D2-C6; BCP-A001] Approval presentation module cannot join a host group.
+  let intentsMod = groupMgr.intentsModuleOf
+  if intentsMod.len > 0 and cmd.module == intentsMod:
+    return err(
+      (
+        ecInvalidParams,
+        "approval presentation module " & cmd.module &
+          " cannot be admitted to a host group (BCP-A001)",
+      )
+    )
+  if cmd.module in groupMgr.configuredModulesOf:
+    return err(
+      (
+        ecInvalidParams,
+        "module " & cmd.module &
+          " is configured offline in daemon-config; admit it offline in host_groups",
+      )
+    )
+  if cmd.signer.len != PackageSignerKeyLen:
+    return err(
+      (
+        ecInvalidParams,
+        "signer must be a " & $PackageSignerKeyLen & "-byte SLH-DSA-SHA2-192s public key",
+      )
+    )
+  # [D2-C5 #3] Strict lock hierarchy: pinGate -> installLock -> groupLock -> PinManager.lock.
+  withLock s.pinGate:
+    ?checkCreateNotInFlight(s, cmd.module)
+    instMgr.lockInstall()
+    defer:
+      instMgr.unlockInstall()
+    groupMgr.lockGroup()
+    defer:
+      groupMgr.unlockGroup()
+    if groupMgr.isStoppingUnlocked(cmd.group):
+      return err((ecNotReady, "stop-group is currently in flight for " & cmd.group))
+    let sess = groupMgr.sessionOf
+    let rt = groupMgr.rtOf
+    # 1. Active runtime package pin in `process` placement (refuse `sandbox`).
+    let pinOpt = pinMgr.pinOf(cmd.module).valueOr:
+      return err((ecModule, "package pins cannot be read: " & error))
+    if pinOpt.isNone:
+      return err(
+        (ecInvalidParams, "module " & cmd.module & " has no active runtime package pin")
+      )
+    let pin = pinOpt.get
+    if pinPlacementText(pin.placement) != "process":
+      return err(
+        (
+          ecInvalidParams,
+          "module " & cmd.module & " is pinned with placement \"" &
+            pinPlacementText(pin.placement) &
+            "\"; host groups require placement \"process\"",
+        )
+      )
+    # 2. [D2-C5 #4] Refuse admission while any instance of `cmd.module` is live/transitioning.
+    let instances = instancesOf(s, cmd.module).valueOr:
+      return
+        err((ecModule, "instances of " & cmd.module & " cannot be listed: " & error))
+    for (instId, st) in instances:
+      if st in {
+        LogosNSRuntimeControlStateKind.Loaded, LogosNSRuntimeControlStateKind.Ready,
+        LogosNSRuntimeControlStateKind.Stopping,
+      }:
+        return err(
+          (
+            ecNotReady,
+            "stop " & instId & " before admitting " & cmd.module & " to host group " &
+              cmd.group,
+          )
+        )
+    # 3. D1 host-program consistency check.
+    let instDoc = readModuleInstallConfig(sess).valueOr:
+      return err((ecModule, "module-install-config cannot be read: " & error))
+    let instEntry = findInstallEntry(instDoc, cmd.module)
+    var effHostProg = Opt.none(string)
+    if instEntry.isSome and instEntry.get.host_program.isSome:
+      effHostProg = Opt.some(instEntry.get.host_program.get)
+    else:
+      let offProg = instMgr.offlineAssignProgramOf(cmd.module)
+      if offProg.isSome:
+        effHostProg = Opt.some(offProg.get)
+    if cfg.program.isSome:
+      if effHostProg.isSome and effHostProg.get != cfg.program.get:
+        return err(
+          (
+            ecInvalidParams,
+            "module " & cmd.module & " has conflicting host_program \"" & effHostProg.get &
+              "\" (host group " & cmd.group & " uses \"" & cfg.program.get & "\")",
+          )
+        )
+    elif instMgr.requiresHostAssignment() and effHostProg.isNone:
+      return err(
+        (
+          ecNotAuthorised,
+          "module " & cmd.module &
+            " has no host_program assignment while require_host_assignment is enabled",
+        )
+      )
+    # 4. Cryptographic 48-byte signer & manifest-root binding (G1050).
+    var handoffOpt = Opt.none(InstanceHandoffInfo)
+    if cmd.instance.isSome:
+      let targetInst = cmd.instance.get
+      let h = pinMgr.handoffOf(targetInst).valueOr:
+        return err(
+          (
+            ecInvalidParams,
+            "verified handoff of " & targetInst & " cannot be read: " & error,
+          )
+        )
+      if not h.resolved:
+        return err((ecNotReady, targetInst & "'s handoff is not verified yet"))
+      if h.module != cmd.module:
+        return err(
+          (
+            ecInvalidParams,
+            "instance " & targetInst & " belongs to module " & h.module & ", not " &
+              cmd.module,
+          )
+        )
+      handoffOpt = Opt.some(h)
+    var expectedRoot = Opt.none(seq[byte])
+    if pin.expected_manifest_root.isSome and cmd.expected_manifest_root.isSome:
+      if pin.expected_manifest_root.get != cmd.expected_manifest_root.get:
+        return err(
+          (
+            ecInvalidParams,
+            "expected_manifest_root differs from the active package pin's approved commitment",
+          )
+        )
+      expectedRoot = Opt.some(cmd.expected_manifest_root.get)
+    elif cmd.expected_manifest_root.isSome:
+      expectedRoot = Opt.some(cmd.expected_manifest_root.get)
+    elif pin.expected_manifest_root.isSome:
+      expectedRoot = Opt.some(pin.expected_manifest_root.get)
+    verifyPackageSignerForAdmission(
+      groupMgr, cmd.module, pin.package, pin.version, cmd.signer, expectedRoot,
+      handoffOpt,
+    ).isOkOr:
+      return err((ecNotAuthorised, error))
+    # 5. Cross-group collision & idempotency check.
+    let prevDoc = readHostGroupsStore(sess).valueOr:
+      return err((ecModule, "host-groups store cannot be read: " & error))
+    for og in groupMgr.groupConfigs:
+      for m in og.members:
+        if m.module == cmd.module and m.signer.isSome and m.signer.get == cmd.signer:
+          if og.name == cmd.group:
+            let stNow = runtimeHostGroupStatus(rt, cmd.group)
+            let defRev = if stNow.isOk: stNow.get.definitionRevision else: 0'u64
+            let restartReq = stNow.isOk and stNow.get.hostAlive
+            return ok(
+              LcnCtlAdmitGroupMemberResult(
+                group: cmd.group,
+                module: cmd.module,
+                signer: cmd.signer,
+                already_admitted: true,
+                store_revision: prevDoc.revision,
+                runtime_group_revision: defRev,
+                restart_required: restartReq,
+              )
+            )
+          return err(
+            (
+              ecInvalidParams,
+              "module " & cmd.module &
+                " with this signer is already admitted offline by host group " & og.name,
+            )
+          )
+    for a in prevDoc.admissions:
+      if a.module == cmd.module and a.signer == cmd.signer:
+        if a.group == cmd.group:
+          let stNow = runtimeHostGroupStatus(rt, cmd.group)
+          let defRev = if stNow.isOk: stNow.get.definitionRevision else: 0'u64
+          let restartReq = stNow.isOk and stNow.get.hostAlive
+          return ok(
+            LcnCtlAdmitGroupMemberResult(
+              group: cmd.group,
+              module: cmd.module,
+              signer: cmd.signer,
+              already_admitted: true,
+              store_revision: prevDoc.revision,
+              runtime_group_revision: defRev,
+              restart_required: restartReq,
+            )
+          )
+        return err(
+          (
+            ecInvalidParams,
+            "module " & cmd.module &
+              " with this signer is already admitted by host group " & a.group,
+          )
+        )
+    # 6. Persist atomically (0600 + fsync), push to Runtime, and roll back on error.
+    var curDoc = prevDoc
+    var adm: LcnHostGroupAdmission
+    adm.group = cmd.group
+    adm.module = cmd.module
+    adm.signer = cmd.signer
+    adm.package =
+      Opt.some(LcnHostGroupPackage(package: pin.package, version: pin.version))
+    adm.requested_by = LcnHostGroupPeer(uid: uid, pid: pid)
+    adm.admitted_at_ms = nowMsHostGroups()
+    curDoc.admissions.add(adm)
+    inc curDoc.revision
+    writeHostGroupsStore(sess, curDoc).isOkOr:
+      return err((ecModule, "failed to persist host-groups store: " & error))
+    let mergedDef = buildMergedHostGroupDef(cfg, curDoc)
+    let updRes =
+      when defined(lcnTestHooks):
+        if failNextGroupUpdate.exchange(false):
+          Result[uint64, EngineError].err(
+            EngineError(
+              code: ecModule,
+              message: "injected runtimeUpdateHostGroup failure (test hook)",
+            )
+          )
+        else:
+          runtimeUpdateHostGroup(rt, mergedDef)
+      else:
+        runtimeUpdateHostGroup(rt, mergedDef)
+    if updRes.isErr:
+      discard writeHostGroupsStore(sess, prevDoc)
+      groupMgr.refreshSnapshot(prevDoc)
+      return err((updRes.error.code, updRes.error.message))
+    groupMgr.refreshSnapshot(curDoc)
+    let stNow = runtimeHostGroupStatus(rt, cmd.group)
+    let restartReq = stNow.isOk and stNow.get.hostAlive
+    logInfo(
+      "host-group: admitted " & cmd.module & " to " & cmd.group & " (store rev " &
+        $curDoc.revision & ", runtime rev " & $updRes.get & ", restart_required=" &
+        $restartReq & ") from uid " & $uid & " pid " & $pid
+    )
+    return ok(
+      LcnCtlAdmitGroupMemberResult(
+        group: cmd.group,
+        module: cmd.module,
+        signer: cmd.signer,
+        already_admitted: false,
+        store_revision: curDoc.revision,
+        runtime_group_revision: updRes.get,
+        restart_required: restartReq,
+      )
+    )
+
+proc removeGroupMember(
+    s: ptr Server, cmd: LcnCtlRemoveGroupMemberCommand, uid: uint32, pid: int32
+): Result[LcnCtlRemoveGroupMemberResult, (ErrorCode, string)] =
+  ## [G1243; D2-C5 #3 & #4] Removes runtime admission(s) from
+  ## `state/host-groups.cbor` and calls `runtimeUpdateHostGroup` (exercising
+  ## Rule 8 `authority-revoked` enforcement stop on live removed members).
+  ## When `stop_removed: true`, also sends `stop_module` to clear retained intent.
+  when not (defined(posix) or defined(windows)):
+    return err(
+      (ecInvalidParams, "host_groups is only supported on POSIX and Windows platforms")
+    )
+  let groupMgr = currentHostGroupManager()
+  let instMgr = currentModuleInstallManager()
+  if groupMgr == nil or instMgr == nil:
+    return err((ecNotReady, "host group management is not available"))
+  let cfgOpt = groupMgr.findGroupConfig(cmd.group)
+  if cfgOpt.isNone:
+    return err((ecInvalidParams, "unknown host group: " & cmd.group))
+  let cfg = cfgOpt.get
+  if cmd.signer.isSome and cmd.signer.get.len != PackageSignerKeyLen:
+    return err((ecInvalidParams, "signer must be " & $PackageSignerKeyLen & " bytes"))
+  var toStopInstances: seq[string]
+  var storeRev = 0'u64
+  var rtRev = 0'u64
+  var removed = false
+  # [D2-C5 #3] Lock hierarchy: pinGate -> installLock -> groupLock.
+  withLock s.pinGate:
+    instMgr.lockInstall()
+    defer:
+      instMgr.unlockInstall()
+    groupMgr.lockGroup()
+    defer:
+      groupMgr.unlockGroup()
+    if groupMgr.isStoppingUnlocked(cmd.group):
+      return err((ecNotReady, "stop-group is currently in flight for " & cmd.group))
+    let sess = groupMgr.sessionOf
+    let rt = groupMgr.rtOf
+    let prevDoc = readHostGroupsStore(sess).valueOr:
+      return err((ecModule, "host-groups store cannot be read: " & error))
+    var curDoc = prevDoc
+    var keptAdm: seq[LcnHostGroupAdmission]
+    for a in prevDoc.admissions:
+      let matchSigner = cmd.signer.isNone or a.signer == cmd.signer.get
+      if a.group == cmd.group and a.module == cmd.module and matchSigner:
+        removed = true
+      else:
+        keptAdm.add(a)
+    if not removed:
+      for m in cfg.members:
+        if m.module == cmd.module:
+          return err(
+            (
+              ecInvalidParams,
+              "module " & cmd.module & " is an offline member of host group " & cmd.group &
+                "; edit daemon-config offline to remove it",
+            )
+          )
+      let stNow = runtimeHostGroupStatus(rt, cmd.group)
+      let defRev = if stNow.isOk: stNow.get.definitionRevision else: 0'u64
+      return ok(
+        LcnCtlRemoveGroupMemberResult(
+          group: cmd.group,
+          module: cmd.module,
+          removed: false,
+          store_revision: prevDoc.revision,
+          runtime_group_revision: defRev,
+          stopped_instances: @[],
+        )
+      )
+    # Record currently managed instances of `cmd.module` in `cmd.group` before update
+    if cmd.stop_removed.get(false):
+      let stBefore = runtimeHostGroupStatus(rt, cmd.group)
+      let instsRes = instancesOf(s, cmd.module)
+      if stBefore.isOk and instsRes.isOk:
+        var managed = initHashSet[string]()
+        for id in stBefore.get.managedInstances:
+          managed.incl(id)
+        for (instId, _) in instsRes.get:
+          if instId in managed:
+            toStopInstances.add(instId)
+    curDoc.admissions = keptAdm
+    if curDoc.quarantined.isSome:
+      var keptQ: seq[LcnHostGroupQuarantine]
+      for q in curDoc.quarantined.get:
+        if not (q.group == cmd.group and q.module == cmd.module):
+          keptQ.add(q)
+      if keptQ.len > 0:
+        curDoc.quarantined = Opt.some(keptQ)
+      else:
+        curDoc.quarantined = Opt.none(seq[LcnHostGroupQuarantine])
+    inc curDoc.revision
+    writeHostGroupsStore(sess, curDoc).isOkOr:
+      return err((ecModule, "failed to persist host-groups store: " & error))
+    let updRes = runtimeUpdateHostGroup(rt, buildMergedHostGroupDef(cfg, curDoc))
+    if updRes.isErr:
+      discard writeHostGroupsStore(sess, prevDoc)
+      groupMgr.refreshSnapshot(prevDoc)
+      return err((updRes.error.code, updRes.error.message))
+    groupMgr.refreshSnapshot(curDoc)
+    storeRev = curDoc.revision
+    rtRev = updRes.get
+  # Optional stop_removed executed OUTSIDE locks with cancelAtClose = false.
+  var stoppedIds: seq[string]
+  if cmd.stop_removed.get(false) and toStopInstances.len > 0:
+    toStopInstances.sort()
+    for instId in toStopInstances:
+      var req: LogosNSRuntimeControlStopModuleRequest
+      req.module = cmd.module
+      req.instance = Opt.some(instId)
+      let params = req.encode
+      if params.isOk:
+        let o =
+          rcCall(s, "stop_module", params.get, MaxDeadlineMs, cancelAtClose = false)
+        if stopAccepted(o):
+          stoppedIds.add(instId)
+  logInfo(
+    "host-group: removed " & cmd.module & " from " & cmd.group & " (store rev " &
+      $storeRev & ", runtime rev " & $rtRev & ", stopped=" & $stoppedIds.len &
+      ") from uid " & $uid & " pid " & $pid
+  )
+  ok(
+    LcnCtlRemoveGroupMemberResult(
+      group: cmd.group,
+      module: cmd.module,
+      removed: true,
+      store_revision: storeRev,
+      runtime_group_revision: rtRev,
+      stopped_instances: stoppedIds,
+    )
+  )
+
+proc stopGroup(
+    s: ptr Server, cmd: LcnCtlStopGroupCommand, uid: uint32, pid: int32
+): Result[LcnCtlStopGroupResult, (ErrorCode, string)] =
+  ## [G1244; D2-C3] Generic host-group teardown:
+  ## 1. Quiesces GroupRecoveryCoordinator (`RUN-0687`) and serializes per group.
+  ## 2. Disconnect-resilient: ALL `rcCall`s pass `cancelAtClose = false` (`D2-C3`).
+  ## 3. Graceful Pass 1: non-bootstrap members sorted ascending first (`prepareForStop`
+  ##    + `undoPreparation` if `report.undoable and not stopAccepted(o)` without
+  ##    `--force` per `D2-C3`).
+  ## 4. Graceful Pass 2: `bootstrap_member` last, awaiting `hostAlive == false`.
+  ## 5. Escalation / `--force`: ensures `stop_module` issued on all remaining
+  ##    members, invokes `runtimeForceStopHostGroup` (`D2-C2`), and awaits
+  ##    confirmed OS process-group exit (`hostAlive == false`).
+  when not (defined(posix) or defined(windows)):
+    return err(
+      (ecInvalidParams, "host_groups is only supported on POSIX and Windows platforms")
+    )
+  let groupMgr = currentHostGroupManager()
+  if groupMgr == nil:
+    return err((ecNotReady, "host group management is not available"))
+  let cfgOpt = groupMgr.findGroupConfig(cmd.group)
+  if cfgOpt.isNone:
+    return err((ecInvalidParams, "unknown host group: " & cmd.group))
+  let cfg = cfgOpt.get
+  let defaultMs = groupMgr.defaultStopDeadlineMsOf()
+  var deadlineMs = defaultMs
+  if cmd.deadline_ms.isSome:
+    let d = cmd.deadline_ms.get
+    if d < 100'u32 or d > 600_000'u32:
+      return err((ecInvalidParams, "stop-group deadline_ms must be 100 to 600000"))
+    deadlineMs = d
+  let forceRequested = cmd.force.get(false)
+  if not groupMgr.tryBeginStop(cmd.group):
+    return err((ecNotReady, "stop-group already in flight for " & cmd.group))
+  defer:
+    groupMgr.endStop(cmd.group)
+  let recCoord = currentGroupRecoveryCoordinator()
+  quiesceGroup(recCoord, cmd.group)
+  defer:
+    resumeGroup(recCoord, cmd.group)
+
+  let rt = groupMgr.rtOf
+  let stInit = runtimeHostGroupStatus(rt, cmd.group).valueOr:
+    return err((error.code, error.message))
+  let allPairs = allInstanceModules(s).valueOr:
+    return err((ecModule, error))
+  var modByInst = initTable[string, string]()
+  for (inst, md) in allPairs:
+    modByInst[inst] = md
+
+  var nonBootstrap: seq[(string, string)]
+  var bootstrapTarget = Opt.none((string, string))
+  var seenTargets = initHashSet[string]()
+  for m in stInit.members:
+    if seenTargets.containsOrIncl(m.instance):
+      continue
+    if cfg.bootstrapMember.isSome and m.instance == cfg.bootstrapMember.get:
+      bootstrapTarget = Opt.some((m.instance, m.module))
+    else:
+      nonBootstrap.add((m.instance, m.module))
+  # Include any managed instance that still holds `requested` intent (e.g. `msError`)
+  for instId in stInit.managedInstances:
+    if instId in seenTargets or instId notin modByInst:
+      continue
+    let md = modByInst.getOrDefault(instId)
+    var gReq: LogosNSRuntimeControlGetReadinessRequest
+    gReq.module = md
+    gReq.instance = Opt.some(instId)
+    let gParams = gReq.encode
+    if gParams.isOk:
+      let go =
+        rcCall(s, "get_readiness", gParams.get, MaxDeadlineMs, cancelAtClose = false)
+      if go.code == ecOk:
+        let gr = LogosNSRuntimeControlGetReadinessResponse.decode(go.response)
+        if gr.isOk and (
+          gr.get.state.kind != LogosNSRuntimeControlStateKind.Unloaded or (
+            gr.get.execution.isSome and
+            gr.get.execution.get.intent.kind ==
+            LogosNSRuntimeControlExecutionStateIntentChoiceKind.Requested
+          )
+        ):
+          seenTargets.incl(instId)
+          if cfg.bootstrapMember.isSome and instId == cfg.bootstrapMember.get:
+            bootstrapTarget = Opt.some((instId, md))
+          else:
+            nonBootstrap.add((instId, md))
+  nonBootstrap.sort(
+    proc(a, b: (string, string)): int =
+      cmp(a[0], b[0])
+  )
+
+  let overallDeadline = getMonoTime() + initDuration(milliseconds = int64(deadlineMs))
+  let prep = preparing()
+  var stoppedList: seq[string]
+  var forced = false
+
+  proc remainingMs(): int =
+    max(1, int(inMilliseconds(overallDeadline - getMonoTime())))
+
+  proc stopOne(
+      module, instance: string, allowForce: bool
+  ): Result[bool, (ErrorCode, string)] =
+    var report = PreparationReport()
+    if prep.isSome:
+      report = prepareForStop(prep.get.runtimeId, module, instance, prep.get.entries)
+      logInfo(
+        "logosctl: stop-group " & cmd.group & " member " & instance & ": preparation: " &
+          report.summary
+      )
+    var sReq: LogosNSRuntimeControlStopModuleRequest
+    sReq.module = module
+    sReq.instance = Opt.some(instance)
+    let sParams = sReq.encode.valueOr:
+      return err((ecModule, error))
+    let callBound = clamp(remainingMs(), 1_000, MaxDeadlineMs)
+    let o = rcCall(s, "stop_module", sParams, callBound, cancelAtClose = false)
+    if not stopAccepted(o):
+      if prep.isSome and report.undoable and not allowForce:
+        # [D2-C3; G564] Undo preparation on non-forced stop refusal/failure.
+        let u = undoPreparation(prep.get.runtimeId, module, instance)
+        logInfo(
+          "logosctl: stop-group " & cmd.group & " member " & instance &
+            " stop not accepted: undo: " & u.summary
+        )
+      if not allowForce:
+        let errCode = if o.code == ecOk: ecModule else: o.code
+        return err(
+          (errCode, "stop_module of " & instance & " failed: " & o.message.get($o.code))
+        )
+      return ok(false)
+    if instance notin stoppedList:
+      stoppedList.add(instance)
+    ok(true)
+
+  # Pass 1: Non-bootstrap members FIRST
+  for (inst, md) in nonBootstrap:
+    discard ?stopOne(md, inst, forceRequested)
+  if nonBootstrap.len > 0:
+    while getMonoTime() < overallDeadline:
+      let stCur = runtimeHostGroupStatus(rt, cmd.group)
+      if stCur.isErr:
+        break
+      var anyLive = false
+      for m in stCur.get.members:
+        if cfg.bootstrapMember.isSome and m.instance == cfg.bootstrapMember.get:
+          continue
+        if m.realizationLive or m.state != msUnloaded:
+          anyLive = true
+          break
+      if not anyLive:
+        break
+      sleep(25)
+
+  # Pass 2: `bootstrap_member` LAST
+  if bootstrapTarget.isSome:
+    let (bInst, bMod) = bootstrapTarget.get
+    discard ?stopOne(bMod, bInst, forceRequested)
+    while getMonoTime() < overallDeadline:
+      let stCur = runtimeHostGroupStatus(rt, cmd.group)
+      if stCur.isErr or (not stCur.get.hostAlive and stCur.get.members.len == 0):
+        break
+      sleep(25)
+
+  # Escalation / `--force` path when `forceRequested` or graceful deadline expired while live
+  let stPost = runtimeHostGroupStatus(rt, cmd.group)
+  let stillLive = stPost.isOk and (stPost.get.hostAlive or stPost.get.members.len > 0)
+  if forceRequested or stillLive:
+    if stPost.isOk:
+      for m in stPost.get.members:
+        var sReq: LogosNSRuntimeControlStopModuleRequest
+        sReq.module = m.module
+        sReq.instance = Opt.some(m.instance)
+        let sParams = sReq.encode
+        if sParams.isOk:
+          let o = rcCall(s, "stop_module", sParams.get, 5_000, cancelAtClose = false)
+          if stopAccepted(o) and m.instance notin stoppedList:
+            stoppedList.add(m.instance)
+    let fRes = runtimeForceStopHostGroup(rt, cmd.group).valueOr:
+      return err((error.code, error.message))
+    if fRes or forceRequested:
+      forced = true
+    let forceWaitUntil =
+      getMonoTime() + initDuration(milliseconds = int64(defaultMs) + 5_000)
+    while getMonoTime() < forceWaitUntil:
+      let stCheck = runtimeHostGroupStatus(rt, cmd.group)
+      if stCheck.isErr or (not stCheck.get.hostAlive and stCheck.get.members.len == 0):
+        break
+      sleep(25)
+
+  let stFinal = runtimeHostGroupStatus(rt, cmd.group)
+  let hostEnded = stFinal.isOk and not stFinal.get.hostAlive
+  logInfo(
+    "host-group: stop-group " & cmd.group & " stopped=" & $stoppedList.len & " forced=" &
+      $forced & " host_ended=" & $hostEnded & " from uid " & $uid & " pid " & $pid
+  )
+  ok(
+    LcnCtlStopGroupResult(
+      group: cmd.group, stopped: stoppedList, forced: forced, host_ended: hostEnded
+    )
+  )
+
+proc hostGroupsInfo(
+    cmd: LcnCtlHostGroupsCommand
+): Result[LcnCtlHostGroupsResult, (ErrorCode, string)] =
+  ## [G1243] Returns configured host groups, durable admissions, live host/member
+  ## state, and quarantine entries.
+  when not (defined(posix) or defined(windows)):
+    return err(
+      (ecInvalidParams, "host_groups is only supported on POSIX and Windows platforms")
+    )
+  let groupMgr = currentHostGroupManager()
+  if groupMgr == nil:
+    return err((ecNotReady, "host group management is not available"))
+  let configs = groupMgr.groupConfigs()
+  if cmd.group.isSome:
+    var found = false
+    for g in configs:
+      if g.name == cmd.group.get:
+        found = true
+        break
+    if not found:
+      return err((ecInvalidParams, "unknown host group: " & cmd.group.get))
+  var doc: LcnHostGroupsStore
+  groupMgr.lockGroup()
+  let docRes = readHostGroupsStore(groupMgr.sessionOf)
+  groupMgr.unlockGroup()
+  doc = docRes.valueOr:
+    return err((ecModule, "host-groups store cannot be read: " & error))
+  let rt = groupMgr.rtOf
+  var res = LcnCtlHostGroupsResult(store_revision: doc.revision)
+  for g in configs:
+    if cmd.group.isSome and g.name != cmd.group.get:
+      continue
+    let stRes = runtimeHostGroupStatus(rt, g.name)
+    var info: LcnCtlHostGroupInfo
+    info.name = g.name
+    if g.program.isSome:
+      info.program = Opt.some(g.program.get)
+    if g.bootstrapMember.isSome:
+      info.bootstrap_member = Opt.some(g.bootstrapMember.get)
+    info.allow_solo_fallback = g.allowSoloFallback
+    info.allow_runtime_admission = g.allowRuntimeAdmission
+    info.recovery_mode = LcnCtlHostGroupInfoRecoveryModeChoice(
+      kind:
+        case g.recovery.mode
+        of grmBootstrapOnly:
+          LcnCtlHostGroupInfoRecoveryModeChoiceKind.Bootstrap_only
+        of grmBootstrapThenSerial:
+          LcnCtlHostGroupInfoRecoveryModeChoiceKind.Bootstrap_then_serial
+        of grmBootstrapThenAll:
+          LcnCtlHostGroupInfoRecoveryModeChoiceKind.Bootstrap_then_all
+        of grmDisabled:
+          LcnCtlHostGroupInfoRecoveryModeChoiceKind.Disabled
+    )
+    if stRes.isOk:
+      let st = stRes.get
+      info.definition_revision = st.definitionRevision
+      info.host_alive = st.hostAlive
+      info.host_generation = st.hostGeneration
+      if st.hostAlive and st.hostPid > 0:
+        info.host_pid = Opt.some(uint32(st.hostPid))
+      for m in st.members:
+        info.live_members.add(
+          LcnCtlHostGroupLiveMember(
+            instance: m.instance,
+            module: m.module,
+            state: $m.state,
+            realization_live: m.realizationLive,
+            pending_force: m.pendingForce,
+          )
+        )
+    if doc.recovery_episodes.isSome:
+      for ep in doc.recovery_episodes.get:
+        if ep.group == g.name:
+          info.exhausted = ep.exhausted
+          break
+    info.offline_members = uint32(g.members.len)
+    for a in doc.admissions:
+      if a.group == g.name:
+        var ai: LcnCtlHostGroupAdmissionInfo
+        ai.module = a.module
+        ai.signer = a.signer
+        if a.package.isSome:
+          ai.package = Opt.some(a.package.get.package)
+          ai.version = Opt.some(a.package.get.version)
+        info.runtime_admissions.add(ai)
+    if doc.quarantined.isSome:
+      for q in doc.quarantined.get:
+        if q.group == g.name:
+          info.quarantined.add(
+            LcnCtlHostGroupQuarantineInfo(
+              instance: q.instance,
+              module: q.module,
+              crashes_attributed: q.crashes_attributed,
+              quarantined_at_ms: q.quarantined_at_ms,
+              reason: q.reason,
+            )
+          )
+    res.groups.add(info)
+  ok(res)
+
+proc clearGroupQuarantine(
+    cmd: LcnCtlClearGroupQuarantineCommand, uid: uint32, pid: int32
+): Result[LcnCtlClearGroupQuarantineResult, (ErrorCode, string)] =
+  ## [G1246] Clears quarantine records for `cmd.group` (optionally one
+  ## `cmd.instance`), zeroes their `attributed_crashes`, and resets
+  ## `episode.exhausted = false` + `crash_timestamps_ms = @[]`.
+  when not (defined(posix) or defined(windows)):
+    return err(
+      (ecInvalidParams, "host_groups is only supported on POSIX and Windows platforms")
+    )
+  let groupMgr = currentHostGroupManager()
+  if groupMgr == nil:
+    return err((ecNotReady, "host group management is not available"))
+  if groupMgr.findGroupConfig(cmd.group).isNone:
+    return err((ecInvalidParams, "unknown host group: " & cmd.group))
+  var cleared = 0'u32
+  var exhaustedReset = false
+  groupMgr.lockGroup()
+  let saveRes = block:
+    defer:
+      groupMgr.unlockGroup()
+    let sess = groupMgr.sessionOf
+    var doc = readHostGroupsStore(sess).valueOr:
+      return err((ecModule, "host-groups store cannot be read: " & error))
+    var changed = false
+    if doc.quarantined.isSome:
+      var keptQ: seq[LcnHostGroupQuarantine]
+      for q in doc.quarantined.get:
+        let matchInst = cmd.instance.isNone or q.instance == cmd.instance.get
+        if q.group == cmd.group and matchInst:
+          inc cleared
+          changed = true
+        else:
+          keptQ.add(q)
+      if keptQ.len > 0:
+        doc.quarantined = Opt.some(keptQ)
+      else:
+        doc.quarantined = Opt.none(seq[LcnHostGroupQuarantine])
+    if doc.recovery_episodes.isSome:
+      var eps = doc.recovery_episodes.get
+      for i in 0 ..< eps.len:
+        if eps[i].group == cmd.group:
+          if eps[i].exhausted:
+            exhaustedReset = true
+            changed = true
+          if eps[i].crash_timestamps_ms.len > 0 or eps[i].consecutive_crashes > 0'u32 or
+              eps[i].bootstrap_crashes > 0'u32:
+            changed = true
+          eps[i].exhausted = false
+          eps[i].crash_timestamps_ms = @[]
+          eps[i].consecutive_crashes = 0'u32
+          eps[i].bootstrap_crashes = 0'u32
+          for j in 0 ..< eps[i].suspects.len:
+            if cmd.instance.isNone or eps[i].suspects[j].instance == cmd.instance.get:
+              if eps[i].suspects[j].attributed_crashes > 0'u32:
+                changed = true
+              eps[i].suspects[j].attributed_crashes = 0'u32
+              if cmd.instance.isNone:
+                eps[i].suspects[j].co_present_crashes = 0'u32
+      doc.recovery_episodes = Opt.some(eps)
+    if changed:
+      inc doc.revision
+      writeHostGroupsStore(sess, doc)
+    else:
+      Result[void, string].ok()
+  if saveRes.isErr:
+    return err((ecModule, "failed to persist host-groups store: " & saveRes.error))
+  triggerGroupRecoveryResync(currentGroupRecoveryCoordinator(), cmd.group)
+  logInfo(
+    "host-group: clear-group-quarantine " & cmd.group & " cleared=" & $cleared &
+      " exhausted_reset=" & $exhaustedReset & " from uid " & $uid & " pid " & $pid
+  )
+  ok(
+    LcnCtlClearGroupQuarantineResult(
+      group: cmd.group, cleared: cleared, exhausted_reset: exhaustedReset
+    )
+  )
+
 proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
   ## [G296; BCP l.397] One command, one call; the request bytes are the
   ## shell's, the call the module's own. [G568] A stop or a shutdown is
@@ -2572,7 +3470,17 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
         cr = Result[bool, (ErrorCode, string)].err((ecModule, removal.error))
       else:
         withLock s.pinGate:
-          cr = clearRuntimePin(mgr, cp.module, c.uid, c.pid)
+          let admittedGroup = currentHostGroupManager().isModuleAdmitted(cp.module)
+          if admittedGroup.isSome:
+            cr = Result[bool, (ErrorCode, string)].err(
+              (
+                ecNotReady,
+                "remove " & cp.module & " from host group " & admittedGroup.get &
+                  " before clearing package pin",
+              )
+            )
+          else:
+            cr = clearRuntimePin(mgr, cp.module, c.uid, c.pid)
       endAppRemoval(mgr, removal, cr.isOk)
     if cr.isOk:
       let res = LcnCtlClearPinResult(module: cp.module, cleared: cr.get).encode
@@ -2985,6 +3893,106 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
         s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
       )
       outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_admit_group_member_command:
+    let agCmd = m.command.arm_lcn_Ctl_admit_group_member_command
+    what = "admit-group-member"
+    let ar = admitGroupMember(s, agCmd, c.uid, c.pid)
+    if ar.isOk:
+      let enc = ar.get.encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = ar.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_remove_group_member_command:
+    let rgCmd = m.command.arm_lcn_Ctl_remove_group_member_command
+    what = "remove-group-member"
+    let rr = removeGroupMember(s, rgCmd, c.uid, c.pid)
+    if rr.isOk:
+      let enc = rr.get.encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = rr.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_stop_group_command:
+    let sgCmd = m.command.arm_lcn_Ctl_stop_group_command
+    what = "stop-group"
+    let sr = stopGroup(s, sgCmd, c.uid, c.pid)
+    if sr.isOk:
+      let enc = sr.get.encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = sr.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_host_groups_command:
+    let hgCmd = m.command.arm_lcn_Ctl_host_groups_command
+    what = "host-groups"
+    let hr = hostGroupsInfo(hgCmd)
+    if hr.isOk:
+      let enc = hr.get.encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = hr.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_clear_group_quarantine_command:
+    let cqCmd = m.command.arm_lcn_Ctl_clear_group_quarantine_command
+    what = "clear-group-quarantine"
+    let qr = clearGroupQuarantine(cqCmd, c.uid, c.pid)
+    if qr.isOk:
+      let enc = qr.get.encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = qr.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
   of LcnCtlCommandKind.lcn_Ctl_rc_command:
     let rc = m.command.arm_lcn_Ctl_rc_command
     let kind = rc.`method`.kind
@@ -2996,7 +4004,10 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
     let permChecked =
       if kind == LcnCtlMethodKind.Update_permission_settings:
         checkPermissionUpdate(
-          currentPinManager(), rc.params, currentModuleInstallManager()
+          currentPinManager(),
+          rc.params,
+          currentModuleInstallManager(),
+          currentHostGroupManager(),
         )
       else:
         Result[void, string].ok()
@@ -3561,6 +4572,8 @@ proc stop(s: ptr Server) =
   if s.checksStarted:
     joinThread(s.checksThread)
   withLock s.lock:
+    while s.extCalls > 0:
+      wait(s.cond, s.lock)
     while s.qLen > 0:
       discard fdClose(s.queue[s.qHead].fd)
       s.qHead = (s.qHead + 1) mod s.workers
@@ -3585,6 +4598,30 @@ var
   liveServer: ptr Server ## the instance's, from its init to its destroy
 
 initLock(liveLock)
+
+proc ctlRcInvoke*(
+    methodName: string, params: seq[byte], deadlineMs: int
+): RcCallOutcome {.nimcall, gcsafe, raises: [].} =
+  ## [G1245] Thread-safe in-process Runtime Control invocation through
+  ## `logosctl`'s own S3 binding (used by `GroupRecoveryCoordinator`).
+  ## Ref-counted via `s.extCalls` so `destroyModule` never frees `s` mid-call.
+  var s: ptr Server = nil
+  withLock liveLock:
+    if liveServer != nil:
+      withLock liveServer.lock:
+        if not liveServer.closing:
+          inc liveServer.extCalls
+          s = liveServer
+  if s == nil:
+    return RcCallOutcome(code: ecNotReady, message: Opt.some("logosctl is not serving"))
+  let o = rcCall(s, methodName, params, deadlineMs, cancelAtClose = true)
+  withLock s.lock:
+    dec s.extCalls
+    broadcast(s.cond)
+  result.code = o.code
+  result.response = o.response
+  if o.message.isSome:
+    result.message = Opt.some(o.message.get)
 
 proc endStartChecks*(waitMs = ChecksEndMs): bool =
   ## [IMPL; v0.6.1 review M1; G302] logosd's exit after a Loader loss destroys

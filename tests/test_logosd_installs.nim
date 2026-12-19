@@ -23,6 +23,10 @@ when defined(posix) or defined(windows):
 
   when defined(posix):
     import std/posix
+  elif defined(windows):
+    import std/osproc
+    import logos_core/permissions
+    import ../logos_daemon/winutil
 
   const ResConfigSchemaCddl =
     "res.config = {\n  ? resource_folder: tstr .size (1..4096),\n}\n"
@@ -183,6 +187,12 @@ when defined(posix) or defined(windows):
     sensorRoot = @(sensorBinding.primary.get.root)
     metricsRoot = @(sensorBinding.interfaces[0].root)
     emptyMapCbor = encodeCbor(cborMap())
+    # Multi-chunk (> 3 x 64 KiB) deterministic resource file to exercise streaming BLAKE3 (P6-C5)
+    chunkedAssetBytes = block:
+      var b = newSeq[byte](200 * 1024 + 37)
+      for i in 0 ..< b.len:
+        b[i] = byte((i * 31 + 7) and 0xFF)
+      b
     resProbe100 = buildConfigurableLgx(
       "logos.resprobe",
       "1.0.0",
@@ -198,6 +208,7 @@ when defined(posix) or defined(windows):
       ],
       extra = @[
         ("asset-hello", "resource", "assets/hello.txt", bytesOf("hello-d1\n")),
+        ("asset-nested", "resource", "assets/nested/chunked.bin", chunkedAssetBytes),
         ("bad-bin", "module-binary", "bad/native.bin", bytesOf("not-a-resource")),
       ],
       withConfig = true,
@@ -349,11 +360,13 @@ when defined(posix) or defined(windows):
       check cfgJ{"result"}{"host_program"}.getStr == "plain"
       check cfgJ{"result"}{"permissions_applied"}.getBool == true
 
-      # Verify durable file mode 0600 on POSIX
+      # Verify durable file mode 0600 on POSIX / self-only DACL on Windows
       when defined(posix):
         var st: Stat
         check lstat(cstring(c.s.moduleInstallConfigPath), st) == 0
         check (int(st.st_mode) and 0o777) == 0o600
+      elif defined(windows):
+        check winCheckSelfOnlyFile(c.s.moduleInstallConfigPath).get(false)
 
       # Start succeeds cleanly now
       let goodStart = c.ctl("module", "start", "meter_module", "--instance", instId)
@@ -589,7 +602,29 @@ when defined(posix) or defined(windows):
       else:
         setFilePermissions(derivedPath / "hello.txt", {fpUserRead})
 
-      # Symlink escape test on POSIX
+      # Verify hash tamper refusal on chunk 3 (> 128 KiB) of streaming multi-chunk asset (P6-C5)
+      let chunkedPath = derivedPath / "nested" / "chunked.bin"
+      when defined(posix):
+        discard chmod(cstring(chunkedPath), Mode(0o600))
+      else:
+        setFilePermissions(chunkedPath, {fpUserRead, fpUserWrite})
+      var tamperedChunk = chunkedAssetBytes
+      tamperedChunk[140_000] = tamperedChunk[140_000] xor 0xFF'u8
+      writeFile(chunkedPath, textOf(tamperedChunk))
+      let chunkTamperRes = c.ctl(
+        "module", "configure-install", "beacon_module", "--instance", instId,
+        "--resource-subdir", "assets",
+      )
+      checkpoint chunkTamperRes.stdout & "\n" & chunkTamperRes.stderr
+      check chunkTamperRes.code != 0
+      check "hash" in chunkTamperRes.stderr
+      writeFile(chunkedPath, textOf(chunkedAssetBytes))
+      when defined(posix):
+        discard chmod(cstring(chunkedPath), Mode(0o400))
+      else:
+        setFilePermissions(chunkedPath, {fpUserRead})
+
+      # Symlink / NTFS junction escape tests (top-level & nested intermediate segment; NC-P6-6 / P6-C5)
       when defined(posix):
         let aDir = derivedPath.parentDir
         discard chmod(cstring(aDir), Mode(0o700))
@@ -603,6 +638,80 @@ when defined(posix) or defined(windows):
           "--resource-subdir", "link_escape",
         )
         check symRes.code != 0
+      elif defined(windows):
+        # P6-C5: verify normalized drive-letter canonical path (zero `\\?\` prefix) and `\\?\` round-trip
+        check not derivedPath.startsWith("\\\\?\\")
+        check derivedPath.len >= 3 and derivedPath[1] == ':' and derivedPath[2] == '\\'
+        check isNormalizedAbsPath(derivedPath)
+        let extRoundTrip = winFinalPath("\\\\?\\" & derivedPath)
+        check extRoundTrip.isOk and extRoundTrip.get == derivedPath
+
+        # NC-P6-6 (a): nested intermediate NTFS junction pointing outside (even with exact signed bytes!)
+        let nestedDir = derivedPath / "nested"
+        let outsideNested = c.dir / "outside-nested-target"
+        createDir(outsideNested)
+        writeFile(outsideNested / "chunked.bin", textOf(chunkedAssetBytes))
+        let backupNested = c.dir / "backup-nested"
+        moveDir(nestedDir, backupNested)
+        let (_, mkNestedCode) = execCmdEx(
+          "cmd /c mklink /J " & quoteShell(nestedDir) & " " & quoteShell(outsideNested)
+        )
+        check mkNestedCode == 0
+        defer:
+          if dirExists(backupNested):
+            discard winRemoveTreeNoFollow(nestedDir)
+            moveDir(backupNested, nestedDir)
+        let revBeforeJunc =
+          readModuleInstallConfig(c.s).expect("read before junction").revision
+        let nestedParentJunc = c.ctl(
+          "module", "configure-install", "beacon_module", "--instance", instId,
+          "--resource-subdir", "assets",
+        )
+        checkpoint nestedParentJunc.stdout & "\n" & nestedParentJunc.stderr
+        check nestedParentJunc.code != 0
+        check "reparse" in nestedParentJunc.stderr.toLowerAscii or
+          "junction" in nestedParentJunc.stderr.toLowerAscii
+        let nestedDirectJunc = c.ctl(
+          "module", "configure-install", "beacon_module", "--instance", instId,
+          "--resource-subdir", "assets/nested",
+        )
+        checkpoint nestedDirectJunc.stdout & "\n" & nestedDirectJunc.stderr
+        check nestedDirectJunc.code != 0
+        check "reparse" in nestedDirectJunc.stderr.toLowerAscii or
+          "junction" in nestedDirectJunc.stderr.toLowerAscii
+        check readModuleInstallConfig(c.s).expect("read after junction").revision ==
+          revBeforeJunc
+        # Restore nestedDir before top-level junction test
+        check winRemoveTreeNoFollow(nestedDir).isOk
+        moveDir(backupNested, nestedDir)
+
+        # NC-P6-6 (b): top-level NTFS junction replacing `assets`
+        let outsideTop = c.dir / "outside-top-target"
+        createDir(outsideTop / "nested")
+        writeFile(outsideTop / "hello.txt", origHello)
+        writeFile(outsideTop / "nested" / "chunked.bin", textOf(chunkedAssetBytes))
+        let backupTop = c.dir / "backup-top"
+        moveDir(derivedPath, backupTop)
+        let (_, mkTopCode) = execCmdEx(
+          "cmd /c mklink /J " & quoteShell(derivedPath) & " " & quoteShell(outsideTop)
+        )
+        check mkTopCode == 0
+        defer:
+          if dirExists(backupTop):
+            discard winRemoveTreeNoFollow(derivedPath)
+            moveDir(backupTop, derivedPath)
+        let topJunc = c.ctl(
+          "module", "configure-install", "beacon_module", "--instance", instId,
+          "--resource-subdir", "assets",
+        )
+        checkpoint topJunc.stdout & "\n" & topJunc.stderr
+        check topJunc.code != 0
+        check "reparse" in topJunc.stderr.toLowerAscii or
+          "junction" in topJunc.stderr.toLowerAscii
+        check readModuleInstallConfig(c.s).expect("read after top junction").revision ==
+          revBeforeJunc
+        check winRemoveTreeNoFollow(derivedPath).isOk
+        moveDir(backupTop, derivedPath)
 
       check stopDaemonProc(d) == 0
 

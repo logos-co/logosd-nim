@@ -15,6 +15,7 @@ suite "daemon.nim-types: the daemon's generated modules (D29)":
     check generatedRemoteExposureTypes().get == readFile(remoteExposureTypesPath)
     check generatedPackagePinsTypes().get == readFile(packagePinsTypesPath)
     check generatedModuleInstallTypes().get == readFile(moduleInstallTypesPath)
+    check generatedHostGroupsTypes().get == readFile(hostGroupsTypesPath)
     check generatedViewPairsTypes().get == readFile(viewPairsTypesPath)
     check generatedEvstoreTypes().get == readFile(evstoreTypesPath)
     check generatedCtlTypes().get == readFile(ctlTypesPath)
@@ -49,10 +50,11 @@ suite "daemon.nim-types: the daemon's generated modules (D29)":
     for path in [
       daemonConfigTypesPath, trustTypesPath, remoteTrustTypesPath,
       remoteExposureTypesPath, packagePinsTypesPath, moduleInstallTypesPath,
-      viewPairsTypesPath, evstoreTypesPath, ctlTypesPath, logosctlTypesPath,
-      logosctlKitPath, cliTypesPath, lcnCallTypesPath, lcnCallConfigTypesPath,
-      lcnCallKitPath, localStoreTypesPath, localStoreConfigTypesPath, localStoreKitPath,
-      uiViewTypesPath, basecampViewTypesPath, viewSettingsTypesPath, basecampViewKitPath,
+      hostGroupsTypesPath, viewPairsTypesPath, evstoreTypesPath, ctlTypesPath,
+      logosctlTypesPath, logosctlKitPath, cliTypesPath, lcnCallTypesPath,
+      lcnCallConfigTypesPath, lcnCallKitPath, localStoreTypesPath,
+      localStoreConfigTypesPath, localStoreKitPath, uiViewTypesPath,
+      basecampViewTypesPath, viewSettingsTypesPath, basecampViewKitPath,
     ]:
       checkpoint path
       check stamp in readFile(path)

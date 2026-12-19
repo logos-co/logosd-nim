@@ -83,7 +83,7 @@ when defined(posix) or defined(windows):
     logos_core/runtime/stateadmin
   import
     ./logos_daemon/[
-      compose, credential, ctlwire, evexport, evkey, evstore, moduleinstall,
+      compose, credential, ctlwire, evexport, evkey, evstore, hostgroups, moduleinstall,
       packagepins, remoteexposure, remotetrust, render, session, sessioninit, signsvc,
       trustfile,
     ]
@@ -123,6 +123,11 @@ online (through logosd's socket):
   module grant-provider CONSUMER PROVIDER [--describe-provider] [--action ACT]... [--contract HEX]...
   module start|stop MODULE [--instance I | --provider P] [--if-revision N]
   module recover|retire INSTANCE [--revision N]
+  group ls|list [GROUP]
+  group admit GROUP MODULE --signer HEX [--instance I] [--expect-commitment HEX]
+  group remove GROUP MODULE [--signer HEX] [--stop-removed] [--offline]
+  group stop GROUP [--force] [--deadline-ms N]
+  group clear-quarantine GROUP [INSTANCE]
   route ls [--module M]
   permissions get INSTANCE
   permissions set INSTANCE (@FILE | --permission NAME[=@FILE]... | --clear) [--revision N]
@@ -229,7 +234,7 @@ fields); --provider names an export of that listener."""
     NoValue = [
       "json", "text", "wait", "development", "remove", "print-template", "help",
       "version", "yes", "all", "progress", "wait-ready", "clear", "even-if-held",
-      "clear-host-channels", "describe-provider",
+      "clear-host-channels", "describe-provider", "force", "offline", "stop-removed",
     ]
 
   type
@@ -1686,6 +1691,152 @@ fields); --provider names an export of that listener."""
       toHex(res.digest).toLowerAscii
     ok(cl.done("reload-package-catalog", jsonOf(res.toCbor), text))
 
+  proc cmdGroup(cl: var Client, c: Cli): Result[Done, Fail] =
+    let sub = ?c.arg(1, "ls, admit, remove, stop, or clear-quarantine")
+    case sub
+    of "ls", "list":
+      let gOpt =
+        if c.args.len > 2:
+          Opt.some(c.args[2])
+        else:
+          Opt.none(string)
+      let r = cl.exchange(hostGroupsMessage(gOpt)).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlHostGroupsResult.decode(bytes).valueOr:
+        return
+          err(fail(ExitRc, "host-groups response does not decode: " & error, $ecModule))
+      var lines = @["store_revision " & $res.store_revision]
+      for g in res.groups:
+        var desc =
+          g.name & " alive=" & $g.host_alive & " rev=" & $g.definition_revision & " gen=" &
+          $g.host_generation & " live=" & $g.live_members.len & " offline=" &
+          $g.offline_members & " admitted=" & $g.runtime_admissions.len & " quarantined=" &
+          $g.quarantined.len
+        if g.host_pid.isSome:
+          desc.add(" pid=" & $g.host_pid.get)
+        if g.program.isSome:
+          desc.add(" program=" & g.program.get)
+        if g.bootstrap_member.isSome:
+          desc.add(" bootstrap=" & g.bootstrap_member.get)
+        if g.exhausted:
+          desc.add(" exhausted=true")
+        lines.add(desc)
+      ok(cl.done("group ls", jsonOfBytes(bytes), lines.join("\n")))
+    of "admit":
+      let group = ?c.arg(2, "GROUP")
+      let module = ?c.arg(3, "MODULE")
+      let signerHex = c.opt("signer")
+      if signerHex.isNone:
+        return err(usage("group admit requires --signer HEX (96 hex chars / 48 bytes)"))
+      let signerBytes = hex.fromHex(signerHex.get).valueOr:
+        return err(usage("--signer: " & error))
+      if signerBytes.len != PackageSignerKeyLen:
+        return err(usage("--signer must be 48 bytes (96 hex characters)"))
+      let instOpt = c.opt("instance")
+      var rootOpt = Opt.none(seq[byte])
+      let rootHex = c.opt("expect-commitment")
+      if rootHex.isSome:
+        let rb = hex.fromHex(rootHex.get).valueOr:
+          return err(usage("--expect-commitment: " & error))
+        if rb.len != 32:
+          return err(usage("--expect-commitment must be 32 bytes (64 hex characters)"))
+        rootOpt = Opt.some(rb)
+      let r = cl.exchange(
+        admitGroupMemberMessage(group, module, signerBytes, instOpt, rootOpt)
+      ).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlAdmitGroupMemberResult.decode(bytes).valueOr:
+        return err(
+          fail(
+            ExitRc, "admit-group-member response does not decode: " & error, $ecModule
+          )
+        )
+      let text =
+        res.group & ": admitted " & res.module & " already_admitted=" &
+        $res.already_admitted & " store_revision=" & $res.store_revision &
+        " runtime_group_revision=" & $res.runtime_group_revision & " restart_required=" &
+        $res.restart_required
+      ok(cl.done("group admit", jsonOfBytes(bytes), text))
+    of "remove":
+      let group = ?c.arg(2, "GROUP")
+      let module = ?c.arg(3, "MODULE")
+      var signerOpt = Opt.none(seq[byte])
+      let signerHex = c.opt("signer")
+      if signerHex.isSome:
+        let sb = hex.fromHex(signerHex.get).valueOr:
+          return err(usage("--signer: " & error))
+        if sb.len != PackageSignerKeyLen:
+          return err(usage("--signer must be 48 bytes (96 hex characters)"))
+        signerOpt = Opt.some(sb)
+      let stopRem =
+        if "stop-removed" in c.flags:
+          Opt.some(true)
+        else:
+          Opt.none(bool)
+      let r = cl.exchange(removeGroupMemberMessage(group, module, signerOpt, stopRem)).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlRemoveGroupMemberResult.decode(bytes).valueOr:
+        return err(
+          fail(
+            ExitRc, "remove-group-member response does not decode: " & error, $ecModule
+          )
+        )
+      let text =
+        res.group & ": removed " & res.module & " removed=" & $res.removed &
+        " store_revision=" & $res.store_revision & " runtime_group_revision=" &
+        $res.runtime_group_revision & " stopped=" & $res.stopped_instances.len
+      ok(cl.done("group remove", jsonOfBytes(bytes), text))
+    of "stop":
+      let group = ?c.arg(2, "GROUP")
+      let forceOpt =
+        if "force" in c.flags:
+          Opt.some(true)
+        else:
+          Opt.none(bool)
+      var deadlineOpt = Opt.none(uint32)
+      let dm = ?c.uintOpt("deadline-ms")
+      if dm.isSome:
+        if dm.get > uint64(high(uint32)):
+          return err(usage("--deadline-ms out of range"))
+        deadlineOpt = Opt.some(uint32(dm.get))
+      let r = cl.exchange(stopGroupMessage(group, forceOpt, deadlineOpt)).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlStopGroupResult.decode(bytes).valueOr:
+        return
+          err(fail(ExitRc, "stop-group response does not decode: " & error, $ecModule))
+      let text =
+        res.group & ": stopped=" & $res.stopped.len & " forced=" & $res.forced &
+        " host_ended=" & $res.host_ended
+      ok(cl.done("group stop", jsonOfBytes(bytes), text))
+    of "clear-quarantine":
+      let group = ?c.arg(2, "GROUP")
+      let instOpt =
+        if c.args.len > 3:
+          Opt.some(c.args[3])
+        else:
+          Opt.none(string)
+      let r = cl.exchange(clearGroupQuarantineMessage(group, instOpt)).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlClearGroupQuarantineResult.decode(bytes).valueOr:
+        return err(
+          fail(
+            ExitRc,
+            "clear-group-quarantine response does not decode: " & error,
+            $ecModule,
+          )
+        )
+      let text =
+        res.group & ": cleared=" & $res.cleared & " exhausted_reset=" &
+        $res.exhausted_reset
+      ok(cl.done("group clear-quarantine", jsonOfBytes(bytes), text))
+    else:
+      err(usage("unknown group command " & sub))
+
   proc online(c: Cli, s: Session): Result[Done, Fail] =
     var cl = ?connect(s, c)
     defer:
@@ -1695,6 +1846,8 @@ fields); --provider names an export of that listener."""
       cl.cmdStatus()
     of "module":
       cl.cmdModule(c, s)
+    of "group":
+      cl.cmdGroup(c)
     of "route":
       cl.cmdRoute(c)
     of "permissions":
@@ -1871,7 +2024,7 @@ fields); --provider names an export of that listener."""
     var hostEnv, starting: seq[string]
     let dc = readDaemonConfig(s)
     if dc.isOk:
-      hostEnv = dc.get[0].runtime.module_host_env.get(@[])
+      hostEnv = daemonHostEnvNames(dc.get[0])
       if dc.get[0].orchestration.isSome:
         starting = dc.get[0].orchestration.get.start.get(@[])
     let log = openLog(s)
@@ -2553,6 +2706,8 @@ fields); --provider names an export of that listener."""
       return err(fail(ExitUsage, "the trust file: " & error))
     let installDoc = validateModuleInstallStore(s).valueOr:
       return err(fail(ExitUsage, "the module install config: " & error))
+    let groupDoc = validateHostGroupsStore(s).valueOr:
+      return err(fail(ExitUsage, "the host groups store: " & error))
     # [IMPL] Whether logosd was built with test hooks is logosd's to say at
     # start; the shell checks everything else, the development switch included.
     # [G491] So is whether it has the companion Package Manager library.
@@ -2564,11 +2719,35 @@ fields); --provider names an export of that listener."""
       exe = getAppFilename(),
       pmCompanion = true,
       installs = installDoc.entries,
+      groupAdmissions = groupDoc.admissions,
     )
       .mapErr(
         proc(e: string): Fail =
           fail(ExitUsage, e)
       )
+
+  proc cmdGroupRemoveOffline(c: Cli, s: Session): Result[Done, Fail] =
+    let group = ?c.arg(2, "GROUP")
+    let module = ?c.arg(3, "MODULE")
+    var signerOpt = Opt.none(seq[byte])
+    let signerHex = c.opt("signer")
+    if signerHex.isSome:
+      let sb = hex.fromHex(signerHex.get).valueOr:
+        return err(usage("--signer: " & error))
+      if sb.len != PackageSignerKeyLen:
+        return err(usage("--signer must be 48 bytes (96 hex characters)"))
+      signerOpt = Opt.some(sb)
+    var lock = ?locked(s)
+    defer:
+      lock.release()
+    let (removed, rev) = removeGroupAdmissionOffline(s, group, module, signerOpt).valueOr:
+      return err(fail(ExitUsage, error))
+    let j =
+      %*{"group": group, "module": module, "removed": removed, "store_revision": rev}
+    let text =
+      group & ": offline remove " & module & " removed=" & $removed & " store_revision=" &
+      $rev
+    ok(s.offline("group remove --offline", j, text))
 
   proc configTemplate(): string =
     ## [E3] `init --print-template`: a daemon-config in diagnostic notation
@@ -3464,6 +3643,7 @@ fields); --provider names an export of that listener."""
           let nextBytes = ?updated.encode
           let t = ?readTrust(s)
           let installDoc = ?validateModuleInstallStore(s)
+          let groupDoc = ?validateHostGroupsStore(s)
           discard ?prepareDaemon(
             s,
             nextBytes,
@@ -3472,6 +3652,7 @@ fields); --provider names an export of that listener."""
             exe = getAppFilename(),
             pmCompanion = true,
             installs = installDoc.entries,
+            groupAdmissions = groupDoc.admissions,
           )
           writeAtomic(s.dir, DaemonConfigName, nextBytes)
 
@@ -4127,6 +4308,11 @@ fields); --provider names an export of that listener."""
         cmdState(c, s)
       of "pin":
         cmdPin(c, s)
+      of "group":
+        if c.args.len > 1 and c.args[1] == "remove" and "offline" in c.flags:
+          cmdGroupRemoveOffline(c, s)
+        else:
+          online(c, s)
       of "daemon":
         if c.args.len > 1 and c.args[1] == "config":
           cmdDaemonConfig(c, s)
