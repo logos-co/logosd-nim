@@ -100,7 +100,7 @@
       );
 
       # CI's groups (the SDK's nix/ci-layout.nix), split into shards across runners. [DECISIONS G951]
-      # On Linux 2 for orc-spec, refc, orc-release and tsan, 3 for asan and msan; on macOS 2 for
+      # On Linux 3 for orc-spec, asan and msan, 2 for refc, orc-release and tsan; on macOS 2 for
       # orc-spec, refc and orc-release. A check of 25 minutes or more heads its shard on Linux,
       # so it starts with the job, as in core's flake.
       # The weights (nix/ci-weights.json) are run 47365409037's (32a5d44), measured by the SDK's
@@ -128,7 +128,7 @@
             group:
             if isLinux then
               {
-                orc-spec = 2;
+                orc-spec = 3;
                 refc = 2;
                 orc-release = 2;
                 asan = 3;

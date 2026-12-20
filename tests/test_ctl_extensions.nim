@@ -266,13 +266,17 @@ when defined(posix) or defined(windows):
     StopMs = 30_000 * Slow
     CtlRunMs = 120_000 * Slow
     CtlTimeout = $(100_000 * Slow)
-    Hosts = [
-      ("linux-x86_64", "linux", "x86_64"),
-      ("linux-aarch64", "linux", "aarch64"),
-      ("darwin-aarch64", "darwin", "aarch64"),
-      ("darwin-x86_64", "darwin", "x86_64"),
-      ("windows-x86_64", "windows", "x86_64"),
-    ]
+    HostOs =
+      when defined(macosx):
+        "darwin"
+      elif defined(windows):
+        "windows"
+      else:
+        "linux"
+    HostArch = when defined(arm64): "aarch64" else: "x86_64"
+    # Pack only the current host platform variant so sanitizer-instrumented libraries
+    # are not duplicated 5x inside each .lgx archive (31.8 MiB under MSan -> ~6.3 MiB).
+    Hosts = [(HostOs & "-" & HostArch, HostOs, HostArch)]
 
   func hexOf(bytes: openArray[byte]): string =
     for b in bytes:
@@ -640,9 +644,8 @@ when defined(posix) or defined(windows):
       var cat1Ready = false
       let cat1Deadline = getMonoTime() + initDuration(milliseconds = ReadyMs)
       while getMonoTime() < cat1Deadline and dChild.alive:
-        let (piRc, _, _) =
-          runCtl(ctlExe, s.dir, ["package", "inspect", "logos.watch", "1.0.0"], root)
-        if piRc == 0:
+        let (clRc, clOut, _) = runCtl(ctlExe, s.dir, ["catalog", "list"], root)
+        if clRc == 0 and "logos.watch" in clOut:
           cat1Ready = true
           break
         sleep(100)
@@ -827,9 +830,8 @@ when defined(posix) or defined(windows):
       var cat2Ready = false
       let cat2Deadline = getMonoTime() + initDuration(milliseconds = ReadyMs)
       while getMonoTime() < cat2Deadline and dChild.alive:
-        let (piRc, _, _) =
-          runCtl(ctlExe, s.dir, ["package", "inspect", "logos.shapes", "2.0.0"], root)
-        if piRc == 0:
+        let (clRc, clOut, _) = runCtl(ctlExe, s.dir, ["catalog", "list"], root)
+        if clRc == 0 and "logos.shapes" in clOut:
           cat2Ready = true
           break
         sleep(100)

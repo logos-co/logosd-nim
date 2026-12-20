@@ -43,6 +43,11 @@ when defined(posix):
   import logos_core/testing/authfixture except root, access, subject
   import ../logos_daemon/cli/fdpass
 
+when defined(windows):
+  from ../logos_daemon/winutil import winProtectPath
+  # `module_host` is this program in `daemonDiag`: protected, as in test_daemon_config.
+  winProtectPath(getAppFilename()).expect("the suite's program protected")
+
 when defined(posix) or defined(windows):
   import
     logos_core/testing/
@@ -1907,6 +1912,12 @@ when defined(posix) or defined(windows):
             killChild(dChild)
       let shellSock = s.runDir / ShellSocketName
       if not waitSocket(s.socketPath(), ReadyMs) or not waitSocket(shellSock, ReadyMs):
+        checkpoint "logosd stderr:\n" & dChild.errText
+        fail()
+      # Wait for both meter instances to reach ready (as the ledger-1 case below does),
+      # or r10 can race meter-1's startup under `-d:release` and answer not ready.
+      if not instanceReady(s.socketPath(), "meter-1", ReadyMs) or
+          not instanceReady(s.socketPath(), "meter-2", ReadyMs):
         checkpoint "logosd stderr:\n" & dChild.errText
         fail()
 
