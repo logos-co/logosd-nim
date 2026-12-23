@@ -91,16 +91,16 @@ CONFORMANCE and `conformance/`.
 | 0 | l.360-361 | this document, its two tables, every applicable choice indexed | Supported | — | this page; the second table sweeps the other specifications | [§0](#0-this-document) | BCP-0038, BCP-0039 |
 | 1a | l.363 | Package Manager source kinds | Supported | — | the packaged Package Manager (`logos_package_manager`, composed hosted with a `package_manager` section) realizes `lgx` sources (including package-backed selection, Step 5-8) and answers `nix` `unsupported-source` (dropped 5-10 under E2) | [§1](#1-package-manager) | BCP-0040 |
 | 1b | l.363 | package-provenance profiles | None | — | none selected; baseline package-signature verification is claimed, and a provenance profile selection is refused (dropped 5-11 under E2) | [§1](#1-package-manager) | BCP-0040 |
-| 2 | l.364 | protected inputs: representations, provisioning, validation, replacement, revocation | Supported | — | owner-only session files, checked at start, replaced offline for the next start; two are also replaced online through the owner-only `logosctl` socket: the package trust file, additively only (`reload-package-trust`), and the Package Manager's catalog reference (`reload-package-catalog`) | [§2](#2-protected-inputs) | BCP-0074 |
+| 2 | l.364 | protected inputs: representations, provisioning, validation, replacement, revocation | Supported | — | owner-only session files, checked at start; startup-only inputs replace offline for the next start, while operator policy, remote trust, package trust anchors/names (including withdrawals), catalog reference, listeners/exports/facades/nodes, host groups, orchestration, routing/ordering/stop-deadlines, and declarations may also be replaced live over the owner-only `logosctl` socket guarded by BLAKE3 config digests | [§2](#2-protected-inputs) | BCP-0074 |
 | 3 | l.365 | authority-policy format, administration, permissions of bootstrap and system instances | Supported | — | `authority-policy.v1` in daemon-config; system rules S1–S5, S6–S8 & S15 with the CLI module, S9–S14 with `package_manager`; Option 2 auto-grants for runtime package creations; host-ambient for system instances and `default_package_permissions` | [§3](#3-authority-policy) | BCP-0075 |
 | 4a | l.366 | local transport profile | Supported | — | `logos.local.unix-stream` | [§4](#4-transport) | BCP-0041 |
 | 4b | l.366 | remote transport profile, this Runtime's providers served to enrolled Runtimes (the target side) | Supported | — | `logos.remote.tls-tcp` with `remote.enabled`; listeners and exports disabled by default; remote RC calls and event subscriptions (`G413` lifted) for exported providers and exported facades (emitting continuations) | [§4](#4-transport) | BCP-0041 |
 | 4c | l.366 | remote transport profile, this Runtime's consumers routed to another Runtime's providers (the source side) | Supported | — | `logos.remote.tls-tcp` with `remote.enabled`, `runtime.remote_program` (`logos_remote target`), active target enrollment, and a `runtime-control` policy rule naming `runtimes`; remote-module facades (`remote.facades`), reflected-state freshness TTL (`remote.facade_freshness_ms`) and transparent continuation resolution (`remote.max_continuation_hops`); `lcn_call` nodes in `remote.nodes` and `--provider` facade support; payloads stay off logosd | [§4](#4-transport) | BCP-0041 |
 | 4d | l.366 | remote transport profile: QUIC | Not supported | — | `logos.remote.quic` is not enabled; enabling a `quic` listener is refused with `MODULE_ERROR` (dropped 5-12 under E2) | [§4](#4-transport) | BCP-0041 |
 | 5a | l.367 | call-evidence signing trust | Supported | — | one evidence key per session, bound to the Runtime, rotated offline | [§5](#5-trust-inputs) | BCP-0042 |
-| 5b | l.367 | package-signing trust | Supported | — | the package trust file: anchors with exact names under one revision, administered offline by `logosctl trust`, and extended online, additively only, by `logosctl reload-package-trust`; withdrawals and the development switch change only offline, at the next start | [§5](#5-trust-inputs) | BCP-0042 |
+| 5b | l.367 | package-signing trust | Supported | — | the package trust file: anchors with exact names under one revision, administered offline or auto-online by `logosctl trust` / `reload-package-trust` (including anchor and package-name withdrawals via `runtimeInvalidatePackageTrust`, `RDC-F3`); the development switch and catalog/provenance selections change only offline, at the next start | [§5](#5-trust-inputs) | BCP-0042 |
 | 5c | l.367 | package-provenance and source-evidence requirements | None | — | none selected; baseline package-signature verification is claimed, and a provenance profile selection is refused (dropped 5-11 under E2) | [§5](#5-trust-inputs) | BCP-0042 |
-| 5d | l.367 | remote Runtime enrollment | Supported | — | the remote trust input: anchors and enrollment records under one revision with its mark, administered offline by `logosctl remote trust`, applied at the next start | [§5](#5-trust-inputs) | BCP-0042 |
+| 5d | l.367 | remote Runtime enrollment | Supported | — | the remote trust input: anchors and enrollment records under one revision with its mark, administered offline or auto-online by `logosctl remote trust` / `reload-remote-trust` (`runtimeUpdateRemoteTrust`); `init` and `reestablish` remain strictly offline | [§5](#5-trust-inputs) | BCP-0042 |
 | 6a | l.368 | Module Loader mappings; the `process` and `sandbox` mechanisms | Supported | — | `direct_static`, `direct_dynamic`, `hosted_dynamic` with placement `process` or `sandbox` (advertised when the startup OS sandbox probe succeeds; omitted and refused `unsupported-strategy` when unavailable); the CLI module `lcn_call` hosted (`process`) | [§6](#6-module-loader-mappings) | BCP-0043 |
 | 6b | l.368 | `container` mechanism | Not supported | — | not advertised; a request for `container` is `unsupported-strategy`; outside Tier 5 (D16) | [§6](#6-module-loader-mappings) | BCP-0043 |
 | 6c | AMEND §5.2, §5.4 | shared module host groups (`host_groups`), UI-view isolation, and shared-failure recovery | Supported | — | POSIX and Windows (`host_groups: true` on Linux, macOS, and Windows; `G1311`–`G1314`); `basecamp_view` and `ui_views.intents` unconditionally refused offline & online (`BCP-A001`); single-owner `GroupRecoveryCoordinator` with `bootstrap-only`, `bootstrap-then-serial` canary quarantine, `bootstrap-then-all`, or `disabled` | [§6](#6-module-loader-mappings) | BCP-A001 |
@@ -166,7 +166,7 @@ over the lines the revision changed: it added IF l.1473 and PM l.1727, the Crede
 | CFG | l.134 | whether package defaults are accepted; a verified default for reset | [§14](#14-upgrade-and-verified-defaults) | CFG-0129 |
 | PM | l.1252 | the maximum value supported for each resolver limit | [CONFORMANCE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/CONFORMANCE.md), "Resolver limits" | PKG-0597 |
 | CFG | l.266 | the configuration-preserving upgrade workflow | [§14](#14-upgrade-and-verified-defaults) | CFG-0134, CFG-0135 |
-| PM | l.408 | whether continued execution depends on current package-signing trust | running realizations: no; subsequent starts/restarts/recoveries of package-backed instances: yes, via fresh PM handoff ([§1](#1-package-manager)) | PKG-0422 |
+| PM | l.408 | whether continued execution depends on current package-signing trust | running realizations: signer-gated authority is invalidated immediately on live anchor/name withdrawal (`runtimeInvalidatePackageTrust`, `RDC-F3`); subsequent starts/restarts/recoveries of package-backed instances also verify via fresh PM handoff ([§1](#1-package-manager)) | PKG-0422 |
 | PM | l.857 | the retrieval API and locator encoding of each Storage binding | every binding is an `lcn.storage_fetch` provider instance; the locators of `lcn_local_store`, `storage_module` and `https_fetch_module` ([§1](#1-package-manager), "Storage bindings and their locators") | PKG-0474 |
 | PM | l.926-931 | the installation and inventory scope, shared state, and the root's path-comparison rules | the instance's own `install/`, never shared, its rules found at each start ([§1](#1-package-manager)) | PKG-0487, PKG-0488, PKG-0489 |
 | PM | l.950 | the supported `os`, `architecture` and `abi` values and their matching rules | the host's platform, G73's values and rules ([§1](#1-package-manager)) | PKG-0493 |
@@ -280,16 +280,20 @@ Items 1, 5b, 5c, 10b, 12b and 16a.
   artifact-verification baseline (PM §4.1, §4.3, §4.4) and selects no catalog or provenance profile: it
   provides no authenticated catalog ordering, freshness or external anchoring, and claims no package
   provenance ([PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/PACKAGE-MANAGER.md) §6).
-- **Does continued execution depend on current package-signing trust acceptance** (PM l.408; re-read at Step 5-8)?
-  1. **Already-running realizations: no.** Trust-file changes (`<session>/trust.cbor`, [DAEMON.md](DAEMON.md) §6)
-     take effect at the next start of logosd, except an addition by `reload-package-trust`, which the
-     Package Manager holds at once (§2, "Online replacement"); no running realization is re-verified while
-     it runs.
+- **Does continued execution depend on current package-signing trust acceptance** (PM l.408; updated at `RDC-F3`)?
+  1. **Already-running realizations and ongoing authority (`RDC-F3`):** When a package trust anchor or
+     package name is withdrawn live (`logosctl trust anchor remove|remove-names` or `reload-package-trust`),
+     `logosd` stops `package_manager` and calls `runtimeInvalidatePackageTrust`, immediately clearing the
+     withdrawn signer trust from running package-backed instances' authority attributes and invalidating
+     cached CA decisions (so signer-gated routes/calls fail immediately) before persisting and restarting
+     `package_manager`. Already-running module processes are not force-killed by trust withdrawal alone,
+     but lose signer-gated authority immediately and cannot restart or recover under the withdrawn signer.
   2. **Subsequent starts, restarts, and recoveries of package-backed instances: yes.** Every start, restart,
      or recovery of a package-backed instance requests a fresh authenticated Package Manager handoff
      (`get_runtime_handoff`, D2 / TF-44), which verifies the installed package against the trust the
-     Package Manager holds: the start's, with any addition made since. Removing the package or revoking its trust anchor (without a currently trusted
-     replacement signer under an equal `manifest_commitment`) refuses the next start, restart, or recovery.
+     Package Manager holds (including live additions and withdrawals). Removing the package or revoking its
+     trust anchor (without a currently trusted replacement signer under an equal `manifest_commitment`) refuses
+     the next start, restart, or recovery (`signature-verification-failed`).
      Under signer rotation with an equal `manifest_commitment` signed by a currently trusted anchor, recovery
      succeeds and retains the originally accepted signer in the execution summary.
   3. **Ongoing Capability Authority policy decisions: yes on handoff / equal-commitment signer rotation (`PKG-0423`, `RUN-0996`; D8 lifted).**
@@ -309,36 +313,43 @@ Item 2. Each is a file of the session, owned by its user, mode 0600 in 0700 dire
 
 | Input | Representation | Written by | Validated | Replaced |
 |---|---|---|---|---|
-| daemon-config, the authority policy in it, module configuration values, `state_transfers` | one deterministic-CBOR `lcn.daemon_config` ([DAEMON.md](DAEMON.md) §3) | `logosctl init`, `daemon config set`; the catalog reference also `reload-package-catalog` | the five checks of DAEMON.md §3, at `set` and at every start | at the next start; `package_manager.catalog` also online, by `reload-package-catalog` |
-| the package trust file and its mark | `lcn.package_trust` (a Tier 4b `lcn.trust_file` is still read), `lcn.trust_mark` (§6 there) | `init`, `trust anchor …`, `trust development`, `trust reestablish`; while logosd runs, `reload-package-trust` | at every start, and by every writer before it writes: the schema and its 1 MiB bound, the rules (canonical order, exact names, nothing selected), key separation from the evidence keys; at start, revision continuity: rollback and changed contents refused; `reload-package-trust` checks the same, and that the change only adds | at the next start; an addition also online, by `reload-package-trust` |
+| daemon-config, the authority policy in it, module configuration values, `state_transfers` | one deterministic-CBOR `lcn.daemon_config` ([DAEMON.md](DAEMON.md) §3) | `logosctl init`, `daemon config set`; live via `logosctl` admin mutators (`policy`, `remote`, `group`, `orchestration`, `daemon`, `reload-package-catalog`) | the five checks of DAEMON.md §3, at `set`, before every live mutation (with BLAKE3 disk-digest conflict guard), and at every start | startup-only fields at the next start; operator policy, catalog, remote listeners/exports/facades/nodes, host groups, orchestration, routing/ordering/stop-deadlines, and declarations also live over `ctl.sock` |
+| the package trust file and its mark | `lcn.package_trust` (a Tier 4b `lcn.trust_file` is still read), `lcn.trust_mark` (§6 there) | `init`, `trust anchor …` (auto-online or offline), `trust development` (offline), `trust reestablish` (offline); live `reload-package-trust` | at every start, and by every writer/reloader before it writes: the schema and its 1 MiB bound, the rules (canonical order, exact names, nothing selected), key separation from the evidence keys; revision continuity (rollback and changed contents refused); online reloads keep `development`, `catalog`, and `provenance` unchanged (`[D27]`) | anchor/name additions and withdrawals live via `reload-package-trust` / auto-online `logosctl trust anchor` (`runtimeInvalidatePackageTrust`, `RDC-F3`); `development`, `catalog`/`provenance`, and `reestablish` offline at the next start |
 | the evidence key and its binding | `lcn.ev_key_binding` (§6 there) | `init`, `trust evidence-keys rotate` | the binding names this Runtime (§3 check 4) | at the next start |
 | the remote trust input and its mark (with `remote.enabled`) | `lcn.remote_trust` (`logos-core-nim.remote-trust.v2`), its records RUNTIME's `logos.runtime_trust` unchanged; `lcn.remote_trust_mark` (`logos-core-nim.remote-trust-mark.v2`, §6a there) | `remote trust init`, `reestablish`, `anchor …`, `enroll …`, `import`; live via `reload-remote-trust` | at every start, and by every writer/reloader before it writes: the schema and its 16 MiB bound, the rules, the loader report; revision continuity (rollback and changed contents refused) and the trust-record rules per key (a stale or omitted record refused) | at the next start, or live via `reload-remote-trust` (`runtimeUpdateRemoteTrust`) |
 | the TLS credential (with `remote.enabled`) | `key.p8` (PKCS#8 ML-DSA-65), `cert.der`, `peer.cbor` (`logos-core-nim.remote-peer.v2`, §6b there) | `remote credential new`, `rotate` | at every start: present, ML-DSA-65 key matching the ML-DSA-65 certificate (pre-`513c8faa` P-256 fails closed, `Owner A3`), the peer file naming both; a pending rotation taken up | at the next start (a rotation is a cutover) |
 
-**Online replacement** (DECISIONS G966; the owner's O-BC1 of 2026-12-06). Two commands of the owner-only
-`logosctl` socket ([DAEMON.md](DAEMON.md) §7b) replace a protected input while logosd runs, and only the
-Package Manager's copy of it: `reload-package-trust <file>` and `reload-package-catalog --storage --object
---digest`. Each validates the new value as a start would, stops the `package_manager` instance, writes the
-file (`trust.cbor` or `daemon-config.cbor`), swaps the instance's protected input, and starts it again;
-other instances keep running. A trust reload then advances the trust mark: file, swap, mark, so a failed
-swap never lowers the mark. A trust reload must raise the revision and only add: an anchor, its key or
-development marker, a package name, the development switch, or a catalog or provenance profile selection
-that it would withdraw or change is refused, naming the restart that applies it (DECISIONS I179). It is
-also refused while `trust.cbor` on disk is not the trust in force, an offline edit waiting for a restart.
-When the write fails or the swap is refused, the previous input stays in force, logosd starts the Package
-Manager again with it, and the reply says which state it was left in. The Package Manager's own check of
-a package's signer uses the new file at once; everything else that reads the trust file reads it at the
-next start.
+**Online replacement** (DECISIONS G966; `RDC-D1`, `RDC-F2`, `RDC-F3`, `RDC-F5`, `RDC-F6`). Owner-only
+commands on the `logosctl` socket ([DAEMON.md](DAEMON.md) §7b) replace protected inputs live while
+`logosd` runs, serialized under a mutex and guarded by BLAKE3 disk digests (`conflict` fail-closed on
+external offline edits):
+- **Package trust and catalog (`reload-package-trust`, `reload-package-catalog`, auto-online `logosctl trust anchor ...`):**
+  validates the new value as a start would, stops `package_manager`, invokes `runtimeInvalidatePackageTrust`
+  (clearing withdrawn signer trust and invalidating cached authority decisions before restarting PM, `RDC-F3`),
+  writes `trust.cbor` or `daemon-config.cbor` atomically, swaps `package_manager`'s protected input, advances
+  `trust-mark.cbor` (file -> swap -> mark), and restarts `package_manager` without interrupting sibling
+  modules. `development`, `catalog.selected`, and `provenance.selected` changes remain strictly offline-only (`[D27]`).
+- **Authority policy (`logosctl policy replace|add-rule|remove-rule`):** mutates operator policy rules only,
+  always recomposing mandatory system rules S1–S22 and deny guards (S4, S5, S7, S8, S12, S16), persists
+  atomically to `daemon-config.cbor`, and applies immediately via `runtimeReplacePolicy`.
+- **Remote trust & exposure (`reload-remote-trust`, auto-online `logosctl remote trust ...`, `remote listener|export|open-admission|facade|node`):**
+  live remote trust reloads via `runtimeUpdateRemoteTrust` close revoked peers' PQ TLS connections and
+  invalidate CA forwarded-consumer evaluation immediately; `--persist` listener/export updates also sync
+  `ExposureSink` digests (`RDC-F2`) so subsequent non-`--persist` disables survive restart.
+- **Host groups, orchestration, routing, ordering, stop-deadlines, declarations:** validated via `prepareDaemon`,
+  persisted atomically, and pushed live (`runtimeUpdateHostGroup`/`runtimeRemoveHostGroup`,
+  `runtimeUpdateOrchestration` while preserving S5's raw RC denial, and `lcn_call` `sync-nodes`).
+Startup-only settings (`storage_dir`, `runtime_id`, host binaries, `remote.enabled`, TLS credentials,
+`remote trust init|reestablish`, `trust development|reestablish`, `host_groups[].bootstrap_digest`,
+`ui_views`) remain strictly offline and require a `logosd` restart.
 
-**Revocation.** A grant's end, its expiry and a policy decision that no longer allows an execution or
-route take effect at once, while logosd runs (CA §8; [HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "Under
-`capability-authority`", Authority over time). A withdrawn development switch, a removed trust anchor or
-package name, a rotated evidence key and a changed policy take effect at the next start, since every
-input is read once. A removal that names an anchor or package name the file does not hold withdraws
-nothing and is refused, so a mistyped revocation is reported, not taken for one (BCP l.364). An
-enrollment's revocation (`remote trust enroll revoke`) and a withdrawn remote trust anchor apply at the
-next start too, by the restart that also ends every connection of that run (DECISIONS G87, G408); the
-command says so.
+**Revocation.** A grant's end, its expiry, a live policy removal/replacement (`runtimeReplacePolicy`), a
+live package trust anchor/name withdrawal (`runtimeInvalidatePackageTrust`), and a live remote trust
+enrollment revocation (`runtimeUpdateRemoteTrust`, closing the peer's PQ TLS connection and failing CA
+evaluation for its forwarded consumers) all take effect at once while `logosd` runs (CA §8). A removal
+that names an anchor or package name the file does not hold withdraws nothing and is refused, so a mistyped
+revocation is reported, not taken for one (BCP l.364). A withdrawn development switch or rotated evidence
+or TLS key still takes effect at the next start.
 
 ## 3. Authority policy
 
@@ -401,14 +412,15 @@ Items 5a–5d.
   Runtime id and rotated offline (DECISIONS G149; [DAEMON.md](DAEMON.md) §9). A rotation applies at
   the next start; the retired key keeps its binding and loses its secret half.
 - **Package signing** (5b): the package trust file, `<session>/trust.cbor` (`lcn.package_trust`;
-  [DAEMON.md](DAEMON.md) §6; DECISIONS G396, G397): the baseline profile
+  [DAEMON.md](DAEMON.md) §6; DECISIONS G396, G397, `RDC-F3`): the baseline profile
   `logos.package-signing.cose-sign1-slh-dsa-sha2-192s` and each anchor's kid, 48-byte key, exact package
-  names and development marker, all under one revision with its continuity mark. It is written offline
-  by `logosctl trust anchor …`, checked at every start and by every writer, and replaced at the next
-  start. While logosd runs, `logosctl reload-package-trust` may extend it: a higher revision that only
-  adds anchors or package names, written with its mark and handed to the Package Manager at once (§2,
-  "Online replacement"); a withdrawal, a changed key and the development switch wait for the next start.
-  No anchor may use a call-evidence key. The Package Manager receives a copy at every start (§1;
+  names and development marker, all under one revision with its continuity mark. It is checked at every
+  start and by every writer/reloader. `logosctl trust anchor add|remove|add-names|remove-names` operate
+  auto-online when `logosd` is running (falling back to offline under session lock when stopped, or with
+  `--offline`), pushing both additions and anchor/name withdrawals live via `reload-package-trust` and
+  `runtimeInvalidatePackageTrust` (§2, "Online replacement"); `development`, `catalog`/`provenance`
+  profile selections, and `reestablish` remain strictly offline (`[D27]`).
+  No anchor may use a call-evidence key. The Package Manager receives a copy at every start and live reload (§1;
   [DAEMON.md](DAEMON.md) §6).
 - **Package provenance and source evidence** (5c): none selected. The trust file's `provenance` section
   is empty, baseline package-signature verification is claimed, and a file that selects a provenance
@@ -416,8 +428,11 @@ Items 5a–5d.
 - **Remote Runtime enrollment** (5d): the remote trust input, `<session>/remote/trust.cbor`
   (`lcn.remote_trust`; [DAEMON.md](DAEMON.md) §6a; DECISIONS G408): the complete remote trust-anchor set
   and the enrollment records in RUNTIME's published schema, under one revision of its own with its own
-  continuity mark, apart from the package trust file. It is written offline by `logosctl remote trust`,
-  checked at every start with `remote.enabled` and by every writer, and replaced at the next start. Each
+  continuity mark, apart from the package trust file. `logosctl remote trust anchor add|remove`,
+  `enroll add|revoke`, and `import` operate auto-online when `logosd` is running (pushing live via
+  `reload-remote-trust` -> `runtimeUpdateRemoteTrust`, immediately disconnecting revoked peers and
+  invalidating forwarded-consumer CA decisions), falling back to offline when stopped; `init` and
+  `reestablish` remain strictly offline (`RUNTIME §9.3.7`). Each
   anchor is a direct anchor, a peer's own self-signed certificate (G324); the Runtime's own credential
   is `logosctl remote credential`'s (§6b there; G409), its key apart from every other key.
   **Interoperation** (TRANSPORT l.1245): this implementation accepts only direct anchors, so a peer of
@@ -1056,12 +1071,17 @@ Items 16b and 17.
 
 Items 18a–18c and 19.
 
-- **The administrative path** (18a). The policy (its `issue` rules included),
-  `package_manager.allow_runtime_pins`, the evidence key and the trust file's withdrawals and switch change
-  only through the owner-only files, offline, applying at the next start ([DAEMON.md](DAEMON.md) §8).
-  Online, two surfaces act inside what those files allow, and the operating system is what authenticates
-  each: the peer must run as the session's user, and nothing finer is checked. Whoever runs as that user
-  can use both, and whoever can write the session can change everything logosd does.
+- **The administrative path** (18a). Startup-only inputs (`storage_dir`, `runtime_id`, host binaries,
+  `package_manager.allow_runtime_pins`, the evidence key, TLS credentials, `remote.enabled`,
+  `remote trust init|reestablish`, `trust development|reestablish`, `host_groups[].bootstrap_digest`,
+  and `ui_views`) change only through the owner-only files, offline, applying at the next start
+  ([DAEMON.md](DAEMON.md) §8). Online, operator policy, package trust anchors/names, remote trust,
+  remote listeners/exports/Open Admission/facades/nodes, host groups, orchestration, routing/ordering/stop-deadlines,
+  declarations, and package catalogs may also be administered live over the owner-only `logosctl` socket
+  (serialized with a BLAKE3 disk-digest conflict guard; §2, "Online replacement"). Both online surfaces
+  authenticate the peer via the operating system: the peer must run as the session's user, and nothing
+  finer is checked. Whoever runs as that user can use both, and whoever can write the session can change
+  everything logosd does.
   - **The `logosctl` socket** ([DAEMON.md](DAEMON.md) §7, §7b). Under an offline `issue` rule naming
     `lcn_call`, `logosctl grant issue` invokes `logos_capability_authority.issue_grant` via S15 within what
     the rule allows (Step 5-8 Option 2), and under an offline `revoke` rule `logosctl grant revoke`

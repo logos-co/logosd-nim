@@ -50,6 +50,7 @@ type
     binding: RemoteBinding
     hasBinding: bool
     connecting: bool
+    cfgEpoch: uint64
     gen: uint64
 
   NodeTableObj = object
@@ -58,6 +59,7 @@ type
     services: ModuleServices
     nodes: ptr UncheckedArray[NodeSlot]
     count: int
+    nextCfgEpoch: uint64
     ownId: SharedBuf
     hasOwnId: bool
     closed: bool
@@ -72,6 +74,7 @@ type
     rc*: ptr LogosRuntimeControlBinding
     rb: RemoteBinding
     admissionValidUntil*: uint64
+    cfgEpoch: uint64
     gen: uint64
     dropOnRelease*: bool
 
@@ -124,6 +127,8 @@ proc newNodeTable*(services: ModuleServices, nodes: openArray[LcnCallNode]): Nod
         slot.admHost = share(a.host)
         slot.admPort = a.port
         slot.admProvider = share(a.provider)
+      inc result.nextCfgEpoch
+      slot.cfgEpoch = result.nextCfgEpoch
       result.nodes[i] = slot
 
 proc findSlot(t: NodeTable, name: string): int =
@@ -193,6 +198,7 @@ proc acquireNode*(t: NodeTable, name: string): Result[NodeLease, Failure] =
     var port, admPort: uint16
     var hasAdmission = false
     var doConnect = false
+    var myEpoch = 0'u64
     withLock t.lock:
       if t.closed:
         return err(failure(ecNotReady, "lcn_call is closing"))
@@ -215,11 +221,13 @@ proc acquireNode*(t: NodeTable, name: string): Result[NodeLease, Failure] =
               rc: op.get,
               rb: s.binding,
               admissionValidUntil: s.binding.admissionValidUntil(),
+              cfgEpoch: s.cfgEpoch,
               gen: s.gen,
             )
           )
         s.hasBinding = false
       s.connecting = true
+      myEpoch = s.cfgEpoch
       rid = textOf(s.runtimeId)
       host = textOf(s.host)
       port = s.port
@@ -261,9 +269,10 @@ proc acquireNode*(t: NodeTable, name: string): Result[NodeLease, Failure] =
       var rejectRb = Opt.none(RemoteBinding)
       var outLease = Opt.none(NodeLease)
       var outErr = Opt.none(Failure)
+      var retryAfterReplace = false
       withLock t.lock:
         let idx = t.findSlot(name)
-        if idx >= 0:
+        if idx >= 0 and t.nodes[idx].cfgEpoch == myEpoch:
           let s = addr t.nodes[idx]
           s.connecting = false
           if connected.isErr:
@@ -287,6 +296,7 @@ proc acquireNode*(t: NodeTable, name: string): Result[NodeLease, Failure] =
                   rc: op.get,
                   rb: rb,
                   admissionValidUntil: rb.admissionValidUntil(),
+                  cfgEpoch: s.cfgEpoch,
                   gen: s.gen,
                 )
               )
@@ -294,6 +304,16 @@ proc acquireNode*(t: NodeTable, name: string): Result[NodeLease, Failure] =
               s.hasBinding = false
               rejectRb = Opt.some(rb)
               outErr = Opt.some(failure(op.error.code, op.error.message))
+        elif idx >= 0:
+          # [RDC-P2-B1] Slot was replaced by live `updateNodes` while `connectRemote`
+          # was in flight: never touch v2's `connecting`/`binding`; release stale v1
+          # binding outside `t.lock` and retry against the updated v2 slot.
+          if connected.isOk:
+            rejectRb = Opt.some(connected.get)
+          if t.closed:
+            outErr = Opt.some(failure(ecNotReady, "lcn_call is closing"))
+          else:
+            retryAfterReplace = true
         else:
           if connected.isOk:
             rejectRb = Opt.some(connected.get)
@@ -301,6 +321,8 @@ proc acquireNode*(t: NodeTable, name: string): Result[NodeLease, Failure] =
         broadcast(t.cond)
       if rejectRb.isSome:
         discard rejectRb.get.release()
+      if retryAfterReplace:
+        continue
       if outLease.isSome:
         return ok(outLease.get)
       return err(outErr.get(failure(ecModule, "connect_remote failed")))
@@ -321,11 +343,93 @@ proc releaseLease*(nl: var NodeLease) =
       let idx = nl.table.findSlot(nl.name)
       if idx >= 0:
         let s = addr nl.table.nodes[idx]
-        if s.hasBinding and s.gen == nl.gen:
+        if s.hasBinding and s.cfgEpoch == nl.cfgEpoch and s.gen == nl.gen:
           toRelease = Opt.some(s.binding)
           s.hasBinding = false
     if toRelease.isSome:
       discard toRelease.get.release()
+
+proc slotEquals(s: NodeSlot, n: LcnCallNode, prof: string): bool =
+  if textOf(s.name) != n.name or textOf(s.runtimeId) != n.runtime_instance_id or
+      textOf(s.host) != n.host or s.port != n.port or textOf(s.profile) != prof:
+    return false
+  if s.hasAdmission != n.admission.isSome:
+    return false
+  if s.hasAdmission:
+    let a = n.admission.get
+    if textOf(s.admHost) != a.host or s.admPort != a.port or
+        textOf(s.admProvider) != a.provider:
+      return false
+  true
+
+proc freeSlotStrings(s: var NodeSlot) =
+  free(s.name)
+  free(s.runtimeId)
+  free(s.host)
+  free(s.profile)
+  free(s.admHost)
+  free(s.admProvider)
+
+proc updateNodes*(t: NodeTable, nodes: openArray[LcnCallNode]) =
+  ## Live reconfiguration of `lcn_call`'s remote node table (`liveReconfiguration = true`).
+  ## Preserves active bindings for unchanged nodes and releases bindings for removed
+  ## or modified nodes cleanly outside `t.lock`.
+  if t == nil:
+    return
+  var toRelease: seq[RemoteBinding] = @[]
+  var nextArr: ptr UncheckedArray[NodeSlot] = nil
+  if nodes.len > 0:
+    nextArr =
+      cast[ptr UncheckedArray[NodeSlot]](allocShared0(sizeof(NodeSlot) * nodes.len))
+  withLock t.lock:
+    if t.closed:
+      if nextArr != nil:
+        deallocShared(nextArr)
+      return
+    var reused = newSeq[bool](t.count)
+    for i, n in nodes:
+      let prof =
+        if n.profile.isSome and n.profile.get.kind == LcnCallNodeProfileChoiceKind.Case1:
+          "logos.remote.open.tls-tcp"
+        else:
+          "logos.remote.tls-tcp"
+      var slot = NodeSlot(
+        name: share(n.name),
+        runtimeId: share(n.runtime_instance_id),
+        host: share(n.host),
+        port: n.port,
+        profile: share(prof),
+      )
+      if n.admission.isSome:
+        let a = n.admission.get
+        slot.hasAdmission = true
+        slot.admHost = share(a.host)
+        slot.admPort = a.port
+        slot.admProvider = share(a.provider)
+      let oldIdx = t.findSlot(n.name)
+      if oldIdx >= 0 and slotEquals(t.nodes[oldIdx], n, prof):
+        slot.binding = t.nodes[oldIdx].binding
+        slot.hasBinding = t.nodes[oldIdx].hasBinding
+        slot.connecting = t.nodes[oldIdx].connecting
+        slot.cfgEpoch = t.nodes[oldIdx].cfgEpoch
+        slot.gen = t.nodes[oldIdx].gen
+        reused[oldIdx] = true
+      else:
+        inc t.nextCfgEpoch
+        slot.cfgEpoch = t.nextCfgEpoch
+      nextArr[i] = slot
+    for i in 0 ..< t.count:
+      if not reused[i] and t.nodes[i].hasBinding:
+        toRelease.add(t.nodes[i].binding)
+        t.nodes[i].hasBinding = false
+      freeSlotStrings(t.nodes[i])
+    if t.nodes != nil:
+      deallocShared(t.nodes)
+    t.nodes = nextArr
+    t.count = nodes.len
+    broadcast(t.cond)
+  for rb in toRelease:
+    discard rb.release()
 
 proc closeNodeTable*(t: NodeTable) =
   ## [SPEC INTERFACE l.3891-3898; IFC-0503] At destroy, after every worker has

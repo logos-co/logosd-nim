@@ -642,7 +642,7 @@ default configuration they are, one per line (S1–S5; S6–S8 below come with `
 {"kind": "allow", "subject": {"instances": ["orchestrator"]}, "scopes": [{"kind": "runtime-control", "methods": ["get_self", "list_modules", "get_readiness", "recover_module", "start_module"]}]}
 {"kind": "deny", "subject": {"instances": ["orchestrator"]}, "scopes": [{"kind": "runtime-control", "methods": [], "events": ["route_state_changed"]}], "code": "consumer-denied"}
 {"kind": "allow", "subject": {"instances": ["orchestrator"]}, "scopes": [{"kind": "module-execution", "targets": {"instances": ["authority", "logosctl"]}, "actions": ["start"]}, {"kind": "permission", "permission": "logos-core-nim.host-ambient"}]}
-{"kind": "allow", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["get_self", "list_modules", "list_routes", "get_readiness", "get_execution_summary", "get_permission_settings", "get_configuration_schema", "get_configuration_summary", "get_configuration", "update_configuration", "apply_configuration", "create_module", "start_module", "stop_module", "recover_module", "retire_module", "shutdown_runtime"]}]}
+{"kind": "allow", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["get_self", "list_modules", "list_routes", "get_readiness", "get_execution_summary", "get_permission_settings", "get_configuration_schema", "get_configuration_summary", "get_configuration", "update_configuration", "apply_configuration", "create_module", "start_module", "stop_module", "recover_module", "retire_module", "shutdown_runtime", "list_remote_listeners", "list_provider_exports", "set_remote_listener", "set_provider_export"]}]}
 {"kind": "deny", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": []}], "code": "consumer-denied"}
 {"kind": "allow", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "module-execution", "targets": {}, "actions": ["start", "stop"]}, {"kind": "permission", "permission": "logos-core-nim.host-ambient"}]}
 {"kind": "deny", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["start_module", "stop_module", "recover_module", "retire_module", "update_configuration", "apply_configuration", "update_permission_settings"], "targets": {"modules": ["logos_module_loader", "logos_capability_authority", "logosctl"]}}, {"kind": "module-execution", "targets": {"instances": ["logos_module_loader", "authority", "logosctl"]}, "actions": ["start", "stop"]}], "code": "target-denied"}
@@ -671,10 +671,11 @@ default configuration they are, one per line (S1–S5; S6–S8 below come with `
   and the call reach only the entry's instance (`{"instances": [I]}`) or module (`{"modules": [M]}`).
   A policy names no method with a schema commitment, so the grant is the whole contract at those
   providers. Under `allow-all` there are no system rules.
-- **S3** (the next three): the `logosctl` instance may call seventeen of its eighteen Runtime Control
-  methods (§7), subscribes to no event, and may start and stop instances, with `host-ambient`. The
-  eighteenth, `update_permission_settings` (`logosctl permissions set`), needs an operator rule
-  ("Permission settings" below; DECISIONS G729).
+- **S3** (the next three): the `logosctl` instance may call twenty-one of its twenty-two Runtime Control
+  methods (§7; including `list_remote_listeners`, `list_provider_exports`, `set_remote_listener`, and
+  `set_provider_export` per `RDC-D1`), subscribes to no event, and may start and stop instances, with
+  `host-ambient`. The twenty-second, `update_permission_settings` (`logosctl permissions set`), remains
+  explicit-policy-only and needs an operator rule ("Permission settings" below; DECISIONS G729).
 - **S4**: `logosctl` may not start, stop, recover, retire, reconfigure or change the permission settings
   of the Module Loader, the Capability Authority or itself.
 - **S5**: `logosctl` may restore the orchestrator only with `recover_module` (R l.3669-3670); it may not
@@ -691,7 +692,7 @@ When logosd composes the CLI module `lcn_call` (§7a), it adds five more:
 {"kind": "deny", "subject": {"instances": ["lcn_call"]}, "scopes": [{"kind": "runtime-control", "methods": [], "events": ["configuration_state_changed", "permission_settings_changed", "route_state_changed"]}], "code": "consumer-denied"}
 {"kind": "deny", "subject": {"instances": ["lcn_call"]}, "scopes": [{"kind": "module-execution", "targets": {}, "actions": ["start", "stop"]}], "code": "consumer-denied"}
 {"kind": "deny", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["retire_module", "update_configuration", "apply_configuration", "update_permission_settings"], "targets": {"modules": ["lcn_call"]}}], "code": "target-denied"}
-{"kind": "allow", "subject": {"instances": ["lcn_call"]}, "scopes": [{"kind": "provider-access", "contract": "capability-authority", "actions": ["discover"]}, {"kind": "provider-access", "contract": "capability-authority", "actions": ["call", "establish-route", "renew-route"], "providers": {"instances": ["authority"]}, "access": {"methods": ["issue_grant", "list_grants", "revoke_grant"]}}]}
+{"kind": "allow", "subject": {"instances": ["lcn_call"]}, "scopes": [{"kind": "provider-access", "contract": "capability-authority", "actions": ["discover"]}, {"kind": "provider-access", "contract": "capability-authority", "actions": ["call", "establish-route", "renew-route"], "providers": {"instances": ["authority"]}, "access": {"methods": ["get_grant", "issue_grant", "list_grants", "query_audit", "revoke_grant"]}}]}
 ```
 
 - **S6**: `lcn_call` may call the six Runtime Control methods a consumer needs to discover providers
@@ -705,11 +706,11 @@ When logosd composes the CLI module `lcn_call` (§7a), it adds five more:
 - **S8**: `logosctl` may not retire, reconfigure or change the permission settings of `lcn_call`, whose
   configuration is daemon-config's; it may start, stop and recover it, which is the launcher's activation
   (§7a).
-- **S15** (Step 5-8 Option 2; DECISIONS G728): `lcn_call` may discover the Capability Authority,
-  establish/renew a route to `authority`, and call `issue_grant` and `revoke_grant` (`logosctl grant
-  issue`, `logosctl grant revoke`) and `list_grants` (G978, for Logos Basecamp's grant list). Actual
-  issuance, revocation and what a list shows stay strictly gated by the operator's offline `issue`,
-  `revoke` and `inspect` policy rules (CA §4, §7, l.806).
+- **S15** (Step 5-8 Option 2; DECISIONS G728, `RDC-F6`): `lcn_call` may discover the Capability Authority,
+  establish/renew a route to `authority`, and call `get_grant`, `issue_grant`, `list_grants`, `query_audit`,
+  and `revoke_grant` (`logosctl grant issue|ls|get|revoke`, `logosctl audit query`). Actual issuance,
+  revocation, and what grant/audit inspection discloses stay strictly gated by the operator's `issue`,
+  `revoke`, and `inspect` policy rules (default zero-disclosure without an operator `inspect` rule; CA §4, §7, l.806).
 - **S16 to S18** (with `ui_views`; DECISIONS G967 on; §7c): every instance of module `basecamp_view` may
   call Runtime Control's `get_self`, `establish_route`, `renew_route` and `close_route`; `basecamp_shell`
   may also call `describe_provider`, and a view instance may only on its backend, through its grant
@@ -776,7 +777,7 @@ When logosd composes the CLI module `lcn_call` (§7a), it adds five more:
   description its package carries (`intents_module.lcnbd`), are managed mode's to write. The catalog
   locator a backend reads is its own protected configuration's (DEPLOYMENT.md §15).
 - **What an operator rule can add.** The system rules give `lcn_call` no provider access besides S14's
-  (the Package Manager) and S15's (`issue_grant`, `list_grants` and `revoke_grant`): operator rules grant it the rest, provider by
+  (the Package Manager) and S15's (`get_grant`, `issue_grant`, `list_grants`, `query_audit`, and `revoke_grant`): operator rules grant it the rest, provider by
   provider (§7a, "Grants"), or protected auto-grants cover runtime-created package instances. An operator rule may also grant it more Runtime Control
   methods, but no rule can let it start or stop an instance, itself included: a start or stop also needs
   an execution decision for the requester, which S7 denies (so `lcn_call` never stops itself, G350). Nor
@@ -1599,7 +1600,34 @@ lcn.ctl_command =
   lcn.ctl_remove_group_member_command /
   lcn.ctl_stop_group_command /
   lcn.ctl_host_groups_command /
-  lcn.ctl_clear_group_quarantine_command
+  lcn.ctl_clear_group_quarantine_command /
+  lcn.ctl_policy_show_command /
+  lcn.ctl_policy_revision_command /
+  lcn.ctl_policy_replace_command /
+  lcn.ctl_policy_add_rule_command /
+  lcn.ctl_policy_remove_rule_command /
+  lcn.ctl_persist_remote_listener_command /
+  lcn.ctl_persist_remote_export_command /
+  lcn.ctl_set_open_admission_command /
+  lcn.ctl_open_admission_status_command /
+  lcn.ctl_remote_trust_show_command /
+  lcn.ctl_package_trust_show_command /
+  lcn.ctl_facade_ls_command /
+  lcn.ctl_facade_add_command /
+  lcn.ctl_facade_remove_command /
+  lcn.ctl_remote_node_ls_command /
+  lcn.ctl_remote_node_add_command /
+  lcn.ctl_remote_node_remove_command /
+  lcn.ctl_group_create_command /
+  lcn.ctl_group_delete_command /
+  lcn.ctl_group_set_controls_command /
+  lcn.ctl_group_set_recovery_command /
+  lcn.ctl_orchestration_show_command /
+  lcn.ctl_orchestration_update_command /
+  lcn.ctl_routing_set_command /
+  lcn.ctl_ordering_set_command /
+  lcn.ctl_stop_deadline_set_command /
+  lcn.ctl_register_declaration_command
 
 lcn.ctl_info_command = { op: "daemon-info" }
 
@@ -1752,6 +1780,142 @@ lcn.ctl_clear_group_quarantine_command = {
   ? instance: tstr .size (1..128),
 }
 
+; Live Capability Authority policy management (Phase 2; SPEC CA §8).
+; All mutators operate strictly on operator policy rules and always recompose
+; mandatory system rules S1-S22 + deny guards before validating, persisting
+; atomically under the daemon-config BLAKE3 conflict guard, and calling
+; runtimeReplacePolicy.
+lcn.ctl_policy_show_command = { op: "policy-show" }
+
+lcn.ctl_policy_revision_command = { op: "policy-revision" }
+
+lcn.ctl_policy_replace_command = {
+  op: "policy-replace",
+  rules_cbor: bstr .size (1..16777216),
+  ? decision_validity_ms: uint64,
+  ? remote_use_decision_ttl_ms: uint64,
+  ? clear_decision_validity: bool,
+  ? clear_remote_use_ttl: bool,
+}
+
+lcn.ctl_policy_add_rule_command = {
+  op: "policy-add-rule",
+  rule_cbor: bstr .size (1..1048576),
+}
+
+lcn.ctl_policy_remove_rule_command = {
+  op: "policy-remove-rule",
+  ? index: uint32,
+  ? rule_cbor: bstr .size (1..1048576),
+}
+
+; [RDC-F2] Persisting live remote listener / provider export changes into
+; daemon-config.cbor while updating ExposureSink digests & reconciling
+; state/remote-exposure.cbor.
+lcn.ctl_persist_remote_listener_command = {
+  op: "persist-remote-listener",
+  record_cbor: bstr .size (1..65536),
+}
+
+lcn.ctl_persist_remote_export_command = {
+  op: "persist-remote-export",
+  record_cbor: bstr .size (1..65536),
+}
+
+; [SPEC RUNTIME §9.3.9 l.2901-2904] Live Open Admission runtime-wide switch.
+lcn.ctl_set_open_admission_command = {
+  op: "set-open-admission",
+  enabled: bool,
+}
+
+lcn.ctl_open_admission_status_command = { op: "open-admission-status" }
+
+; Live trust state reads for auto-online logosctl mutators.
+lcn.ctl_remote_trust_show_command = { op: "remote-trust-show" }
+
+lcn.ctl_package_trust_show_command = { op: "package-trust-show" }
+
+; [SPEC RUNTIME §9.3.10; RDC-F5] Live remote-module facades.
+lcn.ctl_facade_ls_command = { op: "facade-ls" }
+
+lcn.ctl_facade_add_command = {
+  op: "facade-add",
+  facade_cbor: bstr .size (1..65536),
+}
+
+lcn.ctl_facade_remove_command = {
+  op: "facade-remove",
+  provider: tstr .size (1..128),
+}
+
+; Live lcn_call remote client nodes (persisted to daemon-config.cbor and
+; pushed live to lcn_call without weakening S8).
+lcn.ctl_remote_node_ls_command = { op: "remote-node-ls" }
+
+lcn.ctl_remote_node_add_command = {
+  op: "remote-node-add",
+  node_cbor: bstr .size (1..65536),
+}
+
+lcn.ctl_remote_node_remove_command = {
+  op: "remote-node-remove",
+  name: tstr .size (1..63),
+}
+
+; [AMEND RUNTIME §5.3; AMEND LOADER §6.1; RDC-F5] Live host group lifecycle.
+lcn.ctl_group_create_command = {
+  op: "group-create",
+  group_cbor: bstr .size (1..1048576),
+}
+
+lcn.ctl_group_delete_command = {
+  op: "group-delete",
+  group: tstr .size (1..128),
+}
+
+lcn.ctl_group_set_controls_command = {
+  op: "group-set-controls",
+  group: tstr .size (1..128),
+  controls: [* lcn.ctl_permission_setting],
+}
+
+lcn.ctl_group_set_recovery_command = {
+  op: "group-set-recovery",
+  group: tstr .size (1..128),
+  recovery_cbor: bstr .size (1..65536),
+}
+
+; [RDC-F5] Live orchestration settings update (keeps S5 raw RC denial intact).
+lcn.ctl_orchestration_show_command = { op: "orchestration-show" }
+
+lcn.ctl_orchestration_update_command = {
+  op: "orchestration-update",
+  orchestration_cbor: bstr .size (1..1048576),
+}
+
+; [RDC-F5] Live routing, ordering, stop deadlines, and declaration registration.
+lcn.ctl_routing_set_command = {
+  op: "routing-set",
+  routing_cbor: bstr .size (1..1048576),
+}
+
+lcn.ctl_ordering_set_command = {
+  op: "ordering-set",
+  ordering_cbor: bstr .size (1..1048576),
+}
+
+lcn.ctl_stop_deadline_set_command = {
+  op: "stop-deadline-set",
+  ? module: tstr .size (1..64),
+  ? instance: tstr .size (1..128),
+  ? deadline_ms: uint64,
+}
+
+lcn.ctl_register_declaration_command = {
+  op: "register-declaration",
+  declaration_cbor: bstr .size (1..4194304),
+}
+
 lcn.ctl_rc_command = {
   op: "rc",
   method: lcn.ctl_method,
@@ -1764,7 +1928,9 @@ lcn.ctl_method = "get_self" / "list_modules" / "list_routes" / "get_readiness" /
   "update_permission_settings" / "get_configuration_schema" /
   "get_configuration_summary" / "get_configuration" / "update_configuration" /
   "apply_configuration" / "create_module" / "start_module" / "stop_module" /
-  "recover_module" / "retire_module" / "shutdown_runtime"
+  "recover_module" / "retire_module" / "shutdown_runtime" /
+  "list_remote_listeners" / "list_provider_exports" / "set_remote_listener" /
+  "set_provider_export"
 
 lcn.ctl_reply = {
   protocol: "logos-core-nim.ctl.v1",
@@ -2002,6 +2168,66 @@ lcn.ctl_clear_group_quarantine_result = {
   cleared: uint32,
   exhausted_reset: bool,
 }
+
+lcn.ctl_policy_show_result = {
+  kind: "allow-all" / "capability-authority",
+  ? source: tstr .size (1..128),
+  ? policy_revision: uint64,
+  ? decision_validity_ms: uint64,
+  ? remote_use_decision_ttl_ms: uint64,
+  rules_cbor: bstr,
+}
+
+lcn.ctl_policy_revision_result = {
+  policy_revision: uint64,
+}
+
+lcn.ctl_policy_mutate_result = {
+  previous_revision: uint64,
+  policy_revision: uint64,
+  rules: uint32,
+}
+
+lcn.ctl_open_admission_status_result = {
+  enabled: bool,
+}
+
+lcn.ctl_trust_show_result = {
+  trust_cbor: bstr,
+}
+
+lcn.ctl_facade_ls_result = {
+  facades_cbor: bstr,
+}
+
+lcn.ctl_facade_mutate_result = {
+  provider: tstr .size (1..128),
+  count: uint32,
+}
+
+lcn.ctl_remote_node_ls_result = {
+  nodes_cbor: bstr,
+}
+
+lcn.ctl_remote_node_mutate_result = {
+  name: tstr .size (1..63),
+  count: uint32,
+  live_pushed: bool,
+}
+
+lcn.ctl_group_mutate_result = {
+  group: tstr .size (1..128),
+  runtime_group_revision: uint64,
+  restart_required: bool,
+}
+
+lcn.ctl_orchestration_result = {
+  orchestration_cbor: bstr,
+}
+
+lcn.ctl_count_result = {
+  count: uint32,
+}
 ```
 
 The module's own contract (consumer-only, no configuration):
@@ -2167,7 +2393,9 @@ lcn.cli_command =
   lcn.cli_call_command / lcn.cli_describe_command /
   lcn.cli_subscribe_command / lcn.cli_events_command / lcn.cli_rc_command /
   lcn.cli_package_command / lcn.cli_catalog_command / lcn.cli_grant_command /
-  lcn.cli_grant_revoke_command
+  lcn.cli_grant_scopes_command / lcn.cli_grant_revoke_command /
+  lcn.cli_grant_list_command / lcn.cli_grant_get_command /
+  lcn.cli_audit_query_command / lcn.cli_sync_nodes_command
 
 ; A provider: the instance or provider id of a module (instance and provider
 ; are exclusive), and the contract to use, an implemented interface or earlier
@@ -2288,12 +2516,62 @@ lcn.cli_grant_command = {
   ? expires_in_ms: uint64,
 }
 
+; Generic Capability Authority grant issuance supporting all 6 non-admission
+; scope kinds (provider-access, runtime-control, module-execution, remote-trust,
+; remote-use, permission; admission strictly rejected per SPEC CA §3.6 l.472).
+; scopes_cbor is a deterministic-CBOR array of logos.capability_authority.scope
+; values (with provider instance names optionally resolved by lcn_call).
+lcn.cli_grant_scopes_command = {
+  op: "grant",
+  action: "issue-scopes",
+  target_instance: tstr .size (1..128),
+  scopes_cbor: bstr .size (1..1048576),
+  ? expires_in_ms: uint64,
+}
+
 ; Capability Authority grant revocation (revoke_grant), on the same route. The
 ; operator's own revoke policy rules decide it (DECISIONS G728).
 lcn.cli_grant_revoke_command = {
   op: "grant",
   action: "revoke",
   grant_id: tstr .size (1..128),
+}
+
+; [RDC-F6] Capability Authority grant listing (list_grants) and lookup
+; (get_grant), gated by operator inspect policy rules.
+lcn.cli_grant_list_command = {
+  op: "grant",
+  action: "list",
+  ? target_instance: tstr .size (1..128),
+  ? status: "active" / "expired" / "revoked",
+  ? limit: uint16,
+}
+
+lcn.cli_grant_get_command = {
+  op: "grant",
+  action: "get",
+  grant_id: tstr .size (1..128),
+}
+
+; [RDC-F6] Capability Authority audit query (query_audit), gated by operator
+; inspect policy rules.
+lcn.cli_audit_query_command = {
+  op: "audit",
+  action: "query",
+  ? record_consumer: tstr .size (1..128),
+  ? target_instance: tstr .size (1..128),
+  ? decision_id: tstr .size (1..128),
+  ? grant_id: tstr .size (1..128),
+  ? operation: tstr .size (1..32),
+  ? since: uint64,
+  ? until: uint64,
+  ? limit: uint32,
+}
+
+; Live remote node synchronization pushed by logosd to lcn_call's NodeTable.
+lcn.cli_sync_nodes_command = {
+  op: "sync-nodes",
+  nodes_cbor: bstr .size (1..1048576),
 }
 
 lcn.cli_grant_action =
@@ -2601,16 +2879,19 @@ logosd must be running for it. The flag is refused on any other command.
   remove packages through `lcn_call`, as it can stop modules through the logosctl instance (§7). Keep
   the session directory to the users who may.
 
-### Grant issuance (`logosctl grant issue`, Step 5-8 Option 2)
+### Grants & Audit (`logosctl grant ...`, `logosctl audit query`, `RDC-F6`)
 
-`logosctl grant issue --target INSTANCE --contract ROOT --action ACTION... [--provider ID]... [--method ROOT]... [--publish-event ROOT]... [--subscribe-event ROOT]... [--expires-in DURATION]`
+`logosctl grant issue --target INSTANCE [--scope provider-access|runtime-control|module-execution|remote-trust|remote-use|permission] ... [--expires-in DURATION]`
 routes through `lcn_call` to `logos_capability_authority.issue_grant` on `authority`, permitted by
-system rule S15 (§5). `--provider` accepts either a local instance id (resolved to its provider record
-via `list_modules`) or a raw provider id; when `--action discover` is combined with `--provider` and
-other actions, `lcn_call` emits `discover` on the contract alone and the remaining actions on the named
-providers. Actual grant issuance remains strictly gated by the operator's offline `issue` policy rules
-(target selector such as `packages: [...]`, contract/actions, and `max_validity_ms`). A denial or error
-arm exits 5 with the Capability Authority's code.
+system rule S15 (§5). All six non-admission scope kinds are supported, `--contract` accepts raw 64-hex
+commitments or `@FILE.lcnbd`/`@FILE.cddl`, and `--method`/`--publish-event`/`--subscribe-event` accept
+either method/event names (resolved from the contract document) or 64-hex roots. `--admission` /
+`--scope admission` is strictly refused with `INVALID_PARAMS` (CA §3.6 l.472).
+`logosctl grant ls|list [--target INSTANCE]`, `logosctl grant get GRANT_ID`, and
+`logosctl audit query [--consumer INSTANCE] [--kind KIND] [--from MS] [--to MS] [--limit N]`
+route through `lcn_call` under S15 (`list_grants`, `get_grant`, `query_audit`), subject to operator
+`inspect` rules (zero disclosure without one). Actual grant issuance remains strictly gated by the
+operator's `issue` policy rules. A denial or error arm exits 5 with the Capability Authority's code.
 
 ### Grant revocation (`logosctl grant revoke GRANT_ID`, DECISIONS G728)
 
@@ -2737,18 +3018,53 @@ lcn.module_install_peer = {
   pid: int32,
 }
 ```
-  - `reload-package-trust`: owner-only **monotonically additive** trust update (`revision > cur`, the
-    development switch and the catalog and provenance selections unchanged, zero anchor/key/package
-    withdrawals — withdrawals require a full `logosd` restart per `[I179]`), refreshing
-    `package_manager`'s protected input via `stop_module` -> write `trust.cbor` ->
-    `SideTable.replaceProtected` -> advance `trust-mark.cbor` -> `start_module`, without interrupting
-    other running modules (G965, G966). Refused while `trust.cbor` on disk is not the trust in force (an
-    offline edit waiting for a restart).
-  - `reload-package-catalog`: owner-only refresh of `pm_input.catalog` (`{ storage, object, digest }`)
-    across the same `package_manager` stop/replace/start cycle without interrupting sibling modules.
-  - When either write fails or the swap is refused, the previous input stays in force: logosd starts
-    `package_manager` again with it, and the error reply says whether it is running again or left
-    stopped.
+  - `reload-package-trust`: owner-only live package trust update (`revision > cur`, the development
+    switch and the catalog and provenance selections unchanged per `[D27]`; anchor and package-name
+    additions **and** withdrawals are supported live per `RDC-F3`), refreshing `package_manager` and
+    runtime trust via the exact safe sequence: `stop_module` (`package_manager`) ->
+    `runtimeInvalidatePackageTrust` (clearing/updating running signer trust & revoking dependent
+    authority) -> write `trust.cbor` -> `SideTable.replaceProtected` -> advance `trust-mark.cbor` ->
+    `start_module`, without interrupting sibling modules (G965, G966, `RDC-F3`). Refused while
+    `trust.cbor` on disk is not the trust in force (an offline edit waiting for a restart).
+    `logosctl trust anchor add|remove|add-names|remove-names` operate auto-online through this path
+    when `logosd` is running (falling back to offline under session lock when stopped, or when
+    `--offline` is passed).
+  - `reload-package-catalog` (and `logosctl catalog reload --file PATH`): owner-only refresh of
+    `pm_input.catalog` (`{ storage, object, digest }`) across the same `package_manager`
+    stop/replace/start cycle, guarded by `daemon-config.cbor`'s tracked BLAKE3 digest.
+  - **Live Administration & Config Digest Guard (`LiveConfigManager`):** All live `daemon-config.cbor`
+    mutators (`policy-show|revision|replace|add-rule|remove-rule`, `persist-remote-listener|export`,
+    `set-open-admission|open-admission-status`, `facade-ls|add|remove`, `remote-node-ls|add|remove`,
+    `group-create|delete|set-controls|set-recovery`, `orchestration-show|update`, `routing-set`,
+    `ordering-set`, `stop-deadline-set`, `register-declaration`) serialize under a mutex, verify the
+    on-disk BLAKE3 digest of `daemon-config.cbor` against `logosd`'s last loaded/written digest
+    (failing closed with `conflict` without clobbering offline edits), validate via `prepareDaemon`,
+    persist atomically (`0600` + fsync + dir fsync), and push live into the running Runtime:
+    - **`PolicyReloader`:** operates strictly on operator policy rules and always recomposes mandatory
+      system rules S1–S22 and deny guards (S4, S5, S7, S8, S12, S16) before calling `runtimeReplacePolicy`.
+    - **Remote exposure (`RDC-D1`, `RDC-F2`):** `logosctl remote listener|export ls|set|enable|disable [--persist]`
+      invokes Runtime Control under S3 and, with `--persist`, persists to `daemon-config.cbor` while
+      updating `ExposureSink`'s lock-guarded config digests so subsequent non-`--persist` emergency
+      disables still survive restart (`G412; Q4`).
+    - **Remote trust & Open Admission:** `logosctl remote trust anchor add|remove`, `enroll add|revoke`,
+      and `import` auto-detect a running `logosd` and push live via `reload-remote-trust` ->
+      `runtimeUpdateRemoteTrust` (closing revoked peers' PQ TLS connections and invalidating CA
+      forwarded-consumer evaluation immediately). `logosctl remote open-admission on|off|status`
+      toggles Open Admission live.
+    - **Facades & Remote Nodes (`RDC-F5`):** `facade-add|remove` calls `runtimeAddFacade`/`runtimeRemoveFacade`;
+      `remote-node-add|remove` persists `remote.nodes` and pushes live to `lcn_call` (`live_reconfiguration = true`,
+      `G569`) over `lcn_call.sock` (`sync-nodes`) without disturbing S8's denial of raw RC reconfiguration.
+    - **Host Groups & Orchestration (`RDC-F5`):** `group-create|delete|set-controls|set-recovery` calls
+      `runtimeUpdateHostGroup`/`runtimeRemoveHostGroup` and recomposes S2/S3 `host_groups` live;
+      `orchestration-update` keeps S5's raw RC denial intact while updating operator orchestration
+      settings, recomposing S2, preserving composed `package_manager`/`basecamp_shell` entries, and
+      pushing via `runtimeUpdateOrchestration`.
+  - **Startup-Only / Offline-Only Settings (require `logosd` restart):**
+    `storage_dir`, `runtime_id`, `process_host` / `sandbox_host` / `module_host` / `remote_program`
+    binaries, `remote.enabled`, `remote.tls_key` / `remote.tls_cert` (`remote credential rotate`),
+    `remote trust init` / `reestablish` (`RUNTIME §9.3.7`), `trust development on|off`,
+    `trust` `catalog`/`provenance` profile selections (`[D27]`), `trust reestablish`,
+    `host_groups[].bootstrap_digest`, and `ui_views` / `basecamp_shell` wiring.
 
   - `admit-group-member`, `remove-group-member`, `stop-group`, `host-groups`, and
     `clear-group-quarantine` (Phase 4 Step D2; `G1240`–`G1246`, extended to Windows in Phase 6 `G1311`–`G1314`): generic

@@ -621,13 +621,32 @@ func opName*(c: LcnCliCommand): string =
   of LcnCliCommandKind.lcn_Cli_catalog_command:
     "catalog"
   of LcnCliCommandKind.lcn_Cli_grant_command,
-      LcnCliCommandKind.lcn_Cli_grant_revoke_command:
+      LcnCliCommandKind.lcn_Cli_grant_scopes_command,
+      LcnCliCommandKind.lcn_Cli_grant_revoke_command,
+      LcnCliCommandKind.lcn_Cli_grant_list_command,
+      LcnCliCommandKind.lcn_Cli_grant_get_command:
     "grant"
+  of LcnCliCommandKind.lcn_Cli_audit_query_command:
+    "audit"
+  of LcnCliCommandKind.lcn_Cli_sync_nodes_command:
+    "sync-nodes"
 
 func checkMessage*(m: LcnCliMessage, received: int): Result[void, string] =
   ## [G344] The bounds cli.cddl gives in comments (G10 has no occurrence
   ## bounds), the descriptor roles against what arrived, and the file
   ## arguments' indexes. The target name is checked when the command runs.
+  if m.command.kind == LcnCliCommandKind.lcn_Cli_sync_nodes_command:
+    if m.fds.len != received:
+      return
+        err("fds names " & $m.fds.len & " descriptors and " & $received & " arrived")
+    if m.fds.len != 0 and m.fds.len != 2:
+      return err("sync-nodes takes 0 or 2 descriptors")
+    if m.fds.len == 2 and (
+      m.fds[0].kind != LcnCliFdRoleKind.Stdout or
+      m.fds[1].kind != LcnCliFdRoleKind.Stderr
+    ):
+      return err("the first two descriptors must be stdout and stderr")
+    return ok()
   if m.fds.len < 2 or m.fds.len > MaxFds:
     return err("fds names " & $m.fds.len & " descriptors, not 2 to " & $MaxFds)
   if m.fds.len != received:
@@ -688,7 +707,12 @@ func checkMessage*(m: LcnCliMessage, received: int): Result[void, string] =
   of LcnCliCommandKind.lcn_Cli_rc_command, LcnCliCommandKind.lcn_Cli_package_command,
       LcnCliCommandKind.lcn_Cli_catalog_command,
       LcnCliCommandKind.lcn_Cli_grant_command,
-      LcnCliCommandKind.lcn_Cli_grant_revoke_command:
+      LcnCliCommandKind.lcn_Cli_grant_scopes_command,
+      LcnCliCommandKind.lcn_Cli_grant_revoke_command,
+      LcnCliCommandKind.lcn_Cli_grant_list_command,
+      LcnCliCommandKind.lcn_Cli_grant_get_command,
+      LcnCliCommandKind.lcn_Cli_audit_query_command,
+      LcnCliCommandKind.lcn_Cli_sync_nodes_command:
     if m.fds.len != 2:
       return err(c.opName & " takes no file")
   ok()

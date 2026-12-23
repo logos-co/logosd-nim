@@ -136,6 +136,18 @@ proc lockReloader*(rel: PmReloader) =
 proc unlockReloader*(rel: PmReloader) =
   release(rel.lock)
 
+proc rtOf*(rel: PmReloader): ptr LogosRuntimeHandle =
+  if rel == nil: nil else: rel.rt
+
+proc currentTrustCbor*(rel: PmReloader): Result[seq[byte], (ErrorCode, string)] =
+  ## Returns the canonical `trust.cbor` bytes currently in force.
+  if rel == nil:
+    return err((ecNotReady, "package_manager is not configured in this session"))
+  acquire(rel.lock)
+  defer:
+    release(rel.lock)
+  ok(bytesOf(rel.curTrustBytes))
+
 proc replaceMapField(
     cborBytes: openArray[byte], key: string, newVal: CborValue
 ): Result[seq[byte], string] =
@@ -173,7 +185,7 @@ proc prepareTrustReload*(
   let evKeys = decodeEvidenceKeys(bytesOf(rel.evidenceKeysCbor))
   discard validateTrust(nextTrust, evKeys).valueOr:
     return err((ecInvalidParams, "trust validation failed: " & error))
-  checkAdditiveTrust(curTrust, nextTrust).isOkOr:
+  checkOnlineTrust(curTrust, nextTrust).isOkOr:
     return err((ecInvalidParams, error))
   let canonicalTrustBytes = nextTrust.encode.valueOr:
     return err((ecModule, "failed to encode trust file: " & error))
@@ -274,12 +286,16 @@ proc markTrustPlan*(rel: PmReloader, plan: TrustReloadPlan): Result[void, string
   writeMark(Session(dir: $rel.sessionDir), plan.nextState)
 
 proc prepareCatalogReload*(
-    rel: PmReloader, storage: string, obj, digest: openArray[byte]
+    rel: PmReloader,
+    storage: string,
+    obj, digest: openArray[byte],
+    expectedConfigDigest = Opt.none(array[32, byte]),
 ): Result[CatalogReloadPlan, (ErrorCode, string)] =
   ## Must be called with `rel.lock` held.
   ## Pure validation and staging (fail-closed, writes nothing to disk):
-  ## validates `{ storage, object, digest }`, rebuilds and validates `pm_input`,
-  ## and reads + validates + encodes the updated `daemon-config.cbor`.
+  ## validates `{ storage, object, digest }`, checks optional daemon-config
+  ## digest conflict guard, rebuilds and validates `pm_input`, and reads +
+  ## validates + encodes the updated `daemon-config.cbor`.
   if rel == nil:
     return err((ecNotReady, "package_manager is not configured in this session"))
   if storage.len == 0 or storage.len > 128:
@@ -301,6 +317,13 @@ proc prepareCatalogReload*(
   let s = Session(dir: $rel.sessionDir)
   let (curDc, prevCfgBytes) = readDaemonConfig(s).valueOr:
     return err((ecModule, "failed to read daemon-config.cbor: " & error))
+  if expectedConfigDigest.isSome and blake3(prevCfgBytes) != expectedConfigDigest.get:
+    return err(
+      (
+        ecNotReady,
+        "conflict: daemon-config.cbor modified on disk since logosd started or last wrote it; restart logosd to apply offline edits",
+      )
+    )
   if curDc.package_manager.isNone:
     return err((ecNotReady, "daemon-config.cbor has no package_manager section"))
   var nextDc = curDc

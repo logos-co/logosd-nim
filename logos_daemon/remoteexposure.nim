@@ -24,7 +24,7 @@
 
 {.push raises: [].}
 
-import std/[algorithm, os, strutils, tables, times]
+import std/[algorithm, locks, os, strutils, tables, times]
 import results
 import logos_sdk_common/crypto/blake3
 import logos_core/durable
@@ -52,11 +52,14 @@ type
     dropped*: seq[LcnRemoteExposureEntry] ## no matching configuration entry
 
   ExposureSinkObj = object
+    lock: Lock
+      ## [RDC-F2] Guards `digests` and `state/remote-exposure.cbor` updates between
+      ## engine `persistHook` calls and live `--persist` config updates.
     stateDir: string
     digests: Table[ExposureKey, seq[byte]]
 
   ExposureSink* = ptr ExposureSinkObj
-    ## The engine's write: what `persistHook` reads. Read only once made.
+    ## The engine's write: what `persistHook` reads and `--persist` refreshes.
 
 func remoteExposurePath*(s: Session): string =
   s.stateDir / RemoteExposureName
@@ -281,17 +284,46 @@ proc persistHook(
     consumer: string,
 ): Result[void, string] {.nimcall, gcsafe, raises: [].} =
   let sink = cast[ExposureSink](data)
+  if sink == nil:
+    return ok()
   {.cast(gcsafe).}:
-    record(sink.stateDir, sink.digests, listener, provider, off, consumer)
+    withLock sink.lock:
+      result = record(sink.stateDir, sink.digests, listener, provider, off, consumer)
 
 proc newExposureSink*(s: Session, x: LcnDcRemote): Result[ExposureSink, string] =
   ## The engine's write for this run: the digests of the configuration as it
   ## started.
   let digests = ?configDigests(x)
   let sink = createShared(ExposureSinkObj)
+  initLock(sink.lock)
   sink.stateDir = s.stateDir
   sink.digests = digests
   ok(sink)
+
+proc syncConfig*(sink: ExposureSink, nextRemote: LcnDcRemote): Result[void, string] =
+  ## [RDC-F2] Refreshes `sink.digests` after a `--persist` update to
+  ## `remote.listeners` or `remote.exports` in `daemon-config.cbor`, and drops
+  ## any stale entries in `state/remote-exposure.cbor` whose persisted config
+  ## digest no longer matches `nextRemote` so subsequent non-`--persist`
+  ## disables record the updated config digest and survive restart.
+  if sink == nil:
+    return ok()
+  let nextDigests = ?configDigests(nextRemote)
+  withLock sink.lock:
+    sink.digests = nextDigests
+    let entries = ?readExposure(sink.stateDir)
+    if entries.len > 0:
+      var kept: seq[LcnRemoteExposureEntry]
+      var changed = false
+      for e in entries:
+        let want = nextDigests.getOrDefault(e.keyOf, @[])
+        if e.config.isSome and want.len > 0 and e.config.get == want:
+          kept.add(e)
+        else:
+          changed = true
+      if changed:
+        ?writeExposure(sink.stateDir, kept)
+  ok()
 
 func persist*(sink: ExposureSink): RemotePersist =
   if sink == nil: nil else: persistHook
@@ -299,6 +331,7 @@ func persist*(sink: ExposureSink): RemotePersist =
 proc closeExposureSink*(sink: ExposureSink) =
   ## Once the Runtime is destroyed.
   if sink != nil:
+    deinitLock(sink.lock)
     reset(sink[])
     freeShared(sink)
 

@@ -115,6 +115,27 @@ proc freeRemoteTrustReloader*(rel: RemoteTrustReloader) =
   deinitLock(rel.lock)
   deallocShared(rel)
 
+proc exposureSink*(side: RemoteSide): ExposureSink =
+  ## [RDC-F2] Exposes the live run's `ExposureSink` so `--persist` remote
+  ## listener/export mutations synchronize `digests` and `remote-exposure.cbor`.
+  if side == nil: nil else: side.exposure
+
+proc currentRemoteTrustCbor*(
+    rel: RemoteTrustReloader
+): Result[seq[byte], (ErrorCode, string)] =
+  ## Returns the current canonical `remote/trust.cbor` bytes under `rel.lock`.
+  if rel == nil or rel.rt == nil:
+    return err((ecNotReady, "remote transport is not enabled in this session"))
+  acquire(rel.lock)
+  defer:
+    release(rel.lock)
+  let s = Session(dir: $rel.sessionDir)
+  let t = checkedRemoteTrust(s).valueOr:
+    return err((ecModule, error))
+  let bytes = t.file.encode.valueOr:
+    return err((ecModule, "remote trust does not encode: " & error))
+  ok(bytes)
+
 proc reloadRemoteTrust*(
     rel: RemoteTrustReloader, trustCbor: openArray[byte]
 ): Result[

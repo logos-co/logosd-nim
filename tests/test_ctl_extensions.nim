@@ -30,8 +30,8 @@ when defined(posix) or defined(windows):
   import logos_sdk/testing/kitbuild
   import ./support/[clibuild, daemonbuild, daemonproc, testbounds]
 
-suite "ctl_extensions.unit: additive trust enforcement (G966 / I179)":
-  test "checkAdditiveTrust accepts strictly additive updates and rejects withdrawals, modifications, and non-monotonic revisions":
+suite "ctl_extensions.unit: online package trust enforcement (G966 / RDC-F3)":
+  test "checkOnlineTrust accepts additions and anchor/name withdrawals, and rejects development/catalog/provenance changes and non-monotonic revisions":
     var key1 = newSeq[byte](48)
     var key2 = newSeq[byte](48)
     var key3 = newSeq[byte](48)
@@ -52,28 +52,26 @@ suite "ctl_extensions.unit: additive trust enforcement (G966 / I179)":
 
     # Non-monotonic revision rejected.
     var sameRev = cur
-    check checkAdditiveTrust(cur, sameRev).isErr
+    check checkOnlineTrust(cur, sameRev).isErr
     var lowerRev = cur
     lowerRev.revision = 1'u64
-    check checkAdditiveTrust(cur, lowerRev).isErr
+    check checkOnlineTrust(cur, lowerRev).isErr
 
-    # Development switch change rejected with I179 notice.
+    # Development switch change remains offline-only [D27].
     var devToggle = cur
     devToggle.revision = 3'u64
     devToggle.development = true
-    let rDev = checkAdditiveTrust(cur, devToggle)
+    let rDev = checkOnlineTrust(cur, devToggle)
     check rDev.isErr
-    check "I179" in rDev.error
+    check "restart" in rDev.error.toLowerAscii
 
-    # Anchor withdrawal rejected with I179 notice.
+    # [RDC-F3] Anchor withdrawal, key rotation, and package name withdrawal are
+    # now allowed online (logosd stops package_manager and invalidates runtime
+    # trust via runtimeInvalidatePackageTrust).
     var dropAnchor = floorTrust()
     dropAnchor.revision = 3'u64
-    let rDrop = checkAdditiveTrust(cur, dropAnchor)
-    check rDrop.isErr
-    check "I179" in rDrop.error
-    check "restart" in rDrop.error
+    check checkOnlineTrust(cur, dropAnchor).isOk
 
-    # Anchor key modification rejected with I179 notice.
     var modKey = floorTrust()
     modKey.revision = 3'u64
     modKey = modKey
@@ -83,11 +81,8 @@ suite "ctl_extensions.unit: additive trust enforcement (G966 / I179)":
         )
       )
       .expect("modKey")
-    let rMod = checkAdditiveTrust(cur, modKey)
-    check rMod.isErr
-    check "I179" in rMod.error
+    check checkOnlineTrust(cur, modKey).isOk
 
-    # Package name withdrawal rejected with I179 notice.
     var dropPkg = floorTrust()
     dropPkg.revision = 3'u64
     dropPkg = dropPkg
@@ -95,34 +90,31 @@ suite "ctl_extensions.unit: additive trust enforcement (G966 / I179)":
         LcnTrustAnchor(kid: a1.kid, public_key: key1, packages: @["pkg.alpha"])
       )
       .expect("dropPkg")
-    let rPkg = checkAdditiveTrust(cur, dropPkg)
-    check rPkg.isErr
-    check "I179" in rPkg.error
+    check checkOnlineTrust(cur, dropPkg).isOk
 
     # Additive: higher revision + extra package on existing anchor + new anchor -> OK!
     var additive = cur.withNames(a1.kid, ["pkg.delta"]).expect("add name")
     additive = additive.withAnchor(a2).expect("add anchor 2")
     additive.revision = 3'u64
+    check checkOnlineTrust(cur, additive).isOk
     check checkAdditiveTrust(cur, additive).isOk
 
-    # Fable's replaceProtected review, finding 5: the catalog and provenance
-    # selections stay as they are; selecting, changing or dropping one is no
-    # addition.
+    # Catalog and provenance profile selections remain offline-only [D27].
     var catSel = additive
     catSel.catalog.selected = Opt.some("logos.catalog.example")
-    let rCat = checkAdditiveTrust(cur, catSel)
+    let rCat = checkOnlineTrust(cur, catSel)
     check rCat.isErr
     check "catalog" in rCat.error
     var provCur = cur
     provCur.provenance.selected = Opt.some("logos.provenance.example")
     var provDrop = additive
     provDrop.provenance.selected = Opt.none(string)
-    let rProv = checkAdditiveTrust(provCur, provDrop)
+    let rProv = checkOnlineTrust(provCur, provDrop)
     check rProv.isErr
     check "provenance" in rProv.error
     var provKept = additive
     provKept.provenance.selected = Opt.some("logos.provenance.example")
-    check checkAdditiveTrust(provCur, provKept).isOk
+    check checkOnlineTrust(provCur, provKept).isOk
 
   test "C3: PmReloader stages without premature disk writes, rolls back cleanly on swap failure, and fails closed on missing daemon-config":
     let tmpRoot = getTempDir() / ("lcn-pmrel-unit-" & $getCurrentProcessId())
@@ -737,15 +729,16 @@ when defined(posix) or defined(windows):
       check brRc != 0
       check "revision" in brOut.toLowerAscii
 
-      # 3b. Reject withdrawal (removing pub-1 anchor) with explicit I179 restart message
-      var withdrawn = floorTrust()
-      withdrawn.revision = 3'u64
-      let wdFile = root / "trust-withdrawn.cbor"
-      writeFile(wdFile, withdrawn.encode.expect("enc"))
+      # 3b. Reject development switch toggle online with restart message ([D27] / RDC-F3)
+      var devChange = trustV2
+      devChange.revision = 3'u64
+      devChange.development = true
+      let devFile = root / "trust-dev-change.cbor"
+      writeFile(devFile, devChange.encode.expect("enc"))
       let (wdRc, wdOut, _) =
-        runCtl(ctlExe, s.dir, ["reload-package-trust", wdFile], root)
+        runCtl(ctlExe, s.dir, ["reload-package-trust", devFile], root)
       check wdRc != 0
-      check "I179" in wdOut
+      check "development" in wdOut.toLowerAscii
       check "restart" in wdOut.toLowerAscii
 
       # 3b2. A failed write (Fable's replaceProtected review, finding 3): the

@@ -54,7 +54,11 @@ import logos_sdk_common/abi/[checks, types]
 import logos_sdk_common/iface/outcome
 from logos_core/authority/scopes import rcContractInfo
 import ../render
-import ./[args, cli_types, hops, nodes, present, routes, rpc, streams, wire]
+import
+  ./[
+    args, cli_types, hops, lcn_call_configuration_types, nodes, present, routes, rpc,
+    streams, wire,
+  ]
 
 testHooksMarker("lcn_call_commands") # [PKG-0555] the watch's hook (`LCN_TEST_CLI_WATCH`)
 
@@ -2542,6 +2546,498 @@ proc runGrant(c: Ctx, cmd: LcnCliGrantCommand): Result[void, Stop] =
     return err(outputStop(error))
   ok()
 
+proc runGrantScopes(c: Ctx, cmd: LcnCliGrantScopesCommand): Result[void, Stop] =
+  ## [RDC-F6] Invokes `logos_capability_authority.issue_grant` with any of the
+  ## 6 non-admission CA scope kinds (`provider-access`, `runtime-control`,
+  ## `module-execution`, `remote-trust`, `remote-use`, `permission`). Strictly
+  ## rejects `admission` scope (`INVALID_PARAMS`; SPEC CA §3.6 l.472).
+  if cmd.expires_in_ms.isSome and cmd.expires_in_ms.get == 0'u64:
+    return err(refused("grant issue --expires-in must be greater than 0"))
+  let rawScopes = decodeCbor(cmd.scopes_cbor).valueOr:
+    return err(refused("grant scopes_cbor is not valid CBOR: " & error.msg))
+  if rawScopes.kind != ckArray or rawScopes.items.len == 0:
+    return err(refused("grant issue requires at least one scope"))
+  let selfResp = rcCall(
+    c.rc,
+    "get_self",
+    LogosNSRuntimeControlGetSelfRequest(),
+    LogosNSRuntimeControlGetSelfResponse,
+    c.cancelFd,
+  ).valueOr:
+    return err(c.rcStop(error))
+  let rtId = selfResp.consumer.runtime_instance_id
+  let selfInst = selfResp.consumer.module_instance_id
+  var scopes: seq[CborValue]
+  for sc in rawScopes.items:
+    if sc.kind != ckMap:
+      return err(refused("each grant scope must be a CBOR map"))
+    let k = sc.textOf("kind")
+    if k == "admission":
+      return err(
+        Stop(
+          exit: ExitRefused,
+          code: $ecInvalidParams,
+          message:
+            "admission scope is not valid in grants (INVALID_PARAMS; SPEC CA §3.6)",
+        )
+      )
+    if k notin [
+      "provider-access", "runtime-control", "module-execution", "remote-trust",
+      "remote-use", "permission",
+    ]:
+      return err(refused("unsupported grant scope kind: " & k))
+    var entries: seq[CborEntry]
+    var sawRuntime = false
+    for (ek, ev) in sc.entries:
+      let keyText = if ek.kind == ckText: ek.text else: ""
+      if keyText == "runtime":
+        sawRuntime = true
+        if ev.kind == ckText and (ev.text.len == 0 or ev.text == "local"):
+          entries.add((ek, cbor(rtId)))
+        else:
+          entries.add((ek, ev))
+      elif keyText == "providers" and ev.kind == ckArray and k == "provider-access":
+        var names: seq[string]
+        var preResolved: seq[CborValue]
+        for item in ev.items:
+          if item.kind == ckText:
+            names.add(item.text)
+          elif item.kind == ckMap:
+            if item.lookup("runtime_instance_id").isNone and
+                item.lookup("provider").isSome:
+              let pTxt = item.textOf("provider")
+              if pTxt.len > 0:
+                names.add(pTxt)
+              else:
+                preResolved.add(item)
+            else:
+              preResolved.add(item)
+          else:
+            return
+              err(refused("provider entry must be a provider address or instance name"))
+        if names.len > 0:
+          let resolved = ?c.resolveProviderAddresses(rtId, names)
+          for r in resolved:
+            preResolved.add(r)
+        entries.add((ek, cborArray(sortDedupCbor(preResolved))))
+      else:
+        entries.add((ek, ev))
+    if not sawRuntime and k in ["runtime-control", "module-execution"]:
+      entries.add((cbor("runtime"), cbor(rtId)))
+    scopes.add(cborMap(entries))
+  scopes = sortDedupCbor(scopes)
+
+  let p = ?c.provider(
+    LcnCliProvider(
+      module: "logos_capability_authority", instance: Opt.some("authority")
+    )
+  )
+  var reqEntries: seq[CborEntry] = @[
+    (
+      cbor("consumer"),
+      cborMap(
+        (cbor("runtime_instance_id"), cbor(rtId)),
+        (cbor("module_instance_id"), cbor(selfInst)),
+      ),
+    ),
+    (
+      cbor("target"),
+      cborMap(
+        (cbor("runtime_instance_id"), cbor(rtId)),
+        (cbor("module_instance_id"), cbor(cmd.target_instance)),
+      ),
+    ),
+    (cbor("scopes"), cborArray(scopes)),
+  ]
+  if cmd.expires_in_ms.isSome:
+    let t = getTime()
+    let nowMs = uint64(toUnix(t) * 1000 + t.nanosecond div 1_000_000)
+    reqEntries.add((cbor("expires_at"), cbor(nowMs + cmd.expires_in_ms.get)))
+
+  let callRes = ?c.within.pmSend(p, "issue_grant", cborMap(reqEntries))
+  if callRes.cancelled:
+    return err(cancelled())
+  if not callRes.ok:
+    return err(classify(callRes))
+  let v = decodeCbor(callRes.response).valueOr:
+    return err(
+      Stop(
+        exit: ExitProvider,
+        code: $ecModule,
+        message: "the Capability Authority answer is not Logos deterministic CBOR",
+      )
+    )
+  let denial = v.lookup("denial")
+  if denial.isSome:
+    let code = denial.get.textOf("code")
+    let msg =
+      if code.len > 0:
+        "grant issuance denied (" & code & ")"
+      else:
+        "grant issuance denied"
+    return err(Stop(exit: ExitProvider, code: code, message: msg))
+  let errArm = v.lookup("error")
+  if errArm.isSome:
+    let code = errArm.get.textOf("code")
+    let detail = errArm.get.textOf("message")
+    let msg =
+      "grant issuance failed (" & code & ")" &
+      (if detail.len > 0: ": " & detail else: "")
+    return err(Stop(exit: ExitProvider, code: code, message: msg))
+  let grant = v.lookup("grant")
+  if grant.isNone:
+    return err(
+      Stop(
+        exit: ExitProvider,
+        code: $ecModule,
+        message: "unexpected issue_grant response shape",
+      )
+    )
+  let g = grant.get
+  let gid = g.textOf("grant_id")
+  let status = g.textOf("status")
+  var text = "grant " & gid & " issued to " & cmd.target_instance
+  if status.len > 0:
+    text.add(" (status " & status & ")")
+  let exp = g.lookup("expires_at")
+  if exp.isSome and exp.get.getUint64.isSome:
+    text.add(" expires_at " & $exp.get.getUint64.get)
+  c.pres.done(jsonOf(v), text).isOkOr:
+    return err(outputStop(error))
+  ok()
+
+proc runGrantList(c: Ctx, cmd: LcnCliGrantListCommand): Result[void, Stop] =
+  ## [RDC-F6; S15] Invokes `logos_capability_authority.list_grants` on `authority`.
+  let selfResp = rcCall(
+    c.rc,
+    "get_self",
+    LogosNSRuntimeControlGetSelfRequest(),
+    LogosNSRuntimeControlGetSelfResponse,
+    c.cancelFd,
+  ).valueOr:
+    return err(c.rcStop(error))
+  let rtId = selfResp.consumer.runtime_instance_id
+  let selfInst = selfResp.consumer.module_instance_id
+  let p = ?c.provider(
+    LcnCliProvider(
+      module: "logos_capability_authority", instance: Opt.some("authority")
+    )
+  )
+  var allGrants = newJArray()
+  var lines: seq[string]
+  var cursor = Opt.none(string)
+  let maxItems =
+    if cmd.limit.isSome:
+      int(cmd.limit.get)
+    else:
+      0
+  for _ in 0 ..< MaxListPages:
+    var reqEntries: seq[CborEntry] = @[
+      (
+        cbor("consumer"),
+        cborMap(
+          (cbor("runtime_instance_id"), cbor(rtId)),
+          (cbor("module_instance_id"), cbor(selfInst)),
+        ),
+      )
+    ]
+    if cmd.target_instance.isSome:
+      reqEntries.add(
+        (
+          cbor("target"),
+          cborMap(
+            (cbor("runtime_instance_id"), cbor(rtId)),
+            (cbor("module_instance_id"), cbor(cmd.target_instance.get)),
+          ),
+        )
+      )
+    if cmd.status.isSome:
+      let stStr =
+        case cmd.status.get.kind
+        of LcnCliGrantListCommandStatusChoiceKind.Active: "active"
+        of LcnCliGrantListCommandStatusChoiceKind.Expired: "expired"
+        of LcnCliGrantListCommandStatusChoiceKind.Revoked: "revoked"
+      reqEntries.add((cbor("status"), cbor(stStr)))
+    if cursor.isSome:
+      reqEntries.add((cbor("cursor"), cbor(cursor.get)))
+    if cmd.limit.isSome:
+      reqEntries.add((cbor("limit"), cbor(uint64(cmd.limit.get))))
+    let callRes = ?c.within.pmSend(p, "list_grants", cborMap(reqEntries))
+    if callRes.cancelled:
+      return err(cancelled())
+    if not callRes.ok:
+      return err(classify(callRes))
+    let v = decodeCbor(callRes.response).valueOr:
+      return err(
+        Stop(
+          exit: ExitProvider,
+          code: $ecModule,
+          message: "the Capability Authority answer is not Logos deterministic CBOR",
+        )
+      )
+    let errArm = v.lookup("error")
+    if errArm.isSome:
+      let code = errArm.get.textOf("code")
+      let detail = errArm.get.textOf("message")
+      return err(
+        Stop(
+          exit: ExitProvider,
+          code: code,
+          message:
+            "list_grants failed (" & code & ")" &
+            (if detail.len > 0: ": " & detail else: ""),
+        )
+      )
+    let grantsOpt = v.lookup("grants")
+    if grantsOpt.isNone or grantsOpt.get.kind != ckArray:
+      return err(
+        Stop(
+          exit: ExitProvider,
+          code: $ecModule,
+          message: "unexpected list_grants response shape",
+        )
+      )
+    for g in grantsOpt.get.items:
+      allGrants.add(jsonOf(g))
+      let gid = g.textOf("grant_id")
+      let status = g.textOf("status")
+      let tgt = g.lookup("target")
+      let tgtInst =
+        if tgt.isSome:
+          tgt.get.textOf("module_instance_id")
+        else:
+          ""
+      let scs = g.lookup("scopes")
+      let nScopes = if scs.isSome and scs.get.kind == ckArray: scs.get.items.len else: 0
+      lines.add(gid & "  " & status & "  target=" & tgtInst & "  scopes=" & $nScopes)
+      if maxItems > 0 and allGrants.len >= maxItems:
+        break
+    if maxItems > 0 and allGrants.len >= maxItems:
+      break
+    let nc = v.lookup("next_cursor")
+    if nc.isSome and nc.get.kind == ckText and nc.get.text.len > 0:
+      cursor = Opt.some(nc.get.text)
+    else:
+      break
+  let text =
+    if lines.len == 0:
+      "no grants"
+    else:
+      lines.join("\n")
+  c.pres.done(%*{"grants": allGrants}, text).isOkOr:
+    return err(outputStop(error))
+  ok()
+
+proc runGrantGet(c: Ctx, cmd: LcnCliGrantGetCommand): Result[void, Stop] =
+  ## [RDC-F6; S15] Invokes `logos_capability_authority.get_grant` on `authority`.
+  let selfResp = rcCall(
+    c.rc,
+    "get_self",
+    LogosNSRuntimeControlGetSelfRequest(),
+    LogosNSRuntimeControlGetSelfResponse,
+    c.cancelFd,
+  ).valueOr:
+    return err(c.rcStop(error))
+  let p = ?c.provider(
+    LcnCliProvider(
+      module: "logos_capability_authority", instance: Opt.some("authority")
+    )
+  )
+  let request = cborMap(
+    (
+      cbor("consumer"),
+      cborMap(
+        (cbor("runtime_instance_id"), cbor(selfResp.consumer.runtime_instance_id)),
+        (cbor("module_instance_id"), cbor(selfResp.consumer.module_instance_id)),
+      ),
+    ),
+    (cbor("grant_id"), cbor(cmd.grant_id)),
+  )
+  let callRes = ?c.within.pmSend(p, "get_grant", request)
+  if callRes.cancelled:
+    return err(cancelled())
+  if not callRes.ok:
+    return err(classify(callRes))
+  let v = decodeCbor(callRes.response).valueOr:
+    return err(
+      Stop(
+        exit: ExitProvider,
+        code: $ecModule,
+        message: "the Capability Authority answer is not Logos deterministic CBOR",
+      )
+    )
+  let errArm = v.lookup("error")
+  if errArm.isSome:
+    let code = errArm.get.textOf("code")
+    let detail = errArm.get.textOf("message")
+    return err(
+      Stop(
+        exit: ExitProvider,
+        code: code,
+        message:
+          "get_grant failed (" & code & ")" & (
+            if detail.len > 0: ": " & detail else: ""
+          ),
+      )
+    )
+  let grant = v.lookup("grant")
+  if grant.isNone:
+    return err(
+      Stop(
+        exit: ExitProvider,
+        code: $ecModule,
+        message: "unexpected get_grant response shape",
+      )
+    )
+  let g = grant.get
+  let tgt = g.lookup("target")
+  let tgtInst =
+    if tgt.isSome:
+      tgt.get.textOf("module_instance_id")
+    else:
+      ""
+  let text =
+    "grant " & g.textOf("grant_id") & " status=" & g.textOf("status") & " target=" &
+    tgtInst
+  c.pres.done(jsonOf(v), text).isOkOr:
+    return err(outputStop(error))
+  ok()
+
+proc runAuditQuery(c: Ctx, cmd: LcnCliAuditQueryCommand): Result[void, Stop] =
+  ## [RDC-F6; S15] Invokes `logos_capability_authority.query_audit` on `authority`.
+  let selfResp = rcCall(
+    c.rc,
+    "get_self",
+    LogosNSRuntimeControlGetSelfRequest(),
+    LogosNSRuntimeControlGetSelfResponse,
+    c.cancelFd,
+  ).valueOr:
+    return err(c.rcStop(error))
+  let rtId = selfResp.consumer.runtime_instance_id
+  let selfInst = selfResp.consumer.module_instance_id
+  let p = ?c.provider(
+    LcnCliProvider(
+      module: "logos_capability_authority", instance: Opt.some("authority")
+    )
+  )
+  var reqEntries: seq[CborEntry] = @[
+    (
+      cbor("consumer"),
+      cborMap(
+        (cbor("runtime_instance_id"), cbor(rtId)),
+        (cbor("module_instance_id"), cbor(selfInst)),
+      ),
+    )
+  ]
+  if cmd.record_consumer.isSome:
+    reqEntries.add(
+      (
+        cbor("record_consumer"),
+        cborMap(
+          (cbor("runtime_instance_id"), cbor(rtId)),
+          (cbor("module_instance_id"), cbor(cmd.record_consumer.get)),
+        ),
+      )
+    )
+  if cmd.target_instance.isSome:
+    reqEntries.add(
+      (
+        cbor("target"),
+        cborMap(
+          (cbor("runtime_instance_id"), cbor(rtId)),
+          (cbor("module_instance_id"), cbor(cmd.target_instance.get)),
+        ),
+      )
+    )
+  if cmd.decision_id.isSome:
+    reqEntries.add((cbor("decision_id"), cbor(cmd.decision_id.get)))
+  if cmd.grant_id.isSome:
+    reqEntries.add((cbor("grant_id"), cbor(cmd.grant_id.get)))
+  if cmd.since.isSome:
+    reqEntries.add((cbor("since"), cbor(cmd.since.get)))
+  if cmd.until.isSome:
+    reqEntries.add((cbor("until"), cbor(cmd.until.get)))
+  let callRes = ?c.within.pmSend(p, "query_audit", cborMap(reqEntries))
+  if callRes.cancelled:
+    return err(cancelled())
+  if not callRes.ok:
+    return err(classify(callRes))
+  let v = decodeCbor(callRes.response).valueOr:
+    return err(
+      Stop(
+        exit: ExitProvider,
+        code: $ecModule,
+        message: "the Capability Authority answer is not Logos deterministic CBOR",
+      )
+    )
+  let errArm = v.lookup("error")
+  if errArm.isSome:
+    let code = errArm.get.textOf("code")
+    let detail = errArm.get.textOf("message")
+    return err(
+      Stop(
+        exit: ExitProvider,
+        code: code,
+        message:
+          "query_audit failed (" & code & ")" &
+          (if detail.len > 0: ": " & detail else: ""),
+      )
+    )
+  let recsOpt = v.lookup("records")
+  if recsOpt.isNone or recsOpt.get.kind != ckArray:
+    return err(
+      Stop(
+        exit: ExitProvider,
+        code: $ecModule,
+        message: "unexpected query_audit response shape",
+      )
+    )
+  var filtered = newJArray()
+  var lines: seq[string]
+  let lim =
+    if cmd.limit.isSome:
+      int(cmd.limit.get)
+    else:
+      0
+  for rec in recsOpt.get.items:
+    let op = rec.textOf("operation")
+    if cmd.operation.isSome and op != cmd.operation.get:
+      continue
+    filtered.add(jsonOf(rec))
+    let ts = rec.lookup("timestamp")
+    let tsText =
+      if ts.isSome and ts.get.getUint64.isSome:
+        $ts.get.getUint64.get
+      else:
+        "0"
+    let outcome = rec.textOf("outcome")
+    lines.add(tsText & "  " & op & "  " & outcome)
+    if lim > 0 and filtered.len >= lim:
+      break
+  let text =
+    if lines.len == 0:
+      "no audit records"
+    else:
+      lines.join("\n")
+  c.pres.done(%*{"records": filtered}, text).isOkOr:
+    return err(outputStop(error))
+  ok()
+
+proc runSyncNodes(c: Ctx, cmd: LcnCliSyncNodesCommand): Result[void, Stop] =
+  ## Live remote-node table synchronization pushed by `logosd`.
+  let v = decodeCbor(cmd.nodes_cbor).valueOr:
+    return err(refused("nodes_cbor does not decode: " & error.msg))
+  if v.kind != ckArray:
+    return err(refused("nodes_cbor must be a CBOR array"))
+  var parsed: seq[LcnCallNode]
+  for item in v.items:
+    let n = LcnCallNode.fromCbor(item).valueOr:
+      return err(refused("invalid lcn_call.node: " & error))
+    parsed.add(n)
+  if c.env.nodes != nil:
+    c.env.nodes.updateNodes(parsed)
+  ok()
+
 proc runGrantRevoke(c: Ctx, cmd: LcnCliGrantRevokeCommand): Result[void, Stop] =
   ## [IMPL-DECISION G728; S15] `logos_capability_authority.revoke_grant` on
   ## `authority`, through lcn_call's route. The operator's offline `revoke`
@@ -2630,10 +3126,19 @@ func what(cmd: LcnCliCommand): string =
       (if x.package.isSome: " " & x.package.get else: "")
   of LcnCliCommandKind.lcn_Cli_catalog_command:
     "catalog list"
-  of LcnCliCommandKind.lcn_Cli_grant_command:
+  of LcnCliCommandKind.lcn_Cli_grant_command,
+      LcnCliCommandKind.lcn_Cli_grant_scopes_command:
     "grant issue"
   of LcnCliCommandKind.lcn_Cli_grant_revoke_command:
     "grant revoke"
+  of LcnCliCommandKind.lcn_Cli_grant_list_command:
+    "grant list"
+  of LcnCliCommandKind.lcn_Cli_grant_get_command:
+    "grant get"
+  of LcnCliCommandKind.lcn_Cli_audit_query_command:
+    "audit query"
+  of LcnCliCommandKind.lcn_Cli_sync_nodes_command:
+    "sync-nodes"
 
 proc run*(env: Env, job: Job): Done =
   ## [G344-G349, G418] One request: its output written to the launcher's
@@ -2658,13 +3163,13 @@ proc run*(env: Env, job: Job): Done =
         when defined(windows):
           winSinkOf(job.winConn, WinTagStdout)
         else:
-          sinkOf(job.fds[0], job.cancelFd)
+          sinkOf((if job.fds.len >= 1: job.fds[0] else: cint(-1)), job.cancelFd)
       ),
       errors: (
         when defined(windows):
           winSinkOf(job.winConn, WinTagStderr)
         else:
-          sinkOf(job.fds[1], job.cancelFd)
+          sinkOf((if job.fds.len >= 2: job.fds[1] else: cint(-1)), job.cancelFd)
       ),
     ),
   )
@@ -2715,8 +3220,18 @@ proc run*(env: Env, job: Job): Done =
       r = runCatalog(c, job.msg.command.arm_lcn_Cli_catalog_command)
     of LcnCliCommandKind.lcn_Cli_grant_command:
       r = runGrant(c, job.msg.command.arm_lcn_Cli_grant_command)
+    of LcnCliCommandKind.lcn_Cli_grant_scopes_command:
+      r = runGrantScopes(c, job.msg.command.arm_lcn_Cli_grant_scopes_command)
     of LcnCliCommandKind.lcn_Cli_grant_revoke_command:
       r = runGrantRevoke(c, job.msg.command.arm_lcn_Cli_grant_revoke_command)
+    of LcnCliCommandKind.lcn_Cli_grant_list_command:
+      r = runGrantList(c, job.msg.command.arm_lcn_Cli_grant_list_command)
+    of LcnCliCommandKind.lcn_Cli_grant_get_command:
+      r = runGrantGet(c, job.msg.command.arm_lcn_Cli_grant_get_command)
+    of LcnCliCommandKind.lcn_Cli_audit_query_command:
+      r = runAuditQuery(c, job.msg.command.arm_lcn_Cli_audit_query_command)
+    of LcnCliCommandKind.lcn_Cli_sync_nodes_command:
+      r = runSyncNodes(c, job.msg.command.arm_lcn_Cli_sync_nodes_command)
     of LcnCliCommandKind.lcn_Cli_rc_command:
       r = runRc(c, job.msg.command.arm_lcn_Cli_rc_command)
   when defined(windows):

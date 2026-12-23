@@ -28,8 +28,8 @@ from logos_core/durable import ensurePrivateDir
 import
   ./[
     compose, credential, ctlmodule, diagdrain, evstore, grouprecovery, hostgroups,
-    logging, moduleinstall, packagepins, pmreload, preparing, remoteexposure,
-    remoteside, remotetrust, session, signsvc, supervise, trustfile,
+    liveconfig, logging, moduleinstall, packagepins, pmreload, preparing,
+    remoteexposure, remoteside, remotetrust, session, signsvc, supervise, trustfile,
   ]
 
 when defined(posix):
@@ -106,6 +106,8 @@ type
       ## [IMPL-DECISION G966] online package_manager trust & catalog reloader
     remoteTrustReloader*: RemoteTrustReloader
       ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7; D33] online remote trust reloader
+    liveConfigManager*: LiveConfigManager
+      ## [Phase 2] live daemon-config conflict guard, PolicyReloader, & live mutators
 
 func startError(exit: int, message: string): StartError =
   StartError(exit: exit, message: message)
@@ -573,29 +575,28 @@ proc assembleDaemon*(
   setHostGroupManager(groupMgr)
   let groupRec = newGroupRecoveryCoordinator(groupMgr, ctlRcInvoke)
   setGroupRecoveryCoordinator(groupRec)
-  if c.hostGroups.len > 0:
-    let hgHookRes = runtimeSetHostGroupHook(rt, hostGroupEventCallback, groupRec)
-    if hgHookRes.isErr:
-      clearGroupRecoveryCoordinator()
-      freeGroupRecoveryCoordinator(groupRec)
-      clearHostGroupManager()
-      freeHostGroupManager(groupMgr)
-      clearModuleInstallManager()
-      freeModuleInstallManager(installMgr)
-      clearPinManager()
-      freePinManager(pinMgr)
-      discard runtimeDestroy(rt)
-      closeRemoteSide(side)
-      closeStore(store)
-      freeSupervisor(sv)
-      if signer != nil:
-        signer.close()
-      return err(
-        startError(ExitStartFailed, "the host group hook: " & hgHookRes.error.message)
-      )
-    setExternalRecoveryPredicate(
-      c.value.runtime.runtime_instance_id, externalGroupRecoveryPredicate
+  let hgHookRes = runtimeSetHostGroupHook(rt, hostGroupEventCallback, groupRec)
+  if hgHookRes.isErr:
+    clearGroupRecoveryCoordinator()
+    freeGroupRecoveryCoordinator(groupRec)
+    clearHostGroupManager()
+    freeHostGroupManager(groupMgr)
+    clearModuleInstallManager()
+    freeModuleInstallManager(installMgr)
+    clearPinManager()
+    freePinManager(pinMgr)
+    discard runtimeDestroy(rt)
+    closeRemoteSide(side)
+    closeStore(store)
+    freeSupervisor(sv)
+    if signer != nil:
+      signer.close()
+    return err(
+      startError(ExitStartFailed, "the host group hook: " & hgHookRes.error.message)
     )
+  setExternalRecoveryPredicate(
+    c.value.runtime.runtime_instance_id, externalGroupRecoveryPredicate
+  )
   var pmRel: PmReloader = nil
   if c.pm.isSome and comp.appConfig.protected_inputs.isSome:
     var pmProtectedBytes: seq[byte]
@@ -627,6 +628,24 @@ proc assembleDaemon*(
   if remoteOn:
     remoteRel = newRemoteTrustReloader(s, rt)
     setRemoteTrustReloader(remoteRel)
+  let cliSockPath =
+    if cliArt.isSome:
+      cliSocketPath(s, c)
+    else:
+      ""
+  let liveCfgMgr = newLiveConfigManager(
+    s,
+    rt,
+    bytes,
+    opts.exe,
+    cliSockPath,
+    opts.hooksBuild,
+    exposureSink(side),
+    groupMgr,
+    groupRec,
+    remoteRel,
+  )
+  setLiveConfigManager(liveCfgMgr)
   let started = uint64(toUnix(getTime()) * 1000 + getTime().nanosecond div 1_000_000)
   setPresentation(
     Presentation(
@@ -673,6 +692,7 @@ proc assembleDaemon*(
       groupRecovery: groupRec,
       pmReloader: pmRel,
       remoteTrustReloader: remoteRel,
+      liveConfigManager: liveCfgMgr,
       graceMs:
         if grace.isSome:
           int(grace.get)
@@ -720,8 +740,11 @@ proc release*(d: var Daemon) =
   clearPinManager()
   clearPmReloader()
   clearRemoteTrustReloader()
+  clearLiveConfigManager()
   setOrchestratorDiagnostics(nil)
   if d.rt == nil:
+    freeLiveConfigManager(d.liveConfigManager)
+    d.liveConfigManager = nil
     freeRemoteTrustReloader(d.remoteTrustReloader)
     d.remoteTrustReloader = nil
     freePmReloader(d.pmReloader)

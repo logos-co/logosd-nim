@@ -205,9 +205,13 @@ func methodName*(m: LcnCtlMethodKind): string =
   of LcnCtlMethodKind.Get_readiness: "get_readiness"
   of LcnCtlMethodKind.Get_self: "get_self"
   of LcnCtlMethodKind.List_modules: "list_modules"
+  of LcnCtlMethodKind.List_provider_exports: "list_provider_exports"
+  of LcnCtlMethodKind.List_remote_listeners: "list_remote_listeners"
   of LcnCtlMethodKind.List_routes: "list_routes"
   of LcnCtlMethodKind.Recover_module: "recover_module"
   of LcnCtlMethodKind.Retire_module: "retire_module"
+  of LcnCtlMethodKind.Set_provider_export: "set_provider_export"
+  of LcnCtlMethodKind.Set_remote_listener: "set_remote_listener"
   of LcnCtlMethodKind.Shutdown_runtime: "shutdown_runtime"
   of LcnCtlMethodKind.Start_module: "start_module"
   of LcnCtlMethodKind.Stop_module: "stop_module"
@@ -329,6 +333,258 @@ func reloadRemoteTrustMessage*(trustCbor: seq[byte]): LcnCtlMessage =
       kind: LcnCtlCommandKind.lcn_Ctl_reload_remote_trust_command,
       arm_lcn_Ctl_reload_remote_trust_command:
         LcnCtlReloadRemoteTrustCommand(trust_cbor: trustCbor),
+    )
+  )
+
+func policyShowMessage*(): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_policy_show_command,
+      arm_lcn_Ctl_policy_show_command: LcnCtlPolicyShowCommand(),
+    )
+  )
+
+func policyRevisionMessage*(): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_policy_revision_command,
+      arm_lcn_Ctl_policy_revision_command: LcnCtlPolicyRevisionCommand(),
+    )
+  )
+
+func policyReplaceMessage*(
+    rulesCbor: seq[byte],
+    decisionValidityMs = Opt.none(uint64),
+    remoteUseTtlMs = Opt.none(uint64),
+    clearValidity = false,
+    clearRemoteUseTtl = false,
+): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_policy_replace_command,
+      arm_lcn_Ctl_policy_replace_command: LcnCtlPolicyReplaceCommand(
+        rules_cbor: rulesCbor,
+        decision_validity_ms: decisionValidityMs,
+        remote_use_decision_ttl_ms: remoteUseTtlMs,
+        clear_decision_validity: (if clearValidity: Opt.some(true)
+        else: Opt.none(bool)),
+        clear_remote_use_ttl:
+          (if clearRemoteUseTtl: Opt.some(true) else: Opt.none(bool)),
+      ),
+    )
+  )
+
+func policyAddRuleMessage*(ruleCbor: seq[byte]): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_policy_add_rule_command,
+      arm_lcn_Ctl_policy_add_rule_command:
+        LcnCtlPolicyAddRuleCommand(rule_cbor: ruleCbor),
+    )
+  )
+
+func policyRemoveRuleMessage*(
+    index = Opt.none(uint32), ruleCbor = Opt.none(seq[byte])
+): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_policy_remove_rule_command,
+      arm_lcn_Ctl_policy_remove_rule_command:
+        LcnCtlPolicyRemoveRuleCommand(index: index, rule_cbor: ruleCbor),
+    )
+  )
+
+func persistRemoteListenerMessage*(recordCbor: seq[byte]): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_persist_remote_listener_command,
+      arm_lcn_Ctl_persist_remote_listener_command:
+        LcnCtlPersistRemoteListenerCommand(record_cbor: recordCbor),
+    )
+  )
+
+func persistRemoteExportMessage*(recordCbor: seq[byte]): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_persist_remote_export_command,
+      arm_lcn_Ctl_persist_remote_export_command:
+        LcnCtlPersistRemoteExportCommand(record_cbor: recordCbor),
+    )
+  )
+
+func setOpenAdmissionMessage*(enabled: bool): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_set_open_admission_command,
+      arm_lcn_Ctl_set_open_admission_command:
+        LcnCtlSetOpenAdmissionCommand(enabled: enabled),
+    )
+  )
+
+func openAdmissionStatusMessage*(): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_open_admission_status_command,
+      arm_lcn_Ctl_open_admission_status_command: LcnCtlOpenAdmissionStatusCommand(),
+    )
+  )
+
+func remoteTrustShowMessage*(): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_remote_trust_show_command,
+      arm_lcn_Ctl_remote_trust_show_command: LcnCtlRemoteTrustShowCommand(),
+    )
+  )
+
+func packageTrustShowMessage*(): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_package_trust_show_command,
+      arm_lcn_Ctl_package_trust_show_command: LcnCtlPackageTrustShowCommand(),
+    )
+  )
+
+func facadeLsMessage*(): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_facade_ls_command,
+      arm_lcn_Ctl_facade_ls_command: LcnCtlFacadeLsCommand(),
+    )
+  )
+
+func facadeAddMessage*(facadeCbor: seq[byte]): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_facade_add_command,
+      arm_lcn_Ctl_facade_add_command: LcnCtlFacadeAddCommand(facade_cbor: facadeCbor),
+    )
+  )
+
+func facadeRemoveMessage*(provider: string): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_facade_remove_command,
+      arm_lcn_Ctl_facade_remove_command: LcnCtlFacadeRemoveCommand(provider: provider),
+    )
+  )
+
+func remoteNodeLsMessage*(): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_remote_node_ls_command,
+      arm_lcn_Ctl_remote_node_ls_command: LcnCtlRemoteNodeLsCommand(),
+    )
+  )
+
+func remoteNodeAddMessage*(nodeCbor: seq[byte]): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_remote_node_add_command,
+      arm_lcn_Ctl_remote_node_add_command:
+        LcnCtlRemoteNodeAddCommand(node_cbor: nodeCbor),
+    )
+  )
+
+func remoteNodeRemoveMessage*(name: string): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_remote_node_remove_command,
+      arm_lcn_Ctl_remote_node_remove_command: LcnCtlRemoteNodeRemoveCommand(name: name),
+    )
+  )
+
+func groupCreateMessage*(groupCbor: seq[byte]): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_group_create_command,
+      arm_lcn_Ctl_group_create_command: LcnCtlGroupCreateCommand(group_cbor: groupCbor),
+    )
+  )
+
+func groupDeleteMessage*(group: string): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_group_delete_command,
+      arm_lcn_Ctl_group_delete_command: LcnCtlGroupDeleteCommand(group: group),
+    )
+  )
+
+func groupSetControlsMessage*(
+    group: string, controls: seq[LcnCtlPermissionSetting]
+): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_group_set_controls_command,
+      arm_lcn_Ctl_group_set_controls_command:
+        LcnCtlGroupSetControlsCommand(group: group, controls: controls),
+    )
+  )
+
+func groupSetRecoveryMessage*(group: string, recoveryCbor: seq[byte]): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_group_set_recovery_command,
+      arm_lcn_Ctl_group_set_recovery_command:
+        LcnCtlGroupSetRecoveryCommand(group: group, recovery_cbor: recoveryCbor),
+    )
+  )
+
+func orchestrationShowMessage*(): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_orchestration_show_command,
+      arm_lcn_Ctl_orchestration_show_command: LcnCtlOrchestrationShowCommand(),
+    )
+  )
+
+func orchestrationUpdateMessage*(orchCbor: seq[byte]): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_orchestration_update_command,
+      arm_lcn_Ctl_orchestration_update_command:
+        LcnCtlOrchestrationUpdateCommand(orchestration_cbor: orchCbor),
+    )
+  )
+
+func routingSetMessage*(routingCbor: seq[byte]): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_routing_set_command,
+      arm_lcn_Ctl_routing_set_command:
+        LcnCtlRoutingSetCommand(routing_cbor: routingCbor),
+    )
+  )
+
+func orderingSetMessage*(orderingCbor: seq[byte]): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_ordering_set_command,
+      arm_lcn_Ctl_ordering_set_command:
+        LcnCtlOrderingSetCommand(ordering_cbor: orderingCbor),
+    )
+  )
+
+func stopDeadlineSetMessage*(
+    module = Opt.none(string),
+    instance = Opt.none(string),
+    deadlineMs = Opt.none(uint64),
+): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_stop_deadline_set_command,
+      arm_lcn_Ctl_stop_deadline_set_command: LcnCtlStopDeadlineSetCommand(
+        module: module, instance: instance, deadline_ms: deadlineMs
+      ),
+    )
+  )
+
+func registerDeclarationMessage*(declCbor: seq[byte]): LcnCtlMessage =
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_register_declaration_command,
+      arm_lcn_Ctl_register_declaration_command:
+        LcnCtlRegisterDeclarationCommand(declaration_cbor: declCbor),
     )
   )
 

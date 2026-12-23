@@ -774,7 +774,7 @@ when defined(posix) or defined(windows):
       if not (ok1 and ok2 and okA and ok3 and okR and stale and noKey):
         checkpoint(log1 & log2 & logK & log3 & logA & log4 & logR & log5)
 
-    test "[IMPL-DECISION G408] logosctl remote trust: every change says it applies at the next start and revoke that the restart closes the connections; the writers are refused while logosd runs; show gives the input, the mark and the report":
+    test "[IMPL-DECISION G408] logosctl remote trust: offline changes say they apply at the next start and revoke that the restart closes the connections; --offline writers and init are refused while logosd runs; show gives the input, the mark and the report":
       let c = newCase()
       check c.initRemote(true).code == 0
       check c.ctl("remote", "trust", "init").code == 0
@@ -783,8 +783,10 @@ when defined(posix) or defined(windows):
       writeFile(certPath, textOf(a.cert))
       let d = c.start()
       check c.ready(d)
-      let busy = c.ctl("remote", "trust", "anchor", "add", certPath)
+      let busy = c.ctl("remote", "trust", "anchor", "add", certPath, "--offline")
       check busy.code == 1 and SessionBusy in busy.stderr
+      let busyInit = c.ctl("remote", "trust", "init")
+      check busyInit.code == 1 and SessionBusy in busyInit.stderr
       check c.ctl("remote", "trust", "show").code == 0
       check stopChild(d, StopMs) == 0
       let id = anchorName(anchorIdOf(a.cert))

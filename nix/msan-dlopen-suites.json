@@ -8,6 +8,7 @@
   "test_deployment",
   "test_host_groups",
   "test_lcn_call",
+  "test_live_admin",
   "test_local_store",
   "test_logosd",
   "test_logosd_installs",

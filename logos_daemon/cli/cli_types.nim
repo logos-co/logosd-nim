@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; logos-core-nim.cli.v1: the protocol between the logosctl launcher and the\x0A; lcn_call instance\'s socket (Tier 5 step N-2; DECISIONS G344; BOOTSTRAP\x0A; l.389-395). BOOTSTRAP assigns no interoperable activation encoding or\x0A; terminal protocol, so this one is the implementation\'s own; docs/DAEMON.md\x0A; \xC2\xA77a documents it.\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; value. A connection carries one command: the launcher sends one\x0A; lcn.cli_request, with its descriptors attached to the frame\'s first byte as\x0A; SCM_RIGHTS ancillary data, in the order its fds list names them; lcn_call\x0A; answers accepted once it has taken the command, then done with the exit\x0A; status, or refused instead of both. lcn_call writes everything the user reads\x0A; to the passed descriptors itself; a reply carries no payload, argument or\x0A; provider text. The launcher cancels by shutting down its write side. (Names\x0A; ending in _request or _response are callable rules, INTERFACE \xC2\xA71.3; the\x0A; request here is lcn.cli_message.)\x0A\x0A; Lists are [* ...] (G10: no other occurrence); lcn_call checks the limits the\x0A; comments give.\x0Alcn.cli_message = {\x0A  protocol: \"logos-core-nim.cli.v1\",\x0A  ? target: lcn.cli_node_name,\x0A  output: lcn.cli_output,\x0A  fds: [* lcn.cli_fd_role],\x0A  ? deadline_ms: uint32,\x0A  command: lcn.cli_command,\x0A}\x0A\x0A; The target node\'s name: \"local\" is this Runtime (G347); absent, lcn_call\'s\x0A; default, \"local\" in N-2. lcn_call checks the name\'s syntax,\x0A; [a-z][a-z0-9_-]*.\x0Alcn.cli_node_name = tstr .size (1..63)\x0A\x0Alcn.cli_output = \"json\" / \"text\"\x0A\x0A; 2 to 16 descriptors: the first two are always stdout and stderr; each file is\x0A; the content of one @FILE argument (@- passes the launcher\'s stdin).\x0Alcn.cli_fd_role = \"stdout\" / \"stderr\" / \"file\"\x0A\x0Alcn.cli_command =\x0A  lcn.cli_call_command / lcn.cli_describe_command /\x0A  lcn.cli_subscribe_command / lcn.cli_events_command / lcn.cli_rc_command /\x0A  lcn.cli_package_command / lcn.cli_catalog_command / lcn.cli_grant_command /\x0A  lcn.cli_grant_revoke_command\x0A\x0A; A provider: the instance or provider id of a module (instance and provider\x0A; are exclusive), and the contract to use, an implemented interface or earlier\x0A; contract by its root; absent, the primary contract.\x0Alcn.cli_provider = {\x0A  module: tstr .size (1..64),\x0A  ? instance: tstr .size (1..128),\x0A  ? provider: tstr .size (1..128),\x0A  ? contract: bstr .size 32,\x0A}\x0A\x0A; One call (D26: named arguments only). args (at most 256) and json are\x0A; exclusive; json is one JSON object, the whole request.\x0Alcn.cli_call_command = {\x0A  op: \"call\",\x0A  provider: lcn.cli_provider,\x0A  method: tstr .size (1..128),\x0A  ? args: [* lcn.cli_arg],\x0A  ? json: tstr .size (1..1048576),\x0A}\x0A\x0A; key=value, or key=@FILE: fd indexes the message\'s fds, a \"file\" role.\x0Alcn.cli_arg = lcn.cli_text_arg / lcn.cli_file_arg\x0A\x0Alcn.cli_text_arg = {\x0A  kind: \"text\",\x0A  name: tstr .size (1..128),\x0A  value: tstr .size (0..65536),\x0A}\x0A\x0Alcn.cli_file_arg = {\x0A  kind: \"file\",\x0A  name: tstr .size (1..128),\x0A  fd: uint8,\x0A}\x0A\x0Alcn.cli_describe_command = {\x0A  op: \"describe\",\x0A  provider: lcn.cli_provider,\x0A}\x0A\x0A; A stream ends at count events, after for_ms, at the launcher\'s EOF, or when\x0A; lcn_call ends it (G349).\x0Alcn.cli_subscribe_command = {\x0A  op: \"subscribe\",\x0A  provider: lcn.cli_provider,\x0A  event: tstr .size (1..128),\x0A  ? count: uint32,\x0A  ? for_ms: uint32,\x0A}\x0A\x0A; The target Runtime\'s own Runtime Control events; names (1 to 16) absent:\x0A; the default set, the three the events rule grants (G346).\x0Alcn.cli_events_command = {\x0A  op: \"events\",\x0A  ? names: [* tstr .size (1..128)],\x0A  ? count: uint32,\x0A  ? for_ms: uint32,\x0A}\x0A\x0A; Runtime Control at a named node, through lcn_call\'s binding for it (RUNTIME\x0A; l.229; G347): reserved for Tier 5 step 5-7a, refused until then. params is\x0A; the method\'s deterministic-CBOR request.\x0Alcn.cli_rc_command = {\x0A  op: \"rc\",\x0A  method: tstr .size (1..64),\x0A  params: bstr .size (0..1048576),\x0A}\x0A\x0A; The Package Manager\'s methods (PACKAGE MANAGER \xC2\xA715; Tier 5 step 5-6b-3;\x0A; DECISIONS G503), on the composed logos_package_manager instance through\x0A; lcn_call\'s routes. action names the method: list (list_installed_packages,\x0A; every page), inspect (inspect_package), install, remove and update (their\x0A; *_package methods; progress follows operation_progress), handoff\x0A; (get_runtime_handoff for module), and watch (watch_installed_packages and\x0A; installed_packages_changed: a stream, ended as subscribe\'s is). package and\x0A; version name a package, or filter list; to is update\'s target version. The\x0A; bounds are the Package Manager\'s (PM \xC2\xA74, \xC2\xA715); its own rules check every\x0A; value again.\x0Alcn.cli_package_command = {\x0A  op: \"package\",\x0A  action: lcn.cli_package_action,\x0A  ? package: tstr .size (1..128),\x0A  ? version: tstr .size (1..128),\x0A  ? to: tstr .size (1..128),\x0A  ? module: tstr .size (1..64),\x0A  ? progress: bool,\x0A  ? count: uint32,\x0A  ? for_ms: uint32,\x0A}\x0A\x0Alcn.cli_package_action =\x0A  \"list\" / \"inspect\" / \"install\" / \"remove\" / \"update\" / \"handoff\" / \"watch\"\x0A\x0A; The Package Manager\'s catalog (list_packages, every page), package a\x0A; filter.\x0Alcn.cli_catalog_command = {\x0A  op: \"catalog\",\x0A  action: \"list\",\x0A  ? package: tstr .size (1..128),\x0A}\x0A\x0A; Capability Authority grant issuance (Step 5-8 Option 2; S15), on the composed\x0A; logos_capability_authority instance through lcn_call\'s route. contract is a\x0A; 32-byte schema root; actions are provider-access actions; providers are local\x0A; instance ids or provider ids; methods / publish_events / subscribe_events are\x0A; 32-byte declaration roots; expires_in_ms is relative to issue time.\x0Alcn.cli_grant_command = {\x0A  op: \"grant\",\x0A  action: \"issue\",\x0A  target_instance: tstr .size (1..128),\x0A  contract: bstr .size 32,\x0A  actions: [* lcn.cli_grant_action],\x0A  ? providers: [* tstr .size (1..128)],\x0A  ? methods: [* bstr .size 32],\x0A  ? publish_events: [* bstr .size 32],\x0A  ? subscribe_events: [* bstr .size 32],\x0A  ? expires_in_ms: uint64,\x0A}\x0A\x0A; Capability Authority grant revocation (revoke_grant), on the same route. The\x0A; operator\'s own revoke policy rules decide it (DECISIONS G728).\x0Alcn.cli_grant_revoke_command = {\x0A  op: \"grant\",\x0A  action: \"revoke\",\x0A  grant_id: tstr .size (1..128),\x0A}\x0A\x0Alcn.cli_grant_action =\x0A  \"discover\" / \"establish-route\" / \"renew-route\" / \"call\" / \"publish-event\" /\x0A  \"subscribe-event\"\x0A\x0Alcn.cli_reply = {\x0A  protocol: \"logos-core-nim.cli.v1\",\x0A  outcome: lcn.cli_outcome,\x0A}\x0A\x0Alcn.cli_outcome = lcn.cli_accepted / lcn.cli_done / lcn.cli_refused\x0A\x0Alcn.cli_accepted = { status: \"accepted\" }\x0A\x0A; The launcher\'s exit status (G349).\x0Alcn.cli_done = { status: \"done\", exit: uint8 }\x0A\x0A; A frame or a command lcn_call refuses before taking it; the connection is\x0A; closed after it and every descriptor that arrived is closed.\x0Alcn.cli_refused = {\x0A  status: \"refused\",\x0A  reason: \"protocol\" / \"too-large\" / \"busy\" / \"closing\",\x0A  ? message: tstr .size (0..512),\x0A}\x0A"
+  primaryDocument = "; logos-core-nim.cli.v1: the protocol between the logosctl launcher and the\x0A; lcn_call instance\'s socket (Tier 5 step N-2; DECISIONS G344; BOOTSTRAP\x0A; l.389-395). BOOTSTRAP assigns no interoperable activation encoding or\x0A; terminal protocol, so this one is the implementation\'s own; docs/DAEMON.md\x0A; \xC2\xA77a documents it.\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; value. A connection carries one command: the launcher sends one\x0A; lcn.cli_request, with its descriptors attached to the frame\'s first byte as\x0A; SCM_RIGHTS ancillary data, in the order its fds list names them; lcn_call\x0A; answers accepted once it has taken the command, then done with the exit\x0A; status, or refused instead of both. lcn_call writes everything the user reads\x0A; to the passed descriptors itself; a reply carries no payload, argument or\x0A; provider text. The launcher cancels by shutting down its write side. (Names\x0A; ending in _request or _response are callable rules, INTERFACE \xC2\xA71.3; the\x0A; request here is lcn.cli_message.)\x0A\x0A; Lists are [* ...] (G10: no other occurrence); lcn_call checks the limits the\x0A; comments give.\x0Alcn.cli_message = {\x0A  protocol: \"logos-core-nim.cli.v1\",\x0A  ? target: lcn.cli_node_name,\x0A  output: lcn.cli_output,\x0A  fds: [* lcn.cli_fd_role],\x0A  ? deadline_ms: uint32,\x0A  command: lcn.cli_command,\x0A}\x0A\x0A; The target node\'s name: \"local\" is this Runtime (G347); absent, lcn_call\'s\x0A; default, \"local\" in N-2. lcn_call checks the name\'s syntax,\x0A; [a-z][a-z0-9_-]*.\x0Alcn.cli_node_name = tstr .size (1..63)\x0A\x0Alcn.cli_output = \"json\" / \"text\"\x0A\x0A; 2 to 16 descriptors: the first two are always stdout and stderr; each file is\x0A; the content of one @FILE argument (@- passes the launcher\'s stdin).\x0Alcn.cli_fd_role = \"stdout\" / \"stderr\" / \"file\"\x0A\x0Alcn.cli_command =\x0A  lcn.cli_call_command / lcn.cli_describe_command /\x0A  lcn.cli_subscribe_command / lcn.cli_events_command / lcn.cli_rc_command /\x0A  lcn.cli_package_command / lcn.cli_catalog_command / lcn.cli_grant_command /\x0A  lcn.cli_grant_scopes_command / lcn.cli_grant_revoke_command /\x0A  lcn.cli_grant_list_command / lcn.cli_grant_get_command /\x0A  lcn.cli_audit_query_command / lcn.cli_sync_nodes_command\x0A\x0A; A provider: the instance or provider id of a module (instance and provider\x0A; are exclusive), and the contract to use, an implemented interface or earlier\x0A; contract by its root; absent, the primary contract.\x0Alcn.cli_provider = {\x0A  module: tstr .size (1..64),\x0A  ? instance: tstr .size (1..128),\x0A  ? provider: tstr .size (1..128),\x0A  ? contract: bstr .size 32,\x0A}\x0A\x0A; One call (D26: named arguments only). args (at most 256) and json are\x0A; exclusive; json is one JSON object, the whole request.\x0Alcn.cli_call_command = {\x0A  op: \"call\",\x0A  provider: lcn.cli_provider,\x0A  method: tstr .size (1..128),\x0A  ? args: [* lcn.cli_arg],\x0A  ? json: tstr .size (1..1048576),\x0A}\x0A\x0A; key=value, or key=@FILE: fd indexes the message\'s fds, a \"file\" role.\x0Alcn.cli_arg = lcn.cli_text_arg / lcn.cli_file_arg\x0A\x0Alcn.cli_text_arg = {\x0A  kind: \"text\",\x0A  name: tstr .size (1..128),\x0A  value: tstr .size (0..65536),\x0A}\x0A\x0Alcn.cli_file_arg = {\x0A  kind: \"file\",\x0A  name: tstr .size (1..128),\x0A  fd: uint8,\x0A}\x0A\x0Alcn.cli_describe_command = {\x0A  op: \"describe\",\x0A  provider: lcn.cli_provider,\x0A}\x0A\x0A; A stream ends at count events, after for_ms, at the launcher\'s EOF, or when\x0A; lcn_call ends it (G349).\x0Alcn.cli_subscribe_command = {\x0A  op: \"subscribe\",\x0A  provider: lcn.cli_provider,\x0A  event: tstr .size (1..128),\x0A  ? count: uint32,\x0A  ? for_ms: uint32,\x0A}\x0A\x0A; The target Runtime\'s own Runtime Control events; names (1 to 16) absent:\x0A; the default set, the three the events rule grants (G346).\x0Alcn.cli_events_command = {\x0A  op: \"events\",\x0A  ? names: [* tstr .size (1..128)],\x0A  ? count: uint32,\x0A  ? for_ms: uint32,\x0A}\x0A\x0A; Runtime Control at a named node, through lcn_call\'s binding for it (RUNTIME\x0A; l.229; G347): reserved for Tier 5 step 5-7a, refused until then. params is\x0A; the method\'s deterministic-CBOR request.\x0Alcn.cli_rc_command = {\x0A  op: \"rc\",\x0A  method: tstr .size (1..64),\x0A  params: bstr .size (0..1048576),\x0A}\x0A\x0A; The Package Manager\'s methods (PACKAGE MANAGER \xC2\xA715; Tier 5 step 5-6b-3;\x0A; DECISIONS G503), on the composed logos_package_manager instance through\x0A; lcn_call\'s routes. action names the method: list (list_installed_packages,\x0A; every page), inspect (inspect_package), install, remove and update (their\x0A; *_package methods; progress follows operation_progress), handoff\x0A; (get_runtime_handoff for module), and watch (watch_installed_packages and\x0A; installed_packages_changed: a stream, ended as subscribe\'s is). package and\x0A; version name a package, or filter list; to is update\'s target version. The\x0A; bounds are the Package Manager\'s (PM \xC2\xA74, \xC2\xA715); its own rules check every\x0A; value again.\x0Alcn.cli_package_command = {\x0A  op: \"package\",\x0A  action: lcn.cli_package_action,\x0A  ? package: tstr .size (1..128),\x0A  ? version: tstr .size (1..128),\x0A  ? to: tstr .size (1..128),\x0A  ? module: tstr .size (1..64),\x0A  ? progress: bool,\x0A  ? count: uint32,\x0A  ? for_ms: uint32,\x0A}\x0A\x0Alcn.cli_package_action =\x0A  \"list\" / \"inspect\" / \"install\" / \"remove\" / \"update\" / \"handoff\" / \"watch\"\x0A\x0A; The Package Manager\'s catalog (list_packages, every page), package a\x0A; filter.\x0Alcn.cli_catalog_command = {\x0A  op: \"catalog\",\x0A  action: \"list\",\x0A  ? package: tstr .size (1..128),\x0A}\x0A\x0A; Capability Authority grant issuance (Step 5-8 Option 2; S15), on the composed\x0A; logos_capability_authority instance through lcn_call\'s route. contract is a\x0A; 32-byte schema root; actions are provider-access actions; providers are local\x0A; instance ids or provider ids; methods / publish_events / subscribe_events are\x0A; 32-byte declaration roots; expires_in_ms is relative to issue time.\x0Alcn.cli_grant_command = {\x0A  op: \"grant\",\x0A  action: \"issue\",\x0A  target_instance: tstr .size (1..128),\x0A  contract: bstr .size 32,\x0A  actions: [* lcn.cli_grant_action],\x0A  ? providers: [* tstr .size (1..128)],\x0A  ? methods: [* bstr .size 32],\x0A  ? publish_events: [* bstr .size 32],\x0A  ? subscribe_events: [* bstr .size 32],\x0A  ? expires_in_ms: uint64,\x0A}\x0A\x0A; Generic Capability Authority grant issuance supporting all 6 non-admission\x0A; scope kinds (provider-access, runtime-control, module-execution, remote-trust,\x0A; remote-use, permission; admission strictly rejected per SPEC CA \xC2\xA73.6 l.472).\x0A; scopes_cbor is a deterministic-CBOR array of logos.capability_authority.scope\x0A; values (with provider instance names optionally resolved by lcn_call).\x0Alcn.cli_grant_scopes_command = {\x0A  op: \"grant\",\x0A  action: \"issue-scopes\",\x0A  target_instance: tstr .size (1..128),\x0A  scopes_cbor: bstr .size (1..1048576),\x0A  ? expires_in_ms: uint64,\x0A}\x0A\x0A; Capability Authority grant revocation (revoke_grant), on the same route. The\x0A; operator\'s own revoke policy rules decide it (DECISIONS G728).\x0Alcn.cli_grant_revoke_command = {\x0A  op: \"grant\",\x0A  action: \"revoke\",\x0A  grant_id: tstr .size (1..128),\x0A}\x0A\x0A; [RDC-F6] Capability Authority grant listing (list_grants) and lookup\x0A; (get_grant), gated by operator inspect policy rules.\x0Alcn.cli_grant_list_command = {\x0A  op: \"grant\",\x0A  action: \"list\",\x0A  ? target_instance: tstr .size (1..128),\x0A  ? status: \"active\" / \"expired\" / \"revoked\",\x0A  ? limit: uint16,\x0A}\x0A\x0Alcn.cli_grant_get_command = {\x0A  op: \"grant\",\x0A  action: \"get\",\x0A  grant_id: tstr .size (1..128),\x0A}\x0A\x0A; [RDC-F6] Capability Authority audit query (query_audit), gated by operator\x0A; inspect policy rules.\x0Alcn.cli_audit_query_command = {\x0A  op: \"audit\",\x0A  action: \"query\",\x0A  ? record_consumer: tstr .size (1..128),\x0A  ? target_instance: tstr .size (1..128),\x0A  ? decision_id: tstr .size (1..128),\x0A  ? grant_id: tstr .size (1..128),\x0A  ? operation: tstr .size (1..32),\x0A  ? since: uint64,\x0A  ? until: uint64,\x0A  ? limit: uint32,\x0A}\x0A\x0A; Live remote node synchronization pushed by logosd to lcn_call\'s NodeTable.\x0Alcn.cli_sync_nodes_command = {\x0A  op: \"sync-nodes\",\x0A  nodes_cbor: bstr .size (1..1048576),\x0A}\x0A\x0Alcn.cli_grant_action =\x0A  \"discover\" / \"establish-route\" / \"renew-route\" / \"call\" / \"publish-event\" /\x0A  \"subscribe-event\"\x0A\x0Alcn.cli_reply = {\x0A  protocol: \"logos-core-nim.cli.v1\",\x0A  outcome: lcn.cli_outcome,\x0A}\x0A\x0Alcn.cli_outcome = lcn.cli_accepted / lcn.cli_done / lcn.cli_refused\x0A\x0Alcn.cli_accepted = { status: \"accepted\" }\x0A\x0A; The launcher\'s exit status (G349).\x0Alcn.cli_done = { status: \"done\", exit: uint8 }\x0A\x0A; A frame or a command lcn_call refuses before taking it; the connection is\x0A; closed after it and every descriptor that arrived is closed.\x0Alcn.cli_refused = {\x0A  status: \"refused\",\x0A  reason: \"protocol\" / \"too-large\" / \"busy\" / \"closing\",\x0A  ? message: tstr .size (0..512),\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -45,6 +45,18 @@ type
     of LcnCliArgKind.lcn_Cli_text_arg:
       arm_lcn_Cli_text_arg*: LcnCliTextArg
 
+  LcnCliAuditQueryCommand* = object
+    action*: string = "query"
+    decision_id*: Opt[string]
+    grant_id*: Opt[string]
+    limit*: Opt[uint32]
+    op*: string = "audit"
+    operation*: Opt[string]
+    record_consumer*: Opt[string]
+    since*: Opt[uint64]
+    target_instance*: Opt[string]
+    until*: Opt[uint64]
+
   LcnCliCallCommand* = object
     args*: Opt[seq[LcnCliArg]]
     json*: Opt[string]
@@ -58,18 +70,25 @@ type
     package*: Opt[string]
 
   LcnCliCommandKind* {.pure.} = enum
+    lcn_Cli_audit_query_command
     lcn_Cli_call_command
     lcn_Cli_catalog_command
     lcn_Cli_describe_command
     lcn_Cli_events_command
     lcn_Cli_grant_command
+    lcn_Cli_grant_get_command
+    lcn_Cli_grant_list_command
     lcn_Cli_grant_revoke_command
+    lcn_Cli_grant_scopes_command
     lcn_Cli_package_command
     lcn_Cli_rc_command
     lcn_Cli_subscribe_command
+    lcn_Cli_sync_nodes_command
 
   LcnCliCommand* = object
     case kind*: LcnCliCommandKind
+    of LcnCliCommandKind.lcn_Cli_audit_query_command:
+      arm_lcn_Cli_audit_query_command*: LcnCliAuditQueryCommand
     of LcnCliCommandKind.lcn_Cli_call_command:
       arm_lcn_Cli_call_command*: LcnCliCallCommand
     of LcnCliCommandKind.lcn_Cli_catalog_command:
@@ -80,14 +99,22 @@ type
       arm_lcn_Cli_events_command*: LcnCliEventsCommand
     of LcnCliCommandKind.lcn_Cli_grant_command:
       arm_lcn_Cli_grant_command*: LcnCliGrantCommand
+    of LcnCliCommandKind.lcn_Cli_grant_get_command:
+      arm_lcn_Cli_grant_get_command*: LcnCliGrantGetCommand
+    of LcnCliCommandKind.lcn_Cli_grant_list_command:
+      arm_lcn_Cli_grant_list_command*: LcnCliGrantListCommand
     of LcnCliCommandKind.lcn_Cli_grant_revoke_command:
       arm_lcn_Cli_grant_revoke_command*: LcnCliGrantRevokeCommand
+    of LcnCliCommandKind.lcn_Cli_grant_scopes_command:
+      arm_lcn_Cli_grant_scopes_command*: LcnCliGrantScopesCommand
     of LcnCliCommandKind.lcn_Cli_package_command:
       arm_lcn_Cli_package_command*: LcnCliPackageCommand
     of LcnCliCommandKind.lcn_Cli_rc_command:
       arm_lcn_Cli_rc_command*: LcnCliRcCommand
     of LcnCliCommandKind.lcn_Cli_subscribe_command:
       arm_lcn_Cli_subscribe_command*: LcnCliSubscribeCommand
+    of LcnCliCommandKind.lcn_Cli_sync_nodes_command:
+      arm_lcn_Cli_sync_nodes_command*: LcnCliSyncNodesCommand
 
   LcnCliDescribeCommand* = object
     op*: string = "describe"
@@ -157,10 +184,43 @@ type
     subscribe_events*: Opt[seq[seq[byte]]]
     target_instance*: string
 
+  LcnCliGrantGetCommand* = object
+    action*: string = "get"
+    grant_id*: string
+    op*: string = "grant"
+
+  LcnCliGrantListCommandStatusChoiceKind* {.pure.} = enum
+    Active
+    Expired
+    Revoked
+
+  LcnCliGrantListCommandStatusChoice* = object
+    case kind*: LcnCliGrantListCommandStatusChoiceKind
+    of LcnCliGrantListCommandStatusChoiceKind.Active:
+      discard
+    of LcnCliGrantListCommandStatusChoiceKind.Expired:
+      discard
+    of LcnCliGrantListCommandStatusChoiceKind.Revoked:
+      discard
+
+  LcnCliGrantListCommand* = object
+    action*: string = "list"
+    limit*: Opt[uint16]
+    op*: string = "grant"
+    status*: Opt[LcnCliGrantListCommandStatusChoice]
+    target_instance*: Opt[string]
+
   LcnCliGrantRevokeCommand* = object
     action*: string = "revoke"
     grant_id*: string
     op*: string = "grant"
+
+  LcnCliGrantScopesCommand* = object
+    action*: string = "issue-scopes"
+    expires_in_ms*: Opt[uint64]
+    op*: string = "grant"
+    scopes_cbor*: seq[byte]
+    target_instance*: string
 
   LcnCliMessage* = object
     command*: LcnCliCommand
@@ -278,6 +338,10 @@ type
     op*: string = "subscribe"
     provider*: LcnCliProvider
 
+  LcnCliSyncNodesCommand* = object
+    nodes_cbor*: seq[byte]
+    op*: string = "sync-nodes"
+
   LcnCliTextArg* = object
     kind*: string = "text"
     name*: string
@@ -291,6 +355,10 @@ proc toCbor*(x: LcnCliArg): CborValue
 proc fromChecked*(T: type LcnCliArg, v: CborValue): LcnCliArg
 proc stepEncLcnCliArg*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnCliArg*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnCliAuditQueryCommand): CborValue
+proc fromChecked*(T: type LcnCliAuditQueryCommand, v: CborValue): LcnCliAuditQueryCommand
+proc stepEncLcnCliAuditQueryCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCliAuditQueryCommand*(w: var DecWork, v: CborValue, dst: pointer)
 proc toCbor*(x: LcnCliCallCommand): CborValue
 proc fromChecked*(T: type LcnCliCallCommand, v: CborValue): LcnCliCallCommand
 proc stepEncLcnCliCallCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
@@ -331,10 +399,26 @@ proc toCbor*(x: LcnCliGrantCommand): CborValue
 proc fromChecked*(T: type LcnCliGrantCommand, v: CborValue): LcnCliGrantCommand
 proc stepEncLcnCliGrantCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnCliGrantCommand*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnCliGrantGetCommand): CborValue
+proc fromChecked*(T: type LcnCliGrantGetCommand, v: CborValue): LcnCliGrantGetCommand
+proc stepEncLcnCliGrantGetCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCliGrantGetCommand*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnCliGrantListCommand): CborValue
+proc fromChecked*(T: type LcnCliGrantListCommand, v: CborValue): LcnCliGrantListCommand
+proc toCbor*(x: LcnCliGrantListCommandStatusChoice): CborValue
+proc fromChecked*(T: type LcnCliGrantListCommandStatusChoice, v: CborValue): LcnCliGrantListCommandStatusChoice
+proc stepEncLcnCliGrantListCommandStatusChoice*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCliGrantListCommandStatusChoice*(w: var DecWork, v: CborValue, dst: pointer)
+proc stepEncLcnCliGrantListCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCliGrantListCommand*(w: var DecWork, v: CborValue, dst: pointer)
 proc toCbor*(x: LcnCliGrantRevokeCommand): CborValue
 proc fromChecked*(T: type LcnCliGrantRevokeCommand, v: CborValue): LcnCliGrantRevokeCommand
 proc stepEncLcnCliGrantRevokeCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnCliGrantRevokeCommand*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnCliGrantScopesCommand): CborValue
+proc fromChecked*(T: type LcnCliGrantScopesCommand, v: CborValue): LcnCliGrantScopesCommand
+proc stepEncLcnCliGrantScopesCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCliGrantScopesCommand*(w: var DecWork, v: CborValue, dst: pointer)
 proc toCbor*(x: LcnCliMessage): CborValue
 proc fromChecked*(T: type LcnCliMessage, v: CborValue): LcnCliMessage
 proc stepEncLcnCliMessage*(w: var EncWork, src: pointer, dst: ptr CborValue)
@@ -381,6 +465,10 @@ proc toCbor*(x: LcnCliSubscribeCommand): CborValue
 proc fromChecked*(T: type LcnCliSubscribeCommand, v: CborValue): LcnCliSubscribeCommand
 proc stepEncLcnCliSubscribeCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnCliSubscribeCommand*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnCliSyncNodesCommand): CborValue
+proc fromChecked*(T: type LcnCliSyncNodesCommand, v: CborValue): LcnCliSyncNodesCommand
+proc stepEncLcnCliSyncNodesCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCliSyncNodesCommand*(w: var DecWork, v: CborValue, dst: pointer)
 proc toCbor*(x: LcnCliTextArg): CborValue
 proc fromChecked*(T: type LcnCliTextArg, v: CborValue): LcnCliTextArg
 proc stepEncLcnCliTextArg*(w: var EncWork, src: pointer, dst: ptr CborValue)
@@ -435,6 +523,103 @@ proc fromChecked*(T: type LcnCliArg, v: CborValue): LcnCliArg =
   runDec(stepDecLcnCliArg, v, addr r)
   r
 
+proc stepEncLcnCliAuditQueryCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCliAuditQueryCommand](src)
+  var n = 2
+  if x.decision_id.isSome:
+    inc n
+  if x.grant_id.isSome:
+    inc n
+  if x.limit.isSome:
+    inc n
+  if x.operation.isSome:
+    inc n
+  if x.record_consumer.isSome:
+    inc n
+  if x.since.isSome:
+    inc n
+  if x.target_instance.isSome:
+    inc n
+  if x.until.isSome:
+    inc n
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("action")
+  node.entries[k].value = cbor("query")
+  inc k
+  if x.decision_id.isSome:
+    node.entries[k].key = cbor("decision_id")
+    node.entries[k].value = cbor(x.decision_id.get)
+    inc k
+  if x.grant_id.isSome:
+    node.entries[k].key = cbor("grant_id")
+    node.entries[k].value = cbor(x.grant_id.get)
+    inc k
+  if x.limit.isSome:
+    node.entries[k].key = cbor("limit")
+    node.entries[k].value = cbor(uint64(x.limit.get))
+    inc k
+  node.entries[k].key = cbor("op")
+  node.entries[k].value = cbor("audit")
+  inc k
+  if x.operation.isSome:
+    node.entries[k].key = cbor("operation")
+    node.entries[k].value = cbor(x.operation.get)
+    inc k
+  if x.record_consumer.isSome:
+    node.entries[k].key = cbor("record_consumer")
+    node.entries[k].value = cbor(x.record_consumer.get)
+    inc k
+  if x.since.isSome:
+    node.entries[k].key = cbor("since")
+    node.entries[k].value = cbor(uint64(x.since.get))
+    inc k
+  if x.target_instance.isSome:
+    node.entries[k].key = cbor("target_instance")
+    node.entries[k].value = cbor(x.target_instance.get)
+    inc k
+  if x.until.isSome:
+    node.entries[k].key = cbor("until")
+    node.entries[k].value = cbor(uint64(x.until.get))
+    inc k
+
+proc stepDecLcnCliAuditQueryCommand*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCliAuditQueryCommand](dst)
+  r[] = LcnCliAuditQueryCommand()
+  let f1 = v.lookup("decision_id")
+  if f1.isSome:
+    r.decision_id = Opt.some(f1.get.text)
+  let f2 = v.lookup("grant_id")
+  if f2.isSome:
+    r.grant_id = Opt.some(f2.get.text)
+  let f3 = v.lookup("limit")
+  if f3.isSome:
+    r.limit = Opt.some(uint32(f3.get.uint))
+  let f4 = v.lookup("operation")
+  if f4.isSome:
+    r.operation = Opt.some(f4.get.text)
+  let f5 = v.lookup("record_consumer")
+  if f5.isSome:
+    r.record_consumer = Opt.some(f5.get.text)
+  let f6 = v.lookup("since")
+  if f6.isSome:
+    r.since = Opt.some(uint64(f6.get.uint))
+  let f7 = v.lookup("target_instance")
+  if f7.isSome:
+    r.target_instance = Opt.some(f7.get.text)
+  let f8 = v.lookup("until")
+  if f8.isSome:
+    r.until = Opt.some(uint64(f8.get.uint))
+
+proc toCbor*(x: LcnCliAuditQueryCommand): CborValue =
+  runEnc(stepEncLcnCliAuditQueryCommand, addr x)
+
+proc fromChecked*(T: type LcnCliAuditQueryCommand, v: CborValue): LcnCliAuditQueryCommand =
+  var r: LcnCliAuditQueryCommand
+  runDec(stepDecLcnCliAuditQueryCommand, v, addr r)
+  r
+
 proc stepEncLcnCliCallCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnCliCallCommand](src)
   var n = 3
@@ -447,10 +632,10 @@ proc stepEncLcnCliCallCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
   var k = 0
   if x.args.isSome:
     node.entries[k].key = cbor("args")
-    let a1 = newCborArray(x.args.get.len)
-    node.entries[k].value = a1
-    for i2 in 0 ..< x.args.get.len:
-      w.later(stepEncLcnCliArg, addr x.args.get[i2], addr a1.items[i2])
+    let a9 = newCborArray(x.args.get.len)
+    node.entries[k].value = a9
+    for i10 in 0 ..< x.args.get.len:
+      w.later(stepEncLcnCliArg, addr x.args.get[i10], addr a9.items[i10])
     inc k
   if x.json.isSome:
     node.entries[k].key = cbor("json")
@@ -469,18 +654,18 @@ proc stepEncLcnCliCallCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnCliCallCommand*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCliCallCommand](dst)
   r[] = LcnCliCallCommand()
-  let f3 = v.lookup("args")
-  if f3.isSome:
+  let f11 = v.lookup("args")
+  if f11.isSome:
     r.args = Opt.some(default(seq[LcnCliArg]))
-    r.args.get.setLen(f3.get.items.len)
-    for i4 in 0 ..< f3.get.items.len:
-      w.later(stepDecLcnCliArg, f3.get.items[i4], addr r.args.get[i4])
-  let f5 = v.lookup("json")
-  if f5.isSome:
-    r.json = Opt.some(f5.get.text)
+    r.args.get.setLen(f11.get.items.len)
+    for i12 in 0 ..< f11.get.items.len:
+      w.later(stepDecLcnCliArg, f11.get.items[i12], addr r.args.get[i12])
+  let f13 = v.lookup("json")
+  if f13.isSome:
+    r.json = Opt.some(f13.get.text)
   r.`method` = v.lookup("method").get.text
-  let f6 = v.lookup("provider").get
-  w.later(stepDecLcnCliProvider, f6, addr r.provider)
+  let f14 = v.lookup("provider").get
+  w.later(stepDecLcnCliProvider, f14, addr r.provider)
 
 proc toCbor*(x: LcnCliCallCommand): CborValue =
   runEnc(stepEncLcnCliCallCommand, addr x)
@@ -512,9 +697,9 @@ proc stepEncLcnCliCatalogCommand*(w: var EncWork, src: pointer, dst: ptr CborVal
 proc stepDecLcnCliCatalogCommand*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCliCatalogCommand](dst)
   r[] = LcnCliCatalogCommand()
-  let f7 = v.lookup("package")
-  if f7.isSome:
-    r.package = Opt.some(f7.get.text)
+  let f15 = v.lookup("package")
+  if f15.isSome:
+    r.package = Opt.some(f15.get.text)
 
 proc toCbor*(x: LcnCliCatalogCommand): CborValue =
   runEnc(stepEncLcnCliCatalogCommand, addr x)
@@ -527,6 +712,8 @@ proc fromChecked*(T: type LcnCliCatalogCommand, v: CborValue): LcnCliCatalogComm
 proc stepEncLcnCliCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnCliCommand](src)
   case x.kind
+  of LcnCliCommandKind.lcn_Cli_audit_query_command:
+    w.later(stepEncLcnCliAuditQueryCommand, addr x.arm_lcn_Cli_audit_query_command, addr dst[])
   of LcnCliCommandKind.lcn_Cli_call_command:
     w.later(stepEncLcnCliCallCommand, addr x.arm_lcn_Cli_call_command, addr dst[])
   of LcnCliCommandKind.lcn_Cli_catalog_command:
@@ -537,14 +724,22 @@ proc stepEncLcnCliCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     w.later(stepEncLcnCliEventsCommand, addr x.arm_lcn_Cli_events_command, addr dst[])
   of LcnCliCommandKind.lcn_Cli_grant_command:
     w.later(stepEncLcnCliGrantCommand, addr x.arm_lcn_Cli_grant_command, addr dst[])
+  of LcnCliCommandKind.lcn_Cli_grant_get_command:
+    w.later(stepEncLcnCliGrantGetCommand, addr x.arm_lcn_Cli_grant_get_command, addr dst[])
+  of LcnCliCommandKind.lcn_Cli_grant_list_command:
+    w.later(stepEncLcnCliGrantListCommand, addr x.arm_lcn_Cli_grant_list_command, addr dst[])
   of LcnCliCommandKind.lcn_Cli_grant_revoke_command:
     w.later(stepEncLcnCliGrantRevokeCommand, addr x.arm_lcn_Cli_grant_revoke_command, addr dst[])
+  of LcnCliCommandKind.lcn_Cli_grant_scopes_command:
+    w.later(stepEncLcnCliGrantScopesCommand, addr x.arm_lcn_Cli_grant_scopes_command, addr dst[])
   of LcnCliCommandKind.lcn_Cli_package_command:
     w.later(stepEncLcnCliPackageCommand, addr x.arm_lcn_Cli_package_command, addr dst[])
   of LcnCliCommandKind.lcn_Cli_rc_command:
     w.later(stepEncLcnCliRcCommand, addr x.arm_lcn_Cli_rc_command, addr dst[])
   of LcnCliCommandKind.lcn_Cli_subscribe_command:
     w.later(stepEncLcnCliSubscribeCommand, addr x.arm_lcn_Cli_subscribe_command, addr dst[])
+  of LcnCliCommandKind.lcn_Cli_sync_nodes_command:
+    w.later(stepEncLcnCliSyncNodesCommand, addr x.arm_lcn_Cli_sync_nodes_command, addr dst[])
 
 proc stepDecLcnCliCommand*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCliCommand](dst)
@@ -571,11 +766,26 @@ proc stepDecLcnCliCommand*(w: var DecWork, v: CborValue, dst: pointer) =
     r[] = LcnCliCommand(kind: LcnCliCommandKind.lcn_Cli_describe_command)
     w.later(stepDecLcnCliDescribeCommand, v, addr r.arm_lcn_Cli_describe_command)
   of 7:
+    r[] = LcnCliCommand(kind: LcnCliCommandKind.lcn_Cli_grant_get_command)
+    w.later(stepDecLcnCliGrantGetCommand, v, addr r.arm_lcn_Cli_grant_get_command)
+  of 8:
     r[] = LcnCliCommand(kind: LcnCliCommandKind.lcn_Cli_subscribe_command)
     w.later(stepDecLcnCliSubscribeCommand, v, addr r.arm_lcn_Cli_subscribe_command)
-  of 8:
+  of 9:
+    r[] = LcnCliCommand(kind: LcnCliCommandKind.lcn_Cli_grant_list_command)
+    w.later(stepDecLcnCliGrantListCommand, v, addr r.arm_lcn_Cli_grant_list_command)
+  of 10:
+    r[] = LcnCliCommand(kind: LcnCliCommandKind.lcn_Cli_sync_nodes_command)
+    w.later(stepDecLcnCliSyncNodesCommand, v, addr r.arm_lcn_Cli_sync_nodes_command)
+  of 11:
+    r[] = LcnCliCommand(kind: LcnCliCommandKind.lcn_Cli_audit_query_command)
+    w.later(stepDecLcnCliAuditQueryCommand, v, addr r.arm_lcn_Cli_audit_query_command)
+  of 12:
     r[] = LcnCliCommand(kind: LcnCliCommandKind.lcn_Cli_grant_revoke_command)
     w.later(stepDecLcnCliGrantRevokeCommand, v, addr r.arm_lcn_Cli_grant_revoke_command)
+  of 13:
+    r[] = LcnCliCommand(kind: LcnCliCommandKind.lcn_Cli_grant_scopes_command)
+    w.later(stepDecLcnCliGrantScopesCommand, v, addr r.arm_lcn_Cli_grant_scopes_command)
   else:
     raiseAssert "a checked value selects a known arm"
 
@@ -602,8 +812,8 @@ proc stepEncLcnCliDescribeCommand*(w: var EncWork, src: pointer, dst: ptr CborVa
 proc stepDecLcnCliDescribeCommand*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCliDescribeCommand](dst)
   r[] = LcnCliDescribeCommand()
-  let f8 = v.lookup("provider").get
-  w.later(stepDecLcnCliProvider, f8, addr r.provider)
+  let f16 = v.lookup("provider").get
+  w.later(stepDecLcnCliProvider, f16, addr r.provider)
 
 proc toCbor*(x: LcnCliDescribeCommand): CborValue =
   runEnc(stepEncLcnCliDescribeCommand, addr x)
@@ -660,10 +870,10 @@ proc stepEncLcnCliEventsCommand*(w: var EncWork, src: pointer, dst: ptr CborValu
     inc k
   if x.names.isSome:
     node.entries[k].key = cbor("names")
-    let a11 = newCborArray(x.names.get.len)
-    node.entries[k].value = a11
-    for i12 in 0 ..< x.names.get.len:
-      a11.items[i12] = cbor(x.names.get[i12])
+    let a19 = newCborArray(x.names.get.len)
+    node.entries[k].value = a19
+    for i20 in 0 ..< x.names.get.len:
+      a19.items[i20] = cbor(x.names.get[i20])
     inc k
   node.entries[k].key = cbor("op")
   node.entries[k].value = cbor("events")
@@ -672,18 +882,18 @@ proc stepEncLcnCliEventsCommand*(w: var EncWork, src: pointer, dst: ptr CborValu
 proc stepDecLcnCliEventsCommand*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCliEventsCommand](dst)
   r[] = LcnCliEventsCommand()
-  let f9 = v.lookup("count")
-  if f9.isSome:
-    r.count = Opt.some(uint32(f9.get.uint))
-  let f10 = v.lookup("for_ms")
-  if f10.isSome:
-    r.for_ms = Opt.some(uint32(f10.get.uint))
-  let f13 = v.lookup("names")
-  if f13.isSome:
+  let f17 = v.lookup("count")
+  if f17.isSome:
+    r.count = Opt.some(uint32(f17.get.uint))
+  let f18 = v.lookup("for_ms")
+  if f18.isSome:
+    r.for_ms = Opt.some(uint32(f18.get.uint))
+  let f21 = v.lookup("names")
+  if f21.isSome:
     r.names = Opt.some(default(seq[string]))
-    r.names.get.setLen(f13.get.items.len)
-    for i14 in 0 ..< f13.get.items.len:
-      r.names.get[i14] = f13.get.items[i14].text
+    r.names.get.setLen(f21.get.items.len)
+    for i22 in 0 ..< f21.get.items.len:
+      r.names.get[i22] = f21.get.items[i22].text
 
 proc toCbor*(x: LcnCliEventsCommand): CborValue =
   runEnc(stepEncLcnCliEventsCommand, addr x)
@@ -814,10 +1024,10 @@ proc stepEncLcnCliGrantCommand*(w: var EncWork, src: pointer, dst: ptr CborValue
   node.entries[k].value = cbor("issue")
   inc k
   node.entries[k].key = cbor("actions")
-  let a15 = newCborArray(x.actions.len)
-  node.entries[k].value = a15
-  for i16 in 0 ..< x.actions.len:
-    w.later(stepEncLcnCliGrantAction, addr x.actions[i16], addr a15.items[i16])
+  let a23 = newCborArray(x.actions.len)
+  node.entries[k].value = a23
+  for i24 in 0 ..< x.actions.len:
+    w.later(stepEncLcnCliGrantAction, addr x.actions[i24], addr a23.items[i24])
   inc k
   node.entries[k].key = cbor("contract")
   node.entries[k].value = cbor(x.contract)
@@ -828,34 +1038,34 @@ proc stepEncLcnCliGrantCommand*(w: var EncWork, src: pointer, dst: ptr CborValue
     inc k
   if x.methods.isSome:
     node.entries[k].key = cbor("methods")
-    let a20 = newCborArray(x.methods.get.len)
-    node.entries[k].value = a20
-    for i21 in 0 ..< x.methods.get.len:
-      a20.items[i21] = cbor(x.methods.get[i21])
+    let a28 = newCborArray(x.methods.get.len)
+    node.entries[k].value = a28
+    for i29 in 0 ..< x.methods.get.len:
+      a28.items[i29] = cbor(x.methods.get[i29])
     inc k
   node.entries[k].key = cbor("op")
   node.entries[k].value = cbor("grant")
   inc k
   if x.providers.isSome:
     node.entries[k].key = cbor("providers")
-    let a24 = newCborArray(x.providers.get.len)
-    node.entries[k].value = a24
-    for i25 in 0 ..< x.providers.get.len:
-      a24.items[i25] = cbor(x.providers.get[i25])
+    let a32 = newCborArray(x.providers.get.len)
+    node.entries[k].value = a32
+    for i33 in 0 ..< x.providers.get.len:
+      a32.items[i33] = cbor(x.providers.get[i33])
     inc k
   if x.publish_events.isSome:
     node.entries[k].key = cbor("publish_events")
-    let a28 = newCborArray(x.publish_events.get.len)
-    node.entries[k].value = a28
-    for i29 in 0 ..< x.publish_events.get.len:
-      a28.items[i29] = cbor(x.publish_events.get[i29])
+    let a36 = newCborArray(x.publish_events.get.len)
+    node.entries[k].value = a36
+    for i37 in 0 ..< x.publish_events.get.len:
+      a36.items[i37] = cbor(x.publish_events.get[i37])
     inc k
   if x.subscribe_events.isSome:
     node.entries[k].key = cbor("subscribe_events")
-    let a32 = newCborArray(x.subscribe_events.get.len)
-    node.entries[k].value = a32
-    for i33 in 0 ..< x.subscribe_events.get.len:
-      a32.items[i33] = cbor(x.subscribe_events.get[i33])
+    let a40 = newCborArray(x.subscribe_events.get.len)
+    node.entries[k].value = a40
+    for i41 in 0 ..< x.subscribe_events.get.len:
+      a40.items[i41] = cbor(x.subscribe_events.get[i41])
     inc k
   node.entries[k].key = cbor("target_instance")
   node.entries[k].value = cbor(x.target_instance)
@@ -864,38 +1074,38 @@ proc stepEncLcnCliGrantCommand*(w: var EncWork, src: pointer, dst: ptr CborValue
 proc stepDecLcnCliGrantCommand*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCliGrantCommand](dst)
   r[] = LcnCliGrantCommand()
-  let f17 = v.lookup("actions").get
-  r.actions.setLen(f17.items.len)
-  for i18 in 0 ..< f17.items.len:
-    w.later(stepDecLcnCliGrantAction, f17.items[i18], addr r.actions[i18])
+  let f25 = v.lookup("actions").get
+  r.actions.setLen(f25.items.len)
+  for i26 in 0 ..< f25.items.len:
+    w.later(stepDecLcnCliGrantAction, f25.items[i26], addr r.actions[i26])
   r.contract = v.lookup("contract").get.bytes
-  let f19 = v.lookup("expires_in_ms")
-  if f19.isSome:
-    r.expires_in_ms = Opt.some(uint64(f19.get.uint))
-  let f22 = v.lookup("methods")
-  if f22.isSome:
-    r.methods = Opt.some(default(seq[seq[byte]]))
-    r.methods.get.setLen(f22.get.items.len)
-    for i23 in 0 ..< f22.get.items.len:
-      r.methods.get[i23] = f22.get.items[i23].bytes
-  let f26 = v.lookup("providers")
-  if f26.isSome:
-    r.providers = Opt.some(default(seq[string]))
-    r.providers.get.setLen(f26.get.items.len)
-    for i27 in 0 ..< f26.get.items.len:
-      r.providers.get[i27] = f26.get.items[i27].text
-  let f30 = v.lookup("publish_events")
+  let f27 = v.lookup("expires_in_ms")
+  if f27.isSome:
+    r.expires_in_ms = Opt.some(uint64(f27.get.uint))
+  let f30 = v.lookup("methods")
   if f30.isSome:
-    r.publish_events = Opt.some(default(seq[seq[byte]]))
-    r.publish_events.get.setLen(f30.get.items.len)
+    r.methods = Opt.some(default(seq[seq[byte]]))
+    r.methods.get.setLen(f30.get.items.len)
     for i31 in 0 ..< f30.get.items.len:
-      r.publish_events.get[i31] = f30.get.items[i31].bytes
-  let f34 = v.lookup("subscribe_events")
+      r.methods.get[i31] = f30.get.items[i31].bytes
+  let f34 = v.lookup("providers")
   if f34.isSome:
-    r.subscribe_events = Opt.some(default(seq[seq[byte]]))
-    r.subscribe_events.get.setLen(f34.get.items.len)
+    r.providers = Opt.some(default(seq[string]))
+    r.providers.get.setLen(f34.get.items.len)
     for i35 in 0 ..< f34.get.items.len:
-      r.subscribe_events.get[i35] = f34.get.items[i35].bytes
+      r.providers.get[i35] = f34.get.items[i35].text
+  let f38 = v.lookup("publish_events")
+  if f38.isSome:
+    r.publish_events = Opt.some(default(seq[seq[byte]]))
+    r.publish_events.get.setLen(f38.get.items.len)
+    for i39 in 0 ..< f38.get.items.len:
+      r.publish_events.get[i39] = f38.get.items[i39].bytes
+  let f42 = v.lookup("subscribe_events")
+  if f42.isSome:
+    r.subscribe_events = Opt.some(default(seq[seq[byte]]))
+    r.subscribe_events.get.setLen(f42.get.items.len)
+    for i43 in 0 ..< f42.get.items.len:
+      r.subscribe_events.get[i43] = f42.get.items[i43].bytes
   r.target_instance = v.lookup("target_instance").get.text
 
 proc toCbor*(x: LcnCliGrantCommand): CborValue =
@@ -904,6 +1114,117 @@ proc toCbor*(x: LcnCliGrantCommand): CborValue =
 proc fromChecked*(T: type LcnCliGrantCommand, v: CborValue): LcnCliGrantCommand =
   var r: LcnCliGrantCommand
   runDec(stepDecLcnCliGrantCommand, v, addr r)
+  r
+
+proc stepEncLcnCliGrantGetCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCliGrantGetCommand](src)
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](3))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("action")
+  node.entries[k].value = cbor("get")
+  inc k
+  node.entries[k].key = cbor("grant_id")
+  node.entries[k].value = cbor(x.grant_id)
+  inc k
+  node.entries[k].key = cbor("op")
+  node.entries[k].value = cbor("grant")
+  inc k
+
+proc stepDecLcnCliGrantGetCommand*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCliGrantGetCommand](dst)
+  r[] = LcnCliGrantGetCommand()
+  r.grant_id = v.lookup("grant_id").get.text
+
+proc toCbor*(x: LcnCliGrantGetCommand): CborValue =
+  runEnc(stepEncLcnCliGrantGetCommand, addr x)
+
+proc fromChecked*(T: type LcnCliGrantGetCommand, v: CborValue): LcnCliGrantGetCommand =
+  var r: LcnCliGrantGetCommand
+  runDec(stepDecLcnCliGrantGetCommand, v, addr r)
+  r
+
+proc stepEncLcnCliGrantListCommandStatusChoice*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCliGrantListCommandStatusChoice](src)
+  case x.kind
+  of LcnCliGrantListCommandStatusChoiceKind.Active:
+    dst[] = cbor("active")
+  of LcnCliGrantListCommandStatusChoiceKind.Expired:
+    dst[] = cbor("expired")
+  of LcnCliGrantListCommandStatusChoiceKind.Revoked:
+    dst[] = cbor("revoked")
+
+proc stepDecLcnCliGrantListCommandStatusChoice*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCliGrantListCommandStatusChoice](dst)
+  case generatedSchema().arm("lcn.cli_grant_list_command#status", v)
+  of 0:
+    r[] = LcnCliGrantListCommandStatusChoice(kind: LcnCliGrantListCommandStatusChoiceKind.Active)
+  of 1:
+    r[] = LcnCliGrantListCommandStatusChoice(kind: LcnCliGrantListCommandStatusChoiceKind.Expired)
+  of 2:
+    r[] = LcnCliGrantListCommandStatusChoice(kind: LcnCliGrantListCommandStatusChoiceKind.Revoked)
+  else:
+    raiseAssert "a checked value selects a known arm"
+
+proc toCbor*(x: LcnCliGrantListCommandStatusChoice): CborValue =
+  runEnc(stepEncLcnCliGrantListCommandStatusChoice, addr x)
+
+proc fromChecked*(T: type LcnCliGrantListCommandStatusChoice, v: CborValue): LcnCliGrantListCommandStatusChoice =
+  var r: LcnCliGrantListCommandStatusChoice
+  runDec(stepDecLcnCliGrantListCommandStatusChoice, v, addr r)
+  r
+
+proc stepEncLcnCliGrantListCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCliGrantListCommand](src)
+  var n = 2
+  if x.limit.isSome:
+    inc n
+  if x.status.isSome:
+    inc n
+  if x.target_instance.isSome:
+    inc n
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("action")
+  node.entries[k].value = cbor("list")
+  inc k
+  if x.limit.isSome:
+    node.entries[k].key = cbor("limit")
+    node.entries[k].value = cbor(uint64(x.limit.get))
+    inc k
+  node.entries[k].key = cbor("op")
+  node.entries[k].value = cbor("grant")
+  inc k
+  if x.status.isSome:
+    node.entries[k].key = cbor("status")
+    w.later(stepEncLcnCliGrantListCommandStatusChoice, addr x.status.get, addr node.entries[k].value)
+    inc k
+  if x.target_instance.isSome:
+    node.entries[k].key = cbor("target_instance")
+    node.entries[k].value = cbor(x.target_instance.get)
+    inc k
+
+proc stepDecLcnCliGrantListCommand*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCliGrantListCommand](dst)
+  r[] = LcnCliGrantListCommand()
+  let f44 = v.lookup("limit")
+  if f44.isSome:
+    r.limit = Opt.some(uint16(f44.get.uint))
+  let f45 = v.lookup("status")
+  if f45.isSome:
+    r.status = Opt.some(default(LcnCliGrantListCommandStatusChoice))
+    w.later(stepDecLcnCliGrantListCommandStatusChoice, f45.get, addr r.status.get)
+  let f46 = v.lookup("target_instance")
+  if f46.isSome:
+    r.target_instance = Opt.some(f46.get.text)
+
+proc toCbor*(x: LcnCliGrantListCommand): CborValue =
+  runEnc(stepEncLcnCliGrantListCommand, addr x)
+
+proc fromChecked*(T: type LcnCliGrantListCommand, v: CborValue): LcnCliGrantListCommand =
+  var r: LcnCliGrantListCommand
+  runDec(stepDecLcnCliGrantListCommand, v, addr r)
   r
 
 proc stepEncLcnCliGrantRevokeCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
@@ -934,6 +1255,48 @@ proc fromChecked*(T: type LcnCliGrantRevokeCommand, v: CborValue): LcnCliGrantRe
   runDec(stepDecLcnCliGrantRevokeCommand, v, addr r)
   r
 
+proc stepEncLcnCliGrantScopesCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCliGrantScopesCommand](src)
+  var n = 4
+  if x.expires_in_ms.isSome:
+    inc n
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("action")
+  node.entries[k].value = cbor("issue-scopes")
+  inc k
+  if x.expires_in_ms.isSome:
+    node.entries[k].key = cbor("expires_in_ms")
+    node.entries[k].value = cbor(uint64(x.expires_in_ms.get))
+    inc k
+  node.entries[k].key = cbor("op")
+  node.entries[k].value = cbor("grant")
+  inc k
+  node.entries[k].key = cbor("scopes_cbor")
+  node.entries[k].value = cbor(x.scopes_cbor)
+  inc k
+  node.entries[k].key = cbor("target_instance")
+  node.entries[k].value = cbor(x.target_instance)
+  inc k
+
+proc stepDecLcnCliGrantScopesCommand*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCliGrantScopesCommand](dst)
+  r[] = LcnCliGrantScopesCommand()
+  let f47 = v.lookup("expires_in_ms")
+  if f47.isSome:
+    r.expires_in_ms = Opt.some(uint64(f47.get.uint))
+  r.scopes_cbor = v.lookup("scopes_cbor").get.bytes
+  r.target_instance = v.lookup("target_instance").get.text
+
+proc toCbor*(x: LcnCliGrantScopesCommand): CborValue =
+  runEnc(stepEncLcnCliGrantScopesCommand, addr x)
+
+proc fromChecked*(T: type LcnCliGrantScopesCommand, v: CborValue): LcnCliGrantScopesCommand =
+  var r: LcnCliGrantScopesCommand
+  runDec(stepDecLcnCliGrantScopesCommand, v, addr r)
+  r
+
 proc stepEncLcnCliMessage*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnCliMessage](src)
   var n = 4
@@ -952,10 +1315,10 @@ proc stepEncLcnCliMessage*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     node.entries[k].value = cbor(uint64(x.deadline_ms.get))
     inc k
   node.entries[k].key = cbor("fds")
-  let a38 = newCborArray(x.fds.len)
-  node.entries[k].value = a38
-  for i39 in 0 ..< x.fds.len:
-    w.later(stepEncLcnCliFdRole, addr x.fds[i39], addr a38.items[i39])
+  let a50 = newCborArray(x.fds.len)
+  node.entries[k].value = a50
+  for i51 in 0 ..< x.fds.len:
+    w.later(stepEncLcnCliFdRole, addr x.fds[i51], addr a50.items[i51])
   inc k
   node.entries[k].key = cbor("output")
   w.later(stepEncLcnCliOutput, addr x.output, addr node.entries[k].value)
@@ -971,20 +1334,20 @@ proc stepEncLcnCliMessage*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnCliMessage*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCliMessage](dst)
   r[] = LcnCliMessage()
-  let f36 = v.lookup("command").get
-  w.later(stepDecLcnCliCommand, f36, addr r.command)
-  let f37 = v.lookup("deadline_ms")
-  if f37.isSome:
-    r.deadline_ms = Opt.some(uint32(f37.get.uint))
-  let f40 = v.lookup("fds").get
-  r.fds.setLen(f40.items.len)
-  for i41 in 0 ..< f40.items.len:
-    w.later(stepDecLcnCliFdRole, f40.items[i41], addr r.fds[i41])
-  let f42 = v.lookup("output").get
-  w.later(stepDecLcnCliOutput, f42, addr r.output)
-  let f43 = v.lookup("target")
-  if f43.isSome:
-    r.target = Opt.some(decLcnCliNodeName(f43.get))
+  let f48 = v.lookup("command").get
+  w.later(stepDecLcnCliCommand, f48, addr r.command)
+  let f49 = v.lookup("deadline_ms")
+  if f49.isSome:
+    r.deadline_ms = Opt.some(uint32(f49.get.uint))
+  let f52 = v.lookup("fds").get
+  r.fds.setLen(f52.items.len)
+  for i53 in 0 ..< f52.items.len:
+    w.later(stepDecLcnCliFdRole, f52.items[i53], addr r.fds[i53])
+  let f54 = v.lookup("output").get
+  w.later(stepDecLcnCliOutput, f54, addr r.output)
+  let f55 = v.lookup("target")
+  if f55.isSome:
+    r.target = Opt.some(decLcnCliNodeName(f55.get))
 
 proc toCbor*(x: LcnCliMessage): CborValue =
   runEnc(stepEncLcnCliMessage, addr x)
@@ -1163,29 +1526,29 @@ proc stepEncLcnCliPackageCommand*(w: var EncWork, src: pointer, dst: ptr CborVal
 proc stepDecLcnCliPackageCommand*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCliPackageCommand](dst)
   r[] = LcnCliPackageCommand()
-  let f44 = v.lookup("action").get
-  w.later(stepDecLcnCliPackageAction, f44, addr r.action)
-  let f45 = v.lookup("count")
-  if f45.isSome:
-    r.count = Opt.some(uint32(f45.get.uint))
-  let f46 = v.lookup("for_ms")
-  if f46.isSome:
-    r.for_ms = Opt.some(uint32(f46.get.uint))
-  let f47 = v.lookup("module")
-  if f47.isSome:
-    r.module = Opt.some(f47.get.text)
-  let f48 = v.lookup("package")
-  if f48.isSome:
-    r.package = Opt.some(f48.get.text)
-  let f49 = v.lookup("progress")
-  if f49.isSome:
-    r.progress = Opt.some(asBool(f49.get))
-  let f50 = v.lookup("to")
-  if f50.isSome:
-    r.to = Opt.some(f50.get.text)
-  let f51 = v.lookup("version")
-  if f51.isSome:
-    r.version = Opt.some(f51.get.text)
+  let f56 = v.lookup("action").get
+  w.later(stepDecLcnCliPackageAction, f56, addr r.action)
+  let f57 = v.lookup("count")
+  if f57.isSome:
+    r.count = Opt.some(uint32(f57.get.uint))
+  let f58 = v.lookup("for_ms")
+  if f58.isSome:
+    r.for_ms = Opt.some(uint32(f58.get.uint))
+  let f59 = v.lookup("module")
+  if f59.isSome:
+    r.module = Opt.some(f59.get.text)
+  let f60 = v.lookup("package")
+  if f60.isSome:
+    r.package = Opt.some(f60.get.text)
+  let f61 = v.lookup("progress")
+  if f61.isSome:
+    r.progress = Opt.some(asBool(f61.get))
+  let f62 = v.lookup("to")
+  if f62.isSome:
+    r.to = Opt.some(f62.get.text)
+  let f63 = v.lookup("version")
+  if f63.isSome:
+    r.version = Opt.some(f63.get.text)
 
 proc toCbor*(x: LcnCliPackageCommand): CborValue =
   runEnc(stepEncLcnCliPackageCommand, addr x)
@@ -1226,16 +1589,16 @@ proc stepEncLcnCliProvider*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnCliProvider*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCliProvider](dst)
   r[] = LcnCliProvider()
-  let f52 = v.lookup("contract")
-  if f52.isSome:
-    r.contract = Opt.some(f52.get.bytes)
-  let f53 = v.lookup("instance")
-  if f53.isSome:
-    r.instance = Opt.some(f53.get.text)
+  let f64 = v.lookup("contract")
+  if f64.isSome:
+    r.contract = Opt.some(f64.get.bytes)
+  let f65 = v.lookup("instance")
+  if f65.isSome:
+    r.instance = Opt.some(f65.get.text)
   r.module = v.lookup("module").get.text
-  let f54 = v.lookup("provider")
-  if f54.isSome:
-    r.provider = Opt.some(f54.get.text)
+  let f66 = v.lookup("provider")
+  if f66.isSome:
+    r.provider = Opt.some(f66.get.text)
 
 proc toCbor*(x: LcnCliProvider): CborValue =
   runEnc(stepEncLcnCliProvider, addr x)
@@ -1330,11 +1693,11 @@ proc stepEncLcnCliRefused*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnCliRefused*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCliRefused](dst)
   r[] = LcnCliRefused()
-  let f55 = v.lookup("message")
-  if f55.isSome:
-    r.message = Opt.some(f55.get.text)
-  let f56 = v.lookup("reason").get
-  w.later(stepDecLcnCliRefusedReasonChoice, f56, addr r.reason)
+  let f67 = v.lookup("message")
+  if f67.isSome:
+    r.message = Opt.some(f67.get.text)
+  let f68 = v.lookup("reason").get
+  w.later(stepDecLcnCliRefusedReasonChoice, f68, addr r.reason)
 
 proc toCbor*(x: LcnCliRefused): CborValue =
   runEnc(stepEncLcnCliRefused, addr x)
@@ -1359,8 +1722,8 @@ proc stepEncLcnCliReply*(w: var EncWork, src: pointer, dst: ptr CborValue) =
 proc stepDecLcnCliReply*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCliReply](dst)
   r[] = LcnCliReply()
-  let f57 = v.lookup("outcome").get
-  w.later(stepDecLcnCliOutcome, f57, addr r.outcome)
+  let f69 = v.lookup("outcome").get
+  w.later(stepDecLcnCliOutcome, f69, addr r.outcome)
 
 proc toCbor*(x: LcnCliReply): CborValue =
   runEnc(stepEncLcnCliReply, addr x)
@@ -1401,15 +1764,15 @@ proc stepEncLcnCliSubscribeCommand*(w: var EncWork, src: pointer, dst: ptr CborV
 proc stepDecLcnCliSubscribeCommand*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCliSubscribeCommand](dst)
   r[] = LcnCliSubscribeCommand()
-  let f58 = v.lookup("count")
-  if f58.isSome:
-    r.count = Opt.some(uint32(f58.get.uint))
+  let f70 = v.lookup("count")
+  if f70.isSome:
+    r.count = Opt.some(uint32(f70.get.uint))
   r.event = v.lookup("event").get.text
-  let f59 = v.lookup("for_ms")
-  if f59.isSome:
-    r.for_ms = Opt.some(uint32(f59.get.uint))
-  let f60 = v.lookup("provider").get
-  w.later(stepDecLcnCliProvider, f60, addr r.provider)
+  let f71 = v.lookup("for_ms")
+  if f71.isSome:
+    r.for_ms = Opt.some(uint32(f71.get.uint))
+  let f72 = v.lookup("provider").get
+  w.later(stepDecLcnCliProvider, f72, addr r.provider)
 
 proc toCbor*(x: LcnCliSubscribeCommand): CborValue =
   runEnc(stepEncLcnCliSubscribeCommand, addr x)
@@ -1417,6 +1780,31 @@ proc toCbor*(x: LcnCliSubscribeCommand): CborValue =
 proc fromChecked*(T: type LcnCliSubscribeCommand, v: CborValue): LcnCliSubscribeCommand =
   var r: LcnCliSubscribeCommand
   runDec(stepDecLcnCliSubscribeCommand, v, addr r)
+  r
+
+proc stepEncLcnCliSyncNodesCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCliSyncNodesCommand](src)
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](2))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("nodes_cbor")
+  node.entries[k].value = cbor(x.nodes_cbor)
+  inc k
+  node.entries[k].key = cbor("op")
+  node.entries[k].value = cbor("sync-nodes")
+  inc k
+
+proc stepDecLcnCliSyncNodesCommand*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCliSyncNodesCommand](dst)
+  r[] = LcnCliSyncNodesCommand()
+  r.nodes_cbor = v.lookup("nodes_cbor").get.bytes
+
+proc toCbor*(x: LcnCliSyncNodesCommand): CborValue =
+  runEnc(stepEncLcnCliSyncNodesCommand, addr x)
+
+proc fromChecked*(T: type LcnCliSyncNodesCommand, v: CborValue): LcnCliSyncNodesCommand =
+  var r: LcnCliSyncNodesCommand
+  runDec(stepDecLcnCliSyncNodesCommand, v, addr r)
   r
 
 proc stepEncLcnCliTextArg*(w: var EncWork, src: pointer, dst: ptr CborValue) =
@@ -1474,6 +1862,20 @@ proc encode*(x: LcnCliArg): Result[seq[byte], string] =
 proc decode*(T: type LcnCliArg, data: openArray[byte]): Result[LcnCliArg, string] =
   ## One deterministic-CBOR `lcn.cli_arg` value.
   let v = ?generatedSchema().decodeChecked("lcn.cli_arg", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnCliAuditQueryCommand, v: CborValue): Result[LcnCliAuditQueryCommand, string] =
+  ## A value checked against `lcn.cli_audit_query_command`.
+  ?generatedSchema().check("lcn.cli_audit_query_command", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnCliAuditQueryCommand): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.cli_audit_query_command`.
+  generatedSchema().encodeChecked("lcn.cli_audit_query_command", toCbor(x))
+
+proc decode*(T: type LcnCliAuditQueryCommand, data: openArray[byte]): Result[LcnCliAuditQueryCommand, string] =
+  ## One deterministic-CBOR `lcn.cli_audit_query_command` value.
+  let v = ?generatedSchema().decodeChecked("lcn.cli_audit_query_command", data)
   ok(fromChecked(T, v))
 
 proc fromCbor*(T: type LcnCliCallCommand, v: CborValue): Result[LcnCliCallCommand, string] =
@@ -1616,6 +2018,34 @@ proc decode*(T: type LcnCliGrantCommand, data: openArray[byte]): Result[LcnCliGr
   let v = ?generatedSchema().decodeChecked("lcn.cli_grant_command", data)
   ok(fromChecked(T, v))
 
+proc fromCbor*(T: type LcnCliGrantGetCommand, v: CborValue): Result[LcnCliGrantGetCommand, string] =
+  ## A value checked against `lcn.cli_grant_get_command`.
+  ?generatedSchema().check("lcn.cli_grant_get_command", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnCliGrantGetCommand): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.cli_grant_get_command`.
+  generatedSchema().encodeChecked("lcn.cli_grant_get_command", toCbor(x))
+
+proc decode*(T: type LcnCliGrantGetCommand, data: openArray[byte]): Result[LcnCliGrantGetCommand, string] =
+  ## One deterministic-CBOR `lcn.cli_grant_get_command` value.
+  let v = ?generatedSchema().decodeChecked("lcn.cli_grant_get_command", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnCliGrantListCommand, v: CborValue): Result[LcnCliGrantListCommand, string] =
+  ## A value checked against `lcn.cli_grant_list_command`.
+  ?generatedSchema().check("lcn.cli_grant_list_command", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnCliGrantListCommand): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.cli_grant_list_command`.
+  generatedSchema().encodeChecked("lcn.cli_grant_list_command", toCbor(x))
+
+proc decode*(T: type LcnCliGrantListCommand, data: openArray[byte]): Result[LcnCliGrantListCommand, string] =
+  ## One deterministic-CBOR `lcn.cli_grant_list_command` value.
+  let v = ?generatedSchema().decodeChecked("lcn.cli_grant_list_command", data)
+  ok(fromChecked(T, v))
+
 proc fromCbor*(T: type LcnCliGrantRevokeCommand, v: CborValue): Result[LcnCliGrantRevokeCommand, string] =
   ## A value checked against `lcn.cli_grant_revoke_command`.
   ?generatedSchema().check("lcn.cli_grant_revoke_command", v)
@@ -1628,6 +2058,20 @@ proc encode*(x: LcnCliGrantRevokeCommand): Result[seq[byte], string] =
 proc decode*(T: type LcnCliGrantRevokeCommand, data: openArray[byte]): Result[LcnCliGrantRevokeCommand, string] =
   ## One deterministic-CBOR `lcn.cli_grant_revoke_command` value.
   let v = ?generatedSchema().decodeChecked("lcn.cli_grant_revoke_command", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnCliGrantScopesCommand, v: CborValue): Result[LcnCliGrantScopesCommand, string] =
+  ## A value checked against `lcn.cli_grant_scopes_command`.
+  ?generatedSchema().check("lcn.cli_grant_scopes_command", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnCliGrantScopesCommand): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.cli_grant_scopes_command`.
+  generatedSchema().encodeChecked("lcn.cli_grant_scopes_command", toCbor(x))
+
+proc decode*(T: type LcnCliGrantScopesCommand, data: openArray[byte]): Result[LcnCliGrantScopesCommand, string] =
+  ## One deterministic-CBOR `lcn.cli_grant_scopes_command` value.
+  let v = ?generatedSchema().decodeChecked("lcn.cli_grant_scopes_command", data)
   ok(fromChecked(T, v))
 
 proc fromCbor*(T: type LcnCliMessage, v: CborValue): Result[LcnCliMessage, string] =
@@ -1768,6 +2212,20 @@ proc encode*(x: LcnCliSubscribeCommand): Result[seq[byte], string] =
 proc decode*(T: type LcnCliSubscribeCommand, data: openArray[byte]): Result[LcnCliSubscribeCommand, string] =
   ## One deterministic-CBOR `lcn.cli_subscribe_command` value.
   let v = ?generatedSchema().decodeChecked("lcn.cli_subscribe_command", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnCliSyncNodesCommand, v: CborValue): Result[LcnCliSyncNodesCommand, string] =
+  ## A value checked against `lcn.cli_sync_nodes_command`.
+  ?generatedSchema().check("lcn.cli_sync_nodes_command", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnCliSyncNodesCommand): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.cli_sync_nodes_command`.
+  generatedSchema().encodeChecked("lcn.cli_sync_nodes_command", toCbor(x))
+
+proc decode*(T: type LcnCliSyncNodesCommand, data: openArray[byte]): Result[LcnCliSyncNodesCommand, string] =
+  ## One deterministic-CBOR `lcn.cli_sync_nodes_command` value.
+  let v = ?generatedSchema().decodeChecked("lcn.cli_sync_nodes_command", data)
   ok(fromChecked(T, v))
 
 proc fromCbor*(T: type LcnCliTextArg, v: CborValue): Result[LcnCliTextArg, string] =

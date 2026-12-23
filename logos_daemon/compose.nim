@@ -625,11 +625,11 @@ proc systemRules*(
         Opt.some(subjectOf("modules", [CliModule])),
       ),
     )
-    # S15 [5-8 Option 2; G728]: lcn_call discovers the Capability Authority, holds
-    # a route to it, and calls `issue_grant` and `revoke_grant` (`logosctl grant
-    # issue|revoke`) and, for Basecamp's grant list (G978), `list_grants`. The
-    # operator's offline `issue`, `revoke` and `inspect` policy rules decide all
-    # three (CA §4, §7, l.806): without one, none does or shows anything.
+    # S15 [5-8 Option 2; G728; RDC-F6]: lcn_call discovers the Capability
+    # Authority, holds a route to it, and calls `get_grant`, `issue_grant`,
+    # `list_grants`, `query_audit`, and `revoke_grant`. The operator's `issue`,
+    # `revoke`, and `inspect` policy rules decide all five (CA §4, §7, l.806):
+    # without one, none does or shows anything.
     rules.add rule(
       "allow",
       cliSubject,
@@ -645,7 +645,17 @@ proc systemRules*(
         (t("providers"), subjectOf("instances", [AuthorityInstance])),
         (
           t("access"),
-          cborMap((t("methods"), texts(["issue_grant", "list_grants", "revoke_grant"]))),
+          cborMap(
+            (
+              t("methods"),
+              texts(
+                [
+                  "get_grant", "issue_grant", "list_grants", "query_audit",
+                  "revoke_grant",
+                ]
+              ),
+            )
+          ),
         ),
       ),
     )

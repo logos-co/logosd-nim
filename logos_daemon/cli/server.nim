@@ -678,6 +678,21 @@ proc initModule(
   logInfo("lcn_call: serving " & config.socket)
   ok(CallServer(s: s))
 
+proc applyConfiguration(
+    m: CallServer, config: LcnCallSettings
+): Result[void, InvocationFailure] =
+  ## [SPEC CONFIG §8] Live reconfiguration of `lcn_call.settings`: updates the
+  ## remote node table without interrupting in-flight commands or restarting
+  ## `lcn_call`. Startup-only socket/worker/stream parameters cannot change live.
+  if m == nil or m.s == nil:
+    return err(failure(ecNotReady, "lcn_call is not initialized"))
+  if config.socket != textOf(m.s.path):
+    return err(failure(ecInvalidParams, "lcn_call socket cannot change live"))
+  if int(config.workers) != m.s.workers or int(config.streams) != m.s.streams:
+    return err(failure(ecInvalidParams, "lcn_call workers/streams cannot change live"))
+  m.s.env.nodes.updateNodes(config.nodes.get(@[]))
+  ok()
+
 proc destroyModule(m: CallServer) =
   if m.s != nil:
     stop(m.s)

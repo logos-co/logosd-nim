@@ -83,9 +83,9 @@ when defined(posix) or defined(windows):
     logos_core/runtime/stateadmin
   import
     ./logos_daemon/[
-      compose, credential, ctlwire, evexport, evkey, evstore, hostgroups, moduleinstall,
-      packagepins, remoteexposure, remotetrust, render, session, sessioninit, signsvc,
-      trustfile,
+      compose, credential, ctlhelpers, ctlwire, evexport, evkey, evstore, hostgroups,
+      moduleinstall, packagepins, remoteexposure, remotetrust, render, session,
+      sessioninit, signsvc, trustfile,
     ]
   import ./logos_daemon/cli/[cli_types, daemonstart, launcher, startwait]
   from logos_core/orchestration/prepare import DefaultPrepareGraceMs, HandoffMs
@@ -124,15 +124,50 @@ online (through logosd's socket):
   module start|stop MODULE [--instance I | --provider P] [--if-revision N]
   module recover|retire INSTANCE [--revision N]
   group ls|list [GROUP]
+  group create GROUP (@FILE | --member MODULE:SIGNER_HEX... [--program P]
+        [--bootstrap-member INST] [--allow-solo-fallback] [--allow-runtime-admission]
+        [--recovery-mode bootstrap-only|bootstrap-then-serial|bootstrap-then-all|disabled]
+        [--host-ambient])
+  group delete GROUP
+  group set-controls GROUP (@FILE | --host-ambient | --clear)
+  group set-recovery GROUP (@FILE | --mode bootstrap-only|bootstrap-then-serial|bootstrap-then-all|disabled
+        [--settle-ms N] [--crash-window-ms N] [--max-group-restarts N]
+        [--quarantine-after N] [--backoff-initial-ms N] [--backoff-max-ms N])
   group admit GROUP MODULE --signer HEX [--instance I] [--expect-commitment HEX]
   group remove GROUP MODULE [--signer HEX] [--stop-removed] [--offline]
   group stop GROUP [--force] [--deadline-ms N]
   group clear-quarantine GROUP [INSTANCE]
+  policy show
+  policy revision
+  policy replace @FILE
+  policy add-rule [--kind allow|deny|inspect] [--deny-code consumer-denied|target-denied]
+         [--subject-instance I]... [--subject-module M]... [--subject-package P]...
+         [--subject-signer HEX]... [--subject-runtime R]... [--subject-admission]
+         [--scope provider-access|runtime-control|module-execution|remote-trust|remote-use|admission|permission]
+         ...
+  policy remove-rule INDEX
+  policy diff @FILE
+  orchestration show
+  orchestration set-restart (disabled | backoff [--initial-delay-ms N] [--max-delay-ms N]
+        [--multiplier N] [--max-attempts N] [--stable-ms N]) [--instance I]
+  orchestration add-start INSTANCE
+  orchestration remove-start INSTANCE
+  daemon routing (@ROUTING_FILE | --clear)
+  daemon ordering (--pair BEFORE:AFTER... | @ORDERING_FILE | --clear)
+  daemon stop-deadline [--instance I | --module M] (--ms N | --clear)
+  daemon register-declaration @FILE
+  remote listener ls|set|enable|disable [--persist] ...
+  remote export ls|set|enable|disable [--persist] ...
+  remote open-admission on|off|status
+  remote facade ls|add|remove ...
+  remote node ls|add|remove ...
   route ls [--module M]
   permissions get INSTANCE
-  permissions set INSTANCE (@FILE | --permission NAME[=@FILE]... | --clear) [--revision N]
+  permissions set INSTANCE (@FILE | --permission NAME[=@FILE]... | --fs-read PATH... | --fs-write PATH...
+        | --net-listen SPEC | --net-outbound SPEC | --process-spawn SPEC | --resources SPEC
+        | --display FEATURES | --host-ambient | --clear) [--revision N]
   config schema|summary|get INSTANCE
-  config stage INSTANCE @VALUE [--revision N --schema HEX]
+  config stage INSTANCE (@VALUE | --json JSON | --patch-json JSON | --set KEY=VAL...) [--revision N --schema HEX]
   config discard INSTANCE [--revision N --schema HEX]
   config apply INSTANCE [--revision N]
   revoke-auto-grants [--instance I] [--package P]
@@ -142,6 +177,7 @@ online (through logosd's socket):
   held-packages
   reload-package-trust FILE
   reload-package-catalog --storage BINDING --object LOCATOR --digest HEX
+  catalog reload --file PATH [--storage BINDING --object LOCATOR]
   reload-remote-trust FILE
   daemon stop [--wait]
 
@@ -160,10 +196,14 @@ online, through the lcn_call instance (it writes the result itself):
   package handoff PACKAGE VERSION MODULE
   package watch [--count N] [--for DURATION]
   catalog list [PACKAGE]
-  grant issue --target INSTANCE --contract ROOT --action ACTION...
-        [--provider ID]... [--method ROOT]... [--publish-event ROOT]...
-        [--subscribe-event ROOT]... [--expires-in DURATION]
+  grant issue --target INSTANCE [--scope provider-access|runtime-control|module-execution|remote-trust|remote-use|permission]
+        [--contract HEX|@FILE.lcnbd|@FILE.cddl] [--action ACTION]...
+        [--provider ID]... [--method NAME|HEX]... [--publish-event NAME|HEX]...
+        [--subscribe-event NAME|HEX]... [--expires-in DURATION] ...
+  grant ls|list [--target INSTANCE]
+  grant get GRANT_ID
   grant revoke GRANT_ID
+  audit query [--consumer INSTANCE] [--kind KIND] [--from MS] [--to MS] [--limit N]
 
 offline (the session's files; writers hold its lock):
   init [--config @FILE] [--policy @FILE] [--module-config INSTANCE=@FILE]... [--development]
@@ -172,22 +212,22 @@ offline (the session's files; writers hold its lock):
   daemon config check [@FILE]
   daemon config set @FILE
   daemon config module-config INSTANCE (@FILE | --remove)
-  trust show
-  trust anchor add --kid KID --key HEX|@FILE [--development] NAME...
-  trust anchor remove --kid KID
-  trust anchor add-names|remove-names --kid KID NAME...
+  trust show [--offline]
+  trust anchor add --kid KID --key HEX|@FILE [--development] [--offline] NAME...
+  trust anchor remove --kid KID [--offline]
+  trust anchor add-names|remove-names --kid KID [--offline] NAME...
   trust development on|off
   trust reestablish --revision N
   trust evidence-keys ls|rotate
   remote trust init
-  remote trust show
+  remote trust show [--offline]
   remote trust reestablish --revision N
-  remote trust anchor add CERT [--id HEX]
-  remote trust anchor remove --id HEX
-  remote trust enroll add @RECORD
-  remote trust enroll revoke RUNTIME [--profile tls-tcp|open-tls-tcp|quic|open-quic]
+  remote trust anchor add CERT [--id HEX] [--offline]
+  remote trust anchor remove --id HEX [--offline]
+  remote trust enroll add @RECORD [--offline]
+  remote trust enroll revoke RUNTIME [--profile tls-tcp|open-tls-tcp|quic|open-quic] [--offline]
   remote trust import @PEER [--node NAME --address ADDR
-         [--admission-listener ADDR --admission-provider ID]]
+         [--admission-listener ADDR --admission-provider ID]] [--offline]
   remote credential new [--days N] [--profile tls-tcp|open-tls-tcp]
   remote credential show
   remote credential rotate [--days N] [--profile tls-tcp|open-tls-tcp]
@@ -226,7 +266,12 @@ remote exposure: the listener and export fields Runtime Control turned off,
 which stay off across restarts until the configuration entry changes, Runtime
 Control enables them, or reset removes them (at the next start). ADDR is the
 address as list prints it, quoted (\"tls-tcp HOST:PORT\" and its optional
-fields); --provider names an export of that listener."""
+fields); --provider names an export of that listener.
+startup-only / offline-only settings (require logosd restart):
+  storage_dir, runtime_id, process_host/sandbox_host/module_host binaries,
+  remote.enabled, remote.tls_key/tls_cert (credential rotate), remote trust init/reestablish,
+  trust development on|off, trust catalog/provenance profiles, trust reestablish,
+  host_groups[].bootstrap_digest, ui_views / basecamp_shell wiring."""
     DefaultTimeoutMs = 65_000
     ExitOk = 0
     ExitUsage = 1
@@ -238,6 +283,10 @@ fields); --provider names an export of that listener."""
       "json", "text", "wait", "development", "remove", "print-template", "help",
       "version", "yes", "all", "progress", "wait-ready", "clear", "even-if-held",
       "clear-host-channels", "describe-provider", "force", "offline", "stop-removed",
+      "persist", "rc-enabled", "no-rc-enabled", "admission", "subject-admission",
+      "host-ambient", "allow-solo-fallback", "allow-runtime-admission", "started",
+      "clear-decision-validity", "clear-remote-use-ttl", "inspect-grants",
+      "inspect-audit", "inspect-policy-changes", "live",
     ]
 
   type
@@ -281,6 +330,13 @@ fields); --provider names an export of that listener."""
 
   proc optAll(c: Cli, name: string): seq[string] =
     c.opts.getOrDefault(name)
+
+  proc firstOpt(c: Cli, a, b: string): Opt[string] =
+    let oa = c.opt(a)
+    if oa.isSome:
+      oa
+    else:
+      c.opt(b)
 
   proc uintOpt(c: Cli, name: string): Result[Opt[uint64], Fail] =
     let v = c.opt(name)
@@ -1294,7 +1350,49 @@ fields); --provider names an export of that listener."""
       let (rev, schema) = ?cl.schemaGuard(c, t)
       var req: LogosNSRuntimeControlUpdateConfigurationRequest
       if sub == "stage":
-        let value = ?readValue(?c.arg(3, "@VALUE"))
+        let jsonOpt = c.firstOpt("value-json", "json")
+        let hasJson = jsonOpt.isSome
+        let hasPatch = c.opt("patch-json").isSome
+        let setArgs = c.optAll("set")
+        let hasInline = hasJson or hasPatch or setArgs.len > 0
+        var value: seq[byte]
+        if hasInline:
+          if c.args.len > 3:
+            return err(
+              usage(
+                "config stage takes either @VALUE or --json/--patch-json/--set, not both"
+              )
+            )
+          if hasJson and (hasPatch or setArgs.len > 0):
+            return err(usage("--json cannot be combined with --patch-json or --set"))
+          let (scResp, _) = ?cl.callTyped(
+            LcnCtlMethodKind.Get_configuration_schema,
+            LogosNSRuntimeControlGetConfigurationSchemaRequest(target: t),
+            LogosNSRuntimeControlGetConfigurationSchemaResponse,
+          )
+          var curCbor = Opt.none(seq[byte])
+          if hasPatch or setArgs.len > 0:
+            let curRes = cl.callTyped(
+              LcnCtlMethodKind.Get_configuration,
+              LogosNSRuntimeControlGetConfigurationRequest(target: t),
+              LogosNSRuntimeControlGetConfigurationResponse,
+            )
+            if curRes.isOk:
+              if curRes.get[0].state.staged.isSome:
+                curCbor = Opt.some(curRes.get[0].state.staged.get.value)
+              elif curRes.get[0].state.current.isSome:
+                curCbor = Opt.some(curRes.get[0].state.current.get.value)
+          value = encodeInlineModuleConfig(
+            scResp.schema.document,
+            scResp.schema.root,
+            curCbor,
+            jsonOpt,
+            c.opt("patch-json"),
+            setArgs,
+          ).valueOr:
+            return err(fail(ExitUsage, error))
+        else:
+          value = ?readValue(?c.arg(3, "@VALUE"))
         req = LogosNSRuntimeControlUpdateConfigurationRequest(
           kind: LogosNSRuntimeControlUpdateConfigurationRequestKind.Stage,
           arm_Stage: LogosNSRuntimeControlUpdateConfigurationRequestARStageMap(
@@ -1459,6 +1557,58 @@ fields); --provider names an export of that listener."""
     )
     ok(perms)
 
+  proc collectInlinePermissions(
+      c: Cli
+  ): Result[seq[LogosNSRuntimeControlPermissionSetting], Fail] =
+    var perms: seq[LogosNSRuntimeControlPermissionSetting]
+    var seen = initHashSet[string]()
+    template addPerm(ps: LogosNSRuntimeControlPermissionSetting) =
+      if seen.containsOrIncl(ps.permission):
+        return err(usage("duplicate permission " & ps.permission))
+      perms.add(ps)
+
+    if "host-ambient" in c.flags:
+      let ps = encodeInlinePermission("host-ambient", "{}").valueOr:
+        return err(fail(ExitUsage, error))
+      addPerm(ps)
+    for (flag, pName) in [
+      ("fs-read", "fs-read"),
+      ("fs-write", "fs-write"),
+      ("net-listen", "net-listen"),
+      ("net-outbound", "net-outbound"),
+      ("process-spawn", "process-spawn"),
+      ("resources", "resources"),
+      ("display", "display"),
+    ]:
+      let vals = c.optAll(flag)
+      if vals.len > 0:
+        let merged =
+          if pName in ["fs-read", "fs-write"]:
+            vals.join(",")
+          else:
+            vals[^1]
+        let ps = encodeInlinePermission(pName, merged).valueOr:
+          return err(fail(ExitUsage, error))
+        addPerm(ps)
+    for ps in ?parsePermissionSpecs(c.optAll("permission")):
+      addPerm(ps)
+    perms.sort(
+      proc(a, b: LogosNSRuntimeControlPermissionSetting): int =
+        cmp(a.permission, b.permission)
+    )
+    ok(perms)
+
+  proc hasInlinePermFlags(c: Cli): bool =
+    if "host-ambient" in c.flags or c.optAll("permission").len > 0:
+      return true
+    for flag in [
+      "fs-read", "fs-write", "net-listen", "net-outbound", "process-spawn", "resources",
+      "display",
+    ]:
+      if c.optAll(flag).len > 0:
+        return true
+    false
+
   proc cmdPermissions(cl: var Client, c: Cli): Result[Done, Fail] =
     let sub = ?c.arg(1, "a permissions command")
     case sub
@@ -1476,19 +1626,23 @@ fields); --provider names an export of that listener."""
       if c.args.len > 4:
         return err(usage("unexpected argument " & c.args[4]))
       let hasFile = c.args.len == 4
-      let permSpecs = c.optAll("permission")
-      let hasPerm = permSpecs.len > 0
+      let hasInline = c.hasInlinePermFlags()
       let hasClear = "clear" in c.flags
-      let modes = ord(hasFile) + ord(hasPerm) + ord(hasClear)
+      let modes = ord(hasFile) + ord(hasInline) + ord(hasClear)
       if modes == 0:
-        return err(usage("permissions set requires @FILE, --permission, or --clear"))
+        return err(
+          usage(
+            "permissions set requires @FILE, --permission, inline flags (--fs-read/--fs-write/--net-listen/--net-outbound/--process-spawn/--resources/--display/--host-ambient), or --clear"
+          )
+        )
       if modes > 1:
-        return err(usage("@FILE, --permission, and --clear exclude each other"))
+        return
+          err(usage("@FILE, --permission/inline flags, and --clear exclude each other"))
       let perms =
         if hasFile:
           ?parsePermissionsFile(c.args[3])
-        elif hasPerm:
-          ?parsePermissionSpecs(permSpecs)
+        elif hasInline:
+          ?c.collectInlinePermissions()
         else:
           @[]
       var rev = ?c.uintOpt("revision")
@@ -1700,22 +1854,48 @@ fields); --provider names an export of that listener."""
 
   proc cmdReloadPackageCatalog(cl: var Client, c: Cli): Result[Done, Fail] =
     ## [IMPL-DECISION G966] Online refresh of pinned pm_input.catalog digest.
+    ## Supports `--file PATH` (auto-computing BLAKE3-256 digest).
     let storage = c.opt("storage").valueOr:
-      return err(usage("reload-package-catalog requires --storage BINDING"))
-    let objArg = c.opt("object").valueOr:
-      return err(usage("reload-package-catalog requires --object LOCATOR"))
-    let digestHex = c.opt("digest").valueOr:
-      return err(usage("reload-package-catalog requires --digest HEX"))
+      return err(usage("catalog reload requires --storage BINDING"))
     var objBytes: seq[byte]
-    if objArg.startsWith("hex:"):
-      objBytes = hex.fromHex(objArg[4 .. ^1]).valueOr:
-        return err(usage("--object hex: " & error))
+    var digestBytes: seq[byte]
+    if c.opt("file").isSome:
+      let filePath = c.opt("file").get
+      var fileRaw: seq[byte]
+      try:
+        let s = readFile(filePath)
+        fileRaw = newSeq[byte](s.len)
+        if s.len > 0:
+          copyMem(addr fileRaw[0], unsafeAddr s[0], s.len)
+      except IOError as e:
+        return err(fail(ExitUsage, filePath & ": " & e.msg))
+      digestBytes = @(blake3(fileRaw))
+      if c.opt("object").isSome:
+        let objArg = c.opt("object").get
+        if objArg.startsWith("hex:"):
+          objBytes = hex.fromHex(objArg[4 .. ^1]).valueOr:
+            return err(usage("--object hex: " & error))
+        else:
+          objBytes = newSeq[byte](objArg.len)
+          if objArg.len > 0:
+            copyMem(addr objBytes[0], unsafeAddr objArg[0], objArg.len)
+      else:
+        objBytes = digestBytes
     else:
-      objBytes = newSeq[byte](objArg.len)
-      if objArg.len > 0:
-        copyMem(addr objBytes[0], unsafeAddr objArg[0], objArg.len)
-    let digestBytes = hex.fromHex(digestHex).valueOr:
-      return err(usage("--digest: " & error))
+      let objArg = c.opt("object").valueOr:
+        return
+          err(usage("reload-package-catalog requires --object LOCATOR or --file PATH"))
+      let digestHex = c.opt("digest").valueOr:
+        return err(usage("reload-package-catalog requires --digest HEX or --file PATH"))
+      if objArg.startsWith("hex:"):
+        objBytes = hex.fromHex(objArg[4 .. ^1]).valueOr:
+          return err(usage("--object hex: " & error))
+      else:
+        objBytes = newSeq[byte](objArg.len)
+        if objArg.len > 0:
+          copyMem(addr objBytes[0], unsafeAddr objArg[0], objArg.len)
+      digestBytes = hex.fromHex(digestHex).valueOr:
+        return err(usage("--digest: " & error))
     if digestBytes.len != 32:
       return err(usage("--digest must be 64 hex characters (32 bytes BLAKE3-256)"))
     let r = cl.exchange(reloadCatalogMessage(storage, objBytes, digestBytes)).valueOr:
@@ -1728,6 +1908,885 @@ fields); --provider names an export of that listener."""
       "reloaded package catalog: storage " & res.storage & ", digest " &
       toHex(res.digest).toLowerAscii
     ok(cl.done("reload-package-catalog", jsonOf(res.toCbor), text))
+
+  # Phase 2 Live Admin Helpers & Commands ---------------------------------------
+
+  proc parseCsvOpt(c: Cli, name: string): seq[string] =
+    for raw in c.optAll(name):
+      for part in raw.split(','):
+        let trimmed = part.strip()
+        if trimmed.len > 0:
+          result.add(trimmed)
+
+  proc parseSignerList(c: Cli, name: string): Result[seq[seq[byte]], Fail] =
+    var outSeq: seq[seq[byte]]
+    for h in c.parseCsvOpt(name):
+      let b = hex.fromHex(h).valueOr:
+        return err(usage("--" & name & ": " & error))
+      if b.len != PackageSignerKeyLen:
+        return err(usage("--" & name & " must be 48 bytes (96 hex chars)"))
+      outSeq.add(b)
+    ok(outSeq)
+
+  proc parseScopeBuildSpec(
+      c: Cli, defaultKind = "provider-access"
+  ): Result[ScopeBuildSpec, Fail] =
+    var spec: ScopeBuildSpec
+    spec.scopeKind = c.opt("scope").get(defaultKind)
+    if "admission" in c.flags:
+      spec.scopeKind = "admission"
+    let cSpec = c.opt("contract")
+    if cSpec.isSome:
+      let resolved = resolveContractSpec(
+        cSpec.get, c.optAll("interface"), c.optAll("supporting")
+      ).valueOr:
+        return err(fail(ExitUsage, error))
+      spec.contract = Opt.some(resolved)
+    spec.actions = c.parseCsvOpt("action")
+    let provSigners = ?c.parseSignerList("provider-signer")
+    spec.providers = SelectorSpec(
+      instances: c.parseCsvOpt("provider-instance") & c.parseCsvOpt("provider"),
+      modules: c.parseCsvOpt("provider-module"),
+      packages: c.parseCsvOpt("provider-package"),
+      signers: provSigners,
+    )
+    let tgtSigners = ?c.parseSignerList("target-signer")
+    spec.targets = SelectorSpec(
+      instances: c.parseCsvOpt("target-instance"),
+      modules: c.parseCsvOpt("target-module") & c.parseCsvOpt("module"),
+      packages: c.parseCsvOpt("target-package") & c.parseCsvOpt("package"),
+      signers: tgtSigners,
+    )
+    spec.methods = c.parseCsvOpt("method")
+    spec.publishEvents = c.parseCsvOpt("publish-event")
+    spec.subscribeEvents = c.parseCsvOpt("subscribe-event")
+    spec.events = c.parseCsvOpt("event")
+    spec.modes = c.parseCsvOpt("mode")
+    spec.placements = c.parseCsvOpt("placement")
+    spec.hostGroups = c.parseCsvOpt("host-group")
+    spec.runtimes = c.parseCsvOpt("remote-runtime")
+    spec.profiles = c.parseCsvOpt("profile")
+    let addrOpt = c.opt("address")
+    if addrOpt.isSome:
+      let (h, p) = parseHostPortSpec(addrOpt.get).valueOr:
+        return err(usage("--address: " & error))
+      let prof =
+        if spec.scopeKind == "admission":
+          c.opt("profile").get(TlsOpenTcpProfile)
+        else:
+          c.opt("profile").get(TlsTcpProfile)
+      let lCbor = makeListenerAddressCbor(h, p, prof, c.opt("server-name"))
+      spec.bindingListener = Opt.some(lCbor)
+      if c.opt("provider").isSome:
+        spec.admissionExport = Opt.some(
+          cborMap(
+            (cbor("listener"), lCbor), (cbor("provider"), cbor(c.opt("provider").get))
+          )
+        )
+    if c.opt("remote-runtime").isSome:
+      spec.bindingRuntime = c.opt("remote-runtime").get
+    if c.opt("admission-listener").isSome and c.opt("admission-provider").isSome:
+      let (ah, ap) = parseHostPortSpec(c.opt("admission-listener").get).valueOr:
+        return err(usage("--admission-listener: " & error))
+      let alCbor =
+        makeListenerAddressCbor(ah, ap, TlsOpenTcpProfile, c.opt("server-name"))
+      spec.bindingAdmission = Opt.some(
+        cborMap(
+          (cbor("listener"), alCbor),
+          (cbor("provider"), cbor(c.opt("admission-provider").get)),
+        )
+      )
+    let ttlOpt = c.firstOpt("ttl", "validity-ms")
+    if ttlOpt.isSome:
+      spec.validityMs =
+        Opt.some(?durationMs("ttl", ttlOpt.get, 365'u64 * 86_400_000'u64))
+    let inlinePerms =
+      if c.hasInlinePermFlags() and c.opt("permission").isNone:
+        ?c.collectInlinePermissions()
+      else:
+        @[]
+    if inlinePerms.len == 1 and spec.scopeKind == "permission":
+      spec.permission = inlinePerms[0].permission
+      spec.constraints = Opt.some(inlinePerms[0].constraints)
+    elif c.opt("permission").isSome:
+      let pSpec = c.opt("permission").get
+      let eq = pSpec.find('=')
+      if eq > 0:
+        spec.permission = pSpec[0 ..< eq]
+        let rhs = pSpec[eq + 1 .. ^1]
+        if rhs.startsWith("@"):
+          spec.constraints = Opt.some(?readValue(rhs))
+        else:
+          let ep = encodeInlinePermission(spec.permission, rhs).valueOr:
+            return err(fail(ExitUsage, error))
+          spec.permission = ep.permission
+          spec.constraints = Opt.some(ep.constraints)
+      else:
+        spec.permission = pSpec
+        if c.opt("constraints").isSome:
+          spec.constraints = Opt.some(?readValue(c.opt("constraints").get))
+        elif spec.scopeKind == "permission" and
+            spec.permission in ["host-ambient", "logos-core-nim.host-ambient"]:
+          spec.permission = "logos-core-nim.host-ambient"
+          spec.constraints = Opt.some(@AmbientConstraints)
+    ok(spec)
+
+  proc parsePolicyRuleFromCli(c: Cli, argIdx: int): Result[seq[byte], Fail] =
+    if c.args.len > argIdx and c.args[argIdx].startsWith("@"):
+      let raw = ?readValue(c.args[argIdx])
+      let v = decodeCbor(raw).valueOr:
+        return err(fail(ExitUsage, error.msg))
+      let canon = canonicalPolicyCbor(v)
+      discard LcnApRule.fromCbor(canon).valueOr:
+        return err(fail(ExitUsage, "invalid policy rule: " & error))
+      return ok(encodeCbor(canon))
+    let kind = c.firstOpt("kind", "effect").get("allow")
+    let subjSigners = ?c.parseSignerList("subject-signer")
+    let subj = SelectorSpec(
+      instances: c.parseCsvOpt("subject-instance"),
+      modules: c.parseCsvOpt("subject-module"),
+      packages: c.parseCsvOpt("subject-package"),
+      signers: subjSigners,
+      runtimes: c.parseCsvOpt("subject-runtime"),
+      admission: "subject-admission" in c.flags,
+    )
+    let scopeSpec = ?c.parseScopeBuildSpec()
+    let tgtSigners = ?c.parseSignerList("target-signer")
+    let tgt = SelectorSpec(
+      instances: c.parseCsvOpt("target-instance"),
+      modules: c.parseCsvOpt("target-module"),
+      packages: c.parseCsvOpt("target-package"),
+      signers: tgtSigners,
+      runtimes: c.parseCsvOpt("target-runtime"),
+    )
+    let ruleBytes = buildPolicyRuleCbor(
+      kind = kind,
+      subject = subj,
+      scopeSpec = scopeSpec,
+      denyCode = c.firstOpt("deny-code", "code"),
+      ttlMs = scopeSpec.validityMs,
+      target = Opt.some(tgt),
+      targetLiteral = c.opt("target-literal"),
+      inspectGrants = "inspect-grants" in c.flags,
+      inspectAudit = "inspect-audit" in c.flags,
+      inspectPolicyChanges = "inspect-policy-changes" in c.flags,
+    ).valueOr:
+      return err(fail(ExitUsage, error))
+    ok(ruleBytes)
+
+  proc parsePolicyFileForReplace(
+      spec: string
+  ): Result[(seq[byte], Opt[uint64], Opt[uint64]), Fail] =
+    ## Accepts either an array of `lcn.ap_rule` or a full `authority-policy.v1`
+    ## map (extracting its `rules`, `decision_validity_ms`, `remote_use_decision_ttl_ms`).
+    let raw = ?readValue(spec)
+    let v = decodeCbor(raw).valueOr:
+      return err(fail(ExitUsage, error.msg))
+    var valMs = Opt.none(uint64)
+    var ruTtlMs = Opt.none(uint64)
+    var rulesVal: CborValue
+    if v.kind == ckArray:
+      rulesVal = canonicalPolicyCbor(v)
+    elif v.kind == ckMap:
+      let rOpt = v.lookup("rules")
+      if rOpt.isNone or rOpt.get.kind != ckArray:
+        return err(fail(ExitUsage, spec & ": expected a policy map with rules array"))
+      rulesVal = canonicalPolicyCbor(rOpt.get)
+      let dv = v.lookup("decision_validity_ms")
+      if dv.isSome and dv.get.getUint64.isSome:
+        valMs = Opt.some(dv.get.getUint64.get)
+      let ru = v.lookup("remote_use_decision_ttl_ms")
+      if ru.isSome and ru.get.getUint64.isSome:
+        ruTtlMs = Opt.some(ru.get.getUint64.get)
+    else:
+      return
+        err(fail(ExitUsage, spec & ": expected a CBOR array of rules or policy map"))
+    ok((encodeCbor(rulesVal), valMs, ruTtlMs))
+
+  proc cmdPolicy(cl: var Client, c: Cli): Result[Done, Fail] =
+    let sub = ?c.arg(1, "show, revision, replace, add-rule, remove-rule, or diff")
+    case sub
+    of "show":
+      let r = cl.exchange(policyShowMessage()).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlPolicyShowResult.decode(bytes).valueOr:
+        return err(fail(ExitRc, "policy-show does not decode: " & error, $ecModule))
+      let rulesJson = jsonOfBytes(res.rules_cbor)
+      let kindStr =
+        if res.kind.kind == LcnCtlPolicyShowResultKindChoiceKind.Allow_all:
+          "allow-all"
+        else:
+          "capability-authority"
+      var j = %*{"kind": kindStr, "rules": rulesJson}
+      if res.source.isSome:
+        j["source"] = %res.source.get
+      if res.policy_revision.isSome:
+        j["policy_revision"] = %res.policy_revision.get
+      if res.decision_validity_ms.isSome:
+        j["decision_validity_ms"] = %res.decision_validity_ms.get
+      if res.remote_use_decision_ttl_ms.isSome:
+        j["remote_use_decision_ttl_ms"] = %res.remote_use_decision_ttl_ms.get
+      let revText =
+        if res.policy_revision.isSome:
+          " revision " & $res.policy_revision.get
+        else:
+          ""
+      let text =
+        "policy (" & kindStr & revText & ", " & $rulesJson.len & " operator rule(s)):\n" &
+        diagOf(res.rules_cbor)
+      ok(cl.done("policy show", j, text))
+    of "revision":
+      let r = cl.exchange(policyRevisionMessage()).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlPolicyRevisionResult.decode(bytes).valueOr:
+        return err(fail(ExitRc, "policy-revision does not decode: " & error, $ecModule))
+      ok(
+        cl.done(
+          "policy revision",
+          %*{"policy_revision": res.policy_revision},
+          "policy_revision " & $res.policy_revision,
+        )
+      )
+    of "replace":
+      let spec = ?c.arg(2, "@POLICY_FILE")
+      let (rulesBytes, fileValMs, fileRuMs) = ?parsePolicyFileForReplace(spec)
+      let cliValMs = ?c.uintOpt("decision-validity-ms")
+      let cliRuMs = ?c.uintOpt("remote-use-ttl-ms")
+      let effValMs = if cliValMs.isSome: cliValMs else: fileValMs
+      let effRuMs = if cliRuMs.isSome: cliRuMs else: fileRuMs
+      let r = cl.exchange(
+        policyReplaceMessage(
+          rulesBytes,
+          effValMs,
+          effRuMs,
+          "clear-decision-validity" in c.flags,
+          "clear-remote-use-ttl" in c.flags,
+        )
+      ).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlPolicyMutateResult.decode(bytes).valueOr:
+        return err(fail(ExitRc, "policy-replace does not decode: " & error, $ecModule))
+      let text =
+        "policy replaced: revision " & $res.previous_revision & " -> " &
+        $res.policy_revision & " (" & $res.rules & " operator rule(s))"
+      ok(cl.done("policy replace", jsonOf(res.toCbor), text))
+    of "add-rule":
+      let ruleBytes = ?c.parsePolicyRuleFromCli(2)
+      let r = cl.exchange(policyAddRuleMessage(ruleBytes)).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlPolicyMutateResult.decode(bytes).valueOr:
+        return err(fail(ExitRc, "policy-add-rule does not decode: " & error, $ecModule))
+      let text =
+        "policy rule added: revision " & $res.previous_revision & " -> " &
+        $res.policy_revision & " (" & $res.rules & " operator rule(s))"
+      ok(cl.done("policy add-rule", jsonOf(res.toCbor), text))
+    of "remove-rule":
+      let idxOpt = ?c.uintOpt("index")
+      var idx32 = Opt.none(uint32)
+      var ruleOpt = Opt.none(seq[byte])
+      if idxOpt.isSome:
+        if idxOpt.get > uint64(high(uint32)):
+          return err(usage("--index out of range"))
+        idx32 = Opt.some(uint32(idxOpt.get))
+      else:
+        ruleOpt = Opt.some(?c.parsePolicyRuleFromCli(2))
+      let r = cl.exchange(policyRemoveRuleMessage(idx32, ruleOpt)).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlPolicyMutateResult.decode(bytes).valueOr:
+        return
+          err(fail(ExitRc, "policy-remove-rule does not decode: " & error, $ecModule))
+      let text =
+        "policy rule removed: revision " & $res.previous_revision & " -> " &
+        $res.policy_revision & " (" & $res.rules & " operator rule(s))"
+      ok(cl.done("policy remove-rule", jsonOf(res.toCbor), text))
+    of "diff":
+      let spec = ?c.arg(2, "@POLICY_FILE")
+      let (wantBytes, _, _) = ?parsePolicyFileForReplace(spec)
+      let r = cl.exchange(policyShowMessage()).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlPolicyShowResult.decode(bytes).valueOr:
+        return err(fail(ExitRc, "policy-show does not decode: " & error, $ecModule))
+      let curArr = decodeCbor(res.rules_cbor).valueOr:
+        return err(fail(ExitRc, "current rules do not decode: " & error.msg, $ecModule))
+      let wantArr = decodeCbor(wantBytes).valueOr:
+        return err(fail(ExitUsage, "target rules do not decode: " & error.msg))
+      var curSet, wantSet = initHashSet[seq[byte]]()
+      var added, removed: seq[CborValue]
+      for x in curArr.items:
+        curSet.incl(encodeCbor(canonicalPolicyCbor(x)))
+      for x in wantArr.items:
+        wantSet.incl(encodeCbor(canonicalPolicyCbor(x)))
+      for x in wantArr.items:
+        if encodeCbor(canonicalPolicyCbor(x)) notin curSet:
+          added.add(x)
+      for x in curArr.items:
+        if encodeCbor(canonicalPolicyCbor(x)) notin wantSet:
+          removed.add(x)
+      var addJ = newJArray()
+      var remJ = newJArray()
+      var lines: seq[string]
+      for x in removed:
+        remJ.add(jsonOf(x))
+        lines.add("- " & toDiag(x))
+      for x in added:
+        addJ.add(jsonOf(x))
+        lines.add("+ " & toDiag(x))
+      let text =
+        if lines.len == 0:
+          "no policy differences"
+        else:
+          lines.join("\n")
+      ok(cl.done("policy diff", %*{"added": addJ, "removed": remJ}, text))
+    else:
+      err(usage("unknown policy command " & sub))
+
+  proc makeRcListenerAddress(
+      hostPort: string, profile: string, serverName: Opt[string]
+  ): Result[LogosNSRuntimeRemoteListenerAddress, Fail] =
+    let (h, p) = parseHostPortSpec(hostPort).valueOr:
+      return err(usage("listener address: " & error))
+    ok(
+      LogosNSRuntimeRemoteListenerAddress(
+        kind:
+          LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+        arm_logos_NS_runtime_Tls_tcp_runtime_address: LogosNSRuntimeTlsTcpRuntimeAddress(
+          host: h, port: p, profile: profile, server_name: serverName
+        ),
+      )
+    )
+
+  proc cmdRemoteOnline(cl: var Client, c: Cli): Result[Done, Fail] =
+    let sub = ?c.arg(1, "listener, export, open-admission, facade, or node")
+    case sub
+    of "listener":
+      let op = ?c.arg(2, "ls, set, enable, or disable")
+      case op
+      of "ls", "list":
+        let (_, bytes) = ?cl.callTyped(
+          LcnCtlMethodKind.List_remote_listeners,
+          LogosNSRuntimeControlListRemoteListenersRequest(),
+          LogosNSRuntimeControlListRemoteListenersResponse,
+        )
+        ok(cl.done("remote listener ls", jsonOfBytes(bytes), diagOf(bytes)))
+      of "set", "enable", "disable":
+        let hp =
+          if c.opt("address").isSome:
+            c.opt("address").get
+          else:
+            ?c.arg(3, "HOST:PORT")
+        let profile = c.opt("profile").get(TlsTcpProfile)
+        let lAddr = ?makeRcListenerAddress(hp, profile, c.opt("server-name"))
+        let enabled =
+          if op == "enable":
+            true
+          elif op == "disable":
+            false
+          else:
+            let enOpt = c.opt("enabled")
+            if enOpt.isSome:
+              enOpt.get == "true"
+            else:
+              true
+        let rcEnabled =
+          if "rc-enabled" in c.flags:
+            true
+          elif "no-rc-enabled" in c.flags:
+            false
+          elif op == "disable":
+            false
+          else:
+            true
+        let rec = LogosNSRuntimeControlRemoteListenerRecord(
+          address: lAddr, enabled: enabled, runtime_control_enabled: rcEnabled
+        )
+        let (_, bytes) = ?cl.callTyped(
+          LcnCtlMethodKind.Set_remote_listener,
+          LogosNSRuntimeControlSetRemoteListenerRequest(listener: rec),
+          LogosNSRuntimeControlSetRemoteListenerResponse,
+        )
+        if "persist" in c.flags:
+          let recBytes = rec.encode.valueOr:
+            return err(fail(ExitUsage, "failed to encode listener record: " & error))
+          let pr = cl.exchange(persistRemoteListenerMessage(recBytes)).valueOr:
+            return err(error[0])
+          discard ?outcomeOf(pr)
+        let text =
+          "remote listener " & hp & " (" & profile & ") enabled=" & $enabled & " rc=" &
+          $rcEnabled & (if "persist" in c.flags: " (persisted)" else: "")
+        ok(cl.done("remote listener " & op, jsonOfBytes(bytes), text))
+      else:
+        err(usage("unknown remote listener command " & op))
+    of "export":
+      let op = ?c.arg(2, "ls, set, enable, or disable")
+      case op
+      of "ls", "list":
+        var req = LogosNSRuntimeControlListProviderExportsRequest()
+        if c.opt("listener").isSome:
+          req.listener = Opt.some(
+            ?makeRcListenerAddress(
+              c.opt("listener").get,
+              c.opt("profile").get(TlsTcpProfile),
+              c.opt("server-name"),
+            )
+          )
+        let (_, bytes) = ?cl.callTyped(
+          LcnCtlMethodKind.List_provider_exports, req,
+          LogosNSRuntimeControlListProviderExportsResponse,
+        )
+        ok(cl.done("remote export ls", jsonOfBytes(bytes), diagOf(bytes)))
+      of "set", "enable", "disable":
+        let hp =
+          if c.firstOpt("listener", "address").isSome:
+            c.firstOpt("listener", "address").get
+          else:
+            ?c.arg(3, "HOST:PORT")
+        let prov =
+          if c.opt("provider").isSome:
+            c.opt("provider").get
+          else:
+            ?c.arg(4, "PROVIDER")
+        let profile = c.opt("profile").get(TlsTcpProfile)
+        let lAddr = ?makeRcListenerAddress(hp, profile, c.opt("server-name"))
+        let enabled =
+          if op == "enable":
+            true
+          elif op == "disable":
+            false
+          else:
+            c.opt("enabled").get("true") == "true"
+        let rec = LogosNSRuntimeControlProviderExportRecord(
+          listener: lAddr,
+          provider: LogosNSRuntimeModuleProviderAddress(provider: prov),
+          enabled: enabled,
+        )
+        let (_, bytes) = ?cl.callTyped(
+          LcnCtlMethodKind.Set_provider_export,
+          LogosNSRuntimeControlSetProviderExportRequest(`export`: rec),
+          LogosNSRuntimeControlSetProviderExportResponse,
+        )
+        if "persist" in c.flags:
+          let recBytes = rec.encode.valueOr:
+            return err(fail(ExitUsage, "failed to encode export record: " & error))
+          let pr = cl.exchange(persistRemoteExportMessage(recBytes)).valueOr:
+            return err(error[0])
+          discard ?outcomeOf(pr)
+        let text =
+          "remote export " & prov & " on " & hp & " (" & profile & ") enabled=" &
+          $enabled & (if "persist" in c.flags: " (persisted)" else: "")
+        ok(cl.done("remote export " & op, jsonOfBytes(bytes), text))
+      else:
+        err(usage("unknown remote export command " & op))
+    of "open-admission":
+      let op = ?c.arg(2, "on, off, or status")
+      case op
+      of "on", "off":
+        let r = cl.exchange(setOpenAdmissionMessage(op == "on")).valueOr:
+          return err(error[0])
+        let bytes = ?outcomeOf(r)
+        let res = LcnCtlOpenAdmissionStatusResult.decode(bytes).valueOr:
+          return
+            err(fail(ExitRc, "set-open-admission does not decode: " & error, $ecModule))
+        ok(
+          cl.done(
+            "remote open-admission " & op,
+            %*{"enabled": res.enabled},
+            "open-admission enabled=" & $res.enabled,
+          )
+        )
+      of "status":
+        let r = cl.exchange(openAdmissionStatusMessage()).valueOr:
+          return err(error[0])
+        let bytes = ?outcomeOf(r)
+        let res = LcnCtlOpenAdmissionStatusResult.decode(bytes).valueOr:
+          return err(
+            fail(ExitRc, "open-admission-status does not decode: " & error, $ecModule)
+          )
+        ok(
+          cl.done(
+            "remote open-admission status",
+            %*{"enabled": res.enabled},
+            "open-admission enabled=" & $res.enabled,
+          )
+        )
+      else:
+        err(usage("remote open-admission takes on, off, or status"))
+    of "facade":
+      let op = ?c.arg(2, "ls, add, or remove")
+      case op
+      of "ls", "list":
+        let r = cl.exchange(facadeLsMessage()).valueOr:
+          return err(error[0])
+        let bytes = ?outcomeOf(r)
+        let res = LcnCtlFacadeLsResult.decode(bytes).valueOr:
+          return err(fail(ExitRc, "facade-ls does not decode: " & error, $ecModule))
+        ok(
+          cl.done(
+            "remote facade ls",
+            %*{"facades": jsonOfBytes(res.facades_cbor)},
+            diagOf(res.facades_cbor),
+          )
+        )
+      of "add":
+        var facBytes: seq[byte]
+        if c.args.len > 3 and c.args[3].startsWith("@"):
+          facBytes = ?readValue(c.args[3])
+        else:
+          let prov =
+            if c.opt("provider").isSome:
+              c.opt("provider").get
+            elif c.args.len > 3:
+              c.args[3]
+            else:
+              return err(usage("remote facade add requires @FILE or --provider ID"))
+          let modName = c.opt("module").valueOr:
+            return err(usage("remote facade add requires --module NAME"))
+          let cSpec = c.opt("contract").valueOr:
+            return err(usage("remote facade add requires --contract @FILE|HEX"))
+          let resolved = resolveContractSpec(
+            cSpec, c.optAll("interface"), c.optAll("supporting")
+          ).valueOr:
+            return err(fail(ExitUsage, error))
+          if resolved.root.len != 32:
+            return err(
+              usage("remote facade --contract must resolve to a 32-byte schema root")
+            )
+          let remRt = c.firstOpt("remote-runtime", "runtime").valueOr:
+            return err(usage("remote facade add requires --remote-runtime UUID"))
+          let hp = c.opt("address").valueOr:
+            return err(usage("remote facade add requires --address HOST:PORT"))
+          let (h, p) = parseHostPortSpec(hp).valueOr:
+            return err(usage("--address: " & error))
+          let addrCbor = makeListenerAddressCbor(
+            h, p, c.opt("profile").get(TlsTcpProfile), c.opt("server-name")
+          )
+          var targetEntries: seq[CborEntry] =
+            @[(cbor("runtime_instance_id"), cbor(remRt)), (cbor("address"), addrCbor)]
+          if c.opt("remote-provider").isSome:
+            targetEntries.add((cbor("provider"), cbor(c.opt("remote-provider").get)))
+          if c.opt("remote-module").isSome:
+            targetEntries.add((cbor("module"), cbor(c.opt("remote-module").get)))
+          var fEntries: seq[CborEntry] = @[
+            (cbor("provider"), cbor(prov)),
+            (cbor("module"), cbor(modName)),
+            (cbor("primary_contract"), commitmentCbor(resolved.root)),
+            (cbor("target"), cborMap(targetEntries)),
+          ]
+          if "started" in c.flags:
+            fEntries.add((cbor("started"), cbor(true)))
+          facBytes = encodeCbor(cborMap(fEntries))
+        let r = cl.exchange(facadeAddMessage(facBytes)).valueOr:
+          return err(error[0])
+        let bytes = ?outcomeOf(r)
+        let res = LcnCtlFacadeMutateResult.decode(bytes).valueOr:
+          return err(fail(ExitRc, "facade-add does not decode: " & error, $ecModule))
+        ok(
+          cl.done(
+            "remote facade add",
+            jsonOf(res.toCbor),
+            "facade " & res.provider & " added (" & $res.count & " total)",
+          )
+        )
+      of "remove":
+        let prov = ?c.arg(3, "PROVIDER")
+        let r = cl.exchange(facadeRemoveMessage(prov)).valueOr:
+          return err(error[0])
+        let bytes = ?outcomeOf(r)
+        let res = LcnCtlFacadeMutateResult.decode(bytes).valueOr:
+          return err(fail(ExitRc, "facade-remove does not decode: " & error, $ecModule))
+        ok(
+          cl.done(
+            "remote facade remove",
+            jsonOf(res.toCbor),
+            "facade " & res.provider & " removed (" & $res.count & " remaining)",
+          )
+        )
+      else:
+        err(usage("unknown remote facade command " & op))
+    of "node":
+      let op = ?c.arg(2, "ls, add, or remove")
+      case op
+      of "ls", "list":
+        let r = cl.exchange(remoteNodeLsMessage()).valueOr:
+          return err(error[0])
+        let bytes = ?outcomeOf(r)
+        let res = LcnCtlRemoteNodeLsResult.decode(bytes).valueOr:
+          return
+            err(fail(ExitRc, "remote-node-ls does not decode: " & error, $ecModule))
+        ok(
+          cl.done(
+            "remote node ls",
+            %*{"nodes": jsonOfBytes(res.nodes_cbor)},
+            diagOf(res.nodes_cbor),
+          )
+        )
+      of "add":
+        var nodeBytes: seq[byte]
+        if c.args.len > 3 and c.args[3].startsWith("@"):
+          nodeBytes = ?readValue(c.args[3])
+        else:
+          let nm = ?c.arg(3, "NODE_NAME")
+          let rtId = c.firstOpt("runtime", "remote-runtime").valueOr:
+            return err(usage("remote node add requires --runtime UUID"))
+          let hp = c.opt("address").valueOr:
+            return err(usage("remote node add requires --address HOST:PORT"))
+          let (h, p) = parseHostPortSpec(hp).valueOr:
+            return err(usage("--address: " & error))
+          let prof = c.opt("profile").get(TlsTcpProfile)
+          let addrCbor = makeListenerAddressCbor(h, p, prof, c.opt("server-name"))
+          var epEntries: seq[CborEntry] =
+            @[(cbor("runtime_instance_id"), cbor(rtId)), (cbor("address"), addrCbor)]
+          if c.opt("admission-listener").isSome and c.opt("admission-provider").isSome:
+            let (ah, ap) = parseHostPortSpec(c.opt("admission-listener").get).valueOr:
+              return err(usage("--admission-listener: " & error))
+            epEntries.add(
+              (
+                cbor("admission"),
+                cborMap(
+                  (
+                    cbor("listener"),
+                    makeListenerAddressCbor(
+                      ah, ap, TlsOpenTcpProfile, c.opt("server-name")
+                    ),
+                  ),
+                  (cbor("provider"), cbor(c.opt("admission-provider").get)),
+                ),
+              )
+            )
+          nodeBytes = encodeCbor(
+            cborMap((cbor("name"), cbor(nm)), (cbor("endpoint"), cborMap(epEntries)))
+          )
+        let r = cl.exchange(remoteNodeAddMessage(nodeBytes)).valueOr:
+          return err(error[0])
+        let bytes = ?outcomeOf(r)
+        let res = LcnCtlRemoteNodeMutateResult.decode(bytes).valueOr:
+          return
+            err(fail(ExitRc, "remote-node-add does not decode: " & error, $ecModule))
+        ok(
+          cl.done(
+            "remote node add",
+            jsonOf(res.toCbor),
+            "remote node " & res.name & " added (" & $res.count & " total, live_pushed=" &
+              $res.live_pushed & ")",
+          )
+        )
+      of "remove":
+        let nm = ?c.arg(3, "NODE_NAME")
+        let r = cl.exchange(remoteNodeRemoveMessage(nm)).valueOr:
+          return err(error[0])
+        let bytes = ?outcomeOf(r)
+        let res = LcnCtlRemoteNodeMutateResult.decode(bytes).valueOr:
+          return
+            err(fail(ExitRc, "remote-node-remove does not decode: " & error, $ecModule))
+        ok(
+          cl.done(
+            "remote node remove",
+            jsonOf(res.toCbor),
+            "remote node " & res.name & " removed (" & $res.count &
+              " remaining, live_pushed=" & $res.live_pushed & ")",
+          )
+        )
+      else:
+        err(usage("unknown remote node command " & op))
+    else:
+      err(usage("unknown remote command " & sub))
+
+  proc cmdOrchestration(cl: var Client, c: Cli): Result[Done, Fail] =
+    let sub = ?c.arg(1, "show, set-restart, add-start, or remove-start")
+    let showRes = cl.exchange(orchestrationShowMessage()).valueOr:
+      return err(error[0])
+    let showBytes = ?outcomeOf(showRes)
+    let curOrchRes = LcnCtlOrchestrationResult.decode(showBytes).valueOr:
+      return
+        err(fail(ExitRc, "orchestration-show does not decode: " & error, $ecModule))
+    if sub == "show":
+      return ok(
+        cl.done(
+          "orchestration show",
+          jsonOfBytes(curOrchRes.orchestration_cbor),
+          diagOf(curOrchRes.orchestration_cbor),
+        )
+      )
+    var orch = LcnDcOrchestration.decode(curOrchRes.orchestration_cbor).valueOr:
+      return
+        err(fail(ExitRc, "orchestration value does not decode: " & error, $ecModule))
+    case sub
+    of "add-start":
+      let inst = ?c.arg(2, "INSTANCE")
+      var list = orch.start.get(@[])
+      if inst notin list:
+        list.add(inst)
+      orch.start = Opt.some(list)
+    of "remove-start":
+      let inst = ?c.arg(2, "INSTANCE")
+      var list = orch.start.get(@[])
+      let idx = list.find(inst)
+      if idx < 0:
+        return
+          err(fail(ExitUsage, "instance " & inst & " is not in orchestration.start"))
+      list.delete(idx)
+      orch.start =
+        if list.len > 0:
+          Opt.some(list)
+        else:
+          Opt.none(seq[string])
+    of "set-restart":
+      let mode = ?c.arg(2, "disabled or backoff")
+      var nextRestart: LcnDcRestart
+      case mode
+      of "disabled":
+        nextRestart = LcnDcRestart(kind: LcnDcRestartKind.Disabled)
+      of "backoff":
+        let initMs = (?c.uintOpt("initial-delay-ms")).get(1_000'u64)
+        let maxMs = (?c.uintOpt("max-delay-ms")).get(30_000'u64)
+        let mult = (?c.uintOpt("multiplier")).get(2'u64)
+        let stableMs = (?c.uintOpt("stable-ms")).get(60_000'u64)
+        let maxAtt = ?c.uintOpt("max-attempts")
+        nextRestart = LcnDcRestart(
+          kind: LcnDcRestartKind.Backoff,
+          arm_Backoff: LcnDcRestartARBackoffMap(
+            initial_delay_ms: uint32(initMs),
+            max_delay_ms: uint32(maxMs),
+            multiplier: uint32(mult),
+            max_attempts:
+              (if maxAtt.isSome: Opt.some(uint32(maxAtt.get))
+              else: Opt.none(uint32)),
+            stable_ms: uint32(stableMs),
+          ),
+        )
+      else:
+        return err(usage("orchestration set-restart takes disabled or backoff"))
+      if c.opt("instance").isSome:
+        let inst = c.opt("instance").get
+        var ovs = orch.overrides.get(@[])
+        var found = false
+        for i in 0 ..< ovs.len:
+          if ovs[i].instance == inst:
+            ovs[i].restart = nextRestart
+            found = true
+            break
+        if not found:
+          ovs.add(LcnDcOverride(instance: inst, restart: nextRestart))
+        orch.overrides = Opt.some(ovs)
+      else:
+        orch.restart = Opt.some(nextRestart)
+    else:
+      return err(usage("unknown orchestration command " & sub))
+    let encOrch = orch.encode.valueOr:
+      return err(fail(ExitUsage, "failed to encode orchestration: " & error))
+    let updRes = cl.exchange(orchestrationUpdateMessage(encOrch)).valueOr:
+      return err(error[0])
+    let updBytes = ?outcomeOf(updRes)
+    let outOrch = LcnCtlOrchestrationResult.decode(updBytes).valueOr:
+      return
+        err(fail(ExitRc, "orchestration-update does not decode: " & error, $ecModule))
+    ok(
+      cl.done(
+        "orchestration " & sub,
+        jsonOfBytes(outOrch.orchestration_cbor),
+        diagOf(outOrch.orchestration_cbor),
+      )
+    )
+
+  proc cmdDaemonLive(cl: var Client, c: Cli, s: Session): Result[Done, Fail] =
+    let sub =
+      ?c.arg(1, "stop, routing, ordering, stop-deadline, or register-declaration")
+    case sub
+    of "stop":
+      cl.cmdStop(c, s)
+    of "routing":
+      var routingBytes: seq[byte]
+      if "clear" in c.flags:
+        routingBytes = encodeCbor(cborArray(@[]))
+      else:
+        routingBytes = ?readValue(?c.arg(2, "@ROUTING_FILE"))
+      let r = cl.exchange(routingSetMessage(routingBytes)).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlCountResult.decode(bytes).valueOr:
+        return err(fail(ExitRc, "routing-set does not decode: " & error, $ecModule))
+      ok(
+        cl.done(
+          "daemon routing",
+          jsonOf(res.toCbor),
+          "routing updated (" & $res.count & " rule(s))",
+        )
+      )
+    of "ordering":
+      var ordBytes: seq[byte]
+      if "clear" in c.flags:
+        ordBytes = encodeCbor(cborArray(@[]))
+      elif c.optAll("pair").len > 0:
+        var items: seq[CborValue]
+        for pair in c.optAll("pair"):
+          let sep = pair.find(':')
+          if sep <= 0 or sep >= pair.len - 1:
+            return err(usage("--pair expects PREREQUISITE:DEPENDENT, got " & pair))
+          items.add(
+            cborMap(
+              (cbor("prerequisite"), cbor(pair[0 ..< sep])),
+              (cbor("dependent"), cbor(pair[sep + 1 .. ^1])),
+            )
+          )
+        ordBytes = encodeCbor(cborArray(items))
+      else:
+        ordBytes = ?readValue(?c.arg(2, "@ORDERING_FILE"))
+      let r = cl.exchange(orderingSetMessage(ordBytes)).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlCountResult.decode(bytes).valueOr:
+        return err(fail(ExitRc, "ordering-set does not decode: " & error, $ecModule))
+      ok(
+        cl.done(
+          "daemon ordering",
+          jsonOf(res.toCbor),
+          "ordering updated (" & $res.count & " edge(s))",
+        )
+      )
+    of "stop-deadline":
+      let modOpt = c.opt("module")
+      let instOpt = c.opt("instance")
+      var msOpt = Opt.none(uint64)
+      if "clear" notin c.flags:
+        let rawMs = c.firstOpt("ms", "deadline-ms")
+        if rawMs.isNone:
+          return err(usage("daemon stop-deadline requires --ms N or --clear"))
+        msOpt = Opt.some(?durationMs("ms", rawMs.get, uint64(high(uint32))))
+      let r = cl.exchange(stopDeadlineSetMessage(modOpt, instOpt, msOpt)).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlCountResult.decode(bytes).valueOr:
+        return
+          err(fail(ExitRc, "stop-deadline-set does not decode: " & error, $ecModule))
+      ok(
+        cl.done(
+          "daemon stop-deadline",
+          jsonOf(res.toCbor),
+          "stop deadline updated (" & $res.count & " override(s))",
+        )
+      )
+    of "register-declaration":
+      let declBytes = ?readValue(?c.arg(2, "@DECLARATION_FILE"))
+      let r = cl.exchange(registerDeclarationMessage(declBytes)).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlCountResult.decode(bytes).valueOr:
+        return
+          err(fail(ExitRc, "register-declaration does not decode: " & error, $ecModule))
+      ok(
+        cl.done(
+          "daemon register-declaration",
+          jsonOf(res.toCbor),
+          "declaration registered (" & $res.count & " declaration(s))",
+        )
+      )
+    else:
+      err(usage("unknown daemon command " & sub))
 
   proc cmdGroup(cl: var Client, c: Cli): Result[Done, Fail] =
     let sub = ?c.arg(1, "ls, admit, remove, stop, or clear-quarantine")
@@ -1872,6 +2931,149 @@ fields); --provider names an export of that listener."""
         res.group & ": cleared=" & $res.cleared & " exhausted_reset=" &
         $res.exhausted_reset
       ok(cl.done("group clear-quarantine", jsonOfBytes(bytes), text))
+    of "create":
+      var gBytes: seq[byte]
+      if c.args.len > 2 and c.args[2].startsWith("@"):
+        gBytes = ?readValue(c.args[2])
+      else:
+        let name = ?c.arg(2, "GROUP_NAME")
+        var membersArr: seq[CborValue]
+        for ms in c.optAll("member"):
+          let col = ms.find(':')
+          if col <= 0 or col >= ms.len - 1:
+            return err(usage("--member expects MODULE:SIGNER_HEX"))
+          let mName = ms[0 ..< col]
+          let sHex = ms[col + 1 .. ^1]
+          let sBytes = hex.fromHex(sHex).valueOr:
+            return err(usage("--member signer hex: " & error))
+          if sBytes.len != PackageSignerKeyLen:
+            return err(usage("--member signer must be 48 bytes (96 hex chars)"))
+          membersArr.add(
+            cborMap((cbor("module"), cbor(mName)), (cbor("signer"), cbor(sBytes)))
+          )
+        var entries: seq[CborEntry] = @[
+          (cbor("name"), cbor(name)),
+          (cbor("placement"), cbor("process")),
+          (cbor("members"), cborArray(membersArr)),
+        ]
+        if c.opt("program").isSome:
+          entries.add((cbor("program"), cbor(c.opt("program").get)))
+        if c.opt("bootstrap-member").isSome:
+          entries.add((cbor("bootstrap_member"), cbor(c.opt("bootstrap-member").get)))
+        if "allow-solo-fallback" in c.flags:
+          entries.add((cbor("allow_solo_fallback"), cbor(true)))
+        if "allow-runtime-admission" in c.flags:
+          entries.add((cbor("allow_runtime_admission"), cbor(true)))
+        if c.hasInlinePermFlags():
+          var ctrls: seq[CborValue]
+          for ps in ?c.collectInlinePermissions():
+            ctrls.add(
+              cborMap(
+                (cbor("permission"), cbor(ps.permission)),
+                (cbor("constraints"), cbor(ps.constraints)),
+              )
+            )
+          entries.add((cbor("controls"), cborArray(ctrls)))
+        let recMode = c.firstOpt("recovery-mode", "restart-policy")
+        if recMode.isSome:
+          entries.add((cbor("recovery"), cborMap((cbor("mode"), cbor(recMode.get)))))
+        gBytes = encodeCbor(cborMap(entries))
+      let r = cl.exchange(groupCreateMessage(gBytes)).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlGroupMutateResult.decode(bytes).valueOr:
+        return err(fail(ExitRc, "group-create does not decode: " & error, $ecModule))
+      ok(
+        cl.done(
+          "group create",
+          jsonOf(res.toCbor),
+          "group " & res.group & " created (runtime_group_revision=" &
+            $res.runtime_group_revision & ")",
+        )
+      )
+    of "delete":
+      let group = ?c.arg(2, "GROUP")
+      let r = cl.exchange(groupDeleteMessage(group)).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlGroupMutateResult.decode(bytes).valueOr:
+        return err(fail(ExitRc, "group-delete does not decode: " & error, $ecModule))
+      ok(
+        cl.done(
+          "group delete",
+          jsonOf(res.toCbor),
+          "group " & res.group & " deleted (runtime_group_revision=" &
+            $res.runtime_group_revision & ")",
+        )
+      )
+    of "set-controls":
+      let group = ?c.arg(2, "GROUP")
+      var rcPerms: seq[LogosNSRuntimeControlPermissionSetting]
+      if "clear" in c.flags:
+        rcPerms = @[]
+      elif c.args.len > 3 and c.args[3].startsWith("@"):
+        rcPerms = ?parsePermissionsFile(c.args[3])
+      elif c.hasInlinePermFlags():
+        rcPerms = ?c.collectInlinePermissions()
+      else:
+        return err(
+          usage(
+            "group set-controls requires @FILE, inline permission flags, or --clear"
+          )
+        )
+      var ctlPerms: seq[LcnCtlPermissionSetting]
+      for p in rcPerms:
+        ctlPerms.add(
+          LcnCtlPermissionSetting(permission: p.permission, constraints: p.constraints)
+        )
+      let r = cl.exchange(groupSetControlsMessage(group, ctlPerms)).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlGroupMutateResult.decode(bytes).valueOr:
+        return
+          err(fail(ExitRc, "group-set-controls does not decode: " & error, $ecModule))
+      ok(
+        cl.done(
+          "group set-controls",
+          jsonOf(res.toCbor),
+          "group " & res.group & " controls updated (rev=" & $res.runtime_group_revision &
+            ", restart_required=" & $res.restart_required & ")",
+        )
+      )
+    of "set-recovery":
+      let group = ?c.arg(2, "GROUP")
+      var recBytes: seq[byte]
+      if c.args.len > 3 and c.args[3].startsWith("@"):
+        recBytes = ?readValue(c.args[3])
+      else:
+        let mode = c.opt("mode").valueOr:
+          return err(usage("group set-recovery requires @FILE or --mode MODE"))
+        var entries: seq[CborEntry] = @[(cbor("mode"), cbor(mode))]
+        for (flag, field) in [
+          ("settle-ms", "settle_ms"),
+          ("crash-window-ms", "crash_window_ms"),
+          ("max-group-restarts", "max_group_restarts"),
+          ("quarantine-after", "quarantine_after"),
+          ("backoff-initial-ms", "backoff_initial_ms"),
+          ("backoff-max-ms", "backoff_max_ms"),
+        ]:
+          let u = ?c.uintOpt(flag)
+          if u.isSome:
+            entries.add((cbor(field), cbor(u.get)))
+        recBytes = encodeCbor(cborMap(entries))
+      let r = cl.exchange(groupSetRecoveryMessage(group, recBytes)).valueOr:
+        return err(error[0])
+      let bytes = ?outcomeOf(r)
+      let res = LcnCtlGroupMutateResult.decode(bytes).valueOr:
+        return
+          err(fail(ExitRc, "group-set-recovery does not decode: " & error, $ecModule))
+      ok(
+        cl.done(
+          "group set-recovery",
+          jsonOf(res.toCbor),
+          "group " & res.group & " recovery updated",
+        )
+      )
     else:
       err(usage("unknown group command " & sub))
 
@@ -1906,10 +3108,18 @@ fields); --provider names an export of that listener."""
       cl.cmdReloadPackageTrust(c)
     of "reload-package-catalog":
       cl.cmdReloadPackageCatalog(c)
+    of "catalog":
+      cl.cmdReloadPackageCatalog(c)
     of "reload-remote-trust":
       cl.cmdReloadRemoteTrust(c)
+    of "policy":
+      cl.cmdPolicy(c)
+    of "remote":
+      cl.cmdRemoteOnline(c)
+    of "orchestration":
+      cl.cmdOrchestration(c)
     of "daemon":
-      cl.cmdStop(c, s)
+      cl.cmdDaemonLive(c, s)
     else:
       err(usage("unknown command " & c.args[0]))
 
@@ -2524,10 +3734,36 @@ fields); --provider names an export of that listener."""
         )
       )
 
+  proc auditQueryOf(c: Cli): Result[LcnCliCommand, Fail] =
+    ## [RDC-F6; S15] `audit query`: invokes `logos_capability_authority.query_audit`
+    ## through `lcn_call`.
+    let lim = ?c.uintOpt("limit")
+    if lim.isSome and lim.get > uint64(high(uint32)):
+      return err(usage("--limit out of range"))
+    let sinceOpt = ?c.uintOpt("from")
+    let untilOpt = ?c.uintOpt("to")
+    let cmd = LcnCliAuditQueryCommand(
+      record_consumer: c.opt("consumer"),
+      target_instance: c.opt("target"),
+      decision_id: c.opt("decision-id"),
+      grant_id: c.opt("grant-id"),
+      operation: c.opt("kind"),
+      since: sinceOpt,
+      until: untilOpt,
+      limit: (if lim.isSome: Opt.some(uint32(lim.get)) else: Opt.none(uint32)),
+    )
+    ok(
+      LcnCliCommand(
+        kind: LcnCliCommandKind.lcn_Cli_audit_query_command,
+        arm_lcn_Cli_audit_query_command: cmd,
+      )
+    )
+
   proc grantOf(c: Cli): Result[LcnCliCommand, Fail] =
-    ## [5-8 Option 2; G728] `grant issue ...` and `grant revoke GRANT_ID`: invoke
-    ## `logos_capability_authority.issue_grant` and `revoke_grant` through lcn_call (S15).
-    let action = ?c.arg(1, "issue or revoke")
+    ## [5-8 Option 2; G728; RDC-F6] `grant issue|ls|list|get|revoke`: invokes
+    ## `logos_capability_authority.{issue_grant,list_grants,get_grant,revoke_grant}`
+    ## through `lcn_call` (S15).
+    let action = ?c.arg(1, "issue, ls, get, or revoke")
     if action == "revoke":
       let id = ?c.arg(2, "GRANT_ID")
       if c.args.len > 3:
@@ -2540,66 +3776,106 @@ fields); --provider names an export of that listener."""
           arm_lcn_Cli_grant_revoke_command: LcnCliGrantRevokeCommand(grant_id: id),
         )
       )
+    if action in ["ls", "list"]:
+      var statusOpt = Opt.none(LcnCliGrantListCommandStatusChoice)
+      if c.opt("status").isSome:
+        case c.opt("status").get
+        of "active":
+          statusOpt = Opt.some(
+            LcnCliGrantListCommandStatusChoice(
+              kind: LcnCliGrantListCommandStatusChoiceKind.Active
+            )
+          )
+        of "expired":
+          statusOpt = Opt.some(
+            LcnCliGrantListCommandStatusChoice(
+              kind: LcnCliGrantListCommandStatusChoiceKind.Expired
+            )
+          )
+        of "revoked":
+          statusOpt = Opt.some(
+            LcnCliGrantListCommandStatusChoice(
+              kind: LcnCliGrantListCommandStatusChoiceKind.Revoked
+            )
+          )
+        else:
+          return err(usage("--status must be active, expired, or revoked"))
+      let lim = ?c.uintOpt("limit")
+      if lim.isSome and lim.get > uint64(high(uint16)):
+        return err(usage("--limit must be 1..65535"))
+      return ok(
+        LcnCliCommand(
+          kind: LcnCliCommandKind.lcn_Cli_grant_list_command,
+          arm_lcn_Cli_grant_list_command: LcnCliGrantListCommand(
+            target_instance: c.opt("target"),
+            status: statusOpt,
+            limit: (if lim.isSome: Opt.some(uint16(lim.get))
+            else: Opt.none(uint16)),
+          ),
+        )
+      )
+    if action == "get":
+      let id = ?c.arg(2, "GRANT_ID")
+      if c.args.len > 3:
+        return err(usage("grant get takes one GRANT_ID"))
+      if id.len notin 1 .. 128:
+        return err(usage("a grant id is 1 to 128 bytes"))
+      return ok(
+        LcnCliCommand(
+          kind: LcnCliCommandKind.lcn_Cli_grant_get_command,
+          arm_lcn_Cli_grant_get_command: LcnCliGrantGetCommand(grant_id: id),
+        )
+      )
     if action != "issue":
-      return
-        err(usage("unknown grant action " & action & " (expected issue or revoke)"))
+      return err(
+        usage(
+          "unknown grant action " & action & " (expected issue, ls, get, or revoke)"
+        )
+      )
     if c.args.len > 2:
       return err(usage("grant issue takes options only, no extra positional arguments"))
+    if "admission" in c.flags or c.firstOpt("scope", "kind").get("") == "admission":
+      return err(
+        fail(
+          ExitUsage,
+          "INVALID_PARAMS: admission scope is not valid in grants (SPEC CA §3.6 l.472)",
+          $ecInvalidParams,
+        )
+      )
     let target = c.opt("target")
     if target.isNone or target.get.len == 0:
       return err(usage("grant issue requires --target INSTANCE"))
-    let contractHex = c.opt("contract")
-    if contractHex.isNone:
-      return err(usage("grant issue requires --contract ROOT"))
-    let contract = ?parseRootHex("contract", contractHex.get)
-    var actions: seq[LcnCliGrantAction]
-    for raw in c.optAll("action"):
-      for part in raw.split(','):
-        let trimmed = part.strip()
-        if trimmed.len > 0:
-          actions.add(?parseGrantAction(trimmed))
-    if actions.len == 0:
-      return err(usage("grant issue requires at least one --action"))
-    let providers = c.optAll("provider")
-    var methods: seq[seq[byte]]
-    for raw in c.optAll("method"):
-      methods.add(?parseRootHex("method", raw))
-    var pubEvents: seq[seq[byte]]
-    for raw in c.optAll("publish-event"):
-      pubEvents.add(?parseRootHex("publish-event", raw))
-    var subEvents: seq[seq[byte]]
-    for raw in c.optAll("subscribe-event"):
-      subEvents.add(?parseRootHex("subscribe-event", raw))
     var expiresInMs = Opt.none(uint64)
     let expOpt = c.opt("expires-in")
     if expOpt.isSome:
       expiresInMs =
         Opt.some(?durationMs("expires-in", expOpt.get, 365'u64 * 86_400_000'u64))
-    let cmd = LcnCliGrantCommand(
-      target_instance: target.get,
-      contract: contract,
-      actions: actions,
-      providers: (if providers.len > 0: Opt.some(providers)
-      else: Opt.none(seq[string])),
-      methods: (if methods.len > 0: Opt.some(methods)
-      else: Opt.none(seq[seq[byte]])),
-      publish_events:
-        (if pubEvents.len > 0: Opt.some(pubEvents)
-        else: Opt.none(seq[seq[byte]])),
-      subscribe_events:
-        (if subEvents.len > 0: Opt.some(subEvents)
-        else: Opt.none(seq[seq[byte]])),
-      expires_in_ms: expiresInMs,
-    )
+    var scopeSpec = ?c.parseScopeBuildSpec(defaultKind = "provider-access")
+    if c.opt("scope").isNone and c.opt("kind").isSome:
+      scopeSpec.scopeKind = c.opt("kind").get
+    let scopesBytes = buildGrantScopesCbor(scopeSpec).valueOr:
+      let code =
+        if "INVALID_PARAMS" in error:
+          $ecInvalidParams
+        else:
+          ""
+      return err(fail(ExitUsage, error, code))
     ok(
       LcnCliCommand(
-        kind: LcnCliCommandKind.lcn_Cli_grant_command, arm_lcn_Cli_grant_command: cmd
+        kind: LcnCliCommandKind.lcn_Cli_grant_scopes_command,
+        arm_lcn_Cli_grant_scopes_command: LcnCliGrantScopesCommand(
+          target_instance: target.get,
+          scopes_cbor: scopesBytes,
+          expires_in_ms: expiresInMs,
+        ),
       )
     )
 
   proc commandOf(c: Cli, files: var FileHandles): Result[LcnCliCommand, Fail] =
     if c.args[0] == "grant":
       return c.grantOf()
+    if c.args[0] == "audit":
+      return c.auditQueryOf()
     if c.args[0] in ["package", "catalog"]:
       return c.packageOf()
     if c.args[0] == "events":
@@ -3182,6 +4458,86 @@ fields); --provider names an export of that listener."""
           err(usage("trust anchor remove takes no NAME; remove-names removes names"))
       if op != "remove" and names.len == 0:
         return err(usage("trust anchor " & op & " needs at least one NAME"))
+      # [RDC-F3] Auto-online when logosd is running (unless --offline is set).
+      if "offline" notin c.flags:
+        let conn = connect(s, c)
+        if conn.isOk:
+          var cl = conn.get
+          defer:
+            cl.close()
+          let showR = cl.exchange(packageTrustShowMessage()).valueOr:
+            return err(error[0])
+          let showBytes = ?outcomeOf(showR)
+          let showRes = LcnCtlTrustShowResult.decode(showBytes).valueOr:
+            return err(
+              fail(ExitRc, "package-trust-show does not decode: " & error, $ecModule)
+            )
+          let curFile = decodeTrust(showRes.trust_cbor).valueOr:
+            return err(fail(ExitRc, "live trust does not decode: " & error, $ecModule))
+          let next =
+            case op
+            of "add":
+              curFile.withAnchor(
+                LcnTrustAnchor(
+                  kid: kid,
+                  public_key: key,
+                  packages: names,
+                  development: "development" in c.flags,
+                )
+              )
+            of "remove":
+              curFile.withoutAnchor(kid)
+            of "add-names":
+              curFile.withNames(kid, names)
+            else:
+              curFile.withoutNames(kid, names)
+          var f = next.valueOr:
+            return err(fail(ExitUsage, error))
+          if f == curFile:
+            return ok(
+              cl.done(
+                "trust anchor " & op,
+                %*{
+                  "changed": false,
+                  "revision": curFile.revision,
+                  "kid": toHex(kid),
+                  "online": true,
+                },
+                "no change (revision " & $curFile.revision & ")",
+              )
+            )
+          if curFile.revision == high(uint64):
+            return err(fail(ExitUsage, "the trust file's revision cannot grow"))
+          f.revision = curFile.revision + 1
+          let encTrust = f.encode.valueOr:
+            return err(fail(ExitUsage, "trust does not encode: " & error))
+          let relR = cl.exchange(reloadTrustMessage(encTrust)).valueOr:
+            return err(error[0])
+          let relBytes = ?outcomeOf(relR)
+          let relRes = LcnCtlReloadTrustResult.decode(relBytes).valueOr:
+            return err(
+              fail(ExitRc, "reload-package-trust does not decode: " & error, $ecModule)
+            )
+          let what =
+            case op
+            of "add": "anchor added"
+            of "remove": "anchor removed"
+            of "add-names": "names added"
+            else: "names removed"
+          return ok(
+            cl.done(
+              "trust anchor " & op,
+              %*{
+                "changed": true,
+                "online": true,
+                "previous_revision": relRes.previous_revision,
+                "revision": relRes.revision,
+                "anchors": relRes.anchors,
+                "kid": toHex(kid),
+              },
+              what & " live (kid " & toHex(kid) & ", revision " & $relRes.revision & ")",
+            )
+          )
       var lock = ?locked(s)
       defer:
         lock.release()
@@ -3441,6 +4797,11 @@ fields); --provider names an export of that listener."""
       return err(usage("--id is 1 to 128 bytes"))
     ok(Opt.some(id))
 
+  proc sameRemoteTrust(a, b: LcnRemoteTrust): bool =
+    let ea = a.encode
+    let eb = b.encode
+    ea.isOk and eb.isOk and ea.get == eb.get
+
   proc cmdRemoteTrust(c: Cli, s: Session): Result[Done, Fail] =
     let sub = ?c.arg(2, "a remote trust command")
     case sub
@@ -3561,6 +4922,64 @@ fields); --provider names an export of that listener."""
         let path = ?c.arg(4, "the anchor's DER certificate file")
         let der = ?readDer(path)
         let id = (?c.idOpt).get(anchorIdOf(der))
+        if "offline" notin c.flags:
+          let conn = connect(s, c)
+          if conn.isOk:
+            var cl = conn.get
+            defer:
+              cl.close()
+            let showR = cl.exchange(remoteTrustShowMessage()).valueOr:
+              return err(error[0])
+            let showBytes = ?outcomeOf(showR)
+            let showRes = LcnCtlTrustShowResult.decode(showBytes).valueOr:
+              return err(
+                fail(ExitRc, "remote-trust-show does not decode: " & error, $ecModule)
+              )
+            let cur = decodeRemoteTrust(showRes.trust_cbor).valueOr:
+              return err(
+                fail(ExitRc, "live remote trust does not decode: " & error, $ecModule)
+              )
+            var nextFile = cur.file.withRemoteAnchor(
+              LcnRemoteAnchor(id: id, certificate: der)
+            ).valueOr:
+              return err(fail(ExitUsage, error))
+            if sameRemoteTrust(nextFile, cur.file):
+              return ok(
+                cl.done(
+                  "remote trust anchor add",
+                  %*{
+                    "changed": false,
+                    "online": true,
+                    "revision": cur.file.revision,
+                    "id": lowerHex(id),
+                  },
+                  "no change (revision " & $cur.file.revision & ")",
+                )
+              )
+            nextFile.revision = cur.file.revision + 1
+            let enc = nextFile.encode.valueOr:
+              return err(fail(ExitUsage, "remote trust does not encode: " & error))
+            let relR = cl.exchange(reloadRemoteTrustMessage(enc)).valueOr:
+              return err(error[0])
+            let relBytes = ?outcomeOf(relR)
+            let relRes = LcnCtlReloadRemoteTrustResult.decode(relBytes).valueOr:
+              return err(
+                fail(ExitRc, "reload-remote-trust does not decode: " & error, $ecModule)
+              )
+            return ok(
+              cl.done(
+                "remote trust anchor add",
+                %*{
+                  "changed": true,
+                  "online": true,
+                  "previous_revision": relRes.previous_revision,
+                  "revision": relRes.revision,
+                  "id": lowerHex(id),
+                },
+                "anchor " & lowerHex(id) & " added live (revision " & $relRes.revision &
+                  ")",
+              )
+            )
         var lock = ?locked(s)
         defer:
           lock.release()
@@ -3579,6 +4998,62 @@ fields); --provider names an export of that listener."""
       of "remove":
         let id = (?c.idOpt).valueOr:
           return err(usage("remote trust anchor remove needs --id HEX"))
+        if "offline" notin c.flags:
+          let conn = connect(s, c)
+          if conn.isOk:
+            var cl = conn.get
+            defer:
+              cl.close()
+            let showR = cl.exchange(remoteTrustShowMessage()).valueOr:
+              return err(error[0])
+            let showBytes = ?outcomeOf(showR)
+            let showRes = LcnCtlTrustShowResult.decode(showBytes).valueOr:
+              return err(
+                fail(ExitRc, "remote-trust-show does not decode: " & error, $ecModule)
+              )
+            let cur = decodeRemoteTrust(showRes.trust_cbor).valueOr:
+              return err(
+                fail(ExitRc, "live remote trust does not decode: " & error, $ecModule)
+              )
+            var nextFile = cur.file.withoutRemoteAnchor(id).valueOr:
+              return err(fail(ExitUsage, error))
+            if sameRemoteTrust(nextFile, cur.file):
+              return ok(
+                cl.done(
+                  "remote trust anchor remove",
+                  %*{
+                    "changed": false,
+                    "online": true,
+                    "revision": cur.file.revision,
+                    "id": lowerHex(id),
+                  },
+                  "no change (revision " & $cur.file.revision & ")",
+                )
+              )
+            nextFile.revision = cur.file.revision + 1
+            let enc = nextFile.encode.valueOr:
+              return err(fail(ExitUsage, "remote trust does not encode: " & error))
+            let relR = cl.exchange(reloadRemoteTrustMessage(enc)).valueOr:
+              return err(error[0])
+            let relBytes = ?outcomeOf(relR)
+            let relRes = LcnCtlReloadRemoteTrustResult.decode(relBytes).valueOr:
+              return err(
+                fail(ExitRc, "reload-remote-trust does not decode: " & error, $ecModule)
+              )
+            return ok(
+              cl.done(
+                "remote trust anchor remove",
+                %*{
+                  "changed": true,
+                  "online": true,
+                  "previous_revision": relRes.previous_revision,
+                  "revision": relRes.revision,
+                  "id": lowerHex(id),
+                },
+                "anchor " & lowerHex(id) & " withdrawn live (revision " &
+                  $relRes.revision & ")",
+              )
+            )
         var lock = ?locked(s)
         defer:
           lock.release()
@@ -3603,6 +5078,61 @@ fields); --provider names an export of that listener."""
         let rec = Enrollment.decode(bytes).valueOr:
           return
             err(fail(ExitUsage, spec[1 .. ^1] & " is not a trust_record: " & error))
+        if "offline" notin c.flags:
+          let conn = connect(s, c)
+          if conn.isOk:
+            var cl = conn.get
+            defer:
+              cl.close()
+            let showR = cl.exchange(remoteTrustShowMessage()).valueOr:
+              return err(error[0])
+            let showBytes = ?outcomeOf(showR)
+            let showRes = LcnCtlTrustShowResult.decode(showBytes).valueOr:
+              return err(
+                fail(ExitRc, "remote-trust-show does not decode: " & error, $ecModule)
+              )
+            let cur = decodeRemoteTrust(showRes.trust_cbor).valueOr:
+              return err(
+                fail(ExitRc, "live remote trust does not decode: " & error, $ecModule)
+              )
+            var nextFile = cur.file.withEnrollment(rec).valueOr:
+              return err(fail(ExitUsage, error))
+            if sameRemoteTrust(nextFile, cur.file):
+              return ok(
+                cl.done(
+                  "remote trust enroll add",
+                  %*{
+                    "changed": false,
+                    "online": true,
+                    "revision": cur.file.revision,
+                    "record": recordJson(rec),
+                  },
+                  "no change (revision " & $cur.file.revision & ")",
+                )
+              )
+            nextFile.revision = cur.file.revision + 1
+            let enc = nextFile.encode.valueOr:
+              return err(fail(ExitUsage, "remote trust does not encode: " & error))
+            let relR = cl.exchange(reloadRemoteTrustMessage(enc)).valueOr:
+              return err(error[0])
+            let relBytes = ?outcomeOf(relR)
+            let relRes = LcnCtlReloadRemoteTrustResult.decode(relBytes).valueOr:
+              return err(
+                fail(ExitRc, "reload-remote-trust does not decode: " & error, $ecModule)
+              )
+            return ok(
+              cl.done(
+                "remote trust enroll add",
+                %*{
+                  "changed": true,
+                  "online": true,
+                  "previous_revision": relRes.previous_revision,
+                  "revision": relRes.revision,
+                  "record": recordJson(rec),
+                },
+                $keyOf(rec) & " enrolled live (revision " & $relRes.revision & ")",
+              )
+            )
         var lock = ?locked(s)
         defer:
           lock.release()
@@ -3619,6 +5149,64 @@ fields); --provider names an export of that listener."""
       of "revoke":
         let runtime = ?c.arg(4, "the Runtime id")
         let profile = profileArg(c.opt("profile").get(TlsTcpProfile))
+        if "offline" notin c.flags:
+          let conn = connect(s, c)
+          if conn.isOk:
+            var cl = conn.get
+            defer:
+              cl.close()
+            let showR = cl.exchange(remoteTrustShowMessage()).valueOr:
+              return err(error[0])
+            let showBytes = ?outcomeOf(showR)
+            let showRes = LcnCtlTrustShowResult.decode(showBytes).valueOr:
+              return err(
+                fail(ExitRc, "remote-trust-show does not decode: " & error, $ecModule)
+              )
+            let cur = decodeRemoteTrust(showRes.trust_cbor).valueOr:
+              return err(
+                fail(ExitRc, "live remote trust does not decode: " & error, $ecModule)
+              )
+            var nextFile = cur.file.withRevocation(runtime, profile).valueOr:
+              return err(fail(ExitUsage, error))
+            if sameRemoteTrust(nextFile, cur.file):
+              return ok(
+                cl.done(
+                  "remote trust enroll revoke",
+                  %*{
+                    "changed": false,
+                    "online": true,
+                    "revision": cur.file.revision,
+                    "runtime": runtime,
+                    "profile": profile,
+                  },
+                  "no change (revision " & $cur.file.revision & ")",
+                )
+              )
+            nextFile.revision = cur.file.revision + 1
+            let enc = nextFile.encode.valueOr:
+              return err(fail(ExitUsage, "remote trust does not encode: " & error))
+            let relR = cl.exchange(reloadRemoteTrustMessage(enc)).valueOr:
+              return err(error[0])
+            let relBytes = ?outcomeOf(relR)
+            let relRes = LcnCtlReloadRemoteTrustResult.decode(relBytes).valueOr:
+              return err(
+                fail(ExitRc, "reload-remote-trust does not decode: " & error, $ecModule)
+              )
+            return ok(
+              cl.done(
+                "remote trust enroll revoke",
+                %*{
+                  "changed": true,
+                  "online": true,
+                  "previous_revision": relRes.previous_revision,
+                  "revision": relRes.revision,
+                  "runtime": runtime,
+                  "profile": profile,
+                },
+                "Runtime " & runtime & " (" & profile & ") revoked live (revision " &
+                  $relRes.revision & ")",
+              )
+            )
         var lock = ?locked(s)
         defer:
           lock.release()
@@ -3719,6 +5307,87 @@ fields); --provider names an export of that listener."""
                 TlsOpenTcpProfile & " peers",
             )
           )
+      if "offline" notin c.flags:
+        let conn = connect(s, c)
+        if conn.isOk:
+          var cl = conn.get
+          defer:
+            cl.close()
+          let showR = cl.exchange(remoteTrustShowMessage()).valueOr:
+            return err(error[0])
+          let showBytes = ?outcomeOf(showR)
+          let showRes = LcnCtlTrustShowResult.decode(showBytes).valueOr:
+            return err(
+              fail(ExitRc, "remote-trust-show does not decode: " & error, $ecModule)
+            )
+          let cur = decodeRemoteTrust(showRes.trust_cbor).valueOr:
+            return err(
+              fail(ExitRc, "live remote trust does not decode: " & error, $ecModule)
+            )
+          var nextFile = cur.file.withPeer(peer).valueOr:
+            return err(fail(ExitUsage, error))
+          var rev = cur.file.revision
+          var changed = false
+          if not sameRemoteTrust(nextFile, cur.file):
+            nextFile.revision = cur.file.revision + 1
+            let enc = nextFile.encode.valueOr:
+              return err(fail(ExitUsage, "remote trust does not encode: " & error))
+            let relR = cl.exchange(reloadRemoteTrustMessage(enc)).valueOr:
+              return err(error[0])
+            let relBytes = ?outcomeOf(relR)
+            let relRes = LcnCtlReloadRemoteTrustResult.decode(relBytes).valueOr:
+              return err(
+                fail(ExitRc, "reload-remote-trust does not decode: " & error, $ecModule)
+              )
+            rev = relRes.revision
+            changed = true
+          let peerRuntime = keyOf(peer.enrollment).runtime
+          var j = %*{
+            "changed": changed,
+            "online": true,
+            "revision": rev,
+            "id": lowerHex(peer.anchor.id),
+            "record": recordJson(peer.enrollment),
+          }
+          var text =
+            "anchor " & lowerHex(peer.anchor.id) & " and " & $keyOf(peer.enrollment) &
+            " imported live (revision " & $rev & ")"
+          if nodeOpt.isSome:
+            let addrCbor = makeListenerAddressCbor(nodeHost, nodePort, nodeProfile)
+            var epEntries: seq[CborEntry] = @[
+              (cbor("runtime_instance_id"), cbor(peerRuntime)),
+              (cbor("address"), addrCbor),
+            ]
+            if nodeAdm.isSome:
+              let a = nodeAdm.get
+              epEntries.add(
+                (
+                  cbor("admission"),
+                  cborMap(
+                    (
+                      cbor("listener"),
+                      makeListenerAddressCbor(a.host, a.port, TlsOpenTcpProfile),
+                    ),
+                    (cbor("provider"), cbor(a.provider)),
+                  ),
+                )
+              )
+            let nodeBytes = encodeCbor(
+              cborMap(
+                (cbor("name"), cbor(nodeName)), (cbor("endpoint"), cborMap(epEntries))
+              )
+            )
+            let nr = cl.exchange(remoteNodeAddMessage(nodeBytes)).valueOr:
+              return err(error[0])
+            discard ?outcomeOf(nr)
+            j["node"] = %*{
+              "name": nodeName,
+              "runtime": peerRuntime,
+              "host": nodeHost,
+              "port": int(nodePort),
+            }
+            text.add("; node " & nodeName & " added live")
+          return ok(cl.done("remote trust import", j, text))
       var lock = ?locked(s)
       defer:
         lock.release()
@@ -4270,7 +5939,30 @@ fields); --provider names an export of that listener."""
 
   proc parse(): Result[Cli, Fail] =
     var c = Cli(timeoutMs: DefaultTimeoutMs)
-    var p = initOptParser(commandLineParams(), longNoVal = @NoValue)
+    let rawParams = commandLineParams()
+    var normParams = newSeqOfCap[string](rawParams.len)
+    var seenConfig = false
+    var seenStage = false
+    var i = 0
+    while i < rawParams.len:
+      let tok = rawParams[i]
+      if tok == "config" and not seenConfig:
+        seenConfig = true
+      elif tok == "stage" and seenConfig and not seenStage:
+        seenStage = true
+      if seenStage and tok == "--json" and i + 1 < rawParams.len and
+          (rawParams[i + 1].startsWith("{") or rawParams[i + 1].startsWith("[")):
+        normParams.add("--value-json")
+        normParams.add(rawParams[i + 1])
+        inc(i, 2)
+        continue
+      elif seenStage and tok.startsWith("--json="):
+        normParams.add("--value-json=" & tok[7 .. ^1])
+        inc(i)
+        continue
+      normParams.add(tok)
+      inc(i)
+    var p = initOptParser(normParams, longNoVal = @NoValue)
     while true:
       p.next()
       case p.kind
@@ -4388,8 +6080,9 @@ fields); --provider names an export of that listener."""
       c.emitFail(c.args[0], "unknown", fail(ExitUsage, error))
       return ExitUsage
     let command = c.args.join(" ")
-    if c.args[0] in
-        ["call", "describe", "subscribe", "events", "package", "catalog", "grant"]:
+    if c.args[0] in ["call", "describe", "subscribe", "events", "package", "grant"] or
+        (c.args[0] == "catalog" and (c.args.len < 2 or c.args[1] != "reload")) or
+        (c.args[0] == "audit" and c.args.len > 1 and c.args[1] == "query"):
       if c.args[0] == "package" and c.args.len == 4 and c.args[1] in [
         "remove", "update"
       ] and "even-if-held" notin c.flags:
@@ -4410,7 +6103,15 @@ fields); --provider names an export of that listener."""
       of "trust":
         cmdTrust(c, s)
       of "remote":
-        cmdRemote(c, s)
+        if c.args.len > 1 and
+            c.args[1] in ["listener", "export", "open-admission", "facade", "node"]:
+          online(c, s)
+        else:
+          cmdRemote(c, s)
+      of "catalog":
+        online(c, s)
+      of "policy", "orchestration":
+        online(c, s)
       of "audit":
         cmdAudit(c, s)
       of "state":
@@ -4425,7 +6126,9 @@ fields); --provider names an export of that listener."""
       of "daemon":
         if c.args.len > 1 and c.args[1] == "config":
           cmdDaemonConfig(c, s)
-        elif c.args.len > 1 and c.args[1] == "stop":
+        elif c.args.len > 1 and
+            c.args[1] in
+            ["stop", "routing", "ordering", "stop-deadline", "register-declaration"]:
           online(c, s)
         elif c.args.len > 1 and c.args[1] == "start":
           cmdDaemonStart(c, s)

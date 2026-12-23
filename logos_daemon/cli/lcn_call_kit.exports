@@ -2,3 +2,4 @@
 _logos_lcn_call_MODULE_name
 _logos_lcn_call_MODULE_init
 _logos_lcn_call_MODULE_destroy
+_logos_lcn_call_MODULE_apply_configuration

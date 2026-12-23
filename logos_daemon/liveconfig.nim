@@ -1,0 +1,1299 @@
+## Live daemon-config mutator, BLAKE3 conflict guard, and PolicyReloader
+## (Phase 2 Track A; RDC-D1, RDC-F2, RDC-F3, RDC-F5, RDC-F6).
+##
+## Architecture & Safety Guarantees:
+## - Single lock (`mgr.lock`) serializes all live `daemon-config.cbor` writes
+##   and live Runtime/Authority updates.
+## - Lock hierarchy: `PmReloader.lock` -> `LiveConfigManager.lock` ->
+##   `HostGroupManager.groupLock` -> `HostGroupManager.snapshotLock`
+##   (`liveconfig.nim` never acquires `PmReloader.lock`).
+## - BLAKE3 conflict guard: tracks `lastConfigDigest` of `daemon-config.cbor`
+##   loaded at startup or last written by `logosd`. Every live mutator verifies
+##   the on-disk BLAKE3 digest matches `lastConfigDigest` BEFORE writing; any
+##   offline edit made while `logosd` runs fails closed with `conflict` without
+##   clobbering disk.
+## - PolicyReloader operates ONLY on operator policy rules (`dc.policy.rules`,
+##   `decision_validity_ms`, `remote_use_decision_ttl_ms`) and ALWAYS recomposes
+##   mandatory system rules S1-S22 + deny guards (S4, S5, S7, S8, S12, S16, S18,
+##   S21) via `prepareDaemon(...)` before persisting atomically (`0600` + fsync)
+##   and calling `runtimeReplacePolicy`.
+## - All state in `LiveConfigManagerObj` lives in `allocShared0` manual memory
+##   with zero GC-managed fields shared across threads (`--mm:orc` & `--mm:refc`
+##   safe).
+
+{.push raises: [], gcsafe.}
+
+import std/locks
+import results
+from logos_sdk_common/abi/host import AppConfigFormat
+import logos_sdk_common/cbor
+import logos_sdk_common/crypto/blake3
+import logos_sdk_common/iface/outcome
+import logos_core/durable
+import logos_core/runtime/[host, host_config, plumbing]
+import
+  ./[
+    compose, config, ctl_types, daemon_config_types, grouprecovery, hostgroups, logging,
+    moduleinstall, pmreload, preparing, remoteexposure, remoteside, remotetrust,
+    session, trustfile,
+  ]
+import ./cli/[cli_types, lcn_call_configuration_types, wire as cliwire]
+
+export results
+
+type
+  LiveConfigManagerObj = object
+    lock: Lock
+    rt: ptr LogosRuntimeHandle
+    sessionDir: cstring
+    exe: cstring
+    cliSocket: cstring
+    hooksBuild: bool
+    lastConfigDigest: array[32, byte]
+    liveNodesDiverged: bool
+    exposureSink: ExposureSink
+    groupMgr: HostGroupManager
+    groupRec: GroupRecoveryCoordinator
+    remoteRel: RemoteTrustReloader
+
+  LiveConfigManager* = ptr LiveConfigManagerObj
+
+  PolicyShowInfo* = object
+    kind*: string
+    source*: Opt[string]
+    policyRevision*: Opt[uint64]
+    decisionValidityMs*: Opt[uint64]
+    remoteUseDecisionTtlMs*: Opt[uint64]
+    rulesCbor*: seq[byte]
+
+  PolicyMutateInfo* = object
+    previousRevision*: uint64
+    policyRevision*: uint64
+    rules*: uint32
+
+  GroupMutateInfo* = object
+    group*: string
+    runtimeGroupRevision*: uint64
+    restartRequired*: bool
+
+proc allocText(s: string): cstring =
+  let p = cast[ptr UncheckedArray[char]](allocShared0(s.len + 1))
+  if s.len > 0:
+    copyMem(p, unsafeAddr s[0], s.len)
+  cast[cstring](p)
+
+proc freeText(p: var cstring) =
+  if p != nil:
+    deallocShared(p)
+    p = nil
+
+proc newLiveConfigManager*(
+    s: Session,
+    rt: ptr LogosRuntimeHandle,
+    initialConfigBytes: openArray[byte],
+    exe: string,
+    cliSocket: string,
+    hooksBuild: bool,
+    exposureSink: ExposureSink,
+    groupMgr: HostGroupManager,
+    groupRec: GroupRecoveryCoordinator,
+    remoteRel: RemoteTrustReloader,
+): LiveConfigManager =
+  let mgr = cast[LiveConfigManager](allocShared0(sizeof(LiveConfigManagerObj)))
+  initLock(mgr.lock)
+  mgr.rt = rt
+  mgr.sessionDir = allocText(s.dir)
+  mgr.exe = allocText(exe)
+  mgr.cliSocket = allocText(cliSocket)
+  mgr.hooksBuild = hooksBuild
+  mgr.lastConfigDigest = blake3(initialConfigBytes)
+  mgr.exposureSink = exposureSink
+  mgr.groupMgr = groupMgr
+  mgr.groupRec = groupRec
+  mgr.remoteRel = remoteRel
+  mgr
+
+proc freeLiveConfigManager*(mgr: LiveConfigManager) =
+  if mgr == nil:
+    return
+  freeText(mgr.sessionDir)
+  freeText(mgr.exe)
+  freeText(mgr.cliSocket)
+  deinitLock(mgr.lock)
+  deallocShared(mgr)
+
+proc currentConfigDigestUnlocked*(mgr: LiveConfigManager): Opt[array[32, byte]] =
+  ## Caller MUST already hold `lockLiveConfig(mgr)`.
+  if mgr == nil:
+    return Opt.none(array[32, byte])
+  Opt.some(mgr.lastConfigDigest)
+
+proc currentConfigDigest*(mgr: LiveConfigManager): Opt[array[32, byte]] =
+  if mgr == nil:
+    return Opt.none(array[32, byte])
+  withLock mgr.lock:
+    result = currentConfigDigestUnlocked(mgr)
+
+proc recordExternalConfigWriteUnlocked*(
+    mgr: LiveConfigManager, bytes: openArray[byte]
+) =
+  ## Caller MUST already hold `lockLiveConfig(mgr)`.
+  ## Updates the tracked BLAKE3 digest after an external coordinated write
+  ## (such as `reload-package-catalog`).
+  if mgr == nil:
+    return
+  mgr.lastConfigDigest = blake3(bytes)
+
+proc recordExternalConfigWrite*(mgr: LiveConfigManager, bytes: openArray[byte]) =
+  if mgr == nil:
+    return
+  withLock mgr.lock:
+    recordExternalConfigWriteUnlocked(mgr, bytes)
+
+proc lockLiveConfig*(mgr: LiveConfigManager) =
+  if mgr != nil:
+    acquire(mgr.lock)
+
+proc unlockLiveConfig*(mgr: LiveConfigManager) =
+  if mgr != nil:
+    release(mgr.lock)
+
+# Internal validation & persistence helpers (caller holds `mgr.lock`) ----------
+
+proc readCheckedConfig(
+    mgr: LiveConfigManager
+): Result[(LcnDaemonConfig, seq[byte]), (ErrorCode, string)] =
+  let s = Session(dir: $mgr.sessionDir)
+  let (dc, raw) = readDaemonConfig(s).valueOr:
+    return err((ecModule, "failed to read daemon-config.cbor: " & error))
+  if blake3(raw) != mgr.lastConfigDigest:
+    return err(
+      (
+        ecNotReady,
+        "conflict: daemon-config.cbor modified on disk since logosd started or last wrote it; restart logosd to apply offline edits",
+      )
+    )
+  ok((dc, raw))
+
+proc validateCandidate(
+    mgr: LiveConfigManager, nextDc: LcnDaemonConfig
+): Result[(Prepared, seq[byte], LcnHostGroupsStore, HostConfig), (ErrorCode, string)] =
+  let s = Session(dir: $mgr.sessionDir)
+  let nextBytes = nextDc.encode.valueOr:
+    return err((ecInvalidParams, "updated daemon-config does not encode: " & error))
+  let trust = checkedTrust(s).valueOr:
+    return err((ecModule, "the trust file: " & error))
+  let installDoc = validateModuleInstallStore(s).valueOr:
+    return err((ecModule, "the module install config: " & error))
+  let groupDoc = validateHostGroupsStore(s).valueOr:
+    return err((ecModule, "the host groups store: " & error))
+  var remoteSeen = Opt.none(RemoteSeen)
+  if nextDc.remote.isSome and nextDc.remote.get.enabled:
+    let rtFile = checkedRemoteTrust(s).valueOr:
+      return err((ecModule, "the remote trust input: " & error))
+    let mark = readRemoteMark(s).valueOr:
+      return err((ecModule, "the remote trust mark: " & error))
+    let (_, accepted) = decideRemote(rtFile, mark).valueOr:
+      return err((ecModule, "the remote trust continuity: " & error))
+    let snap = snapshotOf(accepted).valueOr:
+      return err((ecModule, "the remote trust snapshot: " & error))
+    let exposure = readExposure(s).valueOr:
+      return err((ecModule, "the remote exposure file: " & error))
+    remoteSeen = Opt.some(RemoteSeen(snapshot: snap, exposure: exposure))
+  let prepared = prepareDaemon(
+    s,
+    nextBytes,
+    trust,
+    hooksBuild = mgr.hooksBuild,
+    checkKey = true,
+    exe = $mgr.exe,
+    remote = remoteSeen,
+    installs = installDoc.entries,
+    groupAdmissions = groupDoc.admissions,
+  ).valueOr:
+    return err((ecInvalidParams, error))
+  let hc = parseHostConfig(AppConfigFormat, prepared.composition.bytes).valueOr:
+    return
+      err((ecInvalidParams, "derived host configuration rejected: " & error.message))
+  ok((prepared, nextBytes, groupDoc, hc))
+
+proc persistConfigAtomic(
+    mgr: LiveConfigManager, nextBytes: openArray[byte]
+): Result[void, (ErrorCode, string)] =
+  let s = Session(dir: $mgr.sessionDir)
+  writeAtomic(s.dir, DaemonConfigName, nextBytes).isOkOr:
+    return err((ecModule, "failed to persist daemon-config.cbor: " & error))
+  mgr.lastConfigDigest = blake3(nextBytes)
+  ok()
+
+proc rollbackConfigAtomic(mgr: LiveConfigManager, prevBytes: openArray[byte]) =
+  let s = Session(dir: $mgr.sessionDir)
+  if writeAtomic(s.dir, DaemonConfigName, prevBytes).isOk:
+    mgr.lastConfigDigest = blake3(prevBytes)
+
+proc encodeRulesArray(rules: openArray[LcnApRule]): Result[seq[byte], string] =
+  var items: seq[CborValue]
+  for r in rules:
+    items.add(toCbor(r))
+  ok(encodeCbor(cborArray(items)))
+
+proc decodeRulesArray(bytes: openArray[byte]): Result[seq[LcnApRule], string] =
+  let v = decodeCbor(bytes).valueOr:
+    return err("rules_cbor is not deterministic CBOR: " & error.msg)
+  if v.kind != ckArray:
+    return err("rules_cbor must be a CBOR array of policy rules")
+  var rules: seq[LcnApRule]
+  for i, item in v.items:
+    let r = LcnApRule.fromCbor(item).valueOr:
+      return err("rule[" & $i & "]: " & error)
+    rules.add(r)
+  ok(rules)
+
+# PolicyReloader --------------------------------------------------------------
+
+proc policyShow*(mgr: LiveConfigManager): Result[PolicyShowInfo, (ErrorCode, string)] =
+  ## Returns the operator policy rules (never raw composed system rules) and
+  ## the live Capability Authority policy revision.
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let s = Session(dir: $mgr.sessionDir)
+  let (dc, _) = readDaemonConfig(s).valueOr:
+    return err((ecModule, "failed to read daemon-config.cbor: " & error))
+  case dc.policy.kind
+  of LcnDcPolicyKind.Allow_all:
+    return ok(PolicyShowInfo(kind: "allow-all", rulesCbor: encodeCbor(cborArray(@[]))))
+  of LcnDcPolicyKind.Capability_authority:
+    let p = dc.policy.arm_Capability_authority
+    let rulesBytes = encodeRulesArray(p.rules).valueOr:
+      return err((ecModule, error))
+    let rev = runtimePolicyRevision(mgr.rt)
+    ok(
+      PolicyShowInfo(
+        kind: "capability-authority",
+        source: Opt.some(p.source),
+        policyRevision: (if rev.isOk: Opt.some(rev.get) else: Opt.none(uint64)),
+        decisionValidityMs: p.decision_validity_ms,
+        remoteUseDecisionTtlMs: p.remote_use_decision_ttl_ms,
+        rulesCbor: rulesBytes,
+      )
+    )
+
+proc policyRevision*(mgr: LiveConfigManager): Result[uint64, (ErrorCode, string)] =
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  let rev = runtimePolicyRevision(mgr.rt).valueOr:
+    return err((error.code, error.message))
+  ok(rev)
+
+proc applyOperatorPolicy(
+    mgr: LiveConfigManager,
+    prevBytes: openArray[byte],
+    nextDc: LcnDaemonConfig,
+    ruleCount: uint32,
+): Result[PolicyMutateInfo, (ErrorCode, string)] =
+  let prevRev = runtimePolicyRevision(mgr.rt).valueOr:
+    return err((error.code, error.message))
+  let (_, nextBytes, _, hc) = ?mgr.validateCandidate(nextDc)
+  if hc.authorityPolicy.len == 0:
+    return err((ecNotReady, "capability authority is not configured"))
+  ?mgr.persistConfigAtomic(nextBytes)
+  let newRev = runtimeReplacePolicy(mgr.rt, hc.authorityPolicy).valueOr:
+    mgr.rollbackConfigAtomic(prevBytes)
+    return err((error.code, error.message))
+  ok(
+    PolicyMutateInfo(
+      previousRevision: prevRev, policyRevision: newRev, rules: ruleCount
+    )
+  )
+
+proc policyReplace*(
+    mgr: LiveConfigManager,
+    rulesCbor: openArray[byte],
+    decisionValidityMs: Opt[uint64],
+    remoteUseTtlMs: Opt[uint64],
+    clearValidity: bool,
+    clearRemoteUseTtl: bool,
+): Result[PolicyMutateInfo, (ErrorCode, string)] =
+  ## Replaces ONLY operator policy rules + optional TTLs, always recomposing
+  ## mandatory system rules S1-S22 + deny guards before persisting and pushing.
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let (curDc, prevBytes) = ?mgr.readCheckedConfig()
+  if curDc.policy.kind != LcnDcPolicyKind.Capability_authority:
+    return err(
+      (ecInvalidParams, "policy replace requires policy.kind == capability-authority")
+    )
+  let rules = decodeRulesArray(rulesCbor).valueOr:
+    return err((ecInvalidParams, error))
+  var nextDc = curDc
+  var cap = nextDc.policy.arm_Capability_authority
+  cap.rules = rules
+  if clearValidity:
+    cap.decision_validity_ms = Opt.none(uint64)
+  elif decisionValidityMs.isSome:
+    cap.decision_validity_ms = decisionValidityMs
+  if clearRemoteUseTtl:
+    cap.remote_use_decision_ttl_ms = Opt.none(uint64)
+  elif remoteUseTtlMs.isSome:
+    cap.remote_use_decision_ttl_ms = remoteUseTtlMs
+  nextDc.policy.arm_Capability_authority = cap
+  mgr.applyOperatorPolicy(prevBytes, nextDc, uint32(cap.rules.len))
+
+proc policyAddRule*(
+    mgr: LiveConfigManager, ruleCbor: openArray[byte]
+): Result[PolicyMutateInfo, (ErrorCode, string)] =
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let (curDc, prevBytes) = ?mgr.readCheckedConfig()
+  if curDc.policy.kind != LcnDcPolicyKind.Capability_authority:
+    return err(
+      (ecInvalidParams, "policy add-rule requires policy.kind == capability-authority")
+    )
+  let rv = decodeCbor(ruleCbor).valueOr:
+    return err((ecInvalidParams, "rule_cbor is not deterministic CBOR: " & error.msg))
+  let newRule = LcnApRule.fromCbor(rv).valueOr:
+    return err((ecInvalidParams, "invalid policy rule: " & error))
+  let newEncoded = encodeCbor(toCbor(newRule))
+  var nextDc = curDc
+  var cap = nextDc.policy.arm_Capability_authority
+  var exists = false
+  for existing in cap.rules:
+    if encodeCbor(toCbor(existing)) == newEncoded:
+      exists = true
+      break
+  if not exists:
+    cap.rules.add(newRule)
+  nextDc.policy.arm_Capability_authority = cap
+  mgr.applyOperatorPolicy(prevBytes, nextDc, uint32(cap.rules.len))
+
+proc policyRemoveRule*(
+    mgr: LiveConfigManager, index: Opt[uint32], ruleCbor: Opt[seq[byte]]
+): Result[PolicyMutateInfo, (ErrorCode, string)] =
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  if index.isSome == ruleCbor.isSome:
+    return err(
+      (ecInvalidParams, "policy remove-rule requires exactly one of index or rule_cbor")
+    )
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let (curDc, prevBytes) = ?mgr.readCheckedConfig()
+  if curDc.policy.kind != LcnDcPolicyKind.Capability_authority:
+    return err(
+      (
+        ecInvalidParams,
+        "policy remove-rule requires policy.kind == capability-authority",
+      )
+    )
+  var nextDc = curDc
+  var cap = nextDc.policy.arm_Capability_authority
+  if index.isSome:
+    let idx = int(index.get)
+    if idx < 0 or idx >= cap.rules.len:
+      return err(
+        (
+          ecInvalidParams,
+          "policy rule index " & $idx & " out of range (0..<" & $cap.rules.len & ")",
+        )
+      )
+    cap.rules.delete(idx)
+  else:
+    let rv = decodeCbor(ruleCbor.get).valueOr:
+      return err((ecInvalidParams, "rule_cbor is not deterministic CBOR: " & error.msg))
+    let targetRule = LcnApRule.fromCbor(rv).valueOr:
+      return err((ecInvalidParams, "invalid policy rule: " & error))
+    let targetEncoded = encodeCbor(toCbor(targetRule))
+    var foundIdx = -1
+    for i, existing in cap.rules:
+      if encodeCbor(toCbor(existing)) == targetEncoded:
+        foundIdx = i
+        break
+    if foundIdx < 0:
+      return err((ecInvalidParams, "matching operator policy rule not found"))
+    cap.rules.delete(foundIdx)
+  nextDc.policy.arm_Capability_authority = cap
+  mgr.applyOperatorPolicy(prevBytes, nextDc, uint32(cap.rules.len))
+
+# Remote exposure persistence (RDC-F2) ----------------------------------------
+
+proc persistRemoteListener*(
+    mgr: LiveConfigManager, recordCbor: openArray[byte]
+): Result[uint32, (ErrorCode, string)] =
+  ## [RDC-F2] Persists a remote listener record into `daemon-config.cbor` and
+  ## refreshes `ExposureSink.digests` + reconciles `state/remote-exposure.cbor`.
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let (curDc, prevBytes) = ?mgr.readCheckedConfig()
+  if curDc.remote.isNone or not curDc.remote.get.enabled:
+    return err((ecNotReady, "remote transport is not enabled in this session"))
+  let rec = LcnRcRemoteListenerRecord.decode(recordCbor).valueOr:
+    return err((ecInvalidParams, "invalid remote listener record: " & error))
+  let targetKey = listenerKey(rec.address).valueOr:
+    return err((ecInvalidParams, "invalid listener address: " & error))
+  var nextDc = curDc
+  var rem = nextDc.remote.get
+  var ls = rem.listeners.get(@[])
+  var updated = false
+  for i in 0 ..< ls.len:
+    let k = listenerKey(ls[i].address).valueOr:
+      continue
+    if k == targetKey:
+      ls[i] = rec
+      updated = true
+      break
+  if not updated:
+    ls.add(rec)
+  rem.listeners = Opt.some(ls)
+  nextDc.remote = Opt.some(rem)
+  let (_, nextBytes, _, _) = ?mgr.validateCandidate(nextDc)
+  ?mgr.persistConfigAtomic(nextBytes)
+  if mgr.exposureSink != nil:
+    mgr.exposureSink.syncConfig(nextDc.remote.get).isOkOr:
+      mgr.rollbackConfigAtomic(prevBytes)
+      return err((ecModule, "failed to sync remote exposure state: " & error))
+  ok(uint32(ls.len))
+
+proc persistRemoteExport*(
+    mgr: LiveConfigManager, recordCbor: openArray[byte]
+): Result[uint32, (ErrorCode, string)] =
+  ## [RDC-F2] Persists a provider export record into `daemon-config.cbor` and
+  ## refreshes `ExposureSink.digests` + reconciles `state/remote-exposure.cbor`.
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let (curDc, prevBytes) = ?mgr.readCheckedConfig()
+  if curDc.remote.isNone or not curDc.remote.get.enabled:
+    return err((ecNotReady, "remote transport is not enabled in this session"))
+  let rec = LcnRcProviderExportRecord.decode(recordCbor).valueOr:
+    return err((ecInvalidParams, "invalid provider export record: " & error))
+  let targetKey = listenerKey(rec.listener).valueOr:
+    return err((ecInvalidParams, "invalid listener address: " & error))
+  var nextDc = curDc
+  var rem = nextDc.remote.get
+  var xs = rem.exports.get(@[])
+  var updated = false
+  for i in 0 ..< xs.len:
+    let k = listenerKey(xs[i].listener).valueOr:
+      continue
+    if k == targetKey and xs[i].provider.provider == rec.provider.provider:
+      xs[i] = rec
+      updated = true
+      break
+  if not updated:
+    xs.add(rec)
+  rem.exports = Opt.some(xs)
+  nextDc.remote = Opt.some(rem)
+  let (_, nextBytes, _, _) = ?mgr.validateCandidate(nextDc)
+  ?mgr.persistConfigAtomic(nextBytes)
+  if mgr.exposureSink != nil:
+    mgr.exposureSink.syncConfig(nextDc.remote.get).isOkOr:
+      mgr.rollbackConfigAtomic(prevBytes)
+      return err((ecModule, "failed to sync remote exposure state: " & error))
+  ok(uint32(xs.len))
+
+# Open Admission switch -------------------------------------------------------
+
+proc setOpenAdmission*(
+    mgr: LiveConfigManager, enabled: bool
+): Result[bool, (ErrorCode, string)] =
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  runtimeSetOpenAdmissionEnabled(mgr.rt, enabled).isOkOr:
+    return err((error.code, error.message))
+  ok(runtimeOpenAdmissionEnabled(mgr.rt))
+
+proc openAdmissionStatus*(mgr: LiveConfigManager): Result[bool, (ErrorCode, string)] =
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  ok(runtimeOpenAdmissionEnabled(mgr.rt))
+
+# Live remote facades (RDC-F5) ------------------------------------------------
+
+proc facadeList*(mgr: LiveConfigManager): Result[seq[byte], (ErrorCode, string)] =
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let s = Session(dir: $mgr.sessionDir)
+  let (dc, _) = readDaemonConfig(s).valueOr:
+    return err((ecModule, "failed to read daemon-config.cbor: " & error))
+  var items: seq[CborValue]
+  if dc.remote.isSome and dc.remote.get.facades.isSome:
+    for f in dc.remote.get.facades.get:
+      items.add(toCbor(f))
+  ok(encodeCbor(cborArray(items)))
+
+proc facadeAdd*(
+    mgr: LiveConfigManager, facadeCbor: openArray[byte]
+): Result[(string, uint32), (ErrorCode, string)] =
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let (curDc, prevBytes) = ?mgr.readCheckedConfig()
+  if curDc.remote.isNone or not curDc.remote.get.enabled:
+    return err((ecNotReady, "remote transport is not enabled in this session"))
+  let v = decodeCbor(facadeCbor).valueOr:
+    return err((ecInvalidParams, "facade_cbor is not deterministic CBOR: " & error.msg))
+  let fac = LcnAppRemoteFacade.fromCbor(v).valueOr:
+    return err((ecInvalidParams, "invalid remote facade: " & error))
+  var nextDc = curDc
+  var rem = nextDc.remote.get
+  var fs = rem.facades.get(@[])
+  for existing in fs:
+    if existing.provider == fac.provider:
+      return
+        err((ecInvalidParams, "facade provider " & fac.provider & " already exists"))
+  fs.add(fac)
+  rem.facades = Opt.some(fs)
+  nextDc.remote = Opt.some(rem)
+  let (_, nextBytes, _, hc) = ?mgr.validateCandidate(nextDc)
+  if hc.remote.isNone:
+    return err((ecNotReady, "remote transport is not configured"))
+  var found = Opt.none(RemoteFacadeConfig)
+  for fc in hc.remote.get.facades:
+    if fc.provider == fac.provider:
+      found = Opt.some(fc)
+      break
+  if found.isNone:
+    return err((ecModule, "validated facade missing from derived host configuration"))
+  ?mgr.persistConfigAtomic(nextBytes)
+  runtimeAddFacade(mgr.rt, found.get).isOkOr:
+    mgr.rollbackConfigAtomic(prevBytes)
+    return err((error.code, error.message))
+  if mgr.groupMgr != nil:
+    mgr.groupMgr.updateConfiguredModules(configuredModuleNames(nextDc))
+  ok((fac.provider, uint32(fs.len)))
+
+proc facadeRemove*(
+    mgr: LiveConfigManager, provider: string
+): Result[(string, uint32), (ErrorCode, string)] =
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let (curDc, prevBytes) = ?mgr.readCheckedConfig()
+  if curDc.remote.isNone or not curDc.remote.get.enabled:
+    return err((ecNotReady, "remote transport is not enabled in this session"))
+  var nextDc = curDc
+  var rem = nextDc.remote.get
+  var fs = rem.facades.get(@[])
+  var foundIdx = -1
+  for i, f in fs:
+    if f.provider == provider:
+      foundIdx = i
+      break
+  if foundIdx < 0:
+    return err((ecInvalidParams, "facade provider " & provider & " not found"))
+  fs.delete(foundIdx)
+  if fs.len > 0:
+    rem.facades = Opt.some(fs)
+  else:
+    rem.facades = Opt.none(seq[LcnAppRemoteFacade])
+  nextDc.remote = Opt.some(rem)
+  let (_, nextBytes, _, _) = ?mgr.validateCandidate(nextDc)
+  ?mgr.persistConfigAtomic(nextBytes)
+  runtimeRemoveFacade(mgr.rt, provider).isOkOr:
+    mgr.rollbackConfigAtomic(prevBytes)
+    return err((error.code, error.message))
+  if mgr.groupMgr != nil:
+    mgr.groupMgr.updateConfiguredModules(configuredModuleNames(nextDc))
+  ok((provider, uint32(fs.len)))
+
+# Live lcn_call remote client nodes -------------------------------------------
+
+proc callNodesFromConfig(c: DaemonConfig): seq[LcnCallNode] =
+  for n in c.remote.nodes:
+    let profChoice =
+      if n.profile == "logos.remote.open.tls-tcp":
+        Opt.some(LcnCallNodeProfileChoice(kind: LcnCallNodeProfileChoiceKind.Case1))
+      else:
+        Opt.some(LcnCallNodeProfileChoice(kind: LcnCallNodeProfileChoiceKind.Case0))
+    let admOpt =
+      if n.admission.isSome:
+        let a = n.admission.get
+        Opt.some(LcnCallOpenAdmission(host: a.host, port: a.port, provider: a.provider))
+      else:
+        Opt.none(LcnCallOpenAdmission)
+    result.add(
+      LcnCallNode(
+        name: n.name,
+        runtime_instance_id: n.runtimeId,
+        host: n.host,
+        port: n.port,
+        profile: profChoice,
+        admission: admOpt,
+      )
+    )
+
+proc pushNodesToCliSocket(cliSocket: string, nodes: openArray[LcnCallNode]): bool =
+  ## Pushes updated `nodes` to a running `lcn_call` instance over its owner-only
+  ## socket. Returns true if `lcn_call` was running and accepted the sync; false
+  ## if `lcn_call` is currently stopped (it will be synced on next activation).
+  if cliSocket.len == 0:
+    return false
+  let fd = cliwire.connectCtl(cliSocket, 2_000, cliwire.peerOf).valueOr:
+    return false
+  defer:
+    cliwire.closeFd(fd)
+  var items: seq[CborValue]
+  for n in nodes:
+    items.add(toCbor(n))
+  let msg = LcnCliMessage(
+    output: LcnCliOutput(kind: LcnCliOutputKind.Json),
+    fds: @[],
+    deadline_ms: Opt.some(5_000'u32),
+    command: LcnCliCommand(
+      kind: LcnCliCommandKind.lcn_Cli_sync_nodes_command,
+      arm_lcn_Cli_sync_nodes_command:
+        LcnCliSyncNodesCommand(nodes_cbor: encodeCbor(cborArray(items))),
+    ),
+  )
+  let body = cliwire.encodeWiped(msg).valueOr:
+    return false
+  if cliwire.writeRequest(fd, body, [], 2_000).isErr:
+    return false
+  let r1 = cliwire.readReply(fd, 2_000).valueOr:
+    return false
+  if r1.outcome.kind != LcnCliOutcomeKind.lcn_Cli_accepted:
+    return false
+  when defined(windows):
+    var hdr: array[5, byte]
+    let hr = cliwire.winReadExactRaw(fd, addr hdr[0], 5, 2_000)
+    if hr.isErr or hdr[0] != cliwire.WinTagReply:
+      return false
+    let n =
+      (uint32(hdr[1]) shl 24) or (uint32(hdr[2]) shl 16) or (uint32(hdr[3]) shl 8) or
+      uint32(hdr[4])
+    if n > uint32(cliwire.MaxReplyBytes):
+      return false
+    var rbuf = newSeq[byte](int(n))
+    if rbuf.len > 0 and cliwire.winReadExactRaw(fd, addr rbuf[0], rbuf.len, 2_000).isErr:
+      return false
+    let r2 = LcnCliReply.decode(rbuf).valueOr:
+      return false
+    r2.outcome.kind == LcnCliOutcomeKind.lcn_Cli_done and
+      r2.outcome.arm_lcn_Cli_done.exit == 0'u8
+  else:
+    let r2 = cliwire.readReply(fd, 2_000).valueOr:
+      return false
+    r2.outcome.kind == LcnCliOutcomeKind.lcn_Cli_done and
+      r2.outcome.arm_lcn_Cli_done.exit == 0'u8
+
+proc syncLiveNodesOnCliStart*(mgr: LiveConfigManager) =
+  ## [RDC-P2-B2] Called right after `lcn_call` starts/recovers so any
+  ## `remote.nodes` changes persisted during this `logosd` session are pushed
+  ## onto the fresh `lcn_call` realization (whose Runtime `ConfigStore` entry
+  ## still holds boot-time `nodes`). `liveNodesDiverged` stays true for the
+  ## lifetime of the `logosd` session.
+  if mgr == nil:
+    return
+  var nodes: seq[LcnCallNode]
+  var cliSock = ""
+  withLock mgr.lock:
+    if not mgr.liveNodesDiverged:
+      return
+    cliSock = $mgr.cliSocket
+    let s = Session(dir: $mgr.sessionDir)
+    let (dc, _) = readDaemonConfig(s).valueOr:
+      return
+    let trust = checkedTrust(s).valueOr:
+      return
+    let checked = checkDaemonConfig(
+      dc, trust, hooksBuild = mgr.hooksBuild, checkKey = false
+    ).valueOr:
+      return
+    nodes = callNodesFromConfig(checked)
+  if not pushNodesToCliSocket(cliSock, nodes):
+    logWarn("lcn_call: failed to push live remote.nodes after start/recover")
+
+proc remoteNodeList*(mgr: LiveConfigManager): Result[seq[byte], (ErrorCode, string)] =
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let s = Session(dir: $mgr.sessionDir)
+  let (dc, _) = readDaemonConfig(s).valueOr:
+    return err((ecModule, "failed to read daemon-config.cbor: " & error))
+  var items: seq[CborValue]
+  if dc.remote.isSome and dc.remote.get.nodes.isSome:
+    for n in dc.remote.get.nodes.get:
+      items.add(toCbor(n))
+  ok(encodeCbor(cborArray(items)))
+
+proc remoteNodeAdd*(
+    mgr: LiveConfigManager, nodeCbor: openArray[byte]
+): Result[(string, uint32, bool), (ErrorCode, string)] =
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  var callNodes: seq[LcnCallNode]
+  var cliSock = ""
+  var nodeName = ""
+  var count = 0'u32
+  block locked:
+    acquire(mgr.lock)
+    defer:
+      release(mgr.lock)
+    let (curDc, _) = ?mgr.readCheckedConfig()
+    if curDc.remote.isNone or not curDc.remote.get.enabled:
+      return err((ecNotReady, "remote transport is not enabled in this session"))
+    let v = decodeCbor(nodeCbor).valueOr:
+      return err((ecInvalidParams, "node_cbor is not deterministic CBOR: " & error.msg))
+    let node = LcnDcRemoteNode.fromCbor(v).valueOr:
+      return err((ecInvalidParams, "invalid remote node: " & error))
+    var nextDc = curDc
+    var rem = nextDc.remote.get
+    var ns = rem.nodes.get(@[])
+    var replaced = false
+    for i in 0 ..< ns.len:
+      if ns[i].name == node.name:
+        ns[i] = node
+        replaced = true
+        break
+    if not replaced:
+      ns.add(node)
+    rem.nodes = Opt.some(ns)
+    nextDc.remote = Opt.some(rem)
+    let (prepared, nextBytes, _, _) = ?mgr.validateCandidate(nextDc)
+    ?mgr.persistConfigAtomic(nextBytes)
+    mgr.liveNodesDiverged = true
+    callNodes = callNodesFromConfig(prepared.config)
+    cliSock = $mgr.cliSocket
+    nodeName = node.name
+    count = uint32(ns.len)
+  let pushed = pushNodesToCliSocket(cliSock, callNodes)
+  ok((nodeName, count, pushed))
+
+proc remoteNodeRemove*(
+    mgr: LiveConfigManager, name: string
+): Result[(string, uint32, bool), (ErrorCode, string)] =
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  var callNodes: seq[LcnCallNode]
+  var cliSock = ""
+  var count = 0'u32
+  block locked:
+    acquire(mgr.lock)
+    defer:
+      release(mgr.lock)
+    let (curDc, _) = ?mgr.readCheckedConfig()
+    if curDc.remote.isNone or not curDc.remote.get.enabled:
+      return err((ecNotReady, "remote transport is not enabled in this session"))
+    var nextDc = curDc
+    var rem = nextDc.remote.get
+    var ns = rem.nodes.get(@[])
+    var foundIdx = -1
+    for i, n in ns:
+      if n.name == name:
+        foundIdx = i
+        break
+    if foundIdx < 0:
+      return err((ecInvalidParams, "remote node " & name & " not found"))
+    ns.delete(foundIdx)
+    if ns.len > 0:
+      rem.nodes = Opt.some(ns)
+    else:
+      rem.nodes = Opt.none(seq[LcnDcRemoteNode])
+    nextDc.remote = Opt.some(rem)
+    let (prepared, nextBytes, _, _) = ?mgr.validateCandidate(nextDc)
+    ?mgr.persistConfigAtomic(nextBytes)
+    mgr.liveNodesDiverged = true
+    callNodes = callNodesFromConfig(prepared.config)
+    cliSock = $mgr.cliSocket
+    count = uint32(ns.len)
+  let pushed = pushNodesToCliSocket(cliSock, callNodes)
+  ok((name, count, pushed))
+
+# Live Host Groups (RDC-F5) ---------------------------------------------------
+
+proc groupCreate*(
+    mgr: LiveConfigManager, groupCbor: openArray[byte]
+): Result[GroupMutateInfo, (ErrorCode, string)] =
+  if mgr == nil or mgr.rt == nil or mgr.groupMgr == nil:
+    return err((ecNotReady, "host group manager is not available"))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let (curDc, prevBytes) = ?mgr.readCheckedConfig()
+  let v = decodeCbor(groupCbor).valueOr:
+    return err((ecInvalidParams, "group_cbor is not deterministic CBOR: " & error.msg))
+  let g = LcnDcHostGroup.fromCbor(v).valueOr:
+    return err((ecInvalidParams, "invalid host group definition: " & error))
+  for m in g.members:
+    if m.bootstrap_digest.isSome:
+      return err(
+        (
+          ecInvalidParams,
+          "host_groups." & g.name &
+            ": bootstrap_digest is offline-only and cannot be set via live group-create",
+        )
+      )
+  var nextDc = curDc
+  var gs = nextDc.host_groups.get(@[])
+  for existing in gs:
+    if existing.name == g.name:
+      return err((ecInvalidParams, "host group " & g.name & " already exists"))
+  gs.add(g)
+  nextDc.host_groups = Opt.some(gs)
+  let (prepared, nextBytes, groupDoc, hc) = ?mgr.validateCandidate(nextDc)
+  var cfg = Opt.none(HostGroupSettings)
+  for hgs in prepared.config.hostGroups:
+    if hgs.name == g.name:
+      cfg = Opt.some(hgs)
+      break
+  if cfg.isNone:
+    return err((ecModule, "validated host group missing from config"))
+  mgr.groupMgr.lockGroup()
+  defer:
+    mgr.groupMgr.unlockGroup()
+  let def = buildMergedHostGroupDef(cfg.get, groupDoc)
+  ?mgr.persistConfigAtomic(nextBytes)
+  let rev = runtimeUpdateHostGroup(mgr.rt, def).valueOr:
+    mgr.rollbackConfigAtomic(prevBytes)
+    return err((error.code, error.message))
+  if hc.authorityPolicy.len > 0:
+    discard runtimeReplacePolicy(mgr.rt, hc.authorityPolicy).valueOr:
+      discard runtimeRemoveHostGroup(mgr.rt, g.name)
+      mgr.rollbackConfigAtomic(prevBytes)
+      return err((error.code, error.message))
+  mgr.groupMgr.updateGroupConfigs(prepared.config.hostGroups, groupDoc)
+  ok(GroupMutateInfo(group: g.name, runtimeGroupRevision: rev, restartRequired: false))
+
+proc groupDelete*(
+    mgr: LiveConfigManager, groupName: string
+): Result[GroupMutateInfo, (ErrorCode, string)] =
+  if mgr == nil or mgr.rt == nil or mgr.groupMgr == nil:
+    return err((ecNotReady, "host group manager is not available"))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let (curDc, prevBytes) = ?mgr.readCheckedConfig()
+  var nextDc = curDc
+  var gs = nextDc.host_groups.get(@[])
+  var foundIdx = -1
+  for i, existing in gs:
+    if existing.name == groupName:
+      foundIdx = i
+      break
+  if foundIdx < 0:
+    return err((ecInvalidParams, "host group " & groupName & " not found"))
+  mgr.groupMgr.lockGroup()
+  defer:
+    mgr.groupMgr.unlockGroup()
+  if mgr.groupMgr.isStoppingUnlocked(groupName):
+    return err((ecNotReady, "host group " & groupName & " has a stop in progress"))
+  let s = Session(dir: $mgr.sessionDir)
+  let prevDoc = readHostGroupsStore(s).valueOr:
+    return err((ecModule, "failed to read host-groups store: " & error))
+  var nextDoc = prevDoc
+  var keptAdm: seq[LcnHostGroupAdmission]
+  var docChanged = false
+  for a in prevDoc.admissions:
+    if a.group == groupName:
+      docChanged = true
+    else:
+      keptAdm.add(a)
+  nextDoc.admissions = keptAdm
+  if prevDoc.recovery_episodes.isSome:
+    var keptEp: seq[LcnHostGroupEpisode]
+    for ep in prevDoc.recovery_episodes.get:
+      if ep.group == groupName:
+        docChanged = true
+      else:
+        keptEp.add(ep)
+    nextDoc.recovery_episodes =
+      if keptEp.len > 0:
+        Opt.some(keptEp)
+      else:
+        Opt.none(seq[LcnHostGroupEpisode])
+  if prevDoc.quarantined.isSome:
+    var keptQ: seq[LcnHostGroupQuarantine]
+    for q in prevDoc.quarantined.get:
+      if q.group == groupName:
+        docChanged = true
+      else:
+        keptQ.add(q)
+    nextDoc.quarantined =
+      if keptQ.len > 0:
+        Opt.some(keptQ)
+      else:
+        Opt.none(seq[LcnHostGroupQuarantine])
+  if docChanged:
+    inc nextDoc.revision
+    writeHostGroupsStore(s, nextDoc).isOkOr:
+      return err((ecModule, "failed to update host-groups store: " & error))
+  gs.delete(foundIdx)
+  nextDc.host_groups =
+    if gs.len > 0:
+      Opt.some(gs)
+    else:
+      Opt.none(seq[LcnDcHostGroup])
+  let valRes = mgr.validateCandidate(nextDc)
+  if valRes.isErr:
+    if docChanged:
+      discard writeHostGroupsStore(s, prevDoc)
+    return err(valRes.error)
+  let (prepared, nextBytes, _, hc) = valRes.get
+  if mgr.persistConfigAtomic(nextBytes).isErr:
+    if docChanged:
+      discard writeHostGroupsStore(s, prevDoc)
+    return err((ecModule, "failed to persist daemon-config.cbor"))
+  let rev = runtimeRemoveHostGroup(mgr.rt, groupName).valueOr:
+    mgr.rollbackConfigAtomic(prevBytes)
+    if docChanged:
+      discard writeHostGroupsStore(s, prevDoc)
+    return err((error.code, error.message))
+  if hc.authorityPolicy.len > 0:
+    let pRes = runtimeReplacePolicy(mgr.rt, hc.authorityPolicy)
+    if pRes.isErr:
+      logWarn("group-delete: policy refresh failed: " & pRes.error.message)
+  mgr.groupMgr.updateGroupConfigs(prepared.config.hostGroups, nextDoc)
+  ok(
+    GroupMutateInfo(group: groupName, runtimeGroupRevision: rev, restartRequired: false)
+  )
+
+proc groupSetControls*(
+    mgr: LiveConfigManager, groupName: string, controls: seq[LcnCtlPermissionSetting]
+): Result[GroupMutateInfo, (ErrorCode, string)] =
+  if mgr == nil or mgr.rt == nil or mgr.groupMgr == nil:
+    return err((ecNotReady, "host group manager is not available"))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let (curDc, prevBytes) = ?mgr.readCheckedConfig()
+  var nextDc = curDc
+  var gs = nextDc.host_groups.get(@[])
+  var foundIdx = -1
+  for i, existing in gs:
+    if existing.name == groupName:
+      foundIdx = i
+      break
+  if foundIdx < 0:
+    return err((ecInvalidParams, "host group " & groupName & " not found"))
+  var appControls: seq[LcnAppPermissionSetting]
+  for c in controls:
+    appControls.add(
+      LcnAppPermissionSetting(permission: c.permission, constraints: c.constraints)
+    )
+  gs[foundIdx].controls =
+    if appControls.len > 0:
+      Opt.some(appControls)
+    else:
+      Opt.none(seq[LcnAppPermissionSetting])
+  nextDc.host_groups = Opt.some(gs)
+  let (prepared, nextBytes, groupDoc, _) = ?mgr.validateCandidate(nextDc)
+  var cfg = Opt.none(HostGroupSettings)
+  for hgs in prepared.config.hostGroups:
+    if hgs.name == groupName:
+      cfg = Opt.some(hgs)
+      break
+  if cfg.isNone:
+    return err((ecModule, "validated host group missing from config"))
+  mgr.groupMgr.lockGroup()
+  defer:
+    mgr.groupMgr.unlockGroup()
+  let def = buildMergedHostGroupDef(cfg.get, groupDoc)
+  let stBefore = runtimeHostGroupStatus(mgr.rt, groupName)
+  let hostAlive = stBefore.isOk and stBefore.get.hostAlive
+  ?mgr.persistConfigAtomic(nextBytes)
+  let rev = runtimeUpdateHostGroup(mgr.rt, def).valueOr:
+    mgr.rollbackConfigAtomic(prevBytes)
+    return err((error.code, error.message))
+  mgr.groupMgr.updateGroupConfigs(prepared.config.hostGroups, groupDoc)
+  ok(
+    GroupMutateInfo(
+      group: groupName, runtimeGroupRevision: rev, restartRequired: hostAlive
+    )
+  )
+
+proc groupSetRecovery*(
+    mgr: LiveConfigManager, groupName: string, recoveryCbor: openArray[byte]
+): Result[GroupMutateInfo, (ErrorCode, string)] =
+  if mgr == nil or mgr.rt == nil or mgr.groupMgr == nil:
+    return err((ecNotReady, "host group manager is not available"))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let (curDc, _) = ?mgr.readCheckedConfig()
+  let v = decodeCbor(recoveryCbor).valueOr:
+    return
+      err((ecInvalidParams, "recovery_cbor is not deterministic CBOR: " & error.msg))
+  let rec = LcnDcGroupRecovery.fromCbor(v).valueOr:
+    return err((ecInvalidParams, "invalid host group recovery settings: " & error))
+  var nextDc = curDc
+  var gs = nextDc.host_groups.get(@[])
+  var foundIdx = -1
+  for i, existing in gs:
+    if existing.name == groupName:
+      foundIdx = i
+      break
+  if foundIdx < 0:
+    return err((ecInvalidParams, "host group " & groupName & " not found"))
+  gs[foundIdx].recovery = Opt.some(rec)
+  nextDc.host_groups = Opt.some(gs)
+  let (prepared, nextBytes, groupDoc, _) = ?mgr.validateCandidate(nextDc)
+  mgr.groupMgr.lockGroup()
+  defer:
+    mgr.groupMgr.unlockGroup()
+  ?mgr.persistConfigAtomic(nextBytes)
+  mgr.groupMgr.updateGroupConfigs(prepared.config.hostGroups, groupDoc)
+  let st = runtimeHostGroupStatus(mgr.rt, groupName)
+  let rev = if st.isOk: st.get.definitionRevision else: 0'u64
+  ok(
+    GroupMutateInfo(group: groupName, runtimeGroupRevision: rev, restartRequired: false)
+  )
+
+# Live Orchestration (RDC-F5) -------------------------------------------------
+
+proc orchestrationShow*(
+    mgr: LiveConfigManager
+): Result[seq[byte], (ErrorCode, string)] =
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let s = Session(dir: $mgr.sessionDir)
+  let (dc, _) = readDaemonConfig(s).valueOr:
+    return err((ecModule, "failed to read daemon-config.cbor: " & error))
+  let orch = dc.orchestration.get(LcnDcOrchestration())
+  let bytes = orch.encode.valueOr:
+    return err((ecModule, "failed to encode orchestration: " & error))
+  ok(bytes)
+
+proc orchestrationUpdate*(
+    mgr: LiveConfigManager, orchCbor: openArray[byte]
+): Result[seq[byte], (ErrorCode, string)] =
+  ## [RDC-F5] Updates operator `orchestration` in `daemon-config.cbor`,
+  ## recomposes S2 via `runtimeReplacePolicy`, preserves composed
+  ## `package_manager` and `auto_start` `basecamp_shell` entries in
+  ## `orchestratorValue`, refreshes `preparing.setPrepInput`, and pushes live
+  ## via `runtimeUpdateOrchestration` (keeping S5 raw RC denial intact).
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let (curDc, prevBytes) = ?mgr.readCheckedConfig()
+  let v = decodeCbor(orchCbor).valueOr:
+    return err(
+      (ecInvalidParams, "orchestration_cbor is not deterministic CBOR: " & error.msg)
+    )
+  let orch = LcnDcOrchestration.fromCbor(v).valueOr:
+    return err((ecInvalidParams, "invalid orchestration settings: " & error))
+  var nextDc = curDc
+  nextDc.orchestration = Opt.some(orch)
+  let (_, _, _, prevHc) = ?mgr.validateCandidate(curDc)
+  let (prepared, nextBytes, _, hc) = ?mgr.validateCandidate(nextDc)
+  ?mgr.persistConfigAtomic(nextBytes)
+  if hc.authorityPolicy.len > 0:
+    discard runtimeReplacePolicy(mgr.rt, hc.authorityPolicy).valueOr:
+      mgr.rollbackConfigAtomic(prevBytes)
+      return err((error.code, error.message))
+  runtimeUpdateOrchestration(mgr.rt, prepared.composition.orchestrator).isOkOr:
+    if prevHc.authorityPolicy.len > 0:
+      discard runtimeReplacePolicy(mgr.rt, prevHc.authorityPolicy)
+    mgr.rollbackConfigAtomic(prevBytes)
+    return err((error.code, error.message))
+  var prepId = prepared.config.value.runtime.runtime_instance_id
+  when defined(lcnTestHooks):
+    if prepared.config.hooks.prepareUnavailable:
+      prepId = "test-hook: no orchestrator"
+  setPrepInput(
+    PrepInput(
+      runtimeId: prepId,
+      entries: prepared.config.prep.entries,
+      graceMs: prepared.config.prep.graceMs,
+    )
+  )
+  let outBytes = orch.encode.valueOr:
+    return err((ecModule, "failed to encode orchestration: " & error))
+  ok(outBytes)
+
+# Live Routing, Ordering, Stop Deadlines, Declarations (RDC-F5) ---------------
+
+proc routingSet*(
+    mgr: LiveConfigManager, routingCbor: openArray[byte]
+): Result[uint32, (ErrorCode, string)] =
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let (curDc, prevBytes) = ?mgr.readCheckedConfig()
+  let v = decodeCbor(routingCbor).valueOr:
+    return
+      err((ecInvalidParams, "routing_cbor is not deterministic CBOR: " & error.msg))
+  if v.kind != ckArray:
+    return err((ecInvalidParams, "routing_cbor must be a CBOR array"))
+  var rules: seq[LcnAppRoutingRule]
+  for i, item in v.items:
+    let r = LcnAppRoutingRule.fromCbor(item).valueOr:
+      return err((ecInvalidParams, "routing[" & $i & "]: " & error))
+    rules.add(r)
+  var nextDc = curDc
+  nextDc.routing =
+    if rules.len > 0:
+      Opt.some(rules)
+    else:
+      Opt.none(seq[LcnAppRoutingRule])
+  let (_, nextBytes, _, hc) = ?mgr.validateCandidate(nextDc)
+  ?mgr.persistConfigAtomic(nextBytes)
+  runtimeSetRouting(mgr.rt, hc.routing).isOkOr:
+    mgr.rollbackConfigAtomic(prevBytes)
+    return err((error.code, error.message))
+  ok(uint32(rules.len))
+
+proc orderingSet*(
+    mgr: LiveConfigManager, orderingCbor: openArray[byte]
+): Result[uint32, (ErrorCode, string)] =
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let (curDc, prevBytes) = ?mgr.readCheckedConfig()
+  let v = decodeCbor(orderingCbor).valueOr:
+    return
+      err((ecInvalidParams, "ordering_cbor is not deterministic CBOR: " & error.msg))
+  if v.kind != ckArray:
+    return err((ecInvalidParams, "ordering_cbor must be a CBOR array"))
+  var pairs: seq[LcnAppOrdering]
+  for i, item in v.items:
+    let o = LcnAppOrdering.fromCbor(item).valueOr:
+      return err((ecInvalidParams, "ordering[" & $i & "]: " & error))
+    pairs.add(o)
+  var nextDc = curDc
+  nextDc.ordering =
+    if pairs.len > 0:
+      Opt.some(pairs)
+    else:
+      Opt.none(seq[LcnAppOrdering])
+  let (_, nextBytes, _, hc) = ?mgr.validateCandidate(nextDc)
+  ?mgr.persistConfigAtomic(nextBytes)
+  runtimeSetOrdering(mgr.rt, hc.ordering).isOkOr:
+    mgr.rollbackConfigAtomic(prevBytes)
+    return err((error.code, error.message))
+  ok(uint32(pairs.len))
+
+proc stopDeadlineSet*(
+    mgr: LiveConfigManager,
+    module: Opt[string],
+    instance: Opt[string],
+    deadlineMs: Opt[uint64],
+): Result[uint32, (ErrorCode, string)] =
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  let modStr = module.get("")
+  let instStr = instance.get("")
+  if modStr.len > 0 and instStr.len > 0:
+    return
+      err((ecInvalidParams, "stop-deadline-set: module and instance are exclusive"))
+  if deadlineMs.isSome and deadlineMs.get > uint64(high(uint32)):
+    return err((ecInvalidParams, "stop-deadline-set: deadline_ms exceeds uint32"))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let (curDc, prevBytes) = ?mgr.readCheckedConfig()
+  var nextDc = curDc
+  if modStr.len == 0 and instStr.len == 0:
+    if deadlineMs.isNone:
+      nextDc.runtime.stop_deadline_ms = Opt.none(uint32)
+    else:
+      nextDc.runtime.stop_deadline_ms = Opt.some(uint32(deadlineMs.get))
+  else:
+    var ds = nextDc.stop_deadlines.get(@[])
+    var kept: seq[LcnAppStopDeadline]
+    for d in ds:
+      let sameMod = modStr.len > 0 and d.module == Opt.some(modStr)
+      let sameInst = instStr.len > 0 and d.instance == Opt.some(instStr)
+      if not sameMod and not sameInst:
+        kept.add(d)
+    if deadlineMs.isSome:
+      var entry = LcnAppStopDeadline(deadline_ms: uint32(deadlineMs.get))
+      if modStr.len > 0:
+        entry.module = Opt.some(modStr)
+      else:
+        entry.instance = Opt.some(instStr)
+      kept.add(entry)
+    nextDc.stop_deadlines =
+      if kept.len > 0:
+        Opt.some(kept)
+      else:
+        Opt.none(seq[LcnAppStopDeadline])
+  let (_, nextBytes, _, _) = ?mgr.validateCandidate(nextDc)
+  ?mgr.persistConfigAtomic(nextBytes)
+  runtimeSetStopDeadline(
+    mgr.rt, module = modStr, instance = instStr, deadlineMs = deadlineMs
+  ).isOkOr:
+    mgr.rollbackConfigAtomic(prevBytes)
+    return err((error.code, error.message))
+  ok(uint32(nextDc.stop_deadlines.get(@[]).len))
+
+proc registerDeclaration*(
+    mgr: LiveConfigManager, declCbor: openArray[byte]
+): Result[uint32, (ErrorCode, string)] =
+  ## [SPEC CFG §7 l.256-260; RDC-F5] Registers a new non-package declaration
+  ## live and persists it to `daemon-config.cbor`, rejecting mutation of any
+  ## existing declaration.
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let (curDc, prevBytes) = ?mgr.readCheckedConfig()
+  let v = decodeCbor(declCbor).valueOr:
+    return
+      err((ecInvalidParams, "declaration_cbor is not deterministic CBOR: " & error.msg))
+  let decl = LcnAppDeclaration.fromCbor(v).valueOr:
+    return err((ecInvalidParams, "invalid declaration: " & error))
+  for existing in curDc.declarations.get(@[]):
+    if existing.module == decl.module:
+      return err(
+        (
+          ecInvalidParams,
+          "declaration for module " & decl.module &
+            " already exists and cannot be mutated (CFG §7)",
+        )
+      )
+  var nextDc = curDc
+  var ds = nextDc.declarations.get(@[])
+  ds.add(decl)
+  nextDc.declarations = Opt.some(ds)
+  let (_, nextBytes, _, hc) = ?mgr.validateCandidate(nextDc)
+  var found = Opt.none(ModuleDeclaration)
+  for d in hc.declarations:
+    if d.record.module == decl.module:
+      found = Opt.some(d)
+      break
+  if found.isNone:
+    return
+      err((ecModule, "validated declaration missing from derived host configuration"))
+  ?mgr.persistConfigAtomic(nextBytes)
+  runtimeRegisterDeclaration(mgr.rt, found.get).isOkOr:
+    mgr.rollbackConfigAtomic(prevBytes)
+    return err((error.code, error.message))
+  if mgr.groupMgr != nil:
+    mgr.groupMgr.updateConfiguredModules(configuredModuleNames(nextDc))
+  ok(uint32(ds.len))
+
+{.pop.}

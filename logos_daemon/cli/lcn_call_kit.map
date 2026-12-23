@@ -4,5 +4,6 @@
     logos_lcn_call_MODULE_name;
     logos_lcn_call_MODULE_init;
     logos_lcn_call_MODULE_destroy;
+    logos_lcn_call_MODULE_apply_configuration;
   local: *;
 };

@@ -408,6 +408,7 @@ when defined(posix) or defined(windows):
       # Full restart preserves durable host_program assignment and module starts cleanly
       d = c.startDaemonProc()
       c.expectReady(d)
+      check c.reaches(d, PmInstance, "ready")
       let start2 = c.ctl("module", "start", "meter_module", "--instance", instId)
       checkpoint start2.stdout & "\n" & start2.stderr
       check start2.code == 0
@@ -718,6 +719,7 @@ when defined(posix) or defined(windows):
       # Survives restart!
       d = c.startDaemonProc()
       c.expectReady(d)
+      check c.reaches(d, PmInstance, "ready")
       let st2 = c.ctl("module", "start", "beacon_module", "--instance", instId)
       checkpoint st2.stdout & "\n" & st2.stderr
       check st2.code == 0
@@ -799,6 +801,7 @@ when defined(posix) or defined(windows):
           # Restart persists profile v3, resource_folder, and host_channels!
           d = c.startDaemonProc()
           c.expectReady(d)
+          check c.reaches(d, PmInstance, "ready")
           let st2 = c.ctl("module", "start", "beacon_module", "--instance", instId)
           checkpoint st2.stdout & "\n" & st2.stderr
           check st2.code == 0

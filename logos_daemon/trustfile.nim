@@ -398,19 +398,13 @@ proc reestablish*(
   ?writeMark(s, t)
   ok(t)
 
-func checkAdditiveTrust*(cur, next: LcnPackageTrust): Result[void, string] =
-  ## [IMPL-DECISION G966; I179] Online `reload-package-trust` accepts strictly
-  ## monotonically additive updates only:
-  ## - `next.revision > cur.revision`
-  ## - `development` switch unchanged (changing or turning it off requires a
-  ##   full logosd restart)
-  ## - `catalog.selected` and `provenance.selected` unchanged
-  ## - Every anchor in `cur.signing.anchors` MUST still be present in
-  ##   `next.signing.anchors` with identical `kid`, `public_key`, and
-  ##   `development` marker, and every package name authorized by that anchor
-  ##   in `cur` MUST still be present in `next`.
-  ## Any withdrawal or key modification is refused with an explicit message
-  ## stating that withdrawals require a full `logosd` restart ([I179]).
+func checkOnlineTrust*(cur, next: LcnPackageTrust): Result[void, string] =
+  ## [SPEC PM §4.1 l.407-410; RDC-F3; G966 amended; D27] Online
+  ## `reload-package-trust` allows monotonically increasing revisions with
+  ## package-signing anchor and package-name additions OR withdrawals (with
+  ## live signer invalidation via `runtimeInvalidatePackageTrust`), while
+  ## keeping `development`, `catalog.selected`, and `provenance.selected`
+  ## strictly offline-only (`[D27]`).
   if next.revision <= cur.revision:
     return err(
       "reload-package-trust requires a strictly higher revision (" & $next.revision &
@@ -418,39 +412,22 @@ func checkAdditiveTrust*(cur, next: LcnPackageTrust): Result[void, string] =
     )
   if cur.development != next.development:
     return err(
-      "changing the development switch is not permitted online and requires a full logosd restart (I179)"
+      "changing the development switch is not permitted online and requires a full logosd restart (D27 / I179)"
     )
-  # Fable's replaceProtected review, finding 5: dropping or changing a selected
-  # catalog or provenance profile is no addition.
   if cur.catalog.selected != next.catalog.selected:
     return err(
-      "changing the catalog profile selection is not permitted online and requires a full logosd restart (I179)"
+      "changing the catalog profile selection is not permitted online and requires a full logosd restart (D27 / I179)"
     )
   if cur.provenance.selected != next.provenance.selected:
     return err(
-      "changing the provenance profile selection is not permitted online and requires a full logosd restart (I179)"
+      "changing the provenance profile selection is not permitted online and requires a full logosd restart (D27 / I179)"
     )
-  for oldAnchor in cur.signing.anchors:
-    let idx = next.indexOfKid(oldAnchor.kid)
-    if idx < 0:
-      return err(
-        "removing trusted anchor kid " & oldAnchor.kid.toHex &
-          " is a trust withdrawal and requires a full logosd restart (I179)"
-      )
-    let newAnchor = next.signing.anchors[idx]
-    if newAnchor.public_key != oldAnchor.public_key or
-        newAnchor.development != oldAnchor.development:
-      return err(
-        "modifying trusted anchor kid " & oldAnchor.kid.toHex &
-          " is a trust withdrawal/modification and requires a full logosd restart (I179)"
-      )
-    for pkg in oldAnchor.packages:
-      if pkg notin newAnchor.packages:
-        return err(
-          "removing trusted package " & pkg.escape & " from anchor kid " &
-            oldAnchor.kid.toHex &
-            " is a trust withdrawal and requires a full logosd restart (I179)"
-        )
   ok()
+
+func checkAdditiveTrust*(cur, next: LcnPackageTrust): Result[void, string] =
+  ## Backwards-compatible alias for `checkOnlineTrust` (`RDC-F3` lifted the
+  ## additive-only anchor/name withdrawal ban while keeping `development`,
+  ## `catalog`, and `provenance` strictly offline-only).
+  checkOnlineTrust(cur, next)
 
 {.pop.}

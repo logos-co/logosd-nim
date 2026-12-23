@@ -41,7 +41,9 @@ lcn.cli_command =
   lcn.cli_call_command / lcn.cli_describe_command /
   lcn.cli_subscribe_command / lcn.cli_events_command / lcn.cli_rc_command /
   lcn.cli_package_command / lcn.cli_catalog_command / lcn.cli_grant_command /
-  lcn.cli_grant_revoke_command
+  lcn.cli_grant_scopes_command / lcn.cli_grant_revoke_command /
+  lcn.cli_grant_list_command / lcn.cli_grant_get_command /
+  lcn.cli_audit_query_command / lcn.cli_sync_nodes_command
 
 ; A provider: the instance or provider id of a module (instance and provider
 ; are exclusive), and the contract to use, an implemented interface or earlier
@@ -162,12 +164,62 @@ lcn.cli_grant_command = {
   ? expires_in_ms: uint64,
 }
 
+; Generic Capability Authority grant issuance supporting all 6 non-admission
+; scope kinds (provider-access, runtime-control, module-execution, remote-trust,
+; remote-use, permission; admission strictly rejected per SPEC CA §3.6 l.472).
+; scopes_cbor is a deterministic-CBOR array of logos.capability_authority.scope
+; values (with provider instance names optionally resolved by lcn_call).
+lcn.cli_grant_scopes_command = {
+  op: "grant",
+  action: "issue-scopes",
+  target_instance: tstr .size (1..128),
+  scopes_cbor: bstr .size (1..1048576),
+  ? expires_in_ms: uint64,
+}
+
 ; Capability Authority grant revocation (revoke_grant), on the same route. The
 ; operator's own revoke policy rules decide it (DECISIONS G728).
 lcn.cli_grant_revoke_command = {
   op: "grant",
   action: "revoke",
   grant_id: tstr .size (1..128),
+}
+
+; [RDC-F6] Capability Authority grant listing (list_grants) and lookup
+; (get_grant), gated by operator inspect policy rules.
+lcn.cli_grant_list_command = {
+  op: "grant",
+  action: "list",
+  ? target_instance: tstr .size (1..128),
+  ? status: "active" / "expired" / "revoked",
+  ? limit: uint16,
+}
+
+lcn.cli_grant_get_command = {
+  op: "grant",
+  action: "get",
+  grant_id: tstr .size (1..128),
+}
+
+; [RDC-F6] Capability Authority audit query (query_audit), gated by operator
+; inspect policy rules.
+lcn.cli_audit_query_command = {
+  op: "audit",
+  action: "query",
+  ? record_consumer: tstr .size (1..128),
+  ? target_instance: tstr .size (1..128),
+  ? decision_id: tstr .size (1..128),
+  ? grant_id: tstr .size (1..128),
+  ? operation: tstr .size (1..32),
+  ? since: uint64,
+  ? until: uint64,
+  ? limit: uint32,
+}
+
+; Live remote node synchronization pushed by logosd to lcn_call's NodeTable.
+lcn.cli_sync_nodes_command = {
+  op: "sync-nodes",
+  nodes_cbor: bstr .size (1..1048576),
 }
 
 lcn.cli_grant_action =

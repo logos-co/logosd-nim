@@ -7,6 +7,9 @@
 ##
 ##   proc initModule(_: type T, init: ModuleInit, config: LcnCallSettings): Result[T, InvocationFailure]
 ##   proc destroyModule(m: T) # optional
+##   proc applyConfiguration(m: T, config: LcnCallSettings): Result[void, InvocationFailure]
+##     # [SPEC CONFIG §8 l.308-317] succeed only once the new value
+##     # governs; on failure leave the previous value in force
 
 #!fmt: off
 {.push raises: [], gcsafe.}
@@ -33,7 +36,7 @@ const
     subtreeRoot: [0xF7'u8, 0x56, 0xA6, 0x2B, 0x1D, 0x13, 0x5F, 0x18, 0x11, 0xC4, 0x03, 0xD3, 0xD6, 0x5C, 0x26, 0xBE,
   0x5A, 0xF0, 0xC2, 0x24, 0xCA, 0x16, 0x1F, 0x27, 0xCA, 0x07, 0x40, 0x6E, 0x5A, 0x0A, 0x00, 0x91],
   ) ## recomputed by lcn-gen from the document
-  liveReconfiguration* = false
+  liveReconfiguration* = true
   noDocuments: array[0, string] = []
 
 perThread(
@@ -79,10 +82,20 @@ template exportLcnCall*(T: typedesc) =
     kitEnter()
     kitDestroy(module, lcnCallKitDispose)
 
+  proc lcnCallKitApply(p: pointer, input: openArray[byte]): Result[void, InvocationFailure] {.nimcall, gcsafe, raises: [].} =
+    let instance {.cursor.} = cast[T](p)
+    let (config, _) = ?checkConfigurationInput(input, configurationRoots, kitConfigurationSchema(), configurationRoot)
+    applyConfiguration(instance, fromChecked(LcnCallSettings, config))
+
+  proc lcnCallKitApplyConfiguration(module: ptr LogosModuleContext, configurationCbor: ptr UncheckedArray[uint8], configurationCborLen: csize_t): LogosResult {.exportc: "logos_lcn_call_MODULE_apply_configuration", dynlib, cdecl, gcsafe, raises: [].} =
+    kitEnter()
+    kitApply(module, configurationCbor, configurationCborLen, lcnCallKitApply)
+
   proc lcnCallStaticSymbols*(): seq[(string, pointer)] =
     ## [SPEC RUNTIME §13.3] `lcn_call`'s symbol table for static registration.
     @[
       ("logos_lcn_call_MODULE_name", cast[pointer](lcnCallKitName)),
       ("logos_lcn_call_MODULE_init", cast[pointer](lcnCallKitInit)),
       ("logos_lcn_call_MODULE_destroy", cast[pointer](lcnCallKitDestroy)),
+      ("logos_lcn_call_MODULE_apply_configuration", cast[pointer](lcnCallKitApplyConfiguration)),
     ]

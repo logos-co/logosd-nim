@@ -1268,8 +1268,16 @@ suite "dc.policy: the system rules S1 to S5, decided by the Capability Authority
       checkpoint target
       check not e.allows(execReq(CtlInstance, target))
       check not e.allows(execReq(CtlInstance, target, stop = true))
+    # [RDC-D1] Remote listener & provider export administration is in S3.
+    for m in [
+      "list_remote_listeners", "list_provider_exports", "set_remote_listener",
+      "set_provider_export",
+    ]:
+      checkpoint m
+      check e.allows(rcReq(CtlInstance, m))
     # Not in the shell's method set; no event subscription.
-    check not e.allows(rcReq(CtlInstance, "list_remote_listeners"))
+    check not e.allows(rcReq(CtlInstance, "describe_provider", "a"))
+    check not e.allows(rcReq(CtlInstance, "update_permission_settings", "a"))
     check not e.allows(eventReq(CtlInstance, "module_state_changed"))
     e.close()
 
@@ -3466,7 +3474,7 @@ suite "dc.pkg: package-backed modules/declarations, PM-first ordering, allow_run
       check s.recordAutoGrants("i-3", @["g-4"]).isErr
       check still(bad)
 
-  test "[5-8] [IMPL-DECISION G728] S15, decided by the Capability Authority: lcn_call discovers authority and calls issue_grant and revoke_grant only; no other method or caller":
+  test "[5-8] [IMPL-DECISION G728] [RDC-F6] S15, decided by the Capability Authority: lcn_call discovers authority and calls get_grant, issue_grant, list_grants, query_audit, and revoke_grant only; no other method or caller":
     let caInfo = caContractInfo()
     let caRoot = caInfo.commitment.schema_root
     let issueRoot = caInfo.methods["issue_grant"]

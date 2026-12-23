@@ -40,6 +40,7 @@ proc lcnCallDeclaration*(): Result[seq[byte], string] =
           schema_root: @(configurationRoots.schemaRoot),
           schema_subtree_root: @(configurationRoots.subtreeRoot),
         ),
+        live_reconfiguration: Opt.some(true),
       )
     )
   )

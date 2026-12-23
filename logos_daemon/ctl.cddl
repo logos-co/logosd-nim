@@ -46,7 +46,34 @@ lcn.ctl_command =
   lcn.ctl_remove_group_member_command /
   lcn.ctl_stop_group_command /
   lcn.ctl_host_groups_command /
-  lcn.ctl_clear_group_quarantine_command
+  lcn.ctl_clear_group_quarantine_command /
+  lcn.ctl_policy_show_command /
+  lcn.ctl_policy_revision_command /
+  lcn.ctl_policy_replace_command /
+  lcn.ctl_policy_add_rule_command /
+  lcn.ctl_policy_remove_rule_command /
+  lcn.ctl_persist_remote_listener_command /
+  lcn.ctl_persist_remote_export_command /
+  lcn.ctl_set_open_admission_command /
+  lcn.ctl_open_admission_status_command /
+  lcn.ctl_remote_trust_show_command /
+  lcn.ctl_package_trust_show_command /
+  lcn.ctl_facade_ls_command /
+  lcn.ctl_facade_add_command /
+  lcn.ctl_facade_remove_command /
+  lcn.ctl_remote_node_ls_command /
+  lcn.ctl_remote_node_add_command /
+  lcn.ctl_remote_node_remove_command /
+  lcn.ctl_group_create_command /
+  lcn.ctl_group_delete_command /
+  lcn.ctl_group_set_controls_command /
+  lcn.ctl_group_set_recovery_command /
+  lcn.ctl_orchestration_show_command /
+  lcn.ctl_orchestration_update_command /
+  lcn.ctl_routing_set_command /
+  lcn.ctl_ordering_set_command /
+  lcn.ctl_stop_deadline_set_command /
+  lcn.ctl_register_declaration_command
 
 lcn.ctl_info_command = { op: "daemon-info" }
 
@@ -199,6 +226,142 @@ lcn.ctl_clear_group_quarantine_command = {
   ? instance: tstr .size (1..128),
 }
 
+; Live Capability Authority policy management (Phase 2; SPEC CA §8).
+; All mutators operate strictly on operator policy rules and always recompose
+; mandatory system rules S1-S22 + deny guards before validating, persisting
+; atomically under the daemon-config BLAKE3 conflict guard, and calling
+; runtimeReplacePolicy.
+lcn.ctl_policy_show_command = { op: "policy-show" }
+
+lcn.ctl_policy_revision_command = { op: "policy-revision" }
+
+lcn.ctl_policy_replace_command = {
+  op: "policy-replace",
+  rules_cbor: bstr .size (1..16777216),
+  ? decision_validity_ms: uint64,
+  ? remote_use_decision_ttl_ms: uint64,
+  ? clear_decision_validity: bool,
+  ? clear_remote_use_ttl: bool,
+}
+
+lcn.ctl_policy_add_rule_command = {
+  op: "policy-add-rule",
+  rule_cbor: bstr .size (1..1048576),
+}
+
+lcn.ctl_policy_remove_rule_command = {
+  op: "policy-remove-rule",
+  ? index: uint32,
+  ? rule_cbor: bstr .size (1..1048576),
+}
+
+; [RDC-F2] Persisting live remote listener / provider export changes into
+; daemon-config.cbor while updating ExposureSink digests & reconciling
+; state/remote-exposure.cbor.
+lcn.ctl_persist_remote_listener_command = {
+  op: "persist-remote-listener",
+  record_cbor: bstr .size (1..65536),
+}
+
+lcn.ctl_persist_remote_export_command = {
+  op: "persist-remote-export",
+  record_cbor: bstr .size (1..65536),
+}
+
+; [SPEC RUNTIME §9.3.9 l.2901-2904] Live Open Admission runtime-wide switch.
+lcn.ctl_set_open_admission_command = {
+  op: "set-open-admission",
+  enabled: bool,
+}
+
+lcn.ctl_open_admission_status_command = { op: "open-admission-status" }
+
+; Live trust state reads for auto-online logosctl mutators.
+lcn.ctl_remote_trust_show_command = { op: "remote-trust-show" }
+
+lcn.ctl_package_trust_show_command = { op: "package-trust-show" }
+
+; [SPEC RUNTIME §9.3.10; RDC-F5] Live remote-module facades.
+lcn.ctl_facade_ls_command = { op: "facade-ls" }
+
+lcn.ctl_facade_add_command = {
+  op: "facade-add",
+  facade_cbor: bstr .size (1..65536),
+}
+
+lcn.ctl_facade_remove_command = {
+  op: "facade-remove",
+  provider: tstr .size (1..128),
+}
+
+; Live lcn_call remote client nodes (persisted to daemon-config.cbor and
+; pushed live to lcn_call without weakening S8).
+lcn.ctl_remote_node_ls_command = { op: "remote-node-ls" }
+
+lcn.ctl_remote_node_add_command = {
+  op: "remote-node-add",
+  node_cbor: bstr .size (1..65536),
+}
+
+lcn.ctl_remote_node_remove_command = {
+  op: "remote-node-remove",
+  name: tstr .size (1..63),
+}
+
+; [AMEND RUNTIME §5.3; AMEND LOADER §6.1; RDC-F5] Live host group lifecycle.
+lcn.ctl_group_create_command = {
+  op: "group-create",
+  group_cbor: bstr .size (1..1048576),
+}
+
+lcn.ctl_group_delete_command = {
+  op: "group-delete",
+  group: tstr .size (1..128),
+}
+
+lcn.ctl_group_set_controls_command = {
+  op: "group-set-controls",
+  group: tstr .size (1..128),
+  controls: [* lcn.ctl_permission_setting],
+}
+
+lcn.ctl_group_set_recovery_command = {
+  op: "group-set-recovery",
+  group: tstr .size (1..128),
+  recovery_cbor: bstr .size (1..65536),
+}
+
+; [RDC-F5] Live orchestration settings update (keeps S5 raw RC denial intact).
+lcn.ctl_orchestration_show_command = { op: "orchestration-show" }
+
+lcn.ctl_orchestration_update_command = {
+  op: "orchestration-update",
+  orchestration_cbor: bstr .size (1..1048576),
+}
+
+; [RDC-F5] Live routing, ordering, stop deadlines, and declaration registration.
+lcn.ctl_routing_set_command = {
+  op: "routing-set",
+  routing_cbor: bstr .size (1..1048576),
+}
+
+lcn.ctl_ordering_set_command = {
+  op: "ordering-set",
+  ordering_cbor: bstr .size (1..1048576),
+}
+
+lcn.ctl_stop_deadline_set_command = {
+  op: "stop-deadline-set",
+  ? module: tstr .size (1..64),
+  ? instance: tstr .size (1..128),
+  ? deadline_ms: uint64,
+}
+
+lcn.ctl_register_declaration_command = {
+  op: "register-declaration",
+  declaration_cbor: bstr .size (1..4194304),
+}
+
 lcn.ctl_rc_command = {
   op: "rc",
   method: lcn.ctl_method,
@@ -211,7 +374,9 @@ lcn.ctl_method = "get_self" / "list_modules" / "list_routes" / "get_readiness" /
   "update_permission_settings" / "get_configuration_schema" /
   "get_configuration_summary" / "get_configuration" / "update_configuration" /
   "apply_configuration" / "create_module" / "start_module" / "stop_module" /
-  "recover_module" / "retire_module" / "shutdown_runtime"
+  "recover_module" / "retire_module" / "shutdown_runtime" /
+  "list_remote_listeners" / "list_provider_exports" / "set_remote_listener" /
+  "set_provider_export"
 
 lcn.ctl_reply = {
   protocol: "logos-core-nim.ctl.v1",
@@ -448,4 +613,64 @@ lcn.ctl_clear_group_quarantine_result = {
   group: tstr .size (1..128),
   cleared: uint32,
   exhausted_reset: bool,
+}
+
+lcn.ctl_policy_show_result = {
+  kind: "allow-all" / "capability-authority",
+  ? source: tstr .size (1..128),
+  ? policy_revision: uint64,
+  ? decision_validity_ms: uint64,
+  ? remote_use_decision_ttl_ms: uint64,
+  rules_cbor: bstr,
+}
+
+lcn.ctl_policy_revision_result = {
+  policy_revision: uint64,
+}
+
+lcn.ctl_policy_mutate_result = {
+  previous_revision: uint64,
+  policy_revision: uint64,
+  rules: uint32,
+}
+
+lcn.ctl_open_admission_status_result = {
+  enabled: bool,
+}
+
+lcn.ctl_trust_show_result = {
+  trust_cbor: bstr,
+}
+
+lcn.ctl_facade_ls_result = {
+  facades_cbor: bstr,
+}
+
+lcn.ctl_facade_mutate_result = {
+  provider: tstr .size (1..128),
+  count: uint32,
+}
+
+lcn.ctl_remote_node_ls_result = {
+  nodes_cbor: bstr,
+}
+
+lcn.ctl_remote_node_mutate_result = {
+  name: tstr .size (1..63),
+  count: uint32,
+  live_pushed: bool,
+}
+
+lcn.ctl_group_mutate_result = {
+  group: tstr .size (1..128),
+  runtime_group_revision: uint64,
+  restart_required: bool,
+}
+
+lcn.ctl_orchestration_result = {
+  orchestration_cbor: bstr,
+}
+
+lcn.ctl_count_result = {
+  count: uint32,
 }

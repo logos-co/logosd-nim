@@ -67,14 +67,14 @@ from logos_core/permissions import HostAmbient, HostAmbientConstraints, ProfileV
 from logos_core/runtime/host import
   runtimeSetHostProgram, runtimeSetHostChannel, runtimeRemoveHostChannel,
   runtimeSetResourceFolder, runtimeUpdateHostGroup, runtimeHostGroupStatus,
-  runtimeForceStopHostGroup
+  runtimeForceStopHostGroup, runtimeInvalidatePackageTrust
 from logos_core/runtime/plumbing import
   EngineError, InstanceHandoffInfo, isValidHostChannelName, HostGroupLiveStatus,
   ModuleState
 import
   ./[
-    config, ctlwire, grouprecovery, hostgroups, hoststats, logging, logosctl_kit,
-    moduleinstall, packagepins, pmreload, preparing, remoteside,
+    config, ctlwire, grouprecovery, hostgroups, hoststats, liveconfig, logging,
+    logosctl_kit, moduleinstall, packagepins, pmreload, preparing, remoteside,
   ]
 import ./ui_views/[pairs, uiresource, viewsettings]
 
@@ -160,6 +160,7 @@ var
   groupRecoveryRef: Atomic[pointer]
   pmReloaderRef: Atomic[pointer]
   remoteTrustReloaderRef: Atomic[pointer]
+  liveConfigManagerRef: Atomic[pointer]
 
 initLock(handoffLock)
 
@@ -212,6 +213,15 @@ proc clearPmReloader*() =
 
 proc currentPmReloader(): PmReloader =
   cast[PmReloader](pmReloaderRef.load)
+
+proc setLiveConfigManager*(mgr: LiveConfigManager) =
+  liveConfigManagerRef.store(cast[pointer](mgr))
+
+proc clearLiveConfigManager*() =
+  liveConfigManagerRef.store(nil)
+
+proc currentLiveConfigManager*(): LiveConfigManager =
+  cast[LiveConfigManager](liveConfigManagerRef.load)
 
 proc setRemoteTrustReloader*(rel: RemoteTrustReloader) =
   ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7; D33] logosd's online remote trust reloader handoff.
@@ -3628,7 +3638,9 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
         outcome = $code
       else:
         let p = plan.get
-        # 1. Unload package_manager before persisting any disk state.
+        # 1. [RDC-F3] Unload package_manager BEFORE calling
+        #    runtimeInvalidatePackageTrust or persisting disk state so no
+        #    concurrent handoff can race.
         let stopped = stopPmToUnloaded(s)
         if stopped.isErr:
           let (code, msg) = stopped.error
@@ -3637,75 +3649,88 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
           )
           outcome = $code
         else:
-          # 2. Persist trust.cbor only after unloaded; the mark comes after the
-          #    swap (Fable's replaceProtected review, finding 4).
-          let persisted = persistTrustPlan(rel, p)
-          if persisted.isErr:
-            let (code, msg) = persisted.error
+          # 2. [RDC-F3] Invalidate withdrawn package signers on the Runtime
+          #    engine thread (clears activeSigner, stops unadmitted D32 group
+          #    members, revokes signer-dependent executions & routes).
+          let inv = runtimeInvalidatePackageTrust(rel.rtOf, p.trustBytes)
+          if inv.isErr:
             result = rcErrorReply(
               s.production,
-              uint8(ord(code)),
-              Opt.some(failedReload(s, msg)),
+              uint8(ord(inv.error.code)),
+              Opt.some(failedReload(s, inv.error.message)),
               Opt.none(seq[byte]),
             )
-            outcome = $code
+            outcome = $inv.error.code
           else:
-            # 3. Swap protected input; put the previous trust.cbor back if the swap fails.
-            let applied = applyProtectedInput(rel, p.pmInputBytes)
-            if applied.isErr:
-              var note = ""
-              rollbackTrustPlan(rel, p).isOkOr:
-                note =
-                  "; trust.cbor could not be put back (" & error &
-                  "): the file on disk is revision " & $p.revision &
-                  ", which the next start applies, and online reloads are refused until then"
-              let (code, msg) = applied.error
+            # 3. Persist trust.cbor only after unloaded and invalidated; the
+            #    mark comes after the swap (Fable's replaceProtected review, finding 4).
+            let persisted = persistTrustPlan(rel, p)
+            if persisted.isErr:
+              let (code, msg) = persisted.error
               result = rcErrorReply(
                 s.production,
                 uint8(ord(code)),
-                Opt.some(failedReload(s, msg & note)),
+                Opt.some(failedReload(s, msg)),
                 Opt.none(seq[byte]),
               )
               outcome = $code
             else:
-              # 4. Commit in-memory state immediately after protected input swap succeeds,
-              #    before restarting package_manager so a start error never wedges retries.
-              commitTrustReload(rel, p.trustBytes, p.pmInputBytes)
-              withLock s.lock:
-                s.trustRevision = p.revision
-              # 5. Advance the mark. A failure leaves a newer file with an older
-              #    mark, which the next start accepts as an advance.
-              markTrustPlan(rel, p).isOkOr:
-                logInfo(
-                  "logosctl: reload-package-trust: revision " & $p.revision &
-                    " is in force, but trust-mark.cbor was not advanced (" & error &
-                    "); the next start advances it"
-                )
-              let started = startPmToReady(s)
-              if started.isErr:
-                let (code, msg) = started.error
+              # 4. Swap protected input; put the previous trust.cbor back if the swap fails.
+              let applied = applyProtectedInput(rel, p.pmInputBytes)
+              if applied.isErr:
+                var note = ""
+                rollbackTrustPlan(rel, p).isOkOr:
+                  note =
+                    "; trust.cbor could not be put back (" & error &
+                    "): the file on disk is revision " & $p.revision &
+                    ", which the next start applies, and online reloads are refused until then"
+                let (code, msg) = applied.error
                 result = rcErrorReply(
-                  s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+                  s.production,
+                  uint8(ord(code)),
+                  Opt.some(failedReload(s, msg & note)),
+                  Opt.none(seq[byte]),
                 )
                 outcome = $code
               else:
-                let enc =
-                  LcnCtlReloadTrustResult(
-                    previous_revision: p.previousRevision,
-                    revision: p.revision,
-                    anchors: p.anchors,
-                  ).encode
-                if enc.isOk:
-                  result = okReply(s.production, Opt.some(enc.get))
-                  outcome = "ok"
-                else:
-                  result = rcErrorReply(
-                    s.production,
-                    uint8(ord(ecModule)),
-                    Opt.some(enc.error),
-                    Opt.none(seq[byte]),
+                # 5. Commit in-memory state immediately after protected input swap succeeds,
+                #    before restarting package_manager so a start error never wedges retries.
+                commitTrustReload(rel, p.trustBytes, p.pmInputBytes)
+                withLock s.lock:
+                  s.trustRevision = p.revision
+                # 6. Advance the mark. A failure leaves a newer file with an older
+                #    mark, which the next start accepts as an advance.
+                markTrustPlan(rel, p).isOkOr:
+                  logInfo(
+                    "logosctl: reload-package-trust: revision " & $p.revision &
+                      " is in force, but trust-mark.cbor was not advanced (" & error &
+                      "); the next start advances it"
                   )
-                  outcome = $ecModule
+                let started = startPmToReady(s)
+                if started.isErr:
+                  let (code, msg) = started.error
+                  result = rcErrorReply(
+                    s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+                  )
+                  outcome = $code
+                else:
+                  let enc =
+                    LcnCtlReloadTrustResult(
+                      previous_revision: p.previousRevision,
+                      revision: p.revision,
+                      anchors: p.anchors,
+                    ).encode
+                  if enc.isOk:
+                    result = okReply(s.production, Opt.some(enc.get))
+                    outcome = "ok"
+                  else:
+                    result = rcErrorReply(
+                      s.production,
+                      uint8(ord(ecModule)),
+                      Opt.some(enc.error),
+                      Opt.none(seq[byte]),
+                    )
+                    outcome = $ecModule
   of LcnCtlCommandKind.lcn_Ctl_reload_catalog_command:
     let rcCmd = m.command.arm_lcn_Ctl_reload_catalog_command
     what = "reload-package-catalog"
@@ -3722,7 +3747,18 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
       lockReloader(rel)
       defer:
         unlockReloader(rel)
-      let plan = prepareCatalogReload(rel, rcCmd.storage, rcCmd.`object`, rcCmd.digest)
+      let liveMgr = currentLiveConfigManager()
+      # [RDC-P2-B3] Lock order: PmReloader.lock -> LiveConfigManager.lock.
+      lockLiveConfig(liveMgr)
+      defer:
+        unlockLiveConfig(liveMgr)
+      let plan = prepareCatalogReload(
+        rel,
+        rcCmd.storage,
+        rcCmd.`object`,
+        rcCmd.digest,
+        currentConfigDigestUnlocked(liveMgr),
+      )
       if plan.isErr:
         let (code, msg) = plan.error
         result = rcErrorReply(
@@ -3752,14 +3788,16 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
             )
             outcome = $code
           else:
+            recordExternalConfigWriteUnlocked(liveMgr, p.nextConfigBytes)
             # 3. Swap protected input; roll back daemon-config.cbor if swap fails.
             let applied = applyProtectedInput(rel, p.pmInputBytes)
             if applied.isErr:
               var note = ""
-              rollbackCatalogPlan(rel, p).isOkOr:
+              if rollbackCatalogPlan(rel, p).isOk:
+                recordExternalConfigWriteUnlocked(liveMgr, p.prevConfigBytes)
+              else:
                 note =
-                  "; daemon-config.cbor could not be put back (" & error &
-                  "): it names the new catalog pin, which the next start applies"
+                  "; daemon-config.cbor could not be put back: it names the new catalog pin, which the next start applies"
               let (code, msg) = applied.error
               result = rcErrorReply(
                 s.production,
@@ -4042,6 +4080,613 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
         outcome = $ecModule
     else:
       let (code, msg) = qr.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_policy_show_command:
+    what = "policy-show"
+    let r = policyShow(currentLiveConfigManager())
+    if r.isOk:
+      let info = r.get
+      let kindChoice =
+        if info.kind == "allow-all":
+          LcnCtlPolicyShowResultKindChoice(
+            kind: LcnCtlPolicyShowResultKindChoiceKind.Allow_all
+          )
+        else:
+          LcnCtlPolicyShowResultKindChoice(
+            kind: LcnCtlPolicyShowResultKindChoiceKind.Capability_authority
+          )
+      let enc =
+        LcnCtlPolicyShowResult(
+          kind: kindChoice,
+          source: info.source,
+          policy_revision: info.policyRevision,
+          decision_validity_ms: info.decisionValidityMs,
+          remote_use_decision_ttl_ms: info.remoteUseDecisionTtlMs,
+          rules_cbor: info.rulesCbor,
+        ).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_policy_revision_command:
+    what = "policy-revision"
+    let r = policyRevision(currentLiveConfigManager())
+    if r.isOk:
+      let enc = LcnCtlPolicyRevisionResult(policy_revision: r.get).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_policy_replace_command:
+    let pc = m.command.arm_lcn_Ctl_policy_replace_command
+    what = "policy-replace"
+    let r = policyReplace(
+      currentLiveConfigManager(),
+      pc.rules_cbor,
+      pc.decision_validity_ms,
+      pc.remote_use_decision_ttl_ms,
+      pc.clear_decision_validity.get(false),
+      pc.clear_remote_use_ttl.get(false),
+    )
+    if r.isOk:
+      let info = r.get
+      let enc =
+        LcnCtlPolicyMutateResult(
+          previous_revision: info.previousRevision,
+          policy_revision: info.policyRevision,
+          rules: info.rules,
+        ).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_policy_add_rule_command:
+    let pc = m.command.arm_lcn_Ctl_policy_add_rule_command
+    what = "policy-add-rule"
+    let r = policyAddRule(currentLiveConfigManager(), pc.rule_cbor)
+    if r.isOk:
+      let info = r.get
+      let enc =
+        LcnCtlPolicyMutateResult(
+          previous_revision: info.previousRevision,
+          policy_revision: info.policyRevision,
+          rules: info.rules,
+        ).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_policy_remove_rule_command:
+    let pc = m.command.arm_lcn_Ctl_policy_remove_rule_command
+    what = "policy-remove-rule"
+    let r = policyRemoveRule(currentLiveConfigManager(), pc.index, pc.rule_cbor)
+    if r.isOk:
+      let info = r.get
+      let enc =
+        LcnCtlPolicyMutateResult(
+          previous_revision: info.previousRevision,
+          policy_revision: info.policyRevision,
+          rules: info.rules,
+        ).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_persist_remote_listener_command:
+    let lc = m.command.arm_lcn_Ctl_persist_remote_listener_command
+    what = "persist-remote-listener"
+    let r = persistRemoteListener(currentLiveConfigManager(), lc.record_cbor)
+    if r.isOk:
+      let enc = LcnCtlCountResult(count: r.get).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_persist_remote_export_command:
+    let ec = m.command.arm_lcn_Ctl_persist_remote_export_command
+    what = "persist-remote-export"
+    let r = persistRemoteExport(currentLiveConfigManager(), ec.record_cbor)
+    if r.isOk:
+      let enc = LcnCtlCountResult(count: r.get).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_set_open_admission_command:
+    let oa = m.command.arm_lcn_Ctl_set_open_admission_command
+    what = "set-open-admission"
+    let r = setOpenAdmission(currentLiveConfigManager(), oa.enabled)
+    if r.isOk:
+      let enc = LcnCtlOpenAdmissionStatusResult(enabled: r.get).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_open_admission_status_command:
+    what = "open-admission-status"
+    let r = openAdmissionStatus(currentLiveConfigManager())
+    if r.isOk:
+      let enc = LcnCtlOpenAdmissionStatusResult(enabled: r.get).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_remote_trust_show_command:
+    what = "remote-trust-show"
+    let r = currentRemoteTrustCbor(currentRemoteTrustReloader())
+    if r.isOk:
+      let enc = LcnCtlTrustShowResult(trust_cbor: r.get).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_package_trust_show_command:
+    what = "package-trust-show"
+    let r = currentTrustCbor(currentPmReloader())
+    if r.isOk:
+      let enc = LcnCtlTrustShowResult(trust_cbor: r.get).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_facade_ls_command:
+    what = "facade-ls"
+    let r = facadeList(currentLiveConfigManager())
+    if r.isOk:
+      let enc = LcnCtlFacadeLsResult(facades_cbor: r.get).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_facade_add_command:
+    let fc = m.command.arm_lcn_Ctl_facade_add_command
+    what = "facade-add"
+    let r = facadeAdd(currentLiveConfigManager(), fc.facade_cbor)
+    if r.isOk:
+      let (prov, cnt) = r.get
+      let enc = LcnCtlFacadeMutateResult(provider: prov, count: cnt).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_facade_remove_command:
+    let fc = m.command.arm_lcn_Ctl_facade_remove_command
+    what = "facade-remove"
+    let r = facadeRemove(currentLiveConfigManager(), fc.provider)
+    if r.isOk:
+      let (prov, cnt) = r.get
+      let enc = LcnCtlFacadeMutateResult(provider: prov, count: cnt).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_remote_node_ls_command:
+    what = "remote-node-ls"
+    let r = remoteNodeList(currentLiveConfigManager())
+    if r.isOk:
+      let enc = LcnCtlRemoteNodeLsResult(nodes_cbor: r.get).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_remote_node_add_command:
+    let nc = m.command.arm_lcn_Ctl_remote_node_add_command
+    what = "remote-node-add"
+    let r = remoteNodeAdd(currentLiveConfigManager(), nc.node_cbor)
+    if r.isOk:
+      let (nm, cnt, pushed) = r.get
+      let enc =
+        LcnCtlRemoteNodeMutateResult(name: nm, count: cnt, live_pushed: pushed).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_remote_node_remove_command:
+    let nc = m.command.arm_lcn_Ctl_remote_node_remove_command
+    what = "remote-node-remove"
+    let r = remoteNodeRemove(currentLiveConfigManager(), nc.name)
+    if r.isOk:
+      let (nm, cnt, pushed) = r.get
+      let enc =
+        LcnCtlRemoteNodeMutateResult(name: nm, count: cnt, live_pushed: pushed).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_group_create_command:
+    let gc = m.command.arm_lcn_Ctl_group_create_command
+    what = "group-create"
+    let r = groupCreate(currentLiveConfigManager(), gc.group_cbor)
+    if r.isOk:
+      let info = r.get
+      let enc =
+        LcnCtlGroupMutateResult(
+          group: info.group,
+          runtime_group_revision: info.runtimeGroupRevision,
+          restart_required: info.restartRequired,
+        ).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_group_delete_command:
+    let gc = m.command.arm_lcn_Ctl_group_delete_command
+    what = "group-delete"
+    let r = groupDelete(currentLiveConfigManager(), gc.group)
+    if r.isOk:
+      let info = r.get
+      let enc =
+        LcnCtlGroupMutateResult(
+          group: info.group,
+          runtime_group_revision: info.runtimeGroupRevision,
+          restart_required: info.restartRequired,
+        ).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_group_set_controls_command:
+    let gc = m.command.arm_lcn_Ctl_group_set_controls_command
+    what = "group-set-controls"
+    let r = groupSetControls(currentLiveConfigManager(), gc.group, gc.controls)
+    if r.isOk:
+      let info = r.get
+      let enc =
+        LcnCtlGroupMutateResult(
+          group: info.group,
+          runtime_group_revision: info.runtimeGroupRevision,
+          restart_required: info.restartRequired,
+        ).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_group_set_recovery_command:
+    let gc = m.command.arm_lcn_Ctl_group_set_recovery_command
+    what = "group-set-recovery"
+    let r = groupSetRecovery(currentLiveConfigManager(), gc.group, gc.recovery_cbor)
+    if r.isOk:
+      let info = r.get
+      let enc =
+        LcnCtlGroupMutateResult(
+          group: info.group,
+          runtime_group_revision: info.runtimeGroupRevision,
+          restart_required: info.restartRequired,
+        ).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_orchestration_show_command:
+    what = "orchestration-show"
+    let r = orchestrationShow(currentLiveConfigManager())
+    if r.isOk:
+      let enc = LcnCtlOrchestrationResult(orchestration_cbor: r.get).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_orchestration_update_command:
+    let oc = m.command.arm_lcn_Ctl_orchestration_update_command
+    what = "orchestration-update"
+    let r = orchestrationUpdate(currentLiveConfigManager(), oc.orchestration_cbor)
+    if r.isOk:
+      let enc = LcnCtlOrchestrationResult(orchestration_cbor: r.get).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_routing_set_command:
+    let rc = m.command.arm_lcn_Ctl_routing_set_command
+    what = "routing-set"
+    let r = routingSet(currentLiveConfigManager(), rc.routing_cbor)
+    if r.isOk:
+      let enc = LcnCtlCountResult(count: r.get).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_ordering_set_command:
+    let oc = m.command.arm_lcn_Ctl_ordering_set_command
+    what = "ordering-set"
+    let r = orderingSet(currentLiveConfigManager(), oc.ordering_cbor)
+    if r.isOk:
+      let enc = LcnCtlCountResult(count: r.get).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_stop_deadline_set_command:
+    let sc = m.command.arm_lcn_Ctl_stop_deadline_set_command
+    what = "stop-deadline-set"
+    let r = stopDeadlineSet(
+      currentLiveConfigManager(), sc.module, sc.instance, sc.deadline_ms
+    )
+    if r.isOk:
+      let enc = LcnCtlCountResult(count: r.get).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
+      result = rcErrorReply(
+        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+      )
+      outcome = $code
+  of LcnCtlCommandKind.lcn_Ctl_register_declaration_command:
+    let dc = m.command.arm_lcn_Ctl_register_declaration_command
+    what = "register-declaration"
+    let r = registerDeclaration(currentLiveConfigManager(), dc.declaration_cbor)
+    if r.isOk:
+      let enc = LcnCtlCountResult(count: r.get).encode
+      if enc.isOk:
+        result = okReply(s.production, Opt.some(enc.get))
+        outcome = "ok"
+      else:
+        result = rcErrorReply(
+          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+        )
+        outcome = $ecModule
+    else:
+      let (code, msg) = r.error
       result = rcErrorReply(
         s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
       )
@@ -4331,6 +4976,17 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
         )
         outcome = $ecModule
       else:
+        if o.code == ecOk and
+            kind in {LcnCtlMethodKind.Start_module, LcnCtlMethodKind.Recover_module}:
+          let pv = decodeCbor(rc.params)
+          if pv.isOk and pv.get.kind == ckMap:
+            let mv = pv.get.lookup("module")
+            let iv = pv.get.lookup("instance")
+            let isCli =
+              (mv.isSome and mv.get.kind == ckText and mv.get.text == CliModule) or
+              (iv.isSome and iv.get.kind == ckText and iv.get.text == CliInstance)
+            if isCli:
+              syncLiveNodesOnCliStart(currentLiveConfigManager())
         result = replyOf(s, o)
         outcome = $o.code
     if pairing:

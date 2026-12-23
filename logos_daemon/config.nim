@@ -78,11 +78,13 @@ const
     "get_self", "list_modules", "list_routes", "get_readiness", "get_execution_summary",
     "get_permission_settings", "get_configuration_schema", "get_configuration_summary",
     "get_configuration", "update_configuration", "apply_configuration", "create_module",
-    "start_module", "stop_module", "recover_module", "retire_module", "shutdown_runtime",
+    "start_module", "stop_module", "recover_module", "retire_module",
+    "shutdown_runtime", "list_remote_listeners", "list_provider_exports",
+    "set_remote_listener", "set_provider_export",
   ]
-    ## [D13(a); decision 9; G296] what S3 lets the logosctl instance call: every
-    ## method of its socket but `update_permission_settings`, which an operator
-    ## rule must allow (G729)
+    ## [D13(a); decision 9; G296; RDC-D1] what S3 lets the logosctl instance call:
+    ## every method of its socket but `update_permission_settings`, which an
+    ## operator rule must allow (G729)
   DefaultWorkers* = 4
   MaxWorkers* = 32
   DefaultIdleTimeoutMs* = 30_000

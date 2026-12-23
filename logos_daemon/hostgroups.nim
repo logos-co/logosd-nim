@@ -635,13 +635,19 @@ proc defaultStopDeadlineMsOf*(mgr: HostGroupManager): uint32 =
 
 proc configuredModulesOf*(mgr: HostGroupManager): HashSet[string] =
   if mgr != nil:
-    decodeTextSet(bytesOf(mgr.configuredModulesCbor))
+    var raw: seq[byte]
+    withLock mgr.snapshotLock:
+      raw = bytesOf(mgr.configuredModulesCbor)
+    decodeTextSet(raw)
   else:
     initHashSet[string]()
 
 proc groupConfigs*(mgr: HostGroupManager): seq[HostGroupSettings] =
   if mgr != nil:
-    decodeGroupConfigs(bytesOf(mgr.groupsConfigCbor))
+    var raw: seq[byte]
+    withLock mgr.snapshotLock:
+      raw = bytesOf(mgr.groupsConfigCbor)
+    decodeGroupConfigs(raw)
   else:
     newSeq[HostGroupSettings]()
 
@@ -655,13 +661,45 @@ proc refreshSnapshot*(mgr: HostGroupManager, doc: LcnHostGroupsStore) =
   ## Updates leaf snapshots under `snapshotLock`. Caller holds `groupLock`.
   if mgr == nil:
     return
-  let groups = decodeGroupConfigs(bytesOf(mgr.groupsConfigCbor))
+  let groups = mgr.groupConfigs()
   let (admittedEnc, signersEnc) = computeSnapshotBuffers(groups, doc)
   withLock mgr.snapshotLock:
     freeBuf(mgr.admittedModsCbor)
     mgr.admittedModsCbor = allocBuf(admittedEnc)
     freeBuf(mgr.groupHostProgSignersCbor)
     mgr.groupHostProgSignersCbor = allocBuf(signersEnc)
+
+proc updateGroupConfigs*(
+    mgr: HostGroupManager, groups: openArray[HostGroupSettings], doc: LcnHostGroupsStore
+) =
+  ## [RDC-F5] Refreshes configured host groups and all leaf snapshots under
+  ## `snapshotLock`. Caller holds `groupLock`.
+  if mgr == nil:
+    return
+  var groupNameSet = initHashSet[string]()
+  for g in groups:
+    groupNameSet.incl(g.name)
+  let groupsEnc = encodeGroupConfigs(groups)
+  let namesEnc = encodeTextSet(groupNameSet)
+  let (admittedEnc, signersEnc) = computeSnapshotBuffers(groups, doc)
+  withLock mgr.snapshotLock:
+    freeBuf(mgr.groupsConfigCbor)
+    mgr.groupsConfigCbor = allocBuf(groupsEnc)
+    freeBuf(mgr.groupNamesCbor)
+    mgr.groupNamesCbor = allocBuf(namesEnc)
+    freeBuf(mgr.admittedModsCbor)
+    mgr.admittedModsCbor = allocBuf(admittedEnc)
+    freeBuf(mgr.groupHostProgSignersCbor)
+    mgr.groupHostProgSignersCbor = allocBuf(signersEnc)
+
+proc updateConfiguredModules*(mgr: HostGroupManager, mods: HashSet[string]) =
+  ## Refreshes `configuredModulesCbor` after live declaration/facade updates.
+  if mgr == nil:
+    return
+  let enc = encodeTextSet(mods)
+  withLock mgr.snapshotLock:
+    freeBuf(mgr.configuredModulesCbor)
+    mgr.configuredModulesCbor = allocBuf(enc)
 
 proc isModuleAdmitted*(mgr: HostGroupManager, module: string): Opt[string] =
   ## Leaf read under `snapshotLock`: returns the host group name if `module`

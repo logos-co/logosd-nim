@@ -271,7 +271,7 @@ proc lcnCallKitParts(): Result[(ContractSet, KitOptions), string] =
         KitOptions(
           importPrefix: SdkImportRoot,
           configuration:
-            Opt.some(KitConfiguration(set: cfg, root: lcnCallConfigRoot, live: false)),
+            Opt.some(KitConfiguration(set: cfg, root: lcnCallConfigRoot, live: true)),
         ),
       )
     )
