@@ -57,7 +57,11 @@ proc exportStored*(s: Session, seqNo: uint64): Result[seq[byte], ExportFailure] 
     key.clear()
     return err(failure(error))
   key.clear()
-  let container = signer.exportRecord(found.get.record.record)
+  let container = signer.exportRecord(
+    found.get.record.record,
+    commonSchema = found.get.header.common_schema,
+    authoritySchemaRoot = found.get.header.authority_schema_root,
+  )
   signer.clear()
   if container.isErr:
     return err(failure(container.error))

@@ -40,7 +40,7 @@ import std/[os, strutils, times]
 import results
 import logos_sdk_common/base/wipe
 import logos_core/durable
-import logos_core/transport/tls/[p256, x509]
+import logos_core/transport/tls/[mldsa65, x509]
 import ./[remote_trust_types, remotetrust, session]
 
 when defined(posix):
@@ -59,13 +59,13 @@ const
   KeyName* = "key.p8"
   CertName* = "cert.der"
   PeerName* = "peer.cbor"
-  PeerFormat* = "logos-core-nim.remote-peer.v1"
+  PeerFormat* = "logos-core-nim.remote-peer.v2"
   DefaultValidityDays* = 3650 ## [IMPL; B2's "long validity"] ten years
   MaxValidityDays* = 36500
   ClockSkewSeconds* = 300
     ## [IMPL] notBefore is this much before now, so a peer whose clock is a
     ## little behind accepts a credential made just now
-  MaxKeyBytes = 1024
+  MaxKeyBytes = 16384
   MaxCertBytes = 16384
   MaxPeerBytes = 65536
   KeyUsage = "critical,digitalSignature"
@@ -143,6 +143,8 @@ proc readCredential*(dir: string): Result[CredentialInfo, string] =
   if not ?protectedFile(dir / KeyName):
     return err("there is no " & where & "/" & KeyName)
   let info = ?readCertificate(cert)
+  if not info.keyIsMlDsa65 or not info.sigIsMlDsa65:
+    return err(where & "/" & CertName & " is not an ML-DSA-65 certificate (Owner A3)")
   let peer = ?decodePeer(peerBytes)
   let id = anchorIdOf(cert)
   if peer.anchor.id != id or peer.anchor.certificate != cert:
@@ -168,11 +170,11 @@ proc readCredential*(dir: string): Result[CredentialInfo, string] =
     )
   )
 
-proc loadCredentialKey*(dir: string): Result[P256Key, string] =
-  ## [G409, G410] The private key of the credential in `dir`, for logosd's
-  ## signing service or the key holder: `key.p8`, a protected regular file
-  ## (never a link), one PKCS#8 P-256 key, whose public key is the
-  ## certificate's. The bytes read are wiped.
+proc loadCredentialKey*(dir: string): Result[MlDsa65Key, string] =
+  ## [G409, G410; D33; Owner A3] The private key of the credential in `dir`, for
+  ## logosd's signing service or the key holder: `key.p8`, a protected regular
+  ## file (never a link), one PKCS#8 ML-DSA-65 key, whose public key is the
+  ## certificate's. Pre-513c8faa P-256 keys fail closed. The bytes read are wiped.
   let info = ?readCredential(dir)
   var bytes = (?readSessionFile(dir / KeyName, MaxKeyBytes)).valueOr:
     return err("there is no " & dir.extractFilename & "/" & KeyName)
@@ -256,7 +258,11 @@ proc removeCredentialDir(dir: string): Result[void, string] =
   syncDir(dir.parentDir)
 
 proc writeCredential(
-    dir, runtime: string, revision: uint64, days: int, now: int64
+    dir, runtime: string,
+    revision: uint64,
+    days: int,
+    now: int64,
+    profile = TlsTcpProfile,
 ): Result[CredentialInfo, string] =
   if not isRuntimeIdV4(runtime):
     return err(
@@ -267,7 +273,7 @@ proc writeCredential(
     return err("the validity is 1 to " & $MaxValidityDays & " days")
   ?ensurePrivateDir(dir.parentDir)
   ?ensurePrivateDir(dir)
-  let key = ?newP256Key()
+  let key = ?newMlDsa65Key()
   defer:
     key.free()
   let cert = ?selfSignedCertificate(
@@ -282,7 +288,7 @@ proc writeCredential(
   )
   let spki = ?spkiDer(key)
   let id = anchorIdOf(cert)
-  let record = ?activeRecord(runtime, TlsTcpProfile, revision, id, [spki])
+  let record = ?activeRecord(runtime, profile, revision, id, [spki])
   let peer = LcnRemotePeer(
     format: PeerFormat,
     anchor: LcnRemoteAnchor(id: id, certificate: cert),
@@ -301,7 +307,7 @@ proc nowSeconds(): int64 =
   getTime().toUnix
 
 proc newCredential*(
-    s: Session, runtime: string, days = DefaultValidityDays
+    s: Session, runtime: string, days = DefaultValidityDays, profile = TlsTcpProfile
 ): Result[CredentialInfo, string] =
   ## [G409] The session's first credential, enrolled at revision 1. Refused
   ## when it has one: `rotate` replaces a credential.
@@ -310,10 +316,10 @@ proc newCredential*(
     return err(
       "this session has a TLS credential: logosctl remote credential rotate makes the next one"
     )
-  writeCredential(s.credentialDir, runtime, 1, days, nowSeconds())
+  writeCredential(s.credentialDir, runtime, 1, days, nowSeconds(), profile)
 
 proc rotateCredential*(
-    s: Session, runtime: string, days = DefaultValidityDays
+    s: Session, runtime: string, days = DefaultValidityDays, profile = ""
 ): Result[CredentialInfo, string] =
   ## [G409; B2] The next credential, in `credential-next/`, enrolled at the
   ## current record's revision + 1 with the new key alone. Refused while one
@@ -334,7 +340,12 @@ proc rotateCredential*(
   let rev = cur.revisionOf
   if rev == high(uint64):
     return err("the enrollment revision cannot be raised")
-  writeCredential(s.nextCredentialDir, runtime, rev + 1, days, nowSeconds())
+  let effProfile =
+    if profile.len > 0:
+      profile
+    else:
+      keyOf(cur.peer.enrollment).profile
+  writeCredential(s.nextCredentialDir, runtime, rev + 1, days, nowSeconds(), effProfile)
 
 proc rename(src, dst: string): Result[void, string] =
   try:

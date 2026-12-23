@@ -24,15 +24,20 @@
 
 {.push raises: [].}
 
-import std/tables
+import std/[locks, tables]
 import results
-import ./[config, credential, daemon_config_types, remoteexposure, session, signsvc]
+import logos_sdk_common/iface/outcome
+import
+  ./[
+    config, credential, daemon_config_types, remoteexposure, remotetrust, session,
+    signsvc,
+  ]
 import logos_core/runtime/host
 
 when defined(posix):
   import std/[monotimes, os, posix, strutils, times]
   import logos_sdk_common/base/parentwatch
-  import logos_core/transport/tls/p256
+  import logos_core/transport/tls/mldsa65
   import ./logging
 
   # [DECISIONS I147] `runtime/hostspawn.c`'s spawn, through hostsup's declaration, the only one,
@@ -48,7 +53,7 @@ elif defined(windows):
   import logos_sdk_common/base/parentwatch
   import logos_core/transport/io/sock except OsError
   import logos_core/transport/io/winhandoff
-  import logos_core/transport/tls/p256
+  import logos_core/transport/tls/mldsa65
   import ./[logging, winutil]
 
 const
@@ -77,6 +82,83 @@ type
     exposure: ExposureSink ## [G412; Q4] the engine's write of durable disables
 
   RemoteSide* = ptr RemoteSideObj
+
+  RemoteTrustReloaderObj = object
+    lock: Lock
+    rt: ptr LogosRuntimeHandle
+    sessionDir: cstring
+
+  RemoteTrustReloader* = ptr RemoteTrustReloaderObj
+
+proc allocRemoteText(s: string): cstring =
+  let p = cast[ptr UncheckedArray[char]](allocShared0(s.len + 1))
+  if s.len > 0:
+    copyMem(p, unsafeAddr s[0], s.len)
+  cast[cstring](p)
+
+proc newRemoteTrustReloader*(
+    s: Session, rt: ptr LogosRuntimeHandle
+): RemoteTrustReloader =
+  ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7; D33] Online remote trust reloader
+  ## driving `host.runtimeUpdateRemoteTrust`.
+  let rel = cast[RemoteTrustReloader](allocShared0(sizeof(RemoteTrustReloaderObj)))
+  initLock(rel.lock)
+  rel.rt = rt
+  rel.sessionDir = allocRemoteText(s.dir)
+  rel
+
+proc freeRemoteTrustReloader*(rel: RemoteTrustReloader) =
+  if rel == nil:
+    return
+  if rel.sessionDir != nil:
+    deallocShared(rel.sessionDir)
+  deinitLock(rel.lock)
+  deallocShared(rel)
+
+proc reloadRemoteTrust*(
+    rel: RemoteTrustReloader, trustCbor: openArray[byte]
+): Result[
+    tuple[prevRevision, revision: uint64, anchors, records: uint32], (ErrorCode, string)
+] =
+  ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7; D33] Validates `trustCbor`
+  ## (`logos-core-nim.remote-trust.v2`) against the live session's continuity
+  ## mark, commits the new trust file and mark durably before use, and pushes
+  ## the updated snapshot to running listeners/targets via
+  ## `runtimeUpdateRemoteTrust`.
+  if rel == nil or rel.rt == nil:
+    return err((ecNotReady, "remote transport is not enabled in this session"))
+  acquire(rel.lock)
+  defer:
+    release(rel.lock)
+  let s = Session(dir: $rel.sessionDir)
+  let t = decodeRemoteTrust(trustCbor).valueOr:
+    return err((ecInvalidParams, error))
+  checkRemoteTrust(t.file).isOkOr:
+    return err((ecInvalidParams, error))
+  let mark = readRemoteMark(s).valueOr:
+    return err((ecModule, error))
+  let (advance, accepted) = decideRemote(t, mark).valueOr:
+    return err((ecInvalidParams, error))
+  let prevRev = if mark.isSome: mark.get.revision else: 0'u64
+  let snap = snapshotOf(accepted).valueOr:
+    return err((ecInvalidParams, error))
+  let snapBytes = snapshotMessage(snap).encode.valueOr:
+    return err((ecModule, "remote trust snapshot does not encode: " & error))
+  if advance:
+    discard writeRemoteTrustFile(s, t.file).valueOr:
+      return err((ecModule, "cannot write remote/trust.cbor: " & error))
+    writeRemoteMark(s, accepted, t.digest).isOkOr:
+      return err((ecModule, "cannot commit remote-trust-mark.cbor: " & error))
+  runtimeUpdateRemoteTrust(rel.rt, snapBytes).isOkOr:
+    return err((error.code, error.message))
+  ok(
+    (
+      prevRevision: prevRev,
+      revision: accepted.revision,
+      anchors: uint32(accepted.anchors.len),
+      records: uint32(accepted.keys.len),
+    )
+  )
 
 when defined(posix) or defined(windows):
   # Restart locks ----------------------------------------------------------------------------

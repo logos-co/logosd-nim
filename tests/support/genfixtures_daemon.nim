@@ -61,21 +61,23 @@ const
   remoteTrustTypesPath* = "logos_daemon/remote_trust_types.nim"
   remoteTrustPrimary* = "logos_daemon/remote_trust.cddl"
   remoteEnrollmentMirror* = "RNT/9.3.7.runtime-enrollment.cddl"
-    ## RUNTIME's enrollment schema (l.2599-2632), mirrored (the SDK's, through `mirror()`)
-  EnrollmentNamespace* = "logos.runtime_enrollment."
-  EnrollmentLocal* = "lcn.enrollment_"
+    ## RUNTIME's trust record schema (`logos.runtime_trust`), mirrored (the SDK's, through `mirror()`)
+  TrustNamespace* = "logos.runtime_trust."
+  TrustLocal* = "lcn.trust_"
     ## what each of its names becomes in the remote trust document
+  EnrollmentNamespace* = TrustNamespace
+  EnrollmentLocal* = TrustLocal
 
 func enrollmentRules*(mirror: string): string =
-  ## [IMPL-DECISION G408] RUNTIME §9.3.7's enrollment records as rules of the
-  ## remote trust document. A supporting document imports nothing (COMMITMENT
-  ## §3.1 step 6; the reason §9.3.7 restates `runtime_instance_id`), and every
-  ## name sits one segment below its namespace, so each mirrored name
-  ## `logos.runtime_enrollment.x` becomes `lcn.enrollment_x`. Nothing else
-  ## changes: the records are generated from the spec's text, never retyped,
-  ## and encode to the same bytes (CBOR carries no rule name). A reference to
-  ## any other schema is left unresolved, which acceptance refuses.
-  mirror.replace(EnrollmentNamespace, EnrollmentLocal)
+  ## [IMPL-DECISION G408; D33] RUNTIME §9.3.7's `logos.runtime_trust` records as
+  ## rules of the remote trust document. A supporting document imports nothing
+  ## (COMMITMENT §3.1 step 6), and every name sits one segment below its
+  ## namespace, so each mirrored name `logos.runtime_trust.x` becomes
+  ## `lcn.trust_x`. Nothing else changes: the records are generated from the
+  ## spec's text, never retyped, and encode to the same bytes (CBOR carries no
+  ## rule name). A reference to any other schema is left unresolved, which
+  ## acceptance refuses.
+  mirror.replace(TrustNamespace, TrustLocal)
 
 proc remoteTrustSource*(): Result[string, string] =
   ## The remote trust document: `remote_trust.cddl`, then the enrollment rules.

@@ -14,7 +14,8 @@ when defined(posix) or defined(windows):
   import unittest2
   import ../logos_daemon/[credential, remotetrust, session, signsvc]
   import logos_core/remote/carrier
-  import logos_core/transport/tls/[p256, testsigner, trustsnap]
+  import logos_core/transport/tls/[mldsa65, testsigner, trustsnap]
+  from logos_core/transport/tls/params import SigAlgMlDsa65
   from logos_core/durable import ensurePrivateDir
   import ./support/[daemonbuild, daemonproc, rchannel], logos_core/testing/slowdown
   from logos_core/testing/tls_fixtures import Party, free, freeContexts, newParty
@@ -26,7 +27,7 @@ when defined(posix) or defined(windows):
     IdA = "0b6f3c3e-9d0f-4c1a-8f43-7a8f2b9b1a01"
     IdB = "5d2e8c71-3a4b-4e6f-9a1b-2c3d4e5f6a02"
     IdC = "9e8d7c6b-5a49-4382-b170-6f5e4d3c2b03"
-    EcdsaP256 = 0x0403'u16
+    EcdsaP256 = SigAlgMlDsa65
     WaitMs = 60_000 * Slow
 
   let work =
@@ -64,16 +65,14 @@ when defined(posix) or defined(windows):
       result.add(byte(i))
 
   proc verifies(cert, input, sig: seq[byte]): bool =
-    ## Whether `sig` is an ECDSA P-256 SHA-256 signature of `input` by the
-    ## certificate's key.
+    ## Whether `sig` is an ML-DSA-65 signature of `input` by the certificate's key.
     let x = parseCertificate(cert).get
     defer:
       X509_free(x)
     let md = EVP_MD_CTX_new()
     defer:
       EVP_MD_CTX_free(md)
-    sig.len > 0 and
-      EVP_DigestVerifyInit(md, nil, EVP_sha256(), nil, X509_get0_pubkey(x)) == 1 and
+    sig.len > 0 and EVP_DigestVerifyInit(md, nil, nil, nil, X509_get0_pubkey(x)) == 1 and
       EVP_DigestVerify(
         md, unsafeAddr sig[0], csize_t(sig.len), unsafeAddr input[0], csize_t(input.len)
       ) == 1

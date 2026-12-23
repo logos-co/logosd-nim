@@ -38,7 +38,7 @@ from std/cmdline import commandLineParams
 import results
 import logos_sdk_common/base/[entrymarks, parentwatch, testhooks]
 import logos_core/remote/carrier
-import logos_core/transport/tls/p256
+import logos_core/transport/tls/mldsa65
 import ./[credential, session, signsvc]
 
 when defined(posix):

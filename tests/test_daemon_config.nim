@@ -146,10 +146,10 @@ const
     "lcn.dc_restart", "lcn.dc_override", "lcn.dc_call_audit", "lcn.dc_evidence_store",
     "lcn.dc_permissions", "lcn.dc_ctl", "lcn.dc_cli", "lcn.dc_package_manager",
     "lcn.dc_test_hooks", "lcn.dc_test_diagnostics", "lcn.dc_remote",
-    "lcn.dc_remote_endpoint", "lcn.dc_remote_node", "lcn.dc_remote_signing",
-    "lcn.dc_preparation", "lcn.dc_preparation_undo", "lcn.dc_ui_views",
-    "lcn.dc_ui_views_intents", "lcn.dc_builtin_app", "lcn.dc_in_process_package",
-    "lcn.dc_host_group", "lcn.dc_group_recovery",
+    "lcn.dc_export_reference", "lcn.dc_remote_endpoint", "lcn.dc_remote_node",
+    "lcn.dc_remote_signing", "lcn.dc_preparation", "lcn.dc_preparation_undo",
+    "lcn.dc_ui_views", "lcn.dc_ui_views_intents", "lcn.dc_builtin_app",
+    "lcn.dc_in_process_package", "lcn.dc_host_group", "lcn.dc_group_recovery",
   ]
   TrustRules = ["lcn.trust_mark", "lcn.ev_key_binding"]
   TrustdocRules = [
@@ -533,7 +533,7 @@ proc remoteText(remote: string, id = RemoteId): string =
   dcText(extra = "\"remote\": " & remote).replace("\"rt-1\"", "\"" & id & "\"")
 
 suite "dc.remote: the remote section, DAEMON.md §3 check 4 [IMPL-DECISION G407] [IMPL-DECISION G410]":
-  test "[RUN-0492] with remote.enabled the Runtime id must be a lowercase canonical UUID version 4; without it, any id":
+  test "with remote.enabled the Runtime id must be a lowercase canonical UUID version 4; without it, any id":
     let on = checked(remoteText("{\"enabled\": true}"))
     check on.isOk
     if on.isOk:
@@ -611,9 +611,9 @@ suite "dc.remote: the remote section, DAEMON.md §3 check 4 [IMPL-DECISION G407]
     let accepted = checkRemote(copy, testSigningBuild = true)
     check accepted.isOk and accepted.get.signing == rsProcessCopy
 
-proc tlsAddress(port: int, extra = ""): string =
-  "{\"transport\": \"tls-tcp\", \"host\": \"127.0.0.1\", \"port\": " & $port & extra &
-    "}"
+proc tlsAddress(port: int, extra = "", profile = "logos.remote.tls-tcp"): string =
+  "{\"transport\": \"tls-tcp\", \"host\": \"127.0.0.1\", \"port\": " & $port &
+    ", \"profile\": \"" & profile & "\"" & extra & "}"
 
 proc listener(address: string, enabled = false): string =
   "{\"address\": " & address & ", \"enabled\": " & $enabled &
@@ -669,7 +669,7 @@ suite "dc.remote: allow-all, listeners and exports [IMPL-DECISION G412] [IMPL-DE
     check m.kind == LcnRchMessageKind.lcn_Rch_snapshot
     check m.arm_lcn_Rch_snapshot.records.len == 0
     check r.listeners.get.len == 1 and r.exports.get.len == 1
-    check r.listeners.get[0].address.arm_lcn_Rc_tls_tcp_runtime_address.port == 7400
+    check r.listeners.get[0].address.arm_lcn_Rt_tls_tcp_runtime_address.port == 7400
     let t = newTrustSnapshot(3, [], []).get
     let q = prepared(remoteText("{\"enabled\": true}"), Opt.some(t)).get
     let s = LcnRchMessage.decode(q.composition.appConfig.remote.get.snapshot.get).get
@@ -683,9 +683,7 @@ suite "dc.remote: allow-all, listeners and exports [IMPL-DECISION G412] [IMPL-DE
     let b = tlsAddress(7401)
     for (records, why) in [
       (
-        withRecords(
-          @[listener(tlsAddress(7400, ", \"profile\": \"logos.remote.quic\""))]
-        ),
+        withRecords(@[listener(tlsAddress(7400, profile = "logos.remote.quic"))]),
         "an address whose profile its transport does not select",
       ),
       (withRecords(@[listener(a), listener(a)]), "an address is given twice"),
@@ -718,7 +716,7 @@ suite "dc.remote: allow-all, listeners and exports [IMPL-DECISION G412] [IMPL-DE
             listener(a),
             listener(b),
             listener(
-              "{\"transport\": \"quic\", \"host\": \"127.0.0.1\", \"port\": 7402}"
+              "{\"transport\": \"quic\", \"host\": \"127.0.0.1\", \"port\": 7402, \"profile\": \"logos.remote.quic\"}"
             ),
           ],
           @[export1(a, runtime = RemoteId), export1(b)],
@@ -749,7 +747,7 @@ suite "dc.remote: allow-all, listeners and exports [IMPL-DECISION G412] [IMPL-DE
         withRecords(
           @[
             listener(
-              "{\"transport\": \"quic\", \"host\": \"127.0.0.1\", \"port\": 7402}",
+              "{\"transport\": \"quic\", \"host\": \"127.0.0.1\", \"port\": 7402, \"profile\": \"logos.remote.quic\"}",
               enabled = true,
             )
           ]
@@ -781,9 +779,7 @@ suite "dc.remote: allow-all, listeners and exports [IMPL-DECISION G412] [IMPL-DE
           @[
             nodeJson("peer-b", PeerB, tlsAddress(7410)),
             nodeJson(
-              "peer-c",
-              PeerC,
-              tlsAddress(7411, ", \"profile\": \"logos.remote.tls-tcp\""),
+              "peer-c", PeerC, tlsAddress(7411, profile = "logos.remote.tls-tcp")
             ),
           ]
         )
@@ -840,7 +836,7 @@ suite "dc.remote: allow-all, listeners and exports [IMPL-DECISION G412] [IMPL-DE
           @[
             nodeJson(
               "peer-b", PeerB,
-              "{\"transport\": \"quic\", \"host\": \"127.0.0.1\", \"port\": 7410}",
+              "{\"transport\": \"quic\", \"host\": \"127.0.0.1\", \"port\": 7410, \"profile\": \"logos.remote.quic\"}",
             )
           ]
         ),
@@ -848,11 +844,7 @@ suite "dc.remote: allow-all, listeners and exports [IMPL-DECISION G412] [IMPL-DE
       ),
       (
         withNodes(
-          @[
-            nodeJson(
-              "peer-b", PeerB, tlsAddress(7410, ", \"profile\": \"logos.remote.quic\"")
-            )
-          ]
+          @[nodeJson("peer-b", PeerB, tlsAddress(7410, profile = "logos.remote.quic"))]
         ),
         "profile must be logos.remote.tls-tcp",
       ),
@@ -3551,7 +3543,7 @@ suite "dc.facades: remote.facades, facade_freshness_ms, max_continuation_hops an
   ): string =
     var tgt =
       "\"runtime_instance_id\": \"" & targetRt &
-      "\", \"address\": {\"transport\": \"tls-tcp\", \"host\": \"127.0.0.1\", \"port\": 9443}"
+      "\", \"address\": {\"transport\": \"tls-tcp\", \"host\": \"127.0.0.1\", \"port\": 9443, \"profile\": \"logos.remote.tls-tcp\"}"
     if targetProv.isSome:
       tgt.add(", \"provider\": \"" & targetProv.get & "\"")
     if targetMod.isSome:

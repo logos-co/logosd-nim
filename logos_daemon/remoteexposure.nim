@@ -100,35 +100,31 @@ func offText*(off: set[ExposureField]): string =
 
 # The address --------------------------------------------------------------------------------
 
-proc addressOf*(listener: openArray[byte]): Result[LcnRcRemoteListenerAddress, string] =
-  LcnRcRemoteListenerAddress.decode(listener)
+proc addressOf*(listener: openArray[byte]): Result[LcnRtRemoteListenerAddress, string] =
+  LcnRtRemoteListenerAddress.decode(listener)
 
-proc listenerKey*(a: LcnRcRemoteListenerAddress): Result[seq[byte], string] =
+proc listenerKey*(a: LcnRtRemoteListenerAddress): Result[seq[byte], string] =
   ## The address as the engine keys it: its deterministic CBOR, as
   ## `remoterecords.addressKey`.
   a.encode
 
-func addressText*(a: LcnRcRemoteListenerAddress): string =
+func addressText*(a: LcnRtRemoteListenerAddress): string =
   ## The whole address, as `remote exposure list` prints it and `reset`
-  ## takes it: `tls-tcp host:port` or `quic host:port`, then each optional
-  ## field present as ` name=value`.
+  ## takes it: `tls-tcp host:port` or `quic host:port`, then `server_name`
+  ## when present and the required `profile` (`513c8faa`).
   case a.kind
-  of LcnRcRemoteListenerAddressKind.lcn_Rc_tls_tcp_runtime_address:
-    let t = a.arm_lcn_Rc_tls_tcp_runtime_address
+  of LcnRtRemoteListenerAddressKind.lcn_Rt_tls_tcp_runtime_address:
+    let t = a.arm_lcn_Rt_tls_tcp_runtime_address
     result = "tls-tcp " & t.host & ":" & $t.port
     if t.server_name.isSome:
       result.add(" server_name=" & t.server_name.get)
-    if t.profile.isSome:
-      result.add(" profile=" & t.profile.get)
-  of LcnRcRemoteListenerAddressKind.lcn_Rc_quic_runtime_address:
-    let q = a.arm_lcn_Rc_quic_runtime_address
+    result.add(" profile=" & t.profile)
+  of LcnRtRemoteListenerAddressKind.lcn_Rt_quic_runtime_address:
+    let q = a.arm_lcn_Rt_quic_runtime_address
     result = "quic " & q.host & ":" & $q.port
     if q.server_name.isSome:
       result.add(" server_name=" & q.server_name.get)
-    if q.alpn.isSome:
-      result.add(" alpn=" & q.alpn.get)
-    if q.profile.isSome:
-      result.add(" profile=" & q.profile.get)
+    result.add(" profile=" & q.profile)
 
 proc entryText*(e: LcnRemoteExposureEntry): string =
   ## One line of `remote exposure list` and of the start's log.

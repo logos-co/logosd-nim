@@ -331,11 +331,11 @@ func rcRemoteTargetText*(t: LogosNSRuntimeControlRemoteProviderTarget): string =
   let rt = t.runtime.runtime_instance_id.get("-")
   let where =
     case t.runtime.address.kind
-    of LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address:
-      let a = t.runtime.address.arm_logos_NS_runtime_control_Tls_tcp_runtime_address
+    of LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_Tls_tcp_runtime_address:
+      let a = t.runtime.address.arm_logos_NS_runtime_Tls_tcp_runtime_address
       a.host & ":" & $a.port
-    of LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Quic_runtime_address:
-      let a = t.runtime.address.arm_logos_NS_runtime_control_Quic_runtime_address
+    of LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_Quic_runtime_address:
+      let a = t.runtime.address.arm_logos_NS_runtime_Quic_runtime_address
       "quic://" & a.host & ":" & $a.port
     of LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Unix_stream_runtime_address:
       let a = t.runtime.address.arm_logos_NS_runtime_control_Unix_stream_runtime_address

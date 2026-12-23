@@ -2,7 +2,7 @@
 
 > **Audience:** Contributors, node operators, desktop shell developers (such as Logos Basecamp), and security reviewers who want a complete, first-principles architectural map of `logosd-nim`.
 >
-> **Checked against:** `logosd-nim` master `56f666e`, which pins `logos-core-nim` `d8f754cc`; specs at logos-lips `6cac8335`.
+> **Checked against:** `logosd-nim` `master` (`v0.7.0-rc`, specs at `logos-lips` `513c8faa` + `D32` overlay).
 >
 > **Companion documents:** [DAEMON.md](DAEMON.md) (normative wire schemas, fields, and shell reference), [DEPLOYMENT.md](DEPLOYMENT.md) (BCP §5.4 deployment profile), [RUN-A-NODE.md](RUN-A-NODE.md) (multi-module Logos node deployment walkthrough), and [TUTORIAL.md](TUTORIAL.md) (hands-on module tutorial).
 
@@ -42,7 +42,7 @@ Three foundational design invariants govern this boundary:
    - **Operator `direct_dynamic` modules.** `checkDaemonConfig` refuses only `direct_static` for operator modules and declarations ([logos_daemon/config.nim](../logos_daemon/config.nim) `checkNames`), so an operator may place a module in `logosd`'s own process. Its code, its payloads and its events then live there, and a remote leg to it ends at `logosd`'s Runtime-served endpoint.
    - **A `state_transfers` `copy`**, which streams the source state directory through one 64 KiB buffer in `logosd` (§4, "State Transfers").
    - The in-process system instances (`orchestrator`, `authority`, `logosctl`) carry Runtime Control and authority traffic only, never operator payloads.
-3. **Zero `libssl` in `logosd` and strict layer isolation** (`tools/lint/layers.toml`). `logosd-nim` may only import explicitly allowlisted modules from `logos-core-nim` (`daemon_allowlist`) and is forbidden from importing TLS engine modules (`daemon_tls_forbidden`). Even though `logosd` uses BoringSSL's `libcrypto` for P-256 signing in default mode, dead-stripping linker flags (`-Wl,-dead_strip` on macOS, `-Wl,--gc-sections` on Linux/Windows) remove all `libssl` symbols, verified continuously by the `logosd-no-ssl` Nix check and `tests/test_logosd.nim`.
+3. **Zero `libssl` in `logosd` and strict layer isolation** (`tools/lint/layers.toml`). `logosd-nim` may only import explicitly allowlisted modules from `logos-core-nim` (`daemon_allowlist`) and is forbidden from importing TLS engine modules (`daemon_tls_forbidden`). Even though `logosd` uses BoringSSL's `libcrypto` for ML-DSA-65 signing in default mode, dead-stripping linker flags (`-Wl,-dead_strip` on macOS, `-Wl,--gc-sections` on Linux/Windows) remove all `libssl` symbols, verified continuously by the `logosd-no-ssl` Nix check and `tests/test_logosd.nim`.
 
 ```mermaid
 flowchart LR
@@ -224,13 +224,13 @@ Everything else runs in supervised child processes:
 
 ### Isolated Key Custody & Signing Service (`keyholder.nim`, `signsvc.nim`, `credential.nim`, `remoteside.nim`)
 
-When `remote.enabled` is `true` (a `daemon-config.v1` field; the core's own host configuration has no such field), `logosd` authenticates to remote Runtimes with a long-term ECDSA P-256 key and self-signed direct-anchor X.509 certificate stored in `<session>/remote/credential/` (`key.p8`, `cert.der`, `peer.cbor`; managed by [logos_daemon/credential.nim](../logos_daemon/credential.nim)).
+When `remote.enabled` is `true` (a `daemon-config.v1` field; the core's own host configuration has no such field), `logosd` authenticates to remote Runtimes with a long-term ML-DSA-65 key (FIPS 204 / RFC 9881) and self-signed direct-anchor X.509 certificate stored in `<session>/remote/credential/` (`key.p8`, `cert.der`, `peer.cbor`; managed by [logos_daemon/credential.nim](../logos_daemon/credential.nim)). Pre-`513c8faa` P-256 keys and certificates are rejected fail-closed (`Owner A3`).
 
 Critically, **`logos_remote` processes never possess the private key** in production. During a TLS 1.3 handshake, a `logos_remote` process sends its `CertificateVerify` signing input over lane 1 of its control channel to `logosd`'s remote sign hook (`signHook` in [logos_daemon/remoteside.nim](../logos_daemon/remoteside.nim)). `remote.signing` selects one of three custody modes ([logos_daemon/signsvc.nim](../logos_daemon/signsvc.nim)):
 
 | `remote.signing` Mode | Key Custody | Validation & Rate Limits | Notes |
 |---|---|---|---|
-| `"logosd"` *(default)* | Loaded into `SignService` inside `logosd` at start (`newSignService`) | `checkSignInput` for fixed `TlsRole` + P-256/SHA-256 only; token bucket 100/s, burst 200 per `logos_remote` process | Private key never leaves `logosd`; wiped on free |
+| `"logosd"` *(default)* | Loaded into `SignService` inside `logosd` at start (`newSignService`) | `checkSignInput` for fixed `TlsRole` + ML-DSA-65 only; token bucket 100/s, burst 200 per `logos_remote` process | Private key never leaves `logosd`; wiped on free |
 | `"key-holder"` | Loaded exclusively by `logos_keyholder` ([logos_daemon/keyholder.nim](../logos_daemon/keyholder.nim)); **`logosd` never opens `key.p8`** | Checked and rate-limited at **both** `logosd` (`HolderRelay`, per-process 100/s burst 200) **and** `logos_keyholder` (global 100/s burst 200) | Hardened isolation; `logos_keyholder` runs with empty env (Windows: `PATH=` + `SystemRoot`), core dumps permanently disabled, and tracks `remote/keyholder.count` independently |
 | `"process-copy"` | Sent to `logos_remote` at spawn | Test-only (`-d:logosTestSigning`) | Refused by packaged `logosd` builds |
 
@@ -252,7 +252,7 @@ sequenceDiagram
 
   Note over Peer,KH: TLS 1.3 Handshake
   Peer->>RemProc: TLS ClientHello / ServerHello + Transcript
-  RemProc->>Logosd: LcnRchSign(id, alg=ECDSA-P256-SHA256, input)
+  RemProc->>Logosd: LcnRchSign(id, alg=ML-DSA-65, input)
   Logosd->>Logosd: Check fixed TlsRole + per-process RateLimit (100/s, burst 200)
   alt Rate limit or role/alg check fails
     Logosd-->>RemProc: SignResult(refused)
@@ -260,7 +260,7 @@ sequenceDiagram
   else Valid request
     Logosd->>KH: LcnRchHolderSign(relay_id, fixed_role, alg, input) [5s timeout]
     KH->>KH: Re-verify TlsRole + global RateLimit (100/s, burst 200)
-    KH->>KH: signP256(key, input) & increment keyholder.count
+    KH->>KH: signMlDsa65(key, input) & increment keyholder.count
     KH-->>Logosd: SignAnswer(relay_id, signature)
     Logosd->>Logosd: Map relay_id -> (origin_process, req_id)
     Logosd-->>RemProc: SignAnswer(req_id, signature)
@@ -318,8 +318,8 @@ A session directory defaults to `--session-dir DIR`, else `$LOGOSCTL_SESSION_DIR
 ├── remote/                         0700  Created when remote.enabled is used
 │   ├── trust.cbor                  0600  Remote trust input (lcn.remote_trust, <= 16 MiB)
 │   ├── keyholder.count             0600  "signed N\nrefused N\n" written exclusively by logos_keyholder
-│   ├── credential/                 0700  Active TLS-TCP P-256 credential
-│   │   ├── key.p8                  0600  PKCS#8 DER P-256 private key (never opened by logosd in key-holder mode)
+│   ├── credential/                 0700  Active TLS-TCP ML-DSA-65 credential
+│   │   ├── key.p8                  0600  PKCS#8 DER ML-DSA-65 private key (never opened by logosd in key-holder mode)
 │   │   ├── cert.der                0600  Self-signed direct-anchor X.509 certificate
 │   │   └── peer.cbor               0600  lcn.remote_peer bundle distributed to remote peers
 │   └── credential-next/            0700  Pending credential rotation (cut over at next logosd start)
@@ -538,11 +538,11 @@ By default, `logosd` binds zero network sockets (`spec-module-security-considera
 
 ### Remote Enrollment & Trust Continuity (`remotetrust.nim`, `remote_trust.cddl`)
 
-`<session>/remote/trust.cbor` (`logos-core-nim.remote-trust.v1`, ≤ 16 MiB) stores direct-anchor DER certificates (`lcn.remote_anchor`) and enrollment records in the exact published `logos.runtime_enrollment` schema (`spec-module-runtime.md` §9.3). Continuity against `state/remote-trust-mark.cbor` enforces:
+`<session>/remote/trust.cbor` (`logos-core-nim.remote-trust.v2`, ≤ 16 MiB) stores direct-anchor DER certificates (`lcn.remote_anchor`) and trust records in the exact published `logos.runtime_trust` schema (`spec-module-runtime.md` §9.3). Continuity against `state/remote-trust-mark.cbor` (`logos-core-nim.remote-trust-mark.v2`) enforces:
 - **Monotonic file revision & digest continuity:** Rollbacks, changed bytes at the same revision, or a missing mark refuse startup (`ExitRefused`). Both reads occur before any mark moves.
-- **Per-key enrollment rules (`(runtime_instance_id, profile)`):** A higher record revision replaces the old one; an identical record keeps it; two different records at the same revision mark that peer identity as **conflicting** (rejected by the TLS verifier until resolved by a higher revision); a `revoked` record permanently supersedes lower revisions from the next start.
-- **Strict fail-closed additions:** A stale record (lower revision than the mark) or an omitted key previously recorded in the mark refuses the entire start (enrollments are revoked, never deleted).
-- **Direct-anchor validation:** Anchors must be self-issued P-256 certificates (non-CA, `digitalSignature` Key Usage, valid EKU). Problems are logged via `remote-trust-report:` lines and fail closed in the verifier.
+- **Per-key enrollment rules (`(runtime_instance_id, profile)`):** A higher record revision replaces the old one; an identical record keeps it; two different records at the same revision mark that peer identity as **conflicting** (rejected by the TLS verifier until resolved by a higher revision); a `revoked` record permanently supersedes lower revisions and can also be applied live via `logosctl reload-remote-trust <file>` (`host.runtimeUpdateRemoteTrust`).
+- **Strict fail-closed additions:** A stale record (lower revision than the mark) or an omitted key previously recorded in the mark refuses the entire start (trust records are revoked, never deleted). Pre-`513c8faa` `.v1` trust files fail closed (`Owner A3`).
+- **Direct-anchor validation:** Anchors must be self-issued ML-DSA-65 certificates (non-CA, `digitalSignature` Key Usage, valid EKU). Problems are logged via `remote-trust-report:` lines and fail closed in the verifier.
 
 ### Durable Remote Exposure Disables (`remoteexposure.nim`, `remote_exposure.cddl`)
 
@@ -604,7 +604,7 @@ The Runtime retains audit call records (consumer address, decision ID, call scop
 2. **Bounded Queue & Explicit Drop Recording:** Up to `queue` records (default 4,096) wait in memory. Overflowing records are dropped and recorded as explicit `lcn.ev_gap { first, count }` entries — drops are never silent.
 3. **Batch Writer & Segment Lifecycle:** A dedicated writer thread flushes up to 256 entries per batch in `seq` order and syncs to disk. Segments are named `seg-<20-digit first seq>.lcr` (`0600`), framed as `4-byte BE length + deterministic-CBOR lcn.ev_entry`. Each segment starts with an `lcn.ev_header` (`format`, `producer` Runtime ID, `kid`, `boot` counter) and rotates at **10,000 entries or 16 MiB**.
 4. **Crash Recovery & Reaping:** On open, any torn or undecodable tail in the newest segment is truncated and logged. Oldest whole segments are reaped on open and rotation once the store exceeds `max_records` (default 1,000,000) or `max_age_days` (default 30 days); the active segment is never reaped.
-5. **Key Custody & Rotation (`evkey.nim`):** `logosctl init` generates a 96-byte SLH-DSA-SHA2-192s evidence secret key (`keys/evidence-<kid>.key`, mode `0600`) and its Runtime-bound public binding (`keys/evidence-<kid>.cbor`, `lcn.ev_key_binding`), where `kid` is the first 16 bytes of `BLAKE3-256(public_key)`. `logosctl trust evidence-keys rotate` creates a new key/binding, stamps `retired_ms` on the old binding, and zero-overwrites + unlinks the old secret file. Evidence keys are strictly separated from TLS P-256 keys and package trust anchors.
+5. **Key Custody & Rotation (`evkey.nim`):** `logosctl init` generates a 96-byte SLH-DSA-SHA2-192s evidence secret key (`keys/evidence-<kid>.key`, mode `0600`) and its Runtime-bound public binding (`keys/evidence-<kid>.cbor`, `lcn.ev_key_binding`), where `kid` is the first 16 bytes of `BLAKE3-256(public_key)`. `logosctl trust evidence-keys rotate` creates a new key/binding, stamps `retired_ms` on the old binding, and zero-overwrites + unlinks the old secret file. Evidence keys are strictly separated from TLS ML-DSA-65 keys and package trust anchors.
 6. **Offline Signed Export (`evexport.nim`):** `logosctl audit evidence ls` and `export --seq N [--out FILE]` run offline and read-only (safe while `logosd` runs). `exportStored` verifies the configured key against its binding and checks that the segment's `producer` matches the binding's `runtime_instance_id`, then signs the stored record into a `logos.call-evidence.cose-sign1-slh-dsa-sha2-192s` container (`O_EXCL` `0600` for `--out`, refused on interactive terminals).
 
 > **Honest security boundaries (`DAEMON.md` §9):** The evidence store is plaintext at rest, protected solely by OS file permissions (`0700`/`0600`). Anyone who can write the session directory can modify stored records before export; retained commitment roots of low-entropy/guessable data can be tested offline by anyone who can read the store.

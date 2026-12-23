@@ -1,7 +1,7 @@
 # logosd deployment profile (BCP §5.4)
 
 > [!WARNING]
-> **Provisional Spec Overlay (`D32` — `shared-module-host`):** `v0.7.0-rc` builds on published specs at `6cac8335` plus `logos-sdk-common`'s provisional overlay `spec/overlay/shared-module-host.patch`. Builds from `master` do **not** conform to the published `6cac8335` contracts until the spec owner accepts the amendment; conformant `6cac8335` builds live on `release/v0.6.x`. See [SPEC-STATUS.md](SPEC-STATUS.md). **Clean start (`Q-E` Option 1, `G1247`):** pre-overlay `v0.6.x` Capability Authority state stores fail closed on open (`meta.cbor` contract-root mismatch); start a clean session and upgrade remote Runtime Control peers simultaneously.
+> **Spec Upgrade (`513c8faa` + `D32` Provisional Overlay — `D33`):** `v0.7.0-rc` builds on the Logos Core specifications at `513c8faa` plus `logos-sdk-common`'s provisional `D32` overlay `spec/overlay/shared-module-host.patch`. Conformant `6cac8335` builds live on `release/v0.6.x`. See [SPEC-STATUS.md](SPEC-STATUS.md). **Clean start (`Owner A3`, `Q-E` Option 1, `G1247`):** pre-`513c8faa` P-256 credentials, `.lgx` packages (`d517cf20…`), and legacy durable stores fail closed cleanly; start a clean session and upgrade remote peers simultaneously.
 
 This page is the deployment document BOOTSTRAP-COMPOSITION-PROFILES (BCP) §5.4 asks for, for the
 deployment that `logosd` is with its documented defaults: one Runtime per user session, composed and
@@ -131,6 +131,8 @@ CONFORMANCE and `conformance/`.
 | 21 | l.399-401 | state at rest, principals, secrets, backup, restore and rollback, retention and deletion | Supported | — | file modes only; no secret store; `state purge` is the deletion | [§19](#19-state-at-rest) | BCP-0091, BCP-0092 |
 | 22 | l.403-406 | non-production mechanisms: development trust anchors, relaxed debugging entitlements, Transport test hooks, unknown-artifact analysis | Supported | — | development anchors are in force only with the trust file's development switch on, and the other three are not in a deployed logosd; what the switch gates is announced everywhere | [§20](#20-non-production) | BCP-0103, BCP-0094, BCP-0095, BCP-0096 |
 | 23 | l.408-410 | fail closed, no weaker mechanism | Supported | — | every refusal below; no fallback anywhere | [§21](#21-failing-closed) | BCP-0049, BCP-0050 |
+| 26 | l.383 | Open Admission enablement, enabled exports and target trust provisioning (including key rotation and withdrawal) | Supported | — | `logos.remote.open.tls-tcp` listeners, `export_reference = { listener, provider }` (`PLAN-C1`), `share_control_connection: false` only (`PLAN-C2`), provider `accepts_admission_reference: true` opt-in, target ML-DSA-65 trust provisioning in `remote/trust.cbor` (`logos-core-nim.remote-trust.v2`) with cutover rotation and offline/live withdrawal (`reload-remote-trust`) | [§26](#26-open-admission) | BCP-0110 |
+| 27 | l.399 | Open Admission evaluation limits, behavior on exhaustion and shared evaluation/audit resources | Supported | — | finite association bounds (`open_max_associations_per_listener`, `open_max_associations_total`), uniform fail-closed refusal on exhaustion, sharing the Runtime's single Capability Authority evaluation and audit pools | [§26](#26-open-admission) | BCP-0111 |
 
 ### Choices the other specifications assign to deployment
 
@@ -310,8 +312,8 @@ Item 2. Each is a file of the session, owned by its user, mode 0600 in 0700 dire
 | daemon-config, the authority policy in it, module configuration values, `state_transfers` | one deterministic-CBOR `lcn.daemon_config` ([DAEMON.md](DAEMON.md) §3) | `logosctl init`, `daemon config set`; the catalog reference also `reload-package-catalog` | the five checks of DAEMON.md §3, at `set` and at every start | at the next start; `package_manager.catalog` also online, by `reload-package-catalog` |
 | the package trust file and its mark | `lcn.package_trust` (a Tier 4b `lcn.trust_file` is still read), `lcn.trust_mark` (§6 there) | `init`, `trust anchor …`, `trust development`, `trust reestablish`; while logosd runs, `reload-package-trust` | at every start, and by every writer before it writes: the schema and its 1 MiB bound, the rules (canonical order, exact names, nothing selected), key separation from the evidence keys; at start, revision continuity: rollback and changed contents refused; `reload-package-trust` checks the same, and that the change only adds | at the next start; an addition also online, by `reload-package-trust` |
 | the evidence key and its binding | `lcn.ev_key_binding` (§6 there) | `init`, `trust evidence-keys rotate` | the binding names this Runtime (§3 check 4) | at the next start |
-| the remote trust input and its mark (with `remote.enabled`) | `lcn.remote_trust`, its records RUNTIME's `logos.runtime_enrollment` unchanged; `lcn.remote_trust_mark` (§6a there) | `remote trust init`, `reestablish`, `anchor …`, `enroll …`, `import` | at every start, and by every writer before it writes: the schema and its 16 MiB bound, the rules, the loader report; at start, revision continuity (rollback and changed contents refused) and the enrollment rules per key (a stale or omitted record refused) | at the next start |
-| the TLS credential (with `remote.enabled`) | `key.p8` (PKCS#8 P-256), `cert.der`, `peer.cbor` (§6b there) | `remote credential new`, `rotate` | at every start: present, the key the certificate's, the peer file naming both; a pending rotation taken up | at the next start (a rotation is a cutover) |
+| the remote trust input and its mark (with `remote.enabled`) | `lcn.remote_trust` (`logos-core-nim.remote-trust.v2`), its records RUNTIME's `logos.runtime_trust` unchanged; `lcn.remote_trust_mark` (`logos-core-nim.remote-trust-mark.v2`, §6a there) | `remote trust init`, `reestablish`, `anchor …`, `enroll …`, `import`; live via `reload-remote-trust` | at every start, and by every writer/reloader before it writes: the schema and its 16 MiB bound, the rules, the loader report; revision continuity (rollback and changed contents refused) and the trust-record rules per key (a stale or omitted record refused) | at the next start, or live via `reload-remote-trust` (`runtimeUpdateRemoteTrust`) |
+| the TLS credential (with `remote.enabled`) | `key.p8` (PKCS#8 ML-DSA-65), `cert.der`, `peer.cbor` (`logos-core-nim.remote-peer.v2`, §6b there) | `remote credential new`, `rotate` | at every start: present, ML-DSA-65 key matching the ML-DSA-65 certificate (pre-`513c8faa` P-256 fails closed, `Owner A3`), the peer file naming both; a pending rotation taken up | at the next start (a rotation is a cutover) |
 
 **Online replacement** (DECISIONS G966; the owner's O-BC1 of 2026-12-06). Two commands of the owner-only
 `logosctl` socket ([DAEMON.md](DAEMON.md) §7b) replace a protected input while logosd runs, and only the
@@ -354,8 +356,7 @@ Items 4a, 4b and 4c.
 
 - **Local:** `logos.local.unix-stream`, the only local profile, with endpoints under `<session>/run/ep/`
   ([CONFORMANCE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/CONFORMANCE.md), "Unix-stream endpoints and peer checks").
-- **Remote:** `logos.remote.tls-tcp`, with `remote.enabled` and `runtime.remote_program` (the
-  `logos_remote` program). Remote listeners and provider exports are disabled by default; the
+- **Remote:** `logos.remote.tls-tcp` (Mutual Runtime Enrollment) and `logos.remote.open.tls-tcp` (Open Admission, `PLAN-C1..PLAN-C3`, separate exporter-bound provider connection `share_control_connection: false` only), with `remote.enabled` and `runtime.remote_program` (the `logos_remote` program) over post-quantum ML-DSA-65 TLS 1.3. Remote listeners and provider exports are disabled by default; the
   deployment's records are `remote.listeners` and `remote.exports` in the daemon configuration,
   validated as Runtime Control validates the same records, a bad one refusing the start (RUNTIME
   l.3319-3321; DECISIONS G412). Each enabled listener is one `logos_remote` process that logosd spawns,
@@ -1477,6 +1478,18 @@ G469–G476, G479 and G481; the library's `logos_module/README.md`).
   applies: for that hour a fresh node's `mode` is `bootstrapping` and it does not lead. A value set is
   logged once at start.
 
+## 26. Open Admission
+
+Items 26 and 27 (`BCP-0110`, `BCP-0111`; `513c8faa` + `D33`; `PLAN-C1..PLAN-C3`).
+
+- **Enablement, exports, and target trust provisioning (`BCP-0110`):**
+  - Open Admission is disabled by default. Enabling it requires `remote.enabled: true`, `runtime.remote_program`, an ML-DSA-65 credential created with `logosctl remote credential new --profile open-tls-tcp`, at least one enabled `logos.remote.open.tls-tcp` listener in `remote.listeners` (Control listener with `runtime_control_enabled: true`, and Invocation listener with `runtime_control_enabled: false`), and enabled provider exports in `remote.exports` naming `export_reference = { listener, provider }` (`PLAN-C1`; no `export_name` string).
+  - Target providers MUST explicitly opt in via `accepts_admission_reference: true` in their call surface; non-opting providers and unauthorized exports fail closed uniformly with `NOT_AUTHORISED`. Separate exporter-bound provider connections are enforced unconditionally (`share_control_connection: false` only; no `true` configuration knob is offered, `PLAN-C2`).
+  - Source-side target trust is provisioned in `<session>/remote/trust.cbor` (`logos-core-nim.remote-trust.v2`, `logos.runtime_trust.trust_record`) via `logosctl remote trust import @peer --node NAME --address CTRL_HOST:PORT --admission-listener INV_HOST:PORT --admission-provider PROVIDER` (or `remote trust anchor add` / `enroll add`), with ML-DSA-65 key rotation cutover (`remote credential rotate`) and withdrawal offline (`remote trust enroll revoke` / `anchor remove`) or live (`logosctl reload-remote-trust <file>` -> `host.runtimeUpdateRemoteTrust`). Pre-`513c8faa` P-256 keys/certs and `.v1` trust inputs fail closed (`Owner A3`).
+- **Evaluation limits, exhaustion behavior, and shared resources (`BCP-0111`):**
+  - Active Open Admission associations are bounded by finite per-listener and per-Runtime pools (`open_max_associations_per_listener`, `open_max_associations_total`, and per-listener handshake/connection/rate bounds in [REMOTE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/REMOTE.md)); exhaustion refuses new admissions fail-closed without closing existing valid associations or disclosing policy state.
+  - Admission policy evaluations (`admission_scope`) share the Runtime's single Capability Authority instance, its evaluation concurrency/deadline bounds, and its audit retention queue/backlog (4,096 records; §12) with ordinary local and Mutual Runtime Enrollment operations.
+
 ## Facts
 
 The values `tests/test_deployment.nim` checks against the code. Times are milliseconds, modes octal.
@@ -1493,8 +1506,8 @@ The values `tests/test_deployment.nim` checks against the code. Times are millis
   },
   "transport": {
     "local_profile": "logos.local.unix-stream",
-    "remote_profiles": ["logos.remote.tls-tcp"],
-    "unsupported_remote_profiles": ["logos.remote.quic"],
+    "remote_profiles": ["logos.remote.tls-tcp", "logos.remote.open.tls-tcp"],
+    "unsupported_remote_profiles": ["logos.remote.quic", "logos.remote.open.quic"],
     "facade_freshness_ms": {"default": 30000, "min": 100, "max": 3600000},
     "max_continuation_hops": {"default": 4, "min": 1, "max": 16}
   },

@@ -74,7 +74,7 @@ from logos_core/runtime/plumbing import
 import
   ./[
     config, ctlwire, grouprecovery, hostgroups, hoststats, logging, logosctl_kit,
-    moduleinstall, packagepins, pmreload, preparing,
+    moduleinstall, packagepins, pmreload, preparing, remoteside,
   ]
 import ./ui_views/[pairs, uiresource, viewsettings]
 
@@ -159,6 +159,7 @@ var
   hostGroupManagerRef: Atomic[pointer]
   groupRecoveryRef: Atomic[pointer]
   pmReloaderRef: Atomic[pointer]
+  remoteTrustReloaderRef: Atomic[pointer]
 
 initLock(handoffLock)
 
@@ -211,6 +212,16 @@ proc clearPmReloader*() =
 
 proc currentPmReloader(): PmReloader =
   cast[PmReloader](pmReloaderRef.load)
+
+proc setRemoteTrustReloader*(rel: RemoteTrustReloader) =
+  ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7; D33] logosd's online remote trust reloader handoff.
+  remoteTrustReloaderRef.store(cast[pointer](rel))
+
+proc clearRemoteTrustReloader*() =
+  remoteTrustReloaderRef.store(nil)
+
+proc currentRemoteTrustReloader(): RemoteTrustReloader =
+  cast[RemoteTrustReloader](remoteTrustReloaderRef.load)
 
 proc clearPresentation*() =
   withLock handoffLock:
@@ -3785,6 +3796,48 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
                     Opt.none(seq[byte]),
                   )
                   outcome = $ecModule
+  of LcnCtlCommandKind.lcn_Ctl_reload_remote_trust_command:
+    let rrtCmd = m.command.arm_lcn_Ctl_reload_remote_trust_command
+    what = "reload-remote-trust"
+    let rel = currentRemoteTrustReloader()
+    if rel == nil:
+      result = rcErrorReply(
+        s.production,
+        uint8(ord(ecNotReady)),
+        Opt.some("remote transport is not enabled in this session"),
+        Opt.none(seq[byte]),
+      )
+      outcome = $ecNotReady
+    else:
+      let reloaded = reloadRemoteTrust(rel, rrtCmd.trust_cbor)
+      if reloaded.isErr:
+        let (code, msg) = reloaded.error
+        result = rcErrorReply(
+          s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+        )
+        outcome = $code
+      else:
+        let r = reloaded.get
+        logInfo(
+          "logosctl: reload-remote-trust: revision " & $r.prevRevision & " -> " &
+            $r.revision & " (" & $r.anchors & " anchor(s), " & $r.records &
+            " record key(s))"
+        )
+        let enc =
+          LcnCtlReloadRemoteTrustResult(
+            previous_revision: r.prevRevision,
+            revision: r.revision,
+            anchors: r.anchors,
+            records: r.records,
+          ).encode
+        if enc.isOk:
+          result = okReply(s.production, Opt.some(enc.get))
+          outcome = "ok"
+        else:
+          result = rcErrorReply(
+            s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
+          )
+          outcome = $ecModule
   of LcnCtlCommandKind.lcn_Ctl_configure_install_command:
     let cfgCmd = m.command.arm_lcn_Ctl_configure_install_command
     what = "configure-module-install"

@@ -321,6 +321,17 @@ func reloadCatalogMessage*(storage: string, obj, digest: seq[byte]): LcnCtlMessa
     )
   )
 
+func reloadRemoteTrustMessage*(trustCbor: seq[byte]): LcnCtlMessage =
+  ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7; D33] `reload-remote-trust`: online
+  ## protected remote trust update via `runtimeUpdateRemoteTrust`.
+  LcnCtlMessage(
+    command: LcnCtlCommand(
+      kind: LcnCtlCommandKind.lcn_Ctl_reload_remote_trust_command,
+      arm_lcn_Ctl_reload_remote_trust_command:
+        LcnCtlReloadRemoteTrustCommand(trust_cbor: trustCbor),
+    )
+  )
+
 func configureInstallMessage*(cmd: LcnCtlConfigureInstallCommand): LcnCtlMessage =
   ## [D1-4] `configure-module-install`: ordered host_program -> resource/channels
   ## -> permissions transaction.

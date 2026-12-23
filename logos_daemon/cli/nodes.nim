@@ -24,7 +24,9 @@ import logos_sdk_common/abi/types
 import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/iface/outcome
 from logos_sdk/codegen/kitrt import ModuleServices
-from logos_sdk/kit/remote import RemoteBinding, connectRemote, beginOp, endOp, release
+from logos_sdk/kit/remote import
+  RemoteBinding, RemoteBindingInput, admissionValidUntil, connectRemote, beginOp, endOp,
+  release
 from logos_core/authority/scopes import rcContract
 import ./[hops, lcn_call_configuration_types, rpc, wire]
 
@@ -40,6 +42,11 @@ type
     runtimeId: SharedBuf
     host: SharedBuf
     port: uint16
+    profile: SharedBuf
+    hasAdmission: bool
+    admHost: SharedBuf
+    admPort: uint16
+    admProvider: SharedBuf
     binding: RemoteBinding
     hasBinding: bool
     connecting: bool
@@ -64,6 +71,7 @@ type
     runtimeId*: string
     rc*: ptr LogosRuntimeControlBinding
     rb: RemoteBinding
+    admissionValidUntil*: uint64
     gen: uint64
     dropOnRelease*: bool
 
@@ -98,12 +106,25 @@ proc newNodeTable*(services: ModuleServices, nodes: openArray[LcnCallNode]): Nod
     result.nodes =
       cast[ptr UncheckedArray[NodeSlot]](allocShared0(sizeof(NodeSlot) * nodes.len))
     for i, n in nodes:
-      result.nodes[i] = NodeSlot(
+      let prof =
+        if n.profile.isSome and n.profile.get.kind == LcnCallNodeProfileChoiceKind.Case1:
+          "logos.remote.open.tls-tcp"
+        else:
+          "logos.remote.tls-tcp"
+      var slot = NodeSlot(
         name: share(n.name),
         runtimeId: share(n.runtime_instance_id),
         host: share(n.host),
         port: n.port,
+        profile: share(prof),
       )
+      if n.admission.isSome:
+        let a = n.admission.get
+        slot.hasAdmission = true
+        slot.admHost = share(a.host)
+        slot.admPort = a.port
+        slot.admProvider = share(a.provider)
+      result.nodes[i] = slot
 
 proc findSlot(t: NodeTable, name: string): int =
   ## Under `t.lock`: slot index for `name`, or -1.
@@ -168,8 +189,9 @@ proc acquireNode*(t: NodeTable, name: string): Result[NodeLease, Failure] =
       )
     )
   while true:
-    var rid, host: string
-    var port: uint16
+    var rid, host, profile, admHost, admProvider: string
+    var port, admPort: uint16
+    var hasAdmission = false
     var doConnect = false
     withLock t.lock:
       if t.closed:
@@ -192,6 +214,7 @@ proc acquireNode*(t: NodeTable, name: string): Result[NodeLease, Failure] =
               runtimeId: textOf(s.runtimeId),
               rc: op.get,
               rb: s.binding,
+              admissionValidUntil: s.binding.admissionValidUntil(),
               gen: s.gen,
             )
           )
@@ -200,19 +223,41 @@ proc acquireNode*(t: NodeTable, name: string): Result[NodeLease, Failure] =
       rid = textOf(s.runtimeId)
       host = textOf(s.host)
       port = s.port
+      profile = textOf(s.profile)
+      if profile.len == 0:
+        profile = "logos.remote.tls-tcp"
+      hasAdmission = s.hasAdmission
+      if hasAdmission:
+        admHost = textOf(s.admHost)
+        admPort = s.admPort
+        admProvider = textOf(s.admProvider)
       doConnect = true
     if doConnect:
-      let ep = LogosNSRuntimeControlRuntimeEndpoint(
-        runtime_instance_id: Opt.some(rid),
-        address: LogosNSRuntimeControlRuntimeAddress(
+      var admOpt = Opt.none(LogosNSRuntimeExportReference)
+      if hasAdmission:
+        admOpt = Opt.some(
+          LogosNSRuntimeExportReference(
+            listener: LogosNSRuntimeRemoteListenerAddress(
+              kind:
+                LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+              arm_logos_NS_runtime_Tls_tcp_runtime_address: LogosNSRuntimeTlsTcpRuntimeAddress(
+                host: admHost, port: admPort, profile: profile
+              ),
+            ),
+            provider: admProvider,
+          )
+        )
+      let input = RemoteBindingInput(
+        runtimeInstanceId: rid,
+        address: LogosNSRuntimeRemoteListenerAddress(
           kind:
-            LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
-          arm_logos_NS_runtime_control_Tls_tcp_runtime_address: LogosNSRuntimeControlTlsTcpRuntimeAddress(
-            host: host, port: port, profile: Opt.some("logos.remote.tls-tcp")
-          ),
+            LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+          arm_logos_NS_runtime_Tls_tcp_runtime_address:
+            LogosNSRuntimeTlsTcpRuntimeAddress(host: host, port: port, profile: profile),
         ),
+        admission: admOpt,
       )
-      let connected = connectRemote(t.services, ep, rcExpectedRoot())
+      let connected = connectRemote(t.services, input, rcExpectedRoot())
       var rejectRb = Opt.none(RemoteBinding)
       var outLease = Opt.none(NodeLease)
       var outErr = Opt.none(Failure)
@@ -241,6 +286,7 @@ proc acquireNode*(t: NodeTable, name: string): Result[NodeLease, Failure] =
                   runtimeId: rid,
                   rc: op.get,
                   rb: rb,
+                  admissionValidUntil: rb.admissionValidUntil(),
                   gen: s.gen,
                 )
               )
@@ -300,6 +346,9 @@ proc closeNodeTable*(t: NodeTable) =
     free(t.nodes[i].name)
     free(t.nodes[i].runtimeId)
     free(t.nodes[i].host)
+    free(t.nodes[i].profile)
+    free(t.nodes[i].admHost)
+    free(t.nodes[i].admProvider)
   if t.nodes != nil:
     deallocShared(t.nodes)
   free(t.ownId)

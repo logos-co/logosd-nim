@@ -10,8 +10,6 @@ default = "out-of-scope:core"
 # The daemon's units (stepW2-X-plan §4.2 and the X0.4 table).
 "RUN-0493" = "claimed"
 "RUN-0494" = "claimed"
-"RUN-0495" = "claimed"
-"RUN-0496" = "claimed"
 "RUN-0497" = "claimed"
 "RUN-0498" = "claimed"
 "RUN-0499" = "claimed"

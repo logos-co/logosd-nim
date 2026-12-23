@@ -194,31 +194,33 @@ when defined(posix) or defined(windows):
 
   # Addresses ---------------------------------------------------------------------------------
 
-  func dcAddress(port: uint16): LcnRcRemoteListenerAddress =
-    LcnRcRemoteListenerAddress(
-      kind: LcnRcRemoteListenerAddressKind.lcn_Rc_tls_tcp_runtime_address,
-      arm_lcn_Rc_tls_tcp_runtime_address:
-        LcnRcTlsTcpRuntimeAddress(host: "127.0.0.1", port: port),
+  func dcAddress(port: uint16): LcnRtRemoteListenerAddress =
+    LcnRtRemoteListenerAddress(
+      kind: LcnRtRemoteListenerAddressKind.lcn_Rt_tls_tcp_runtime_address,
+      arm_lcn_Rt_tls_tcp_runtime_address: LcnRtTlsTcpRuntimeAddress(
+        host: "127.0.0.1", port: port, profile: params.TlsTcpProfile
+      ),
     )
 
   func rcAddress(
-      port: uint16, profile = ""
-  ): LogosNSRuntimeControlRemoteListenerAddress =
-    var t = LogosNSRuntimeControlTlsTcpRuntimeAddress(host: "127.0.0.1", port: port)
-    if profile.len > 0:
-      t.profile = Opt.some(profile)
-    LogosNSRuntimeControlRemoteListenerAddress(
+      port: uint16, profile = params.TlsTcpProfile
+  ): LogosNSRuntimeRemoteListenerAddress =
+    let t = LogosNSRuntimeTlsTcpRuntimeAddress(
+      host: "127.0.0.1", port: port, profile: profile
+    )
+    LogosNSRuntimeRemoteListenerAddress(
       kind:
-        LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
-      arm_logos_NS_runtime_control_Tls_tcp_runtime_address: t,
+        LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+      arm_logos_NS_runtime_Tls_tcp_runtime_address: t,
     )
 
-  func quicAddress(port: uint16): LogosNSRuntimeControlRemoteListenerAddress =
-    LogosNSRuntimeControlRemoteListenerAddress(
+  func quicAddress(port: uint16): LogosNSRuntimeRemoteListenerAddress =
+    LogosNSRuntimeRemoteListenerAddress(
       kind:
-        LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Quic_runtime_address,
-      arm_logos_NS_runtime_control_Quic_runtime_address:
-        LogosNSRuntimeControlQuicRuntimeAddress(host: "127.0.0.1", port: port),
+        LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Quic_runtime_address,
+      arm_logos_NS_runtime_Quic_runtime_address: LogosNSRuntimeQuicRuntimeAddress(
+        host: "127.0.0.1", port: port, profile: "logos.remote.quic"
+      ),
     )
 
   # logosd ------------------------------------------------------------------------------------
@@ -549,9 +551,9 @@ when defined(posix) or defined(windows):
     if o.ok:
       result = o.decoded(LogosNSRuntimeControlListRemoteListenersResponse).listeners
 
-  func isQuic(a: LogosNSRuntimeControlRemoteListenerAddress): bool =
+  func isQuic(a: LogosNSRuntimeRemoteListenerAddress): bool =
     a.kind ==
-      LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Quic_runtime_address
+      LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Quic_runtime_address
 
   proc cborEach(ls: seq[LogosNSRuntimeControlRemoteListenerRecord]): seq[seq[byte]] =
     ## Each record's bytes, in the list's order.
@@ -563,7 +565,7 @@ when defined(posix) or defined(windows):
   ): Opt[LogosNSRuntimeControlRemoteListenerRecord] =
     for l in r.listeners:
       if not l.address.isQuic and
-          l.address.arm_logos_NS_runtime_control_Tls_tcp_runtime_address.port == port:
+          l.address.arm_logos_NS_runtime_Tls_tcp_runtime_address.port == port:
         return Opt.some(l)
 
   proc setListener(r: var Rc, port: uint16, enabled, rc: bool): RcOutcome =
@@ -579,7 +581,7 @@ when defined(posix) or defined(windows):
     )
 
   proc setRecord(
-      r: var Rc, address: LogosNSRuntimeControlRemoteListenerAddress, enabled: bool
+      r: var Rc, address: LogosNSRuntimeRemoteListenerAddress, enabled: bool
   ): RcOutcome =
     r.call(
       "set_remote_listener",
@@ -1070,12 +1072,12 @@ when defined(posix) or defined(windows):
         check not withPathAnswer.protocol
       rp.close()
       var named = rcAddress(c.ports[2] + 4)
-      named.arm_logos_NS_runtime_control_Tls_tcp_runtime_address.server_name =
+      named.arm_logos_NS_runtime_Tls_tcp_runtime_address.server_name =
         Opt.some("peer.example")
       check r.setRecord(named, false).code == ecOk
       let kept = r.listenerAt(c.ports[2] + 4)
       check kept.isSome and
-        kept.get.address.arm_logos_NS_runtime_control_Tls_tcp_runtime_address.server_name ==
+        kept.get.address.arm_logos_NS_runtime_Tls_tcp_runtime_address.server_name ==
         Opt.some("peer.example")
       # RUN-0503: a quic record, disabled, is kept; enabling it is MODULE_ERROR.
       let qport = c.ports[2] + 1
@@ -1175,17 +1177,18 @@ when defined(posix) or defined(windows):
       let s = Session(dir: dir / "s")
       var dc = defaultDaemonConfig(IdB) # a UUIDv4, as remote.enabled needs
       dc.runtime.remote_program = Opt.some(rExe)
-      var t = LcnRcTlsTcpRuntimeAddress(host: "127.0.0.1", port: 4100)
-      t.profile = Opt.some("logos.remote.quic")
+      var t = LcnRtTlsTcpRuntimeAddress(
+        host: "127.0.0.1", port: 4100, profile: "logos.remote.quic"
+      )
       dc.remote = Opt.some(
         LcnDcRemote(
           enabled: true,
           listeners: Opt.some(
             @[
               LcnRcRemoteListenerRecord(
-                address: LcnRcRemoteListenerAddress(
-                  kind: LcnRcRemoteListenerAddressKind.lcn_Rc_tls_tcp_runtime_address,
-                  arm_lcn_Rc_tls_tcp_runtime_address: t,
+                address: LcnRtRemoteListenerAddress(
+                  kind: LcnRtRemoteListenerAddressKind.lcn_Rt_tls_tcp_runtime_address,
+                  arm_lcn_Rt_tls_tcp_runtime_address: t,
                 ),
                 enabled: false,
                 runtime_control_enabled: false,

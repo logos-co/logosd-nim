@@ -762,7 +762,7 @@ when defined(posix) or defined(windows):
       check d.stopped == 0
       check hostsGone()
 
-    test "[PKG-0573] [IMPL-DECISION G503] [IMPL-DECISION G498] lcn_call when package_manager.readers does not name it: package list and catalog list fail, exit 5, with the text naming the three causes, and the Package Manager's log says which; an install with --progress succeeds with no progress lines":
+    test "[PKG-0573] [SPEC PM §15] [IMPL-DECISION G503] [D33] lcn_call when package_manager.readers does not name it: package list/catalog list/inspect return denied (omitting message), unauthorized limit:0 returns invalid-request before auth, and an install with --progress succeeds with no progress lines":
       let c = newCase()
       var section = pmSection()
       section.readers = Opt.some(@[FakeInstance])
@@ -771,7 +771,14 @@ when defined(posix) or defined(windows):
       c.anchor()
       let d = c.ready()
       check c.setReadiness("ready")
-      check c.acquired(d, catalogLine("configured"))
+      # [SPEC PM §15; D33] Since `lcn_call` is NOT a reader here, `inspect_package`
+      # is denied for it; wait directly for the Package Manager's catalog log line.
+      check eventually(
+        "the catalog",
+        d,
+        proc(): bool =
+          catalogLine("configured") in d.errText,
+      )
       for (a0, m0) in [
         (@["package", "list"], "list_installed_packages"),
         (@["catalog", "list"], "list_packages"),
@@ -780,19 +787,53 @@ when defined(posix) or defined(windows):
         let r = c.ctl(args)
         checkpoint(args.join(" ") & ": exit " & $r.code & ": " & r.stdout & r.stderr)
         check r.code == 5
-        check "the Package Manager refused the query: it is at its query bound" in
-          r.stderr
+        check "logosctl: denied" in r.stderr
+        check "logosctl: denied: " notin r.stderr
         check eventually(
           "the refusal of " & meth,
           d,
           proc(): bool =
             d.errText.linesOf.anyIt(
               it.startsWith(
-                "package-manager: " & meth & " refused for module instance " &
-                  CliInstance & " of Runtime "
+                "package-manager: " & meth & " denied for module instance " & CliInstance &
+                  " of Runtime "
               ) and it.endsWith(": not a reader")
             ),
         )
+      # [SPEC PM §15; D33] Check order live through logosd:
+      # 1) Unauthorized `list_installed_packages` with `limit: 0` -> `invalid-request`
+      #    (request-only semantic validation runs BEFORE authorization).
+      let badLimit =
+        c.ctl("call", "logos_package_manager", "list_installed_packages", "limit=0")
+      checkpoint(
+        "limit=0: exit " & $badLimit.code & ": " & badLimit.stdout & badLimit.stderr
+      )
+      check badLimit.code == 0
+      check "invalid-request" in badLimit.stdout
+      check "denied" notin badLimit.stdout
+      # 2) Unauthorized `inspect_package` on nonexistent package -> `denied` with NO
+      #    `message` (authorization runs BEFORE package existence lookup, so never
+      #    `package-not-installed` / `package-unavailable`).
+      let unauthInspect = c.ctl("package", "inspect", "nonexistent-pkg-pm15")
+      checkpoint(
+        "unauth inspect: exit " & $unauthInspect.code & ": " & unauthInspect.stdout &
+          unauthInspect.stderr
+      )
+      check unauthInspect.code == 5
+      check "logosctl: denied" in unauthInspect.stderr
+      check "logosctl: denied: " notin unauthInspect.stderr
+      check "not-installed" notin unauthInspect.stderr
+      let unauthInspectRaw = c.ctl(
+        "call", "logos_package_manager", "inspect_package", "--request",
+        "{\"package\": \"nonexistent-pkg-pm15\"}",
+      )
+      checkpoint(
+        "unauth inspect raw: exit " & $unauthInspectRaw.code & ": " &
+          unauthInspectRaw.stdout & unauthInspectRaw.stderr
+      )
+      check unauthInspectRaw.code == 0
+      check "\"denied\"" in unauthInspectRaw.stdout
+      check "\"message\"" notin unauthInspectRaw.stdout
       # [G502] Progress is a reader's: the operation goes on without it.
       let installed = c.ctl("package", "install", "app", "1.0.0", "--progress")
       checkpoint("package install: " & installed.stdout & installed.stderr)

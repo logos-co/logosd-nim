@@ -19,7 +19,7 @@
 {.push raises: [].}
 
 # [IMPL-DECISION G409] The link drops what nothing reaches. logosd signs with
-# the Runtime's TLS key through `transport/tls/p256.nim`, which calls BoringSSL's
+# the Runtime's TLS key through `transport/tls/mldsa65.nim`, which calls BoringSSL's
 # libcrypto only, but the binding compiles libssl's sources into every program
 # that imports it. Dead stripping leaves logosd with no libssl code (checked on
 # the binary: test_logosd and the flake check `logosd-no-ssl`), while its link

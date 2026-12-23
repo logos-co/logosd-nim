@@ -37,6 +37,7 @@ lcn.ctl_command =
   lcn.ctl_held_packages_command /
   lcn.ctl_reload_trust_command /
   lcn.ctl_reload_catalog_command /
+  lcn.ctl_reload_remote_trust_command /
   lcn.ctl_configure_install_command /
   lcn.ctl_clear_install_command /
   lcn.ctl_install_config_command /
@@ -94,6 +95,15 @@ lcn.ctl_reload_catalog_command = {
   storage: tstr .size (1..128),
   object: bstr .size (1..4096),
   digest: bstr .size 32,
+}
+
+; [SPEC TRANSPORT §8.4; RUNTIME §9.3.7; D33] Owner-only online remote trust
+; update: validates `trust_cbor` (`logos-core-nim.remote-trust.v2`) against the
+; session's continuity mark, commits the new file and mark durably, and pushes
+; the updated snapshot to live listeners/targets via `runtimeUpdateRemoteTrust`.
+lcn.ctl_reload_remote_trust_command = {
+  op: "reload-remote-trust",
+  trust_cbor: bstr .size (1..16777216),
 }
 
 ; Generic per-module install binding operations (D1): ordered host-program,
@@ -321,6 +331,13 @@ lcn.ctl_reload_catalog_result = {
   storage: tstr .size (1..128),
   object: bstr .size (1..4096),
   digest: bstr .size 32,
+}
+
+lcn.ctl_reload_remote_trust_result = {
+  previous_revision: uint64,
+  revision: uint64,
+  anchors: uint32,
+  records: uint32,
 }
 
 lcn.ctl_configure_install_result = {

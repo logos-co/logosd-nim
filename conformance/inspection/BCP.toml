@@ -201,3 +201,13 @@ reason = "docs/DEPLOYMENT.md row 19 and §17 index docs/DAEMON.md §7, Activatio
 [[item]]
 ids = ["BCP-0091"]
 reason = "docs/DEPLOYMENT.md row 21 and §19: protection at rest (file modes only), other principals and same-user processes, no secret store, backup and synchronization exposure (no sync facility; a copy holds everything, the evidence key included), restore and rollback (continuity, trust reestablish, the operator's backup as move's rollback), retention and deletion (retirement keeps state and is not deletion; logosctl state purge is the separate deletion; no physical erasure claimed, BCP l.401). Supported; test [BCP-0091] in tests/test_deployment.nim checks the modes. BCP-0092 (retirement and removal never described as deletion) is core's, claimed with its own evidence: the Runtime keeps a retired instance's state, and only the separate state purge deletes it (test [BCP-0092] in logos-core-nim/tests/test_stateadmin.nim)."
+
+# bcp-deploy-open-admission (513c8faa; D33; PLAN-C1..PLAN-C3)
+[[item]]
+ids = ["BCP-0110"]
+reason = "docs/DEPLOYMENT.md row 26 and §26: Open Admission (`logos.remote.open.tls-tcp`) enablement, enabled exports (`export_reference = { listener, provider }`, `PLAN-C1`; separate exporter-bound provider connection `share_control_connection: false` only, `PLAN-C2`), provider opt-in (`accepts_admission_reference: true`), target ML-DSA-65 trust provisioning in `<session>/remote/trust.cbor` (`logos-core-nim.remote-trust.v2`, `logos.runtime_trust`), key rotation cutover, and withdrawal (offline `logosctl remote trust` and live `logosctl reload-remote-trust` via `host.runtimeUpdateRemoteTrust`). Supported; exercised end-to-end in `tests/test_remote_e2e.nim`."
+
+# bcp-deploy-open-admission-limits (513c8faa; D33)
+[[item]]
+ids = ["BCP-0111"]
+reason = "docs/DEPLOYMENT.md row 27 and §26: Open Admission evaluation limits, exhaustion behavior (uniform fail-closed refusal without disclosing policy details), association bounds (`open_max_associations_per_listener`, `open_max_associations_total`), and which Capability Authority evaluation and audit resources are shared with ordinary Runtime operations (the single per-Runtime CA instance, its evaluation concurrency/deadline bounds, and its audit backlog). Supported."

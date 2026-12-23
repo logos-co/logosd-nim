@@ -43,7 +43,7 @@ when defined(posix) or defined(windows):
   import logos_sdk_common/contracts/rc_types
   import logos_sdk_common/testing/specdata
   from logos_core/authority/scopes import sortSet
-  from logos_core/durable import DurableLock, release
+  from logos_core/durable import DurableLock, ensurePrivateDir, release
   import logos_core/runtime/[engine, host]
   from logos_core/runtime/hostsup import traceMarkers, traced
   import logos_core/transport/[boundary, envelope, hello, limits]
@@ -52,6 +52,7 @@ when defined(posix) or defined(windows):
   import
     logos_core/testing/
       [kittree, modulehostbuild, remotebuild, sanitizerenv, shortdir, slowdown]
+  import logos_sdk/testing/kitbuild
   from logos_core/testing/tls_fixtures import
     Party, newParty, free, fastConfig, keySigner, pinnedCheck, TlsStream
   import
@@ -87,6 +88,8 @@ when defined(posix) or defined(windows):
     hostExe = moduleHostProgram()
     cliArt = cliArtifact()
     meterLib = buildKitLibraryIn(e2eTree, "meter_impl.nim", "e2emeter")
+    openMeterLib = buildKitLibrary("open_meter_impl.nim", "e2eopenmeter")
+    openCallerLib = buildKitLibrary("open_caller_impl.nim", "e2eopencaller")
     vaultLib = buildKitLibraryIn(e2eTree, "vault_impl.nim", "e2evault")
     meterBinding = acceptBinding(
         "meter_module", Opt.some(mirror("IFC/3.9.1.module.cddl"))
@@ -119,11 +122,13 @@ when defined(posix) or defined(windows):
     result = uint16(s.getLocalAddr()[1])
     s.close()
 
-  func dcTlsAddr(port: uint16): LcnRcRemoteListenerAddress =
-    LcnRcRemoteListenerAddress(
-      kind: LcnRcRemoteListenerAddressKind.lcn_Rc_tls_tcp_runtime_address,
-      arm_lcn_Rc_tls_tcp_runtime_address:
-        LcnRcTlsTcpRuntimeAddress(host: "127.0.0.1", port: port),
+  func dcTlsAddr(
+      port: uint16, profile = params.TlsTcpProfile
+  ): LcnRtRemoteListenerAddress =
+    LcnRtRemoteListenerAddress(
+      kind: LcnRtRemoteListenerAddressKind.lcn_Rt_tls_tcp_runtime_address,
+      arm_lcn_Rt_tls_tcp_runtime_address:
+        LcnRtTlsTcpRuntimeAddress(host: "127.0.0.1", port: port, profile: profile),
     )
 
   proc hostedMod(instance, module: string, root: seq[byte], lib: string): LcnAppModule =
@@ -140,20 +145,33 @@ when defined(posix) or defined(windows):
       ),
     )
 
-  proc connectRemoteAllow(runtimes: seq[string]): LcnApRule =
-    ## [G574] Allows `lcn_call` to `connect_remote` toward `runtimes`.
-    var rs = runtimes
-    sortSet(rs)
+  proc connectRemoteAllow(targets: openArray[(string, uint16)]): LcnApRule =
+    ## [SPEC RUNTIME §9.3.8; CA §3.7; Owner A4] Allows `lcn_call` to
+    ## `connect_remote` (and continue using remote bindings) toward `targets`
+    ## via exact `remote-use` scopes.
+    var scopes: seq[LcnApScope]
+    for (rid, port) in targets:
+      scopes.add(
+        LcnApScope(
+          kind: LcnApScopeKind.lcn_Ap_remote_use,
+          arm_lcn_Ap_remote_use: LcnApRemoteUse(
+            binding: LcnApRemoteBinding(
+              runtime_instance_id: rid,
+              address: LcnApRemoteAddress(
+                kind: LcnApRemoteAddressKind.Tls_tcp,
+                arm_Tls_tcp: LcnApRemoteAddressARTlsTcpMap(
+                  host: "127.0.0.1", port: port, profile: params.TlsTcpProfile
+                ),
+              ),
+            )
+          ),
+        )
+      )
+    sortSet(scopes)
     LcnApRule(
       kind: LcnApRuleKind.lcn_Ap_allow,
       arm_lcn_Ap_allow: LcnApAllow(
-        subject: LcnApSubject(instances: Opt.some(@[CliInstance])),
-        scopes: @[
-          LcnApScope(
-            kind: LcnApScopeKind.lcn_Ap_runtime_control,
-            arm_lcn_Ap_runtime_control: LcnApRuntimeControl(runtimes: Opt.some(rs)),
-          )
-        ],
+        subject: LcnApSubject(instances: Opt.some(@[CliInstance])), scopes: scopes
       ),
     )
 
@@ -479,9 +497,9 @@ when defined(posix) or defined(windows):
           runtime_instance_id: Opt.some(tgtRt),
           address: LogosNSRuntimeControlRuntimeAddress(
             kind:
-              LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
-            arm_logos_NS_runtime_control_Tls_tcp_runtime_address: LogosNSRuntimeControlTlsTcpRuntimeAddress(
-              host: "127.0.0.1", port: 9, profile: Opt.some("logos.remote.tls-tcp")
+              LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+            arm_logos_NS_runtime_Tls_tcp_runtime_address: LogosNSRuntimeTlsTcpRuntimeAddress(
+              host: "127.0.0.1", port: 9, profile: "logos.remote.tls-tcp"
             ),
           ),
         )
@@ -724,7 +742,7 @@ when defined(posix) or defined(windows):
     doAssert impBA.code == 0, "import A->B: " & impBA.stdout & impBA.stderr
 
     # Optionally start scripted continuation peer `hop` and enroll it in A!
-    var allowedTargets = @[result.idB]
+    var allowedTargets = @[(result.idB, result.portB)]
     if withHop:
       result.hopParty = newParty(HopId)
       result.hasHop = true
@@ -767,7 +785,7 @@ when defined(posix) or defined(windows):
         "127.0.0.1:" & $result.hop.port,
       )
       doAssert impHop.code == 0, "import hop->A: " & impHop.stdout & impHop.stderr
-      allowedTargets.add(HopId)
+      allowedTargets.add((HopId, result.hop.port))
 
     # Set policy rules on A (G574 connect_remote) and B (exports + forwarded RC + provider access).
     var (curA, _) = readDaemonConfig(result.sA).expect("dc A after import")
@@ -1281,6 +1299,424 @@ when defined(posix) or defined(windows):
         check pCode == 0
         check traced().hits > 0
         traceMarkers([])
+
+    test "[SPEC TRANSPORT §8.4; RUNTIME §9.3.7, §9.3.8; Owner A4; D33] live logosd <-> logosd Mutual Enrollment PQ TLS 1.3 + SessionRenewal + live reload-remote-trust revocation + remote-use denial":
+      var p = buildPair(withVault = false, withHop = false)
+      defer:
+        cleanupPair(p)
+      # Tighten decision_validity_ms on B (1500 ms) and remote_use_decision_ttl_ms on A (2000 ms)
+      # so a second call after 1.8s forces live SessionRenewal over PQ TLS 1.3.
+      block tunePolicy:
+        var (curA, _) = readDaemonConfig(p.sA).expect("dc A")
+        curA.policy.arm_Capability_authority.remote_use_decision_ttl_ms =
+          Opt.some(2_000'u64)
+        let setA = p.base / "set-a-renew.cbor"
+        writeFile(setA, textOf(curA.encode.expect("enc A")))
+        check ctl(p.sA, p.base, "daemon", "config", "set", "@" & setA).code == 0
+
+        var (curB, _) = readDaemonConfig(p.sB).expect("dc B")
+        curB.policy.arm_Capability_authority.decision_validity_ms = Opt.some(1_500'u64)
+        let setB = p.base / "set-b-renew.cbor"
+        writeFile(setB, textOf(curB.encode.expect("enc B")))
+        check ctl(p.sB, p.base, "daemon", "config", "set", "@" & setB).code == 0
+
+      let dB = startLogosd(p.sB, p.base, "logosd-b-renew")
+      let dA = startLogosd(p.sA, p.base, "logosd-a-renew")
+      check waitReady(p.sB, p.base, dB)
+      check waitReady(p.sA, p.base, dA)
+      check waitProvidersReady(p.sB, p.base, @[MeterInstance]).isOk
+
+      # 1. First call succeeds over Mutual Enrollment PQ TLS 1.3.
+      let (c1, j1, r1) = p.callNodeB(11, "first call --node b (renewal)")
+      checkpoint r1
+      check c1 == 0
+      check j1{"result", "label"}.getStr == "ch11"
+
+      # 2. Wait past B's decision_validity_ms (1500 ms) -> triggers live SessionRenewal.
+      sleep(1800)
+      let (c2, j2, r2) = ctlJson(
+        p.sA, p.base, "call", "meter_module", "read", "channel=12", "--node", "b"
+      )
+      checkpoint r2
+      check c2 == 0
+      check j2{"result", "label"}.getStr == "ch12"
+
+      # 3. Live remote trust update (`reload-remote-trust` -> `runtimeUpdateRemoteTrust`):
+      #    revoke A on running B without restarting B; A's next call must fail.
+      let curTrustB = readRemoteTrust(p.sB).expect("trust B").get.file
+      let revokedTrust =
+        curTrustB.withRevocation(p.idA, params.TlsTcpProfile).expect("revoke A")
+      var bumped = revokedTrust
+      bumped.revision = curTrustB.revision + 1
+      let revPath = p.base / "trust-b-revoke.cbor"
+      writeFile(revPath, textOf(bumped.encode.expect("enc trust B")))
+      let (relCode, relJson, relRaw) =
+        ctlJson(p.sB, p.base, "reload-remote-trust", revPath)
+      checkpoint relRaw
+      check relCode == 0
+      check relJson{"result", "revision"}.getBiggestInt == int64(bumped.revision)
+
+      # Give the live listener sweep a moment to drop A's connection.
+      sleep(300)
+      let (c3, j3, r3) = ctlJson(
+        p.sA, p.base, "call", "meter_module", "read", "channel=3", "--node", "b"
+      )
+      checkpoint r3
+      check c3 != 0
+      check j3{"code"}.getStr in ["TRANSPORT_ERROR", "NOT_AUTHORISED", "NOT_READY"]
+
+      # 4. Negative control: A without a `remote-use` policy rule for B is refused NOT_AUTHORISED.
+      check stopChild(dA, StopMs) == 0
+      block dropRemoteUse:
+        var (curA, _) = readDaemonConfig(p.sA).expect("dc A drop")
+        curA.policy.arm_Capability_authority.rules = @[]
+        let pNoRule = p.base / "set-a-norule.cbor"
+        writeFile(pNoRule, textOf(curA.encode.expect("enc A norule")))
+        check ctl(p.sA, p.base, "daemon", "config", "set", "@" & pNoRule).code == 0
+      let dA2 = startLogosd(p.sA, p.base, "logosd-a-norule")
+      check waitReady(p.sA, p.base, dA2)
+      let (cDeny, jDeny, rDeny) = ctlJson(
+        p.sA, p.base, "call", "meter_module", "read", "channel=4", "--node", "b"
+      )
+      checkpoint rDeny
+      check cDeny != 0
+      check jDeny{"code"}.getStr == "NOT_AUTHORISED"
+
+    test "[SPEC TRANSPORT §8.4.3; RUNTIME §9.3.9; CA §3.6, §3.7; PLAN-C1..PLAN-C3; D33] live logosd <-> logosd Open Admission (logos.remote.open.tls-tcp) with separate exporter-bound provider connection, LOGOS_CALLER_ADMISSION, and negative controls":
+      inc pairSeq
+      let base = makeShortBase(
+        "reoa" & $pairSeq,
+        deepest = "/a/run/ep/12345678/logos_meter_module.sock",
+        perCase = true,
+      )
+      let sA = Session(dir: base / "a")
+      let sB = Session(dir: base / "b")
+      let ctrlPortB = freePort()
+      let invPortB = freePort()
+
+      # Configure target logosd B:
+      # - ZERO enrolled source Runtimes (proving Open Admission needs no client enrollment!).
+      # - Two separate `logos.remote.open.tls-tcp` listeners: `ctrlPortB` (Control)
+      #   and `invPortB` (Invocation), exercising PLAN-C2/PLAN-C3 exporter-bound
+      #   separate provider connection!
+      # - Three hosted providers on B:
+      #   1) `open-meter-1` (opts in via `accepts_admission_reference: true`, admitted)
+      #   2) `meter-1` (does NOT opt in, `accepts_admission_reference: false`)
+      #   3) `open-meter-2` (opts in, but NO `admission` policy scope granted)
+      let ctrlAddrB = dcTlsAddr(ctrlPortB, profile = TlsOpenTcpProfile)
+      let invAddrB = dcTlsAddr(invPortB, profile = TlsOpenTcpProfile)
+      let openMod1 = hostedMod("open-meter-1", "meter_module", meterRoot, openMeterLib)
+      let nonOptMod = hostedMod("meter-1", "meter_module", meterRoot, meterLib)
+      let unadmMod = hostedMod("open-meter-2", "meter_module", meterRoot, openMeterLib)
+      let startB = @["open-meter-1", "meter-1", "open-meter-2"]
+
+      var dcB = defaultDaemonConfig("assigned-by-init")
+      dcB.runtime.module_host = Opt.some(hostExe)
+      dcB.runtime.module_host_env = Opt.some(@SanitizerEnv)
+      dcB.runtime.remote_program = Opt.some(rExe)
+      dcB.runtime.stop_deadline_ms = Opt.some(uint32(Patience * 1000))
+      dcB.runtime.shutdown_grace_ms = Opt.some(uint32(Patience * 1000))
+      dcB.cli = Opt.some(LcnDcCli(artifact: Opt.some(cliArt)))
+      dcB.modules = Opt.some(@[openMod1, nonOptMod, unadmMod])
+      dcB.orchestration = Opt.some(LcnDcOrchestration(start: Opt.some(startB)))
+      dcB.remote = Opt.some(
+        LcnDcRemote(
+          enabled: true,
+          listeners: Opt.some(
+            @[
+              LcnRcRemoteListenerRecord(
+                address: ctrlAddrB, enabled: true, runtime_control_enabled: true
+              ),
+              LcnRcRemoteListenerRecord(
+                address: invAddrB, enabled: true, runtime_control_enabled: false
+              ),
+            ]
+          ),
+        )
+      )
+      dcB.withTestBounds()
+
+      let cfgBPath = base / "cfg-b-open.cbor"
+      writeFile(cfgBPath, textOf(dcB.encode.expect("encode B open")))
+      check ctl(sB, base, "init", "--config", "@" & cfgBPath).code == 0
+      check ctl(sB, base, "remote", "trust", "init").code == 0
+      # B creates an ML-DSA-65 credential with `--profile open-tls-tcp` for Open Admission!
+      check ctl(sB, base, "remote", "credential", "new", "--profile", "open-tls-tcp").code ==
+        0
+      let (rawB, _) = readDaemonConfig(sB).expect("dc B open")
+      let idB = rawB.runtime.runtime_instance_id
+      let credB = currentCredential(sB).expect("cred B").get
+
+      # Boot B briefly to discover the Runtime-assigned provider IDs (retained across restarts).
+      let probeB = startLogosd(sB, base, "logosd-b-open-probe")
+      check waitReady(sB, base, probeB)
+      let provs = waitProvidersReady(sB, base, startB).expect("probe B open providers")
+      check stopChild(probeB, StopMs) == 0
+      var pidOpen1, pidNonOpt, pidOpen2: string
+      for (inst, pid) in provs:
+        if inst == "open-meter-1":
+          pidOpen1 = pid
+        elif inst == "meter-1":
+          pidNonOpt = pid
+        elif inst == "open-meter-2":
+          pidOpen2 = pid
+      check pidOpen1.len > 0 and pidNonOpt.len > 0 and pidOpen2.len > 0
+
+      # Target B exports all three providers on `invAddrB`, and grants `admission`
+      # policy scope ONLY for `pidOpen1` and `pidNonOpt` (NOT `pidOpen2`!).
+      let openInvApAddr = LcnApRemoteAddress(
+        kind: LcnApRemoteAddressKind.Tls_tcp,
+        arm_Tls_tcp: LcnApRemoteAddressARTlsTcpMap(
+          host: "127.0.0.1", port: invPortB, profile: TlsOpenTcpProfile
+        ),
+      )
+      let openCtrlApAddr = LcnApRemoteAddress(
+        kind: LcnApRemoteAddressKind.Tls_tcp,
+        arm_Tls_tcp: LcnApRemoteAddressARTlsTcpMap(
+          host: "127.0.0.1", port: ctrlPortB, profile: TlsOpenTcpProfile
+        ),
+      )
+      var admScopes = @[
+        LcnApScope(
+          kind: LcnApScopeKind.lcn_Ap_admission,
+          arm_lcn_Ap_admission: LcnApAdmission(
+            `export`: LcnApExportReference(listener: openInvApAddr, provider: pidOpen1),
+            validity_ms: Opt.some(60_000'u64),
+          ),
+        ),
+        LcnApScope(
+          kind: LcnApScopeKind.lcn_Ap_admission,
+          arm_lcn_Ap_admission: LcnApAdmission(
+            `export`: LcnApExportReference(listener: openInvApAddr, provider: pidNonOpt),
+            validity_ms: Opt.some(60_000'u64),
+          ),
+        ),
+        LcnApScope(
+          kind: LcnApScopeKind.lcn_Ap_runtime_control,
+          arm_lcn_Ap_runtime_control: LcnApRuntimeControl(),
+        ),
+        LcnApScope(
+          kind: LcnApScopeKind.lcn_Ap_provider_access,
+          arm_lcn_Ap_provider_access: LcnApProviderAccess(
+            contract: LcnApProviderAccessContractChoice(
+              kind: LcnApProviderAccessContractChoiceKind.logos_Schema_commitment,
+              arm_logos_Schema_commitment: SchemaCommitment(schema_root: meterRoot),
+            ),
+            actions: @[
+              LcnApAction(kind: LcnApActionKind.Call),
+              LcnApAction(kind: LcnApActionKind.Discover),
+              LcnApAction(kind: LcnApActionKind.Establish_route),
+              LcnApAction(kind: LcnApActionKind.Renew_route),
+            ],
+          ),
+        ),
+      ]
+      sortSet(admScopes)
+      var (curB, _) = readDaemonConfig(sB).expect("dc B after probe")
+      var remB = curB.remote.get
+      remB.exports = Opt.some(
+        @[
+          LcnRcProviderExportRecord(
+            listener: invAddrB,
+            provider: LcnRtModuleProviderAddress(provider: pidOpen1),
+            enabled: true,
+          ),
+          LcnRcProviderExportRecord(
+            listener: invAddrB,
+            provider: LcnRtModuleProviderAddress(provider: pidNonOpt),
+            enabled: true,
+          ),
+          LcnRcProviderExportRecord(
+            listener: invAddrB,
+            provider: LcnRtModuleProviderAddress(provider: pidOpen2),
+            enabled: true,
+          ),
+        ]
+      )
+      curB.remote = Opt.some(remB)
+      curB.policy.arm_Capability_authority.rules = @[
+        LcnApRule(
+          kind: LcnApRuleKind.lcn_Ap_allow,
+          arm_lcn_Ap_allow: LcnApAllow(
+            subject: LcnApSubject(admission: Opt.some(true)), scopes: admScopes
+          ),
+        )
+      ]
+      let setBPath = base / "set-b-open.cbor"
+      writeFile(setBPath, textOf(curB.encode.expect("encode B open 2")))
+      let setBRes = ctl(sB, base, "daemon", "config", "set", "@" & setBPath)
+      checkpoint(setBRes.stdout & setBRes.stderr)
+      check setBRes.code == 0
+
+      # Configure source logosd A:
+      # - Hosted `open-caller` (`open_caller_impl.nim`) drives live `connectRemote`
+      #   (verifying `out_admission_valid_until > 0`) -> `establish_route` ->
+      #   separate exporter-bound provider connection on `invPortB` -> `meter.read`.
+      # - Import B's `logos.remote.open.tls-tcp` peer with `--admission-listener` and
+      #   `--admission-provider`, proving `logosctl remote trust import` + `lcn_call`
+      #   Open Admission node wiring + `[SPEC RUNTIME §9.3.9.3]` `list_modules` refusal.
+      var callerMod = hostedMod("open-caller", "meter_module", meterRoot, openCallerLib)
+      callerMod.state_assignment = Opt.some("open-caller")
+      var dcA = defaultDaemonConfig("assigned-by-init")
+      dcA.runtime.module_host = Opt.some(hostExe)
+      dcA.runtime.module_host_env = Opt.some(@SanitizerEnv)
+      dcA.runtime.remote_program = Opt.some(rExe)
+      dcA.runtime.stop_deadline_ms = Opt.some(uint32(Patience * 1000))
+      dcA.runtime.shutdown_grace_ms = Opt.some(uint32(Patience * 1000))
+      dcA.cli = Opt.some(LcnDcCli(artifact: Opt.some(cliArt)))
+      dcA.modules = Opt.some(@[callerMod])
+      dcA.orchestration =
+        Opt.some(LcnDcOrchestration(start: Opt.some(@["open-caller"])))
+      dcA.remote = Opt.some(LcnDcRemote(enabled: true))
+      dcA.withTestBounds()
+      let cfgAPath = base / "cfg-a-open.cbor"
+      writeFile(cfgAPath, textOf(dcA.encode.expect("encode A open")))
+      check ctl(sA, base, "init", "--config", "@" & cfgAPath).code == 0
+      check ctl(sA, base, "remote", "trust", "init").code == 0
+      check ctl(sA, base, "remote", "credential", "new").code == 0
+      let impB = ctl(
+        sA,
+        base,
+        "remote",
+        "trust",
+        "import",
+        "@" & credB.peerFile,
+        "--node",
+        "b-open",
+        "--address",
+        "127.0.0.1:" & $ctrlPortB,
+        "--admission-listener",
+        "127.0.0.1:" & $invPortB,
+        "--admission-provider",
+        pidOpen1,
+      )
+      checkpoint(impB.stdout & impB.stderr)
+      check impB.code == 0
+
+      # Write `targets.txt` in `open-caller`'s state directory:
+      #   channel 0 -> pidOpen1  (admitted + accepts_admission_reference: true)
+      #   channel 1 -> pidNonOpt (admitted, but accepts_admission_reference: false)
+      #   channel 2 -> pidOpen2  (accepts_admission_reference: true, but NO admission policy)
+      let callerStateDir = sA.modulesDir / "open-caller"
+      check ensurePrivateDir(callerStateDir).isOk
+      writeFile(
+        callerStateDir / "targets.txt",
+        idB & "|" & $ctrlPortB & "|" & $invPortB & "|" & pidOpen1 & "\n" & idB & "|" &
+          $ctrlPortB & "|" & $invPortB & "|" & pidNonOpt & "\n" & idB & "|" & $ctrlPortB &
+          "|" & $invPortB & "|" & pidOpen2 & "\n",
+      )
+
+      # Grant `remote-use` on A for `open-caller` and `lcn_call`, plus local
+      # `provider-access` for `lcn_call` -> `open-caller`.
+      var (curA, _) = readDaemonConfig(sA).expect("dc A open after import")
+      var ruScopes: seq[LcnApScope]
+      for prov in [pidOpen1, pidNonOpt, pidOpen2]:
+        ruScopes.add(
+          LcnApScope(
+            kind: LcnApScopeKind.lcn_Ap_remote_use,
+            arm_lcn_Ap_remote_use: LcnApRemoteUse(
+              binding: LcnApRemoteBinding(
+                runtime_instance_id: idB,
+                address: openCtrlApAddr,
+                admission: Opt.some(
+                  LcnApExportReference(listener: openInvApAddr, provider: prov)
+                ),
+              )
+            ),
+          )
+        )
+      sortSet(ruScopes)
+      var cliScopes = ruScopes
+      cliScopes.add(
+        LcnApScope(
+          kind: LcnApScopeKind.lcn_Ap_provider_access,
+          arm_lcn_Ap_provider_access: LcnApProviderAccess(
+            contract: LcnApProviderAccessContractChoice(
+              kind: LcnApProviderAccessContractChoiceKind.logos_Schema_commitment,
+              arm_logos_Schema_commitment: SchemaCommitment(schema_root: meterRoot),
+            ),
+            actions: @[
+              LcnApAction(kind: LcnApActionKind.Call),
+              LcnApAction(kind: LcnApActionKind.Discover),
+              LcnApAction(kind: LcnApActionKind.Establish_route),
+              LcnApAction(kind: LcnApActionKind.Renew_route),
+            ],
+          ),
+        )
+      )
+      sortSet(cliScopes)
+      var rulesA = @[
+        LcnApRule(
+          kind: LcnApRuleKind.lcn_Ap_allow,
+          arm_lcn_Ap_allow: LcnApAllow(
+            subject: LcnApSubject(instances: Opt.some(@["open-caller"])),
+            scopes: ruScopes,
+          ),
+        ),
+        LcnApRule(
+          kind: LcnApRuleKind.lcn_Ap_allow,
+          arm_lcn_Ap_allow: LcnApAllow(
+            subject: LcnApSubject(instances: Opt.some(@[CliInstance])),
+            scopes: cliScopes,
+          ),
+        ),
+      ]
+      sortSet(rulesA)
+      curA.policy.arm_Capability_authority.rules = rulesA
+      let setAPath = base / "set-a-open.cbor"
+      writeFile(setAPath, textOf(curA.encode.expect("enc A open")))
+      let setARes = ctl(sA, base, "daemon", "config", "set", "@" & setAPath)
+      checkpoint(setARes.stdout & setARes.stderr)
+      check setARes.code == 0
+
+      let dB = startLogosd(sB, base, "logosd-b-open")
+      let dA = startLogosd(sA, base, "logosd-a-open")
+      check waitReady(sB, base, dB)
+      check waitReady(sA, base, dA)
+      check waitProvidersReady(sB, base, startB).isOk
+      check waitProvidersReady(sA, base, @["open-caller"]).isOk
+
+      # 1. Positive E2E: live logosd A <-> logosd B Open Admission (`logos.remote.open.tls-tcp`)
+      #    over separate exporter-bound provider connection (`ctrlPortB` + `invPortB`),
+      #    verifying `out_admission_valid_until > 0` AND `LOGOS_CALLER_ADMISSION` (`admission:<idB>:<hex>`)!
+      let (okCode, okJson, okRaw) = ctlJson(
+        sA, base, "call", "meter_module", "read", "channel=0", "--instance",
+        "open-caller",
+      )
+      checkpoint okRaw
+      check okCode == 0
+      let gotLabel = okJson{"result", "label"}.getStr
+      check gotLabel.startsWith("admission:" & idB & ":")
+      check okJson{"result", "reading", "value"}.getBiggestInt > 0
+      check okJson{"result", "reading", "label"}.getStr == "700"
+
+      # 2. Spec RUNTIME §9.3.9.3 check via `lcn_call --node b-open`: `list_modules`
+      #    over an Open Admission Control connection is refused NOT_AUTHORISED.
+      let (lmCode, lmJson, lmRaw) =
+        ctlJson(sA, base, "describe", "meter_module", "--node", "b-open")
+      checkpoint lmRaw
+      check lmCode != 0
+      check lmJson{"code"}.getStr == "NOT_AUTHORISED"
+
+      # 3. Negative control 4a: non-opting provider (`meter-1`, accepts_admission_reference == false)
+      #    must be refused uniformly with NOT_AUTHORISED.
+      let (noOptCode, noOptJson, noOptRaw) = ctlJson(
+        sA, base, "call", "meter_module", "read", "channel=1", "--instance",
+        "open-caller",
+      )
+      checkpoint noOptRaw
+      check noOptCode == 0
+      check noOptJson{"result", "label"}.getStr == "err:NOT_AUTHORISED"
+
+      # 4. Negative control 4b: unauthorized admission_scope (`open-meter-2` has no admission rule)
+      #    must be refused uniformly with NOT_AUTHORISED.
+      let (unadmCode, unadmJson, unadmRaw) = ctlJson(
+        sA, base, "call", "meter_module", "read", "channel=2", "--instance",
+        "open-caller",
+      )
+      checkpoint unadmRaw
+      check unadmCode == 0
+      check unadmJson{"result", "label"}.getStr == "err:NOT_AUTHORISED"
 else:
   import unittest2
 

@@ -99,7 +99,7 @@
     },
     "logos_sdk_common": {
       "version": "0.2.0",
-      "vcsRevision": "406404b2442c601f495c6908839e8cdb61cf2ad0",
+      "vcsRevision": "7674314604a19c99152200b69a86af0d1f5c00d8",
       "url": "https://github.com/logos-co/logos-sdk-common",
       "downloadMethod": "git",
       "dependencies": [
@@ -113,7 +113,7 @@
     },
     "logos_sdk": {
       "version": "0.3.0",
-      "vcsRevision": "37bd4824371479a70c773d6f338c8cb62cb48574",
+      "vcsRevision": "e3b37dcd59b2711c24647b4b66a93e219c4b9ebb",
       "url": "https://github.com/logos-co/logos-sdk-nim",
       "downloadMethod": "git",
       "dependencies": [
@@ -140,7 +140,7 @@
     },
     "logos_core": {
       "version": "0.7.0",
-      "vcsRevision": "76962c383d7555be708ea2fc34e9b285145c024d",
+      "vcsRevision": "686e1b46384d7eb7c7fa371da7243c361af2a5f1",
       "url": "https://github.com/logos-co/logos-core-nim",
       "downloadMethod": "git",
       "dependencies": [

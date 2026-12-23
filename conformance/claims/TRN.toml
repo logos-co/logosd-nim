@@ -6,6 +6,4 @@
 default = "out-of-scope:core"
 
 [units]
-
-# The daemon's units (stepW2-X-plan §4.2 and the X0.4 table).
-"TRN-0369" = "claimed"
+# (TRN-0369 retired at 513c8faa; core owns all live TRN units.)

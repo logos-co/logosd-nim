@@ -42,10 +42,11 @@ import results
 import logos_sdk_common/crypto/blake3
 from logos_sdk_common/cbor import cmpBytes
 import logos_core/durable
-import logos_core/transport/tls/[p256, trustsnap, x509]
+import logos_core/transport/tls/[mldsa65, trustsnap, x509]
+from logos_core/transport/tls/params import TlsOpenTcpProfile
 import ./[remote_trust_types, session]
 
-export results, remote_trust_types, trustsnap, directAnchorProblems
+export results, remote_trust_types, TlsOpenTcpProfile, trustsnap, directAnchorProblems
 
 const
   MaxRemoteTrustBytes* = 16 * 1024 * 1024
@@ -58,7 +59,8 @@ const
   RevokeCloses* = "restarting logosd is what closes that Runtime's connections (B3)"
 
 type
-  Enrollment* = LcnEnrollmentRemoteRuntimeEnrollment
+  TrustRecordEntry* = LcnTrustTrustRecord
+  Enrollment* = LcnTrustTrustRecord
 
   EnrollmentKey* = object ## [SPEC RUNTIME §9.3.7] l.2650
     runtime*: string
@@ -94,18 +96,18 @@ type
 
 # Records --------------------------------------------------------------------------------
 
-proc profileText*(p: LcnEnrollmentRemoteIdentityProfile): string =
+proc profileText*(p: LcnTrustTransportProfile): string =
   ## The profile's text, as its encoding has it.
-  toCbor(p).text
+  p
 
 proc keyOf*(r: Enrollment): EnrollmentKey =
   case r.kind
-  of LcnEnrollmentRemoteRuntimeEnrollmentKind.Active:
+  of LcnTrustTrustRecordKind.Active:
     EnrollmentKey(
       runtime: r.arm_Active.runtime_instance_id,
       profile: profileText(r.arm_Active.profile),
     )
-  of LcnEnrollmentRemoteRuntimeEnrollmentKind.Revoked:
+  of LcnTrustTrustRecordKind.Revoked:
     EnrollmentKey(
       runtime: r.arm_Revoked.runtime_instance_id,
       profile: profileText(r.arm_Revoked.profile),
@@ -113,19 +115,19 @@ proc keyOf*(r: Enrollment): EnrollmentKey =
 
 func revisionOf*(r: Enrollment): uint64 =
   case r.kind
-  of LcnEnrollmentRemoteRuntimeEnrollmentKind.Active: r.arm_Active.revision
-  of LcnEnrollmentRemoteRuntimeEnrollmentKind.Revoked: r.arm_Revoked.revision
+  of LcnTrustTrustRecordKind.Active: r.arm_Active.revision
+  of LcnTrustTrustRecordKind.Revoked: r.arm_Revoked.revision
 
 func active*(r: Enrollment): bool =
-  r.kind == LcnEnrollmentRemoteRuntimeEnrollmentKind.Active
+  r.kind == LcnTrustTrustRecordKind.Active
 
 func keysOf*(r: Enrollment): seq[seq[byte]] =
   if not r.active:
     return @[]
   case r.arm_Active.subject_public_keys.kind
-  of LcnEnrollmentRemoteRuntimeEnrollmentARActiveSubjectPublicKeysChoiceKind.Tuple1:
+  of LcnTrustTrustRecordARActiveSubjectPublicKeysChoiceKind.Tuple1:
     @[r.arm_Active.subject_public_keys.arm_Tuple1[0]]
-  of LcnEnrollmentRemoteRuntimeEnrollmentARActiveSubjectPublicKeysChoiceKind.Tuple2:
+  of LcnTrustTrustRecordARActiveSubjectPublicKeysChoiceKind.Tuple2:
     @[
       r.arm_Active.subject_public_keys.arm_Tuple2[0],
       r.arm_Active.subject_public_keys.arm_Tuple2[1],
@@ -152,31 +154,26 @@ proc activeRecord*(
     anchor: openArray[byte],
     keys: openArray[seq[byte]],
 ): Result[Enrollment, string] =
-  ## An `active` record, checked against the published schema.
-  var choice: LcnEnrollmentRemoteRuntimeEnrollmentARActiveSubjectPublicKeysChoice
+  ## An `active` record, checked against the published schema (`logos.runtime_trust`).
+  var choice: LcnTrustTrustRecordARActiveSubjectPublicKeysChoice
   case keys.len
   of 1:
-    choice = LcnEnrollmentRemoteRuntimeEnrollmentARActiveSubjectPublicKeysChoice(
-      kind:
-        LcnEnrollmentRemoteRuntimeEnrollmentARActiveSubjectPublicKeysChoiceKind.Tuple1,
+    choice = LcnTrustTrustRecordARActiveSubjectPublicKeysChoice(
+      kind: LcnTrustTrustRecordARActiveSubjectPublicKeysChoiceKind.Tuple1,
       arm_Tuple1: (keys[0],),
     )
   of 2:
-    choice = LcnEnrollmentRemoteRuntimeEnrollmentARActiveSubjectPublicKeysChoice(
-      kind:
-        LcnEnrollmentRemoteRuntimeEnrollmentARActiveSubjectPublicKeysChoiceKind.Tuple2,
+    choice = LcnTrustTrustRecordARActiveSubjectPublicKeysChoice(
+      kind: LcnTrustTrustRecordARActiveSubjectPublicKeysChoiceKind.Tuple2,
       arm_Tuple2: (keys[0], keys[1]),
     )
   else:
     return err("an active record holds one or two keys, not " & $keys.len)
-  let p = ?LcnEnrollmentRemoteIdentityProfile.fromCbor(
-    CborValue(kind: ckText, text: profile, validUtf8: true)
-  )
   let r = Enrollment(
-    kind: LcnEnrollmentRemoteRuntimeEnrollmentKind.Active,
-    arm_Active: LcnEnrollmentRemoteRuntimeEnrollmentARActiveMap(
+    kind: LcnTrustTrustRecordKind.Active,
+    arm_Active: LcnTrustTrustRecordARActiveMap(
       runtime_instance_id: runtime,
-      profile: p,
+      profile: profile,
       revision: revision,
       trust_anchor: @anchor,
       subject_public_keys: choice,
@@ -188,14 +185,11 @@ proc activeRecord*(
 proc revokedRecord*(
     runtime, profile: string, revision: uint64
 ): Result[Enrollment, string] =
-  ## A `revoked` record, checked against the published schema.
-  let p = ?LcnEnrollmentRemoteIdentityProfile.fromCbor(
-    CborValue(kind: ckText, text: profile, validUtf8: true)
-  )
+  ## A `revoked` record, checked against the published schema (`logos.runtime_trust`).
   let r = Enrollment(
-    kind: LcnEnrollmentRemoteRuntimeEnrollmentKind.Revoked,
-    arm_Revoked: LcnEnrollmentRemoteRuntimeEnrollmentARRevokedMap(
-      runtime_instance_id: runtime, profile: p, revision: revision
+    kind: LcnTrustTrustRecordKind.Revoked,
+    arm_Revoked: LcnTrustTrustRecordARRevokedMap(
+      runtime_instance_id: runtime, profile: profile, revision: revision
     ),
   )
   discard ?r.encode
@@ -441,17 +435,20 @@ func heldOf(r: Enrollment, k: EnrollmentKey): HeldRecord =
     )
 
 proc snapshotOf*(a: AcceptedRemote): Result[TrustSnapshot, string] =
-  ## [G408] `transport/tls/trustsnap`'s input from the accepted state.
-  var anchors: seq[HeldAnchor]
+  ## [G408; D33] Builds the `TrustSnapshot` from the accepted state for BOTH
+  ## `logos.remote.tls-tcp` (Mutual Runtime Enrollment) and
+  ## `logos.remote.open.tls-tcp` (Open Admission).
+  var named: seq[(string, seq[byte])]
   for x in a.anchors:
-    anchors.add(HeldAnchor(id: x.id, certificate: x.certificate))
-  var held: seq[HeldKey]
+    named.add((anchorName(x.id), x.certificate))
+  var records: seq[TrustRecord]
   for k in a.keys:
-    var h: HeldKey
-    for r in k.records:
-      h.records.add(heldOf(r, k.key))
-    held.add(h)
-  buildSnapshot(a.revision, anchors, held)
+    if k.records.len > 0 and k.key.profile in [TlsTcpProfile, TlsOpenTcpProfile]:
+      var h: HeldKey
+      for r in k.records:
+        h.records.add(heldOf(r, k.key))
+      records.add(?currentRecord(h))
+  newTrustSnapshot(a.revision, named, records)
 
 func indexOfAnchor(anchors: openArray[LcnRemoteAnchor], id: openArray[byte]): int =
   for i, a in anchors:
@@ -474,7 +471,7 @@ proc remoteReport*(
       if not r.active:
         continue
       named.add(r.arm_Active.trust_anchor)
-      if k.key.profile != TlsTcpProfile:
+      if k.key.profile notin [TlsTcpProfile, TlsOpenTcpProfile]:
         continue
       let what = $k.key & " revision " & $revisionOf(r)
       let id = r.arm_Active.trust_anchor

@@ -422,8 +422,10 @@ proc routes(l: Live): seq[LogosNSRuntimeControlRouteRecord] =
 proc cliRoutes(l: Live): seq[LogosNSRuntimeControlRouteRecord] =
   ## `lcn_call`'s ready routes.
   l.routes.filterIt(
-    it.consumer.module_instance_id == CliInstance and
-      it.state.kind == LogosNSRuntimeControlRouteStateKind.Ready
+    it.consumer.kind ==
+      LogosNSRuntimeConsumerReferenceKind.logos_NS_runtime_Module_instance_address and
+      it.consumer.arm_logos_NS_runtime_Module_instance_address.module_instance_id ==
+      CliInstance and it.state.kind == LogosNSRuntimeControlRouteStateKind.Ready
   )
 
 proc stop(l: Live, module, instance: string) =

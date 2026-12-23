@@ -1469,10 +1469,10 @@ const
   ProgressEvent = "logos.package_manager.operation_progress_event"
   PmRefusal* =
     "the Package Manager refused the query: it is at its query bound (8 page calls " &
-    "or 16 watches in all), lcn_call is not one of its readers, or it failed; the " &
-    "Package Manager's log says which"
-    ## [G503; plan §5.7, Fable §11.2 point 1] what lcn_call says for a MODULE_ERROR
-    ## with no detail from a reader's method: it cannot tell the three apart
+    "or 16 watches in all) or it failed; the Package Manager's log says which"
+    ## [G503; D33] what lcn_call says for a MODULE_ERROR with no detail from a
+    ## reader's method (authorization denial now returns package_error "denied"
+    ## without `message`, retiring [G498] MODULE_ERROR)
 
 proc waitCancel(cancelFd: cint, ms: int): bool =
   ## [IMPL] Waits `ms`, or less when the launcher cancels: true then.
@@ -1566,19 +1566,15 @@ func u64Of(v: CborValue, key: string): Opt[uint64] =
   x.get.getUint64
 
 func packageStop*(answer: CborValue): Opt[Stop] =
-  ## [SPEC PM §14] The answer's `error` arm, as exit 5 with the Package Manager's
-  ## code and its declared message; none for any other arm.
+  ## [SPEC PM §14, §15; D33] The answer's `error` arm, as exit 5 with the Package
+  ## Manager's code and its declared message (if present; `"denied"` omits
+  ## `message`); none for any other arm.
   let e = answer.lookup("error")
   if e.isNone:
     return Opt.none(Stop)
-  Opt.some(
-    Stop(
-      exit: ExitProvider,
-      code: e.get.textOf("code"),
-      message: e.get.textOf("message"),
-      declared: true,
-    )
-  )
+  let code = e.get.textOf("code")
+  let msg = e.get.textOf("message")
+  Opt.some(Stop(exit: ExitProvider, code: code, message: msg, declared: msg.len > 0))
 
 type PageFetch* =
   proc(cursor: Opt[string]): Result[CborValue, Stop] {.gcsafe, raises: [].}

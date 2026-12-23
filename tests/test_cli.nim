@@ -603,9 +603,9 @@ when defined(posix) or defined(windows):
               runtime_instance_id: Opt.some("22222222-2222-4222-8222-222222222222"),
               address: LogosNSRuntimeControlRuntimeAddress(
                 kind:
-                  LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
-                arm_logos_NS_runtime_control_Tls_tcp_runtime_address: LogosNSRuntimeControlTlsTcpRuntimeAddress(
-                  host: "127.0.0.1", port: 9443
+                  LogosNSRuntimeControlRuntimeAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+                arm_logos_NS_runtime_Tls_tcp_runtime_address: LogosNSRuntimeTlsTcpRuntimeAddress(
+                  host: "127.0.0.1", port: 9443, profile: "logos.remote.tls-tcp"
                 ),
               ),
             ),
@@ -1675,8 +1675,11 @@ cliargs.multi_response = {}
       let r = readerStop(o)
       check r.message == PmRefusal
       check r.exit == ExitProvider and r.code == $ecModule and not r.declared
-      check "query bound" in PmRefusal and "not one of its readers" in PmRefusal and
-        "log" in PmRefusal
+      check "query bound" in PmRefusal and "log" in PmRefusal
+      let denied =
+        packageStop(cborMap((cbor("error"), cborMap((cbor("code"), cbor("denied"))))))
+      check denied.isSome and denied.get.code == "denied" and denied.get.message == "" and
+        not denied.get.declared
       check readerStop(bare).message == "m"
       let auth = classify(failed(ecNotAuthorised))
       check readerStop(auth).message == auth.message

@@ -1,19 +1,22 @@
-; logos-core-nim.evidence-store.v1: logosd's call-evidence store (Tier 4b step
-; 4b-6; DECISIONS G301). <session>/state/evidence/ holds segments named
-; seg-<the first seq, 20 digits>.lcr. A segment is a sequence of entries, each
-; a 4-byte big-endian length, then one Logos deterministic-CBOR lcn.ev_entry.
-; Its first entry is its header; then records and gaps, in seq order.
-; docs/DAEMON.md §9.
+; logos-core-nim.evidence-store.v2: logosd's call-evidence store (Tier 4b step
+; 4b-6; DECISIONS G301, D33, Owner A3). <session>/state/evidence/ holds segments
+; named seg-<the first seq, 20 digits>.lcr. A segment is a sequence of entries,
+; each a 4-byte big-endian length, then one Logos deterministic-CBOR
+; lcn.ev_entry. Its first entry is its header; then records and gaps, in seq
+; order. Pre-513c8faa .v1 segments fail closed (Owner A3). docs/DAEMON.md §9.
 lcn.ev_entry = lcn.ev_header / lcn.ev_record / lcn.ev_gap
 
 ; Who wrote the segment: the Runtime whose invocation boundary made its
-; records, the kid of the evidence key configured when the store opened, and
-; that open's number, counted from 1.
+; records, the kid of the evidence key configured when the store opened, that
+; open's number counted from 1, and the (common_schema, authority_schema_root)
+; pair bound into call_evidence_claim (SPEC CAPABILITY AUTHORITY §9.2; D33).
 lcn.ev_header = {
-  format: "logos-core-nim.evidence-store.v1",
+  format: "logos-core-nim.evidence-store.v2",
   producer: tstr .size (1..128),
   kid: bstr .size 16,
   boot: uint64,
+  common_schema: logos.schema_commitment,
+  authority_schema_root: bstr .size 32,
 }
 
 ; One call record as the Runtime retained it (a CAPABILITY AUTHORITY

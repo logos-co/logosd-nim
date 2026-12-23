@@ -41,6 +41,8 @@ default = "out-of-scope:core"
 "BCP-0096" = "claimed"
 "BCP-0101" = "claimed"
 "BCP-0102" = "claimed"
+"BCP-0110" = "claimed"
+"BCP-0111" = "claimed"
 
 # Provisional D32 shared-module-host overlay units (G1249, D2-C6).
 "BCP-A001" = "claimed"

@@ -1047,6 +1047,10 @@ proc mergedPolicy*(
   ]
   if p.decision_validity_ms.isSome:
     entries.add((t("decision_validity_ms"), cbor(p.decision_validity_ms.get)))
+  if p.remote_use_decision_ttl_ms.isSome:
+    entries.add(
+      (t("remote_use_decision_ttl_ms"), cbor(p.remote_use_decision_ttl_ms.get))
+    )
   if p.audit.isSome:
     entries.add((t("audit"), toCbor(p.audit.get)))
   let v = canonical(cborMap(entries))
@@ -1586,9 +1590,25 @@ proc cliRecord(
   ## [G343, G418] The lcn_call instance: hosted, its settings provisioned.
   var cliNodes: seq[LcnCallNode]
   for n in c.remote.nodes:
+    let profChoice =
+      if n.profile == "logos.remote.open.tls-tcp":
+        Opt.some(LcnCallNodeProfileChoice(kind: LcnCallNodeProfileChoiceKind.Case1))
+      else:
+        Opt.some(LcnCallNodeProfileChoice(kind: LcnCallNodeProfileChoiceKind.Case0))
+    let admOpt =
+      if n.admission.isSome:
+        let a = n.admission.get
+        Opt.some(LcnCallOpenAdmission(host: a.host, port: a.port, provider: a.provider))
+      else:
+        Opt.none(LcnCallOpenAdmission)
     cliNodes.add(
       LcnCallNode(
-        name: n.name, runtime_instance_id: n.runtimeId, host: n.host, port: n.port
+        name: n.name,
+        runtime_instance_id: n.runtimeId,
+        host: n.host,
+        port: n.port,
+        profile: profChoice,
+        admission: admOpt,
       )
     )
   let settings = LcnCallSettings(

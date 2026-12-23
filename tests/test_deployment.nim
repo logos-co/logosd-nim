@@ -27,7 +27,8 @@ when defined(posix) or defined(windows):
     DefaultStartupDeadline, DefaultLoaderStartupDeadline, DefaultStopDeadline,
     DefaultShutdownGrace, DefaultApplyDeadline, MaxDiagnostics
   from logos_core/runtime/routing import RouteMode
-  from logos_core/runtime/rcaddress import RemoteTlsTcp, RemoteQuic
+  from logos_core/runtime/rcaddress import
+    RemoteTlsTcp, RemoteQuic, RemoteOpenTlsTcp, RemoteOpenQuic
   from logos_core/runtime/remoteroutes import withProfile
   from logos_core/runtime/realizer import
     LoaderErrorCode, lecUnsupportedStrategy, lecAbiInvalid, ModuleCode, CodeKind,
@@ -479,15 +480,14 @@ when defined(posix) or defined(windows):
         if x.response.isOk:
           check x.response.get.errorCode == Opt.some(lecUnsupportedStrategy)
 
-    test "[BCP-0041] the local and the remote transport profile are the facts': routes are direct, local-transport or remote-transport, a remote route's endpoint names logos.remote.tls-tcp, and a hosted provider's endpoint is a unix-stream socket under run/ep":
+    test "[BCP-0041] the local and the remote transport profile are the facts': routes are direct, local-transport or remote-transport, a remote route's endpoint names logos.remote.tls-tcp or logos.remote.open.tls-tcp, and a hosted provider's endpoint is a unix-stream socket under run/ep":
       let f = facts["transport"]
       check LogosNSRuntimeControlInvocationDescriptorAR0Map().profile ==
         f["local_profile"].getStr
-      check LogosNSModuleLoaderProviderEndpoint().profile == f["local_profile"].getStr
-      # [G414] The target side of `logos.remote.tls-tcp`: the one remote
-      # profile a remote route's descriptor names; `quic` is not enabled.
-      check f["remote_profiles"] == %*[RemoteTlsTcp]
-      check f["unsupported_remote_profiles"] == %*[RemoteQuic]
+      # [G414; D33] Mutual Enrollment and Open Admission over PQ TLS/TCP are
+      # supported; `quic` / `open.quic` are not enabled.
+      check f["remote_profiles"] == %*[RemoteTlsTcp, RemoteOpenTlsTcp]
+      check f["unsupported_remote_profiles"] == %*[RemoteQuic, RemoteOpenQuic]
       check RemoteQuic notin f["remote_profiles"].to(seq[string])
       let freshness = f["facade_freshness_ms"]
       check freshness["default"].getInt == int(config.DefaultFacadeFreshnessMs)
@@ -498,14 +498,15 @@ when defined(posix) or defined(windows):
       check hops["min"].getInt == int(config.MinContinuationHops)
       check hops["max"].getInt == int(config.MaxContinuationHops)
       check defaultDaemonConfig("assigned-by-init").remote.isNone
-      let listener = LogosNSRuntimeControlRemoteListenerAddress(
+      let listener = rc_types.LogosNSRuntimeRemoteListenerAddress(
         kind:
-          LogosNSRuntimeControlRemoteListenerAddressKind.logos_NS_runtime_control_Tls_tcp_runtime_address,
-        arm_logos_NS_runtime_control_Tls_tcp_runtime_address:
-          LogosNSRuntimeControlTlsTcpRuntimeAddress(host: "127.0.0.1", port: 1),
+          rc_types.LogosNSRuntimeRemoteListenerAddressKind.logos_NS_runtime_Tls_tcp_runtime_address,
+        arm_logos_NS_runtime_Tls_tcp_runtime_address: rc_types.LogosNSRuntimeTlsTcpRuntimeAddress(
+          host: "127.0.0.1", port: 1, profile: RemoteTlsTcp
+        ),
       )
-      check withProfile(listener).arm_logos_NS_runtime_control_Tls_tcp_runtime_address.profile ==
-        Opt.some(f["remote_profiles"][0].getStr)
+      check withProfile(listener).arm_logos_NS_runtime_Tls_tcp_runtime_address.profile ==
+        f["remote_profiles"][0].getStr
       var modes: seq[RouteMode]
       for m in RouteMode:
         modes.add(m)
@@ -563,7 +564,17 @@ when defined(posix) or defined(windows):
     test "[BCP-0104] [TXT-0351] [TXT-0349] [TXT-0368] [TXT-0369] every `logos.` identifier the daemon names is one a Logos specification assigns: a name in core's or the SDK's mirrors, or its namespace; none names a provenance profile":
       # Core's sources and the SDK's are their packages' cases, against their
       # own mirrors (test_logos_names_core, the SDK's test_logos_names).
-      let names = @(core_names.MirroredNames) & @(sdk_mirrored_names.MirroredNames)
+      const ProseAssigned = [
+        "logos.remote.quic",
+          # BCP §4 / RUNTIME §9.3.8 / TRANSPORT §8.4, outside a CDDL block
+        "logos.remote.open.tls-tcp",
+          # BCP §4 / RUNTIME §9.3.8 / TRANSPORT §8.4, outside a CDDL block
+        "logos.remote.open.quic",
+          # BCP §4 / RUNTIME §9.3.8 / TRANSPORT §8.4, outside a CDDL block
+      ]
+      let names =
+        @(core_names.MirroredNames) & @(sdk_mirrored_names.MirroredNames) &
+        @ProseAssigned
       var scanned, seen = 0
       for f in daemonSources():
         inc scanned

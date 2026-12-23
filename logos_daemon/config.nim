@@ -189,11 +189,19 @@ type
     rsProcessCopy = "process-copy"
       ## each TLS process with its own copy: test builds only
 
-  RemoteNode* = object ## [G418] One configured remote node in `remote.nodes`
+  RemoteNodeAdmission* = object
+    ## [D33] Open Admission export reference for a remote node
+    host*: string
+    port*: uint16
+    provider*: string
+
+  RemoteNode* = object ## [G418; D33] One configured remote node in `remote.nodes`
     name*: string
     runtimeId*: string
     host*: string
     port*: uint16
+    profile*: string = "logos.remote.tls-tcp"
+    admission*: Opt[RemoteNodeAdmission]
 
   RemoteSettings* = object ## [G407, G410, G418, G355] `remote`
     enabled*: bool
@@ -420,7 +428,8 @@ func addScopesModules(scopes: openArray[LcnApScope], dst: var HashSet[string]) =
         addSelectorModules(sc.arm_lcn_Ap_runtime_control.targets.get, dst)
     of LcnApScopeKind.lcn_Ap_module_execution:
       addSelectorModules(sc.arm_lcn_Ap_module_execution.targets, dst)
-    of LcnApScopeKind.lcn_Ap_permission:
+    of LcnApScopeKind.lcn_Ap_permission, LcnApScopeKind.lcn_Ap_remote_trust,
+        LcnApScopeKind.lcn_Ap_remote_use, LcnApScopeKind.lcn_Ap_admission:
       discard
 
 func policyNamedModules*(dc: LcnDaemonConfig): HashSet[string] =
@@ -1298,11 +1307,16 @@ proc parseHostPort*(s: string): Result[(string, uint16), string] =
   ok((host, uint16(port)))
 
 proc withRemoteNode*(
-    dc: LcnDaemonConfig, name, runtimeId, host: string, port: uint16
+    dc: LcnDaemonConfig,
+    name, runtimeId, host: string,
+    port: uint16,
+    profile = "logos.remote.tls-tcp",
+    admission = Opt.none(RemoteNodeAdmission),
 ): Result[LcnDaemonConfig, string] =
-  ## [G418; 5-7a plan §3.15] Returns `dc` with `remote.nodes` extended by
-  ## `(name, runtimeId, host, port)`. Refuses when `remote.enabled` is off,
-  ## `name` is invalid/reserved/duplicate, or `runtimeId` is invalid/own id.
+  ## [G418; 5-7a plan §3.15; D33] Returns `dc` with `remote.nodes` extended by
+  ## `(name, runtimeId, host, port, profile, admission)`. Refuses when
+  ## `remote.enabled` is off, `name` is invalid/reserved/duplicate, or
+  ## `runtimeId` is invalid/own id.
   if name == "local":
     return err("remote.nodes: node name \"local\" is reserved")
   if not isRemoteNodeName(name):
@@ -1325,17 +1339,30 @@ proc withRemoteNode*(
   for existing in list:
     if existing.name == name:
       return err("remote.nodes already has a node named \"" & name & "\"")
+  var admOpt = Opt.none(LcnDcExportReference)
+  if admission.isSome:
+    let a = admission.get
+    admOpt = Opt.some(
+      LcnDcExportReference(
+        listener: LcnRtRemoteListenerAddress(
+          kind: LcnRtRemoteListenerAddressKind.lcn_Rt_tls_tcp_runtime_address,
+          arm_lcn_Rt_tls_tcp_runtime_address:
+            LcnRtTlsTcpRuntimeAddress(host: a.host, port: a.port, profile: profile),
+        ),
+        provider: a.provider,
+      )
+    )
   list.add(
     LcnDcRemoteNode(
       name: name,
       endpoint: LcnDcRemoteEndpoint(
         runtime_instance_id: Opt.some(runtimeId),
-        address: LcnRcRemoteListenerAddress(
-          kind: LcnRcRemoteListenerAddressKind.lcn_Rc_tls_tcp_runtime_address,
-          arm_lcn_Rc_tls_tcp_runtime_address: LcnRcTlsTcpRuntimeAddress(
-            host: host, port: port, profile: Opt.some("logos.remote.tls-tcp")
-          ),
+        address: LcnRtRemoteListenerAddress(
+          kind: LcnRtRemoteListenerAddressKind.lcn_Rt_tls_tcp_runtime_address,
+          arm_lcn_Rt_tls_tcp_runtime_address:
+            LcnRtTlsTcpRuntimeAddress(host: host, port: port, profile: profile),
         ),
+        admission: admOpt,
       ),
     )
   )
@@ -1476,18 +1503,66 @@ proc checkRemote*(
       if rid == dc.runtime.runtime_instance_id:
         return err("remote.nodes: node \"" & n.name & "\" names this Runtime")
       if n.endpoint.address.kind !=
-          LcnRcRemoteListenerAddressKind.lcn_Rc_tls_tcp_runtime_address:
+          LcnRtRemoteListenerAddressKind.lcn_Rt_tls_tcp_runtime_address:
         return err("remote.nodes: node \"" & n.name & "\" must use a tls-tcp address")
-      let a = n.endpoint.address.arm_lcn_Rc_tls_tcp_runtime_address
+      let a = n.endpoint.address.arm_lcn_Rt_tls_tcp_runtime_address
       if a.host.len == 0 or a.port == 0:
         return
           err("remote.nodes: node \"" & n.name & "\" needs a non-empty host and port")
-      if a.profile.isSome and a.profile.get != "logos.remote.tls-tcp":
+      if a.profile notin ["logos.remote.tls-tcp", "logos.remote.open.tls-tcp"]:
         return err(
-          "remote.nodes: node \"" & n.name & "\" profile must be logos.remote.tls-tcp"
+          "remote.nodes: node \"" & n.name &
+            "\" profile must be logos.remote.tls-tcp or logos.remote.open.tls-tcp"
+        )
+      var adm = Opt.none(RemoteNodeAdmission)
+      if a.profile == "logos.remote.tls-tcp":
+        if n.endpoint.admission.isSome:
+          return err(
+            "remote.nodes: node \"" & n.name &
+              "\" must not set admission with profile logos.remote.tls-tcp"
+          )
+      else:
+        if n.endpoint.admission.isNone:
+          return err(
+            "remote.nodes: node \"" & n.name &
+              "\" needs endpoint.admission with profile logos.remote.open.tls-tcp"
+          )
+        let refEx = n.endpoint.admission.get
+        if refEx.listener.kind !=
+            LcnRtRemoteListenerAddressKind.lcn_Rt_tls_tcp_runtime_address:
+          return err(
+            "remote.nodes: node \"" & n.name &
+              "\" admission.listener must use a tls-tcp address"
+          )
+        let al = refEx.listener.arm_lcn_Rt_tls_tcp_runtime_address
+        if al.host.len == 0 or al.port == 0:
+          return err(
+            "remote.nodes: node \"" & n.name &
+              "\" admission.listener needs a non-empty host and port"
+          )
+        if al.profile != "logos.remote.open.tls-tcp":
+          return err(
+            "remote.nodes: node \"" & n.name &
+              "\" admission.listener profile must be logos.remote.open.tls-tcp"
+          )
+        if refEx.provider.len == 0:
+          return err(
+            "remote.nodes: node \"" & n.name & "\" admission.provider must be non-empty"
+          )
+        adm = Opt.some(
+          RemoteNodeAdmission(
+            host: al.host, port: uint16(al.port), provider: refEx.provider
+          )
         )
       r.nodes.add(
-        RemoteNode(name: n.name, runtimeId: rid, host: a.host, port: uint16(a.port))
+        RemoteNode(
+          name: n.name,
+          runtimeId: rid,
+          host: a.host,
+          port: uint16(a.port),
+          profile: a.profile,
+          admission: adm,
+        )
       )
   ok(r)
 

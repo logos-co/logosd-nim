@@ -104,6 +104,8 @@ type
       ## [D2; G1245] single-owner host-group shared-failure recovery coordinator
     pmReloader*: PmReloader
       ## [IMPL-DECISION G966] online package_manager trust & catalog reloader
+    remoteTrustReloader*: RemoteTrustReloader
+      ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7; D33] online remote trust reloader
 
 func startError(exit: int, message: string): StartError =
   StartError(exit: exit, message: message)
@@ -373,16 +375,16 @@ proc assembleDaemon*(
     for line in r.conflicts & r.report:
       logWarn("remote-trust-report: " & line)
     for n in prepared.config.remote.nodes:
-      var activelyEnrolled = false
+      var activelyTrusted = false
       for ks in r.accepted.keys:
-        if ks.key.runtime == n.runtimeId and ks.key.profile == TlsTcpProfile and
+        if ks.key.runtime == n.runtimeId and ks.key.profile == n.profile and
             ks.records.len == 1 and ks.records[0].active:
-          activelyEnrolled = true
+          activelyTrusted = true
           break
-      if not activelyEnrolled:
+      if not activelyTrusted:
         logWarn(
-          "remote.nodes: node " & n.name & " names Runtime " & n.runtimeId &
-            " which has no active enrollment"
+          "remote.nodes: node " & n.name & " names Runtime " & n.runtimeId & " (" &
+            n.profile & ") which has no active trust record"
         )
   for line in prepared.policyReport:
     # [G415] A Runtime the policy names without an active enrollment.
@@ -621,6 +623,10 @@ proc assembleDaemon*(
           signer.close()
         return err(startError(ExitRefused, "the pm reloader: " & error))
       setPmReloader(pmRel)
+  var remoteRel: RemoteTrustReloader = nil
+  if remoteOn:
+    remoteRel = newRemoteTrustReloader(s, rt)
+    setRemoteTrustReloader(remoteRel)
   let started = uint64(toUnix(getTime()) * 1000 + getTime().nanosecond div 1_000_000)
   setPresentation(
     Presentation(
@@ -666,6 +672,7 @@ proc assembleDaemon*(
       hostGroupManager: groupMgr,
       groupRecovery: groupRec,
       pmReloader: pmRel,
+      remoteTrustReloader: remoteRel,
       graceMs:
         if grace.isSome:
           int(grace.get)
@@ -712,8 +719,11 @@ proc release*(d: var Daemon) =
   clearModuleInstallManager()
   clearPinManager()
   clearPmReloader()
+  clearRemoteTrustReloader()
   setOrchestratorDiagnostics(nil)
   if d.rt == nil:
+    freeRemoteTrustReloader(d.remoteTrustReloader)
+    d.remoteTrustReloader = nil
     freePmReloader(d.pmReloader)
     d.pmReloader = nil
     freeGroupRecoveryCoordinator(d.groupRecovery)

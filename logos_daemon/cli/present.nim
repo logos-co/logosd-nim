@@ -250,7 +250,13 @@ proc failed*(
     return p.output.line($env)
   if p.nonProduction:
     ?p.errors.line(Banner)
-  var t = "logosctl: " & (if code.len > 0: code & ": " else: "") & msg
+  var t =
+    if code.len > 0 and msg.len > 0:
+      "logosctl: " & code & ": " & msg
+    elif code.len > 0:
+      "logosctl: " & code
+    else:
+      "logosctl: " & msg
   if detail.isSome:
     t.add("\n  detail: " & diagOf(detail.get))
   p.errors.line(t)

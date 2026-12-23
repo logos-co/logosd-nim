@@ -44,7 +44,10 @@
 import std/[locks, os, strutils, times, typedthreads]
 import results
 import logos_core/durable
+from logos_core/authority/scopes import caContract
+from logos_core/runtime/callaudit import currentCommonSchema
 import logos_sdk_common/base/testhooks
+import logos_sdk_common/cbor
 import ./evstore_types
 
 export results, evstore_types
@@ -52,7 +55,7 @@ export results, evstore_types
 testHooksMarker("evstore")
 
 const
-  StoreFormat* = "logos-core-nim.evidence-store.v1"
+  StoreFormat* = "logos-core-nim.evidence-store.v2"
   SegmentPrefix* = "seg-"
   SegmentSuffix* = ".lcr"
   SegmentDigits = 20
@@ -62,6 +65,7 @@ const
   MaxRecordBytes* = 1024 * 1024 ## `lcn.ev_record.record`'s bound
   MaxEntryBytes* = MaxRecordBytes + 256 ## [IMPL] one entry, framing aside
   KidBytes = 16
+  RootBytes = 32
   MaxProducerBytes = 128
   MessageBytes = 512
   DayMs = 86_400_000'u64
@@ -76,6 +80,8 @@ type
     dir*: string ## `<session>/state/evidence`
     producer*: string ## the Runtime id
     kid*: seq[byte] ## the configured evidence key's kid, 16 bytes
+    commonSchema*: Opt[SchemaCommitment] ## absent: `currentCommonSchema()`
+    authoritySchemaRoot*: seq[byte] ## empty: `caContract().schema_root` (32 bytes)
     maxRecords*: int
     maxAgeDays*: int
     queue*: int
@@ -111,6 +117,9 @@ type
     dir: cstring
     producer: cstring
     kid: array[KidBytes, byte]
+    commonSchemaCbor: ptr UncheckedArray[byte]
+    commonSchemaLen: int
+    authoritySchemaRoot: array[RootBytes, byte]
     maxRecords, maxAgeDays: int
     segmentEntries, segmentBytes: int
     clock: ClockMs
@@ -195,6 +204,30 @@ type ParsedSegment* = object
   damaged*: bool ## bytes follow that are torn or do not decode
   endSeq*: uint64 ## one past the last seq it holds; its first seq when none
 
+proc detectLegacySegment*(bytes: openArray[byte]): Opt[string] =
+  ## [Owner A3; D33] Detects a segment whose first frame decodes as a CBOR map
+  ## carrying a `format` string other than `StoreFormat` (such as pre-513c8faa
+  ## `logos-core-nim.evidence-store.v1`) so readers and `open()` fail closed
+  ## instead of silently discarding or deleting legacy evidence stores.
+  if bytes.len < 4:
+    return Opt.none(string)
+  let n =
+    (int(bytes[0]) shl 24) or (int(bytes[1]) shl 16) or (int(bytes[2]) shl 8) or
+    int(bytes[3])
+  if n < 1 or n > MaxEntryBytes or bytes.len - 4 < n:
+    return Opt.none(string)
+  let v = decodeCbor(bytes.toOpenArray(4, 4 + n - 1)).valueOr:
+    return Opt.none(string)
+  if v.kind != ckMap:
+    return Opt.none(string)
+  let fmtVal = v.lookup("format")
+  if fmtVal.isNone or fmtVal.get.kind != ckText:
+    return Opt.none(string)
+  let fmt = fmtVal.get.text
+  if fmt != StoreFormat:
+    return Opt.some(fmt)
+  Opt.none(string)
+
 proc parseSegment*(first: uint64, bytes: openArray[byte]): ParsedSegment =
   ## Its header, then every entry up to the first torn or undecodable one.
   result.endSeq = first
@@ -267,6 +300,8 @@ type
     st: EvidenceStore
     dir, producer: string
     kid: seq[byte]
+    commonSchema: SchemaCommitment
+    authoritySchemaRoot: seq[byte]
     segments: seq[(uint64, string)] ## the closed ones, oldest first
     current: AppendFile
     currentFirst: uint64
@@ -307,7 +342,13 @@ proc startSegment(w: var Writer, first: uint64): Result[void, string] =
   let header = ?frame(
     LcnEvEntry(
       kind: LcnEvEntryKind.lcn_Ev_header,
-      arm_lcn_Ev_header: LcnEvHeader(producer: w.producer, kid: w.kid, boot: w.st.boot),
+      arm_lcn_Ev_header: LcnEvHeader(
+        producer: w.producer,
+        kid: w.kid,
+        boot: w.st.boot,
+        common_schema: w.commonSchema,
+        authority_schema_root: w.authoritySchemaRoot,
+      ),
     )
   )
   f.append(header).isOkOr:
@@ -333,6 +374,16 @@ proc open(w: var Writer): Result[void, string] =
   var base = 0'u64
   var boot = 0'u64
   if w.segments.len > 0:
+    # [Owner A3; D33] Fail closed if any existing segment uses an unsupported
+    # legacy format (e.g. pre-513c8faa `logos-core-nim.evidence-store.v1`).
+    for (_, segName) in w.segments:
+      let segBytes = ?readSegment(w.dir, segName)
+      let legacy = detectLegacySegment(segBytes)
+      if legacy.isSome:
+        return err(
+          segName & ": unsupported legacy evidence store format " & legacy.get &
+            " (expected " & StoreFormat & "); pre-513c8faa stores fail closed"
+        )
     let (first, name) = w.segments[^1]
     let bytes = ?readSegment(w.dir, name)
     let p = parseSegment(first, bytes)
@@ -457,7 +508,24 @@ proc collect(st: EvidenceStore, items: var seq[Item]) =
       break
 
 proc writerMain(st: EvidenceStore) {.thread.} =
-  var w = Writer(st: st, dir: $st.dir, producer: $st.producer, kid: @(st.kid))
+  var csBytes = newSeq[byte](st.commonSchemaLen)
+  for i in 0 ..< st.commonSchemaLen:
+    csBytes[i] = st.commonSchemaCbor[i]
+  let csRes = SchemaCommitment.decode(csBytes)
+  if csRes.isErr:
+    withLock st.lock:
+      st.setMessage("invalid common_schema: " & csRes.error)
+      st.phase = phFailed
+      broadcast(st.cond)
+    return
+  var w = Writer(
+    st: st,
+    dir: $st.dir,
+    producer: $st.producer,
+    kid: @(st.kid),
+    commonSchema: csRes.get,
+    authoritySchemaRoot: @(st.authoritySchemaRoot),
+  )
   let opened = w.open()
   withLock st.lock:
     if opened.isErr:
@@ -502,6 +570,8 @@ proc freeStore(st: EvidenceStore) =
   deallocShared(st.slots)
   if st.drops != nil:
     deallocShared(st.drops)
+  if st.commonSchemaCbor != nil:
+    deallocShared(st.commonSchemaCbor)
   deallocShared(st.dir)
   deallocShared(st.producer)
   deinitCond(st.cond)
@@ -520,6 +590,20 @@ proc openStore*(o: StoreOptions): Result[EvidenceStore, string] =
     return err("max_records, max_age_days and queue are at least 1")
   if o.segmentEntries < 2 or o.segmentBytes < 1:
     return err("a segment holds at least its header and one entry")
+  let commonSchema =
+    if o.commonSchema.isSome:
+      o.commonSchema.get
+    else:
+      currentCommonSchema()
+  let csEnc = commonSchema.encode.valueOr:
+    return err("common_schema does not encode: " & error)
+  let authRoot =
+    if o.authoritySchemaRoot.len > 0:
+      o.authoritySchemaRoot
+    else:
+      caContract().schema_root
+  if authRoot.len != RootBytes:
+    return err("authority_schema_root is 32 bytes")
   let st = createShared(StoreObj)
   initLock(st.lock)
   initCond(st.cond)
@@ -527,6 +611,13 @@ proc openStore*(o: StoreOptions): Result[EvidenceStore, string] =
   st.producer = sharedCString(o.producer)
   for i in 0 ..< KidBytes:
     st.kid[i] = o.kid[i]
+  st.commonSchemaLen = csEnc.len
+  if csEnc.len > 0:
+    st.commonSchemaCbor = cast[ptr UncheckedArray[byte]](allocShared(csEnc.len))
+    for i, b in csEnc:
+      st.commonSchemaCbor[i] = b
+  for i in 0 ..< RootBytes:
+    st.authoritySchemaRoot[i] = authRoot[i]
   st.maxRecords = o.maxRecords
   st.maxAgeDays = o.maxAgeDays
   st.segmentEntries = o.segmentEntries
@@ -701,6 +792,12 @@ proc summarize*(dir: string): Result[seq[SegmentSummary], string] =
   var xs: seq[SegmentSummary]
   for (first, name) in segmentNames(dir):
     let bytes = ?readSegment(dir, name)
+    let legacy = detectLegacySegment(bytes)
+    if legacy.isSome:
+      return err(
+        name & ": unsupported legacy evidence store format " & legacy.get & " (expected " &
+          StoreFormat & "); pre-513c8faa stores fail closed"
+      )
     let p = parseSegment(first, bytes)
     var s = SegmentSummary(
       name: name, first: first, endSeq: p.endSeq, header: p.header, damaged: p.damaged
@@ -725,7 +822,14 @@ proc findRecord*(dir: string, seqNo: uint64): Result[Opt[FoundRecord], string] =
   if at < 0:
     return ok(Opt.none(FoundRecord))
   let (first, name) = names[at]
-  let p = parseSegment(first, ?readSegment(dir, name))
+  let rawBytes = ?readSegment(dir, name)
+  let legacy = detectLegacySegment(rawBytes)
+  if legacy.isSome:
+    return err(
+      name & ": unsupported legacy evidence store format " & legacy.get & " (expected " &
+        StoreFormat & "); pre-513c8faa stores fail closed"
+    )
+  let p = parseSegment(first, rawBytes)
   if p.header.isNone:
     return ok(Opt.none(FoundRecord))
   for e in p.entries:

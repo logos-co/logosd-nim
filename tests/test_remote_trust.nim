@@ -14,7 +14,7 @@ when defined(posix) or defined(windows):
       config, credential, daemon_config_types, evkey, remotetrust, session, sessioninit
     ]
   import logos_core/runtime/evidence
-  import logos_core/transport/tls/[p256, x509]
+  import logos_core/transport/tls/[mldsa65, x509]
   from logos_core/durable import ensurePrivateDir, removeIfPresent, writeAtomic
   import
     ./support/[daemonbuild, daemonproc, genfixtures_daemon, testbounds],
@@ -39,13 +39,13 @@ when defined(posix) or defined(windows):
 
   type Peer = object
     id: string
-    key: P256Key
+    key: MlDsa65Key
     cert: seq[byte]
     spki: seq[byte]
 
   proc newPeer(id: string, keyUsage = Ku, extendedKeyUsage = ""): Peer =
     let now = getTime().toUnix()
-    let key = newP256Key().get
+    let key = newMlDsa65Key().get
     let cert = key.selfSignedCertificate(
       CertificateOptions(
         commonName: id,
@@ -139,17 +139,18 @@ when defined(posix) or defined(windows):
   suite "remote.trust: the input, the mark and the start table [IMPL-DECISION G408]":
     test "[IMPL-DECISION G408] the input's CDDL is closed; its records are RUNTIME's §9.3.7 schema, generated from the mirror, and one written by hand reads unchanged":
       let extra = parseDiag(
-        """{"format": "logos-core-nim.remote-trust.v1", "revision": 1, "anchors": [], "enrollments": [], "nodes": []}"""
+        """{"format": "logos-core-nim.remote-trust.v2", "revision": 1, "anchors": [], "enrollments": [], "nodes": []}"""
       ).get
       check decodeRemoteTrust(encodeCbor(extra)).isErr
-      let otherFormat = parseDiag(
-        """{"format": "logos-core-nim.remote-trust.v2", "revision": 1, "anchors": [], "enrollments": []}"""
+      # Pre-513c8faa v1 format fails closed (Owner A3).
+      let legacyV1 = parseDiag(
+        """{"format": "logos-core-nim.remote-trust.v1", "revision": 1, "anchors": [], "enrollments": []}"""
       ).get
-      check decodeRemoteTrust(encodeCbor(otherFormat)).isErr
+      check decodeRemoteTrust(encodeCbor(legacyV1)).isErr
       # The records' rules are the mirror's text with only the names changed.
       let mirrored = enrollmentRules(mirror(remoteEnrollmentMirror))
       check remoteTrustDocuments()[0].endsWith(mirrored)
-      check "logos.runtime_enrollment." notin mirrored
+      check "logos.runtime_trust." notin mirrored
       # A record as another implementation writes it, in diagnostic notation.
       let hand = parseDiag(
         "{\"runtime_instance_id\": \"" & IdA &
@@ -223,7 +224,7 @@ when defined(posix) or defined(windows):
       check initRemoteTrust(s).error.contains("reestablish")
       check s.refused("there is no")
 
-    test "[RUN-0494] [RUN-0495] [IMPL-DECISION G408] [DECISIONS G417] the enrollment rules per key: a higher revision replaces, a stale record refuses the whole start, a conflict rejects that identity while the start goes on, an omitted key refuses the start, and revoked supersedes; each key whose state the start changes is one enrollment-start event":
+    test "[RUN-0494] [IMPL-DECISION G408] [DECISIONS G417] the enrollment rules per key: a higher revision replaces, a stale record refuses the whole start, a conflict rejects that identity while the start goes on, an omitted key refuses the start, and revoked supersedes; each key whose state the start changes is one enrollment-start event":
       let s = newSession()
       check initRemoteTrust(s).isOk
       let anchors = @[a.anchor, b.anchor]
@@ -293,7 +294,7 @@ when defined(posix) or defined(windows):
       check st.events == @["accepted: " & key(IdA, Quic) & " at revision 1"]
       check st.snapshot.recordCount == 2
 
-    test "[RUN-0869] [RUN-0493] [TRN-0217] [IMPL-DECISION G408] only the session's own protected files carry enrollment and trust: a file group or other may access, a link, or a change between a start's two reads is refused":
+    test "[RUN-0869] [RUN-0493] [IMPL-DECISION G408] only the session's own protected files carry enrollment and trust: a file group or other may access, a link, or a change between a start's two reads is refused":
       let s = newSession()
       check initRemoteTrust(s).isOk
       when defined(posix):
@@ -536,17 +537,18 @@ when defined(posix) or defined(windows):
       check one.status == rsActive and one.anchor == anchorName(anchorIdOf(b.cert))
       check anchorName([0x0a'u8, 0xff]) == "0aff"
 
-    test "[IMPL-DECISION G409] [TRN-0369] the TLS credential: a P-256 key and a self-signed ecdsa-with-SHA256 certificate that can be a direct anchor, its peer file, and rotation as a cutover the next start takes up, also after a crash":
+    test "[IMPL-DECISION G409] [D33] the TLS credential: an ML-DSA-65 key and a self-signed ML-DSA-65 certificate that can be a direct anchor, its peer file, and rotation as a cutover the next start takes up, also after a crash":
       let s = newSession()
       check newCredential(s, "not-a-uuid").isErr
       let c = newCredential(s, IdA).get
-      # The one algorithm pair the tls-tcp profile of this implementation
-      # offers and accepts: every intended peer supports it (T l.1219).
+      # The one algorithm the tls-tcp and open.tls-tcp profiles of this
+      # implementation offer and accept: ML-DSA-65 (TRANSPORT §8.4).
       check directAnchorProblems(c.certificate).len == 0
       let x = parseCertificate(c.certificate).get
-      check X509_get_signature_nid(x) == NID_ecdsa_with_SHA256
+      check X509_get_signature_nid(x) == NID_ML_DSA_65.cint
       X509_free(x)
       let info = readCertificate(c.certificate).get
+      check info.keyIsMlDsa65 and info.sigIsMlDsa65
       check info.hasKeyUsage and info.digitalSignature and not info.hasExtKeyUsage
       check info.notAfter - info.notBefore >= int64(DefaultValidityDays) * 86400
       for name in [KeyName, CertName, PeerName]:
@@ -607,7 +609,7 @@ when defined(posix) or defined(windows):
         check currentCredential(s).isErr
         check winProtectPath(keyFile).isOk
       let saved = readFile(keyFile)
-      let other = newP256Key().get
+      let other = newMlDsa65Key().get
       check writeAtomic(s.credentialDir, KeyName, other.toPkcs8.get).isOk
       other.free()
       check loadCredentialKey(s.credentialDir).error.contains("is not the key of")
@@ -1001,6 +1003,99 @@ when defined(posix) or defined(windows):
       # daemon-config still has only peer-b.
       let (dcStill, _) = readDaemonConfig(c.s).get
       check dcStill.remote.get.nodes.get.len == 1
+
+    test "[Owner A3] [D33] pre-513c8faa P-256 credentials/keys and v1 remote/trust.cbor are rejected fail-closed by readCredential, loadCredentialKey, directAnchorProblems, logosctl and logosd":
+      # Generate a classical P-256 key and self-signed ECDSA-SHA256 certificate
+      # via BoringSSL (works in both hooked and non-hooked builds).
+      let pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC.cint, nil)
+      check pctx != nil
+      defer:
+        EVP_PKEY_CTX_free(pctx)
+      var pkey: ptr EVP_PKEY = nil
+      check EVP_PKEY_keygen_init(pctx) == 1
+      check EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx, NID_X9_62_prime256v1) == 1
+      check EVP_PKEY_keygen(pctx, addr pkey) == 1
+      defer:
+        EVP_PKEY_free(pkey)
+      let p8Info = EVP_PKEY2PKCS8(pkey)
+      check p8Info != nil
+      defer:
+        PKCS8_PRIV_KEY_INFO_free(p8Info)
+      let p8Len = i2d_PKCS8_PRIV_KEY_INFO(p8Info, nil)
+      check p8Len > 0
+      var p256Pkcs8 = newSeq[byte](p8Len)
+      var p8Ptr = addr p256Pkcs8[0]
+      check i2d_PKCS8_PRIV_KEY_INFO(p8Info, addr p8Ptr) == p8Len
+      let x = X509_new()
+      check x != nil
+      defer:
+        X509_free(x)
+      check X509_set_version(x, 2) == 1
+      check ASN1_INTEGER_set(X509_get_serialNumber(x), 1) == 1
+      check X509_gmtime_adj(X509_get_notBefore(x), -60) != nil
+      check X509_gmtime_adj(X509_get_notAfter(x), 86400) != nil
+      check X509_set_pubkey(x, pkey) == 1
+      let subj = X509_get_subject_name(x)
+      check X509_NAME_add_entry_by_txt(
+        subj, "CN", MbstringAsc.cint, cast[ptr uint8](cstring(IdA)), -1, -1, 0
+      ) == 1
+      check X509_set_issuer_name(x, subj) == 1
+      check X509_sign(x, pkey, EVP_sha256()) > 0
+      let certLen = i2d_X509(x, nil)
+      check certLen > 0
+      var p256Cert = newSeq[byte](certLen)
+      var cPtr = addr p256Cert[0]
+      check i2d_X509(x, addr cPtr) == certLen
+
+      # 1. Core ML-DSA-65 parsers and directAnchorProblems reject P-256 fail-closed.
+      check fromPkcs8(p256Pkcs8).isErr
+      let probs = directAnchorProblems(p256Cert)
+      check probs.anyIt("not an ML-DSA-65 key" in it)
+      check probs.anyIt("not signed with ML-DSA-65" in it)
+
+      # 2. Credential dir holding a P-256 key/cert fails closed in readCredential,
+      #    loadCredentialKey, logosctl remote credential show, and logosd startup.
+      let c = newCase()
+      var dc = defaultDaemonConfig("assigned-by-init")
+      dc.remote = Opt.some(LcnDcRemote(enabled: true))
+      let cfgPath = c.dir / "cfg-p256.cbor"
+      writeFile(cfgPath, textOf(dc.encode.get))
+      check c.ctl("init", "--config", "@" & cfgPath).code == 0
+      check c.ctl("remote", "trust", "init").code == 0
+      let (curDc, _) = readDaemonConfig(c.s).get
+      let rid = curDc.runtime.runtime_instance_id
+      check ensurePrivateDir(c.s.credentialDir).isOk
+      let p256Spki = certificateSpki(p256Cert).get
+      let p256Id = anchorIdOf(p256Cert)
+      let p256Rec = activeRecord(rid, TlsTcpProfile, 1, p256Id, [p256Spki]).get
+      let p256Peer = LcnRemotePeer(
+        anchor: LcnRemoteAnchor(id: p256Id, certificate: p256Cert), enrollment: p256Rec
+      )
+      check writeAtomic(c.s.credentialDir, KeyName, p256Pkcs8).isOk
+      check writeAtomic(c.s.credentialDir, CertName, p256Cert).isOk
+      check writeAtomic(c.s.credentialDir, PeerName, p256Peer.encode.get).isOk
+      let rc = readCredential(c.s.credentialDir)
+      check rc.isErr and "ML-DSA-65" in rc.error
+      let lk = loadCredentialKey(c.s.credentialDir)
+      check lk.isErr and "ML-DSA-65" in lk.error
+      let showBad = c.ctl("remote", "credential", "show")
+      check showBad.code != 0 and "ML-DSA-65" in (showBad.stdout & showBad.stderr)
+      let dBad = runOnce(dExe, @["--session-dir", c.s.dir], c.dir, timeoutMs = 60_000)
+      check dBad.code == 1 and "ML-DSA-65" in (dBad.stdout & dBad.stderr)
+
+      # 3. Replacing remote/trust.cbor with pre-513c8faa remote-trust.v1 fails closed.
+      let c2 = newCase()
+      check c2.ctl("init", "--config", "@" & cfgPath).code == 0
+      check c2.ctl("remote", "trust", "init").code == 0
+      check c2.ctl("remote", "credential", "new").code == 0
+      let v1Trust = encodeCbor(
+        parseDiag(
+          """{"format": "logos-core-nim.remote-trust.v1", "revision": 2, "anchors": [], "enrollments": []}"""
+        ).get
+      )
+      check writeAtomic(c2.s.remoteDir, TrustName, v1Trust).isOk
+      let dV1 = runOnce(dExe, @["--session-dir", c2.s.dir], c2.dir, timeoutMs = 60_000)
+      check dV1.code == 1 and "not a remote trust input" in (dV1.stdout & dV1.stderr)
 
   # The fixtures' keys, which only `free` releases.
   for p in [a, b, c3]:

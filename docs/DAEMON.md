@@ -1,7 +1,7 @@
 # logosd and logosctl
 
 > [!WARNING]
-> **Provisional Spec Overlay (`D32` — `shared-module-host`):** `v0.7.0-rc` builds on published specs at `6cac8335` plus `logos-sdk-common`'s provisional overlay `spec/overlay/shared-module-host.patch`. See [SPEC-STATUS.md](SPEC-STATUS.md). **Clean start (`Q-E` Option 1, `G1247`):** the Capability Authority contract root changed (`tests/facts/daemon.tsv` `daemon.authority`); pre-overlay `v0.6.x` CA state stores fail closed on open and remote Runtime Control peers must be upgraded simultaneously.
+> **Spec Upgrade (`513c8faa` + `D32` Provisional Overlay — `D33`):** `v0.7.0-rc` builds on the Logos Core specifications at `513c8faa` plus `logos-sdk-common`'s provisional `D32` overlay `spec/overlay/shared-module-host.patch`. See [SPEC-STATUS.md](SPEC-STATUS.md). **Clean start (`Owner A3`, `Q-E` Option 1, `G1247`):** pre-`513c8faa` P-256 credentials, `.lgx` packages (`d517cf20…`), and legacy durable stores (`remote-trust.v1`, `evidence-store.v1`, pre-overlay CA stores) fail closed on open; remote peers must be upgraded simultaneously.
 
 `logosd` hosts one Logos Runtime as a long-running process for one user; `logosctl` is its shell.
 For a high-level architectural overview with diagrams and end-to-end walkthroughs of all `logosd-nim` subsystems, see [ARCHITECTURE.md](ARCHITECTURE.md).
@@ -204,6 +204,7 @@ lcn.dc_policy =
     kind: "capability-authority",
     source: tstr .size (1..128),
     ? decision_validity_ms: uint64,
+    ? remote_use_decision_ttl_ms: uint64,
     ? audit: { ? records: uint64 },
     ? evaluation_deadline_ms: uint32,
     ? recovery: bool,
@@ -454,19 +455,23 @@ lcn.dc_test_diagnostics = {
   count: uint32,
 }
 
-; remote: the remote profile logos.remote.tls-tcp (G407-G410; REMOTE.md).
+; remote: the remote profiles logos.remote.tls-tcp and
+; logos.remote.open.tls-tcp (G407-G410; D33; REMOTE.md).
 ; enabled: logosd starts its remote side, which needs runtime_instance_id to be
 ; a lowercase UUID version 4 (RUNTIME l.2592-2593) and the remote trust input
 ; (section 6a), and refuses policy allow-all (G415). signing: what signs the
-; TLS handshakes with the Runtime's key; absent is "logosd". key-holder needs
-; key_holder, the logos_keyholder program, and key_holder needs key-holder;
-; "process-copy" is accepted only by a logosd built with -d:logosTestSigning.
+; TLS handshakes with the Runtime's ML-DSA-65 key; absent is "logosd".
+; key-holder needs key_holder, the logos_keyholder program, and key_holder needs
+; key-holder; "process-copy" is accepted only by a logosd built with
+; -d:logosTestSigning.
 ; listeners, exports, nodes, facades, facade_freshness_ms and
 ; max_continuation_hops (G412, G418, G355; RUNTIME §9.3.9, §9.3.10): the
 ; deployment's remote listener, provider export and remote-module facade
 ; records, lcn_call's configured remote nodes, the facade reflected-state TTL
 ; (100-3600000 ms, default 30000) and continuation hop bound (1-16, default 4),
-; only with enabled.
+; only with enabled. Open Admission (`logos.remote.open.tls-tcp`) uses
+; `export_reference = { listener, provider }` (`PLAN-C1`) and always uses a
+; dedicated provider connection (`share_control_connection: false`, `PLAN-C2`).
 lcn.dc_remote = {
   enabled: bool,
   ? signing: lcn.dc_remote_signing,
@@ -479,9 +484,15 @@ lcn.dc_remote = {
   ? max_continuation_hops: uint8,
 }
 
+lcn.dc_export_reference = {
+  listener: lcn.rt_remote_listener_address,
+  provider: lcn.rt_module_provider_id,
+}
+
 lcn.dc_remote_endpoint = {
   ? runtime_instance_id: lcn.rt_runtime_instance_id,
-  address: lcn.rc_remote_listener_address,
+  address: lcn.rt_remote_listener_address,
+  ? admission: lcn.dc_export_reference,
 }
 
 lcn.dc_remote_node = {
@@ -792,8 +803,8 @@ G491, G503):
 {"kind": "allow", "subject": {"instances": ["package_manager"]}, "scopes": [{"kind": "provider-access", "contract": {"commitment_model": "logos.commitment-model.2026-10", "schema_root": h'09f784c92559ee90dcbf3a47248fdaaf64abbfc29b766dc511edbd9587e72429', "hash_profile": "logos.hash-profile.2026-08.choice-index", "hash_suite": "logos.hash-suite.blake3-256"}, "actions": ["subscribe-event"], "providers": {"instances": ["storage"]}, "access": {"subscribe_events": [h'41073cd8d01b1dc9f3a6eca873f2b9e41969984b89163e2f5761d538435f3389']}}]}
 {"kind": "allow", "subject": {"instances": ["storage"]}, "scopes": [{"kind": "provider-access", "contract": {"commitment_model": "logos.commitment-model.2026-10", "schema_root": h'09f784c92559ee90dcbf3a47248fdaaf64abbfc29b766dc511edbd9587e72429', "hash_profile": "logos.hash-profile.2026-08.choice-index", "hash_suite": "logos.hash-suite.blake3-256"}, "actions": ["publish-event"], "access": {"publish_events": [h'41073cd8d01b1dc9f3a6eca873f2b9e41969984b89163e2f5761d538435f3389']}}]}
 {"kind": "deny", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["retire_module", "update_configuration", "apply_configuration", "update_permission_settings"], "targets": {"modules": ["logos_package_manager"]}}], "code": "target-denied"}
-{"kind": "allow", "subject": {"instances": ["package_manager"]}, "scopes": [{"kind": "provider-access", "contract": {"commitment_model": "logos.commitment-model.2026-10", "schema_root": h'be31982cba095863d44f541b2aa44869a34029f9d8a8c89244998a9176fca922', "hash_profile": "logos.hash-profile.2026-08.choice-index", "hash_suite": "logos.hash-suite.blake3-256"}, "actions": ["publish-event"]}]}
-{"kind": "allow", "subject": {"instances": ["lcn_call"]}, "scopes": [{"kind": "provider-access", "contract": {"commitment_model": "logos.commitment-model.2026-10", "schema_root": h'be31982cba095863d44f541b2aa44869a34029f9d8a8c89244998a9176fca922', "hash_profile": "logos.hash-profile.2026-08.choice-index", "hash_suite": "logos.hash-suite.blake3-256"}, "actions": ["discover"]}, {"kind": "provider-access", "contract": {"commitment_model": "logos.commitment-model.2026-10", "schema_root": h'be31982cba095863d44f541b2aa44869a34029f9d8a8c89244998a9176fca922', "hash_profile": "logos.hash-profile.2026-08.choice-index", "hash_suite": "logos.hash-suite.blake3-256"}, "actions": ["call", "establish-route", "renew-route", "subscribe-event"], "providers": {"instances": ["package_manager"]}}]}
+{"kind": "allow", "subject": {"instances": ["package_manager"]}, "scopes": [{"kind": "provider-access", "contract": {"commitment_model": "logos.commitment-model.2026-10", "schema_root": h'e62363b8f732b4fcd82b453dedc975a08158a02f50bcaee87245884752143796', "hash_profile": "logos.hash-profile.2026-08.choice-index", "hash_suite": "logos.hash-suite.blake3-256"}, "actions": ["publish-event"]}]}
+{"kind": "allow", "subject": {"instances": ["lcn_call"]}, "scopes": [{"kind": "provider-access", "contract": {"commitment_model": "logos.commitment-model.2026-10", "schema_root": h'e62363b8f732b4fcd82b453dedc975a08158a02f50bcaee87245884752143796', "hash_profile": "logos.hash-profile.2026-08.choice-index", "hash_suite": "logos.hash-suite.blake3-256"}, "actions": ["discover"]}, {"kind": "provider-access", "contract": {"commitment_model": "logos.commitment-model.2026-10", "schema_root": h'e62363b8f732b4fcd82b453dedc975a08158a02f50bcaee87245884752143796', "hash_profile": "logos.hash-profile.2026-08.choice-index", "hash_suite": "logos.hash-suite.blake3-256"}, "actions": ["call", "establish-route", "renew-route", "subscribe-event"], "providers": {"instances": ["package_manager"]}}]}
 ```
 
 - **S9** (the first three): the Package Manager may call the three Runtime Control methods that hold
@@ -1086,52 +1097,53 @@ reads.
 
 ```cddl
 ; logosd's remote trust input and its continuity mark (Tier 5 step 5-7a-1;
-; DECISIONS G408; RUNTIME §9.3.7, l.2590-2682). Each is one Logos
-; deterministic-CBOR value in a file of its own; docs/DAEMON.md §6a documents
-; them. The enrollment records are RUNTIME's published supporting schema,
-; logos.runtime_enrollment (l.2599-2632), held unchanged: lcn-gen appends the
-; mirrored rules (spec/mirrors/RNT/9.3.7.runtime-enrollment.cddl) to this
-; document, each name logos.runtime_enrollment.x renamed lcn.enrollment_x, since
-; a supporting document imports nothing (COMMITMENT §3.1 step 6). The names
-; below that start lcn.enrollment_ are those rules.
+; DECISIONS G408, D33; RUNTIME §9.3.7). Each is one Logos deterministic-CBOR
+; value in a file of its own; docs/DAEMON.md §6a documents them. The trust
+; records are RUNTIME's published supporting schema, logos.runtime_trust, held
+; unchanged: lcn-gen appends the mirrored rules
+; (spec/mirrors/RNT/9.3.7.runtime-enrollment.cddl) to this document, each name
+; logos.runtime_trust.x renamed lcn.trust_x, since a supporting document imports
+; nothing (COMMITMENT §3.1 step 6). The names below that start lcn.trust_ are
+; those rules.
+;
+; Format bumped to .v2 under D33 / Owner A3 (ML-DSA-65 + logos.runtime_trust):
+; pre-513c8faa .v1 files carrying P-256 credentials fail closed.
 
-; logos-core-nim.remote-trust.v1, <session>/remote/trust.cbor: the complete
-; trust-anchor set and the enrollment records, under one revision (l.2673)
-; that every offline change raises by one. Each anchor is a direct anchor
-; (owner decision B2; G324): the DER certificate the Runtime enrolled under it
-; presents.
+; logos-core-nim.remote-trust.v2, <session>/remote/trust.cbor: the complete
+; trust-anchor set and the trust records, under one revision that every change
+; raises by one. Each anchor is a direct anchor (owner decision B2; G324): the
+; DER ML-DSA-65 certificate the Runtime presents.
 lcn.remote_trust = {
-  format: "logos-core-nim.remote-trust.v1",
+  format: "logos-core-nim.remote-trust.v2",
   revision: uint64,
   anchors: [* lcn.remote_anchor],
-  enrollments: [* lcn.enrollment_remote_runtime_enrollment],
+  enrollments: [* lcn.trust_trust_record],
 }
 
 lcn.remote_anchor = {
-  id: lcn.enrollment_trust_anchor_id,
+  id: lcn.trust_trust_anchor_id,
   certificate: bstr .size (1..16384),
 }
 
-; logos-core-nim.remote-trust-mark.v1, <session>/state/remote-trust-mark.cbor:
+; logos-core-nim.remote-trust-mark.v2, <session>/state/remote-trust-mark.cbor:
 ; the highest revision used, the BLAKE3-256 of that file's bytes, its anchor
-; set, and for each enrollment key (runtime_instance_id, profile) the newest
-; record accepted, or every record of a conflict at that revision (l.2650-2654,
-; l.2664, l.2674).
+; set, and for each trust-record key (runtime_instance_id, profile) the newest
+; record accepted, or every record of a conflict at that revision.
 lcn.remote_trust_mark = {
-  format: "logos-core-nim.remote-trust-mark.v1",
+  format: "logos-core-nim.remote-trust-mark.v2",
   revision: uint64,
   digest: bstr .size 32,
   anchors: [* lcn.remote_anchor],
-  enrollments: [* lcn.enrollment_remote_runtime_enrollment],
+  enrollments: [* lcn.trust_trust_record],
 }
 
-; logos-core-nim.remote-peer.v1: what logosctl remote credential writes for the
+; logos-core-nim.remote-peer.v2: what logosctl remote credential writes for the
 ; operator to give each peer, and logosctl remote trust import reads there:
-; one Runtime's anchor and its enrollment record, which names that anchor.
+; one Runtime's ML-DSA-65 anchor and its trust record, which names that anchor.
 lcn.remote_peer = {
-  format: "logos-core-nim.remote-peer.v1",
+  format: "logos-core-nim.remote-peer.v2",
   anchor: lcn.remote_anchor,
-  enrollment: lcn.enrollment_remote_runtime_enrollment,
+  enrollment: lcn.trust_trust_record,
 }
 ```
 
@@ -1165,7 +1177,7 @@ between refuses the start), and decides against the mark:
   commands print the same, for (1) an active `tls-tcp` record whose anchor is not in the set, or whose
   anchor's key is not among its keys; (2) a record's key no anchor can match (under a direct anchor only
   the anchor certificate's key can); (3) an anchor that cannot be a direct anchor (not a self-issued
-  P-256 certificate signed by its own key; a CA; Key Usage without digitalSignature; Extended Key Usage
+  ML-DSA-65 certificate signed by its own key; a CA; Key Usage without digitalSignature; Extended Key Usage
   without both serverAuth and clientAuth, since a Runtime is both; a critical extension validation does
   not process) or that no active record names. Records stay unchanged and fail closed in the verifier;
   `anchor add` refuses (3) up front. A record whose anchor was withdrawn stays in force as data and fails
@@ -1178,9 +1190,11 @@ between refuses the start), and decides against the mark:
   record and an omitted key are not events: the start is refused, and the refusal names the key and
   both revisions. A re-established mark is `logosctl remote trust reestablish`'s own output (`the
   remote trust mark records revision <r>; …`), since it runs offline; the start after it is a replay.
-- **The snapshot** the remote processes take at spawn (`transport/tls/trustsnap.nim`): every anchor by its
-  id in lowercase hex at the input's revision, and the current record of each `logos.remote.tls-tcp`
-  key. Records of `logos.remote.quic` are held and unused.
+- **The snapshot** the remote processes take at spawn (`logos_daemon/remotetrust.nim` `snapshotOf`): every
+  anchor by its id in lowercase hex at the input's revision, and the current record of each
+  `logos.remote.tls-tcp` and `logos.remote.open.tls-tcp` key. Records of `logos.remote.quic` and
+  `logos.remote.open.quic` are held and unused. Live updates while `logosd` runs are pushed via
+  `logosctl reload-remote-trust <file>` (`host.runtimeUpdateRemoteTrust`).
 
 ### The remote trust commands
 
@@ -1195,8 +1209,8 @@ change applies at the next start of logosd (B3), and the command says so.
 | `remote trust anchor add CERT [--id HEX]` | a direct anchor from a DER certificate file, its id the certificate's BLAKE3-256 unless `--id` names one. The same anchor again changes nothing; the same id with another certificate is refused |
 | `remote trust anchor remove --id HEX` | a withdrawal (l.2677). Records that name the anchor stay, and fail closed |
 | `remote trust enroll add @RECORD` | one record, `.cbor` or `.diag`, in the published schema: a new key, or a higher revision than the record held. The same record changes nothing; a lower revision, or another record at the same revision, is refused, so no command makes a stale record or a conflict |
-| `remote trust enroll revoke RUNTIME [--profile tls-tcp\|quic]` | a `revoked` record one revision above the record held; it adds that the restart is what closes that Runtime's connections |
-| `remote trust import @PEER [--node NAME --address ADDR]` | a peer file's anchor and record as one change; the record must name that anchor. With `--node NAME --address HOST:PORT` (both together; G418), performs a second offline write under the session lock adding `NAME` to `daemon-config`'s `remote.nodes`; if the second write fails, the trust import stays committed and the error names the missing node entry and how to add it with `daemon config set` |
+| `remote trust enroll revoke RUNTIME [--profile tls-tcp\|open-tls-tcp\|quic\|open-quic]` | a `revoked` record one revision above the record held; apply live with `reload-remote-trust` or at the next start |
+| `remote trust import @PEER [--node NAME --address ADDR [--admission-listener HOST:PORT --admission-provider PROVIDER]]` | a peer file's anchor and record as one change; the record must name that anchor. With `--node NAME --address HOST:PORT` (both together; G418), performs a second offline write under the session lock adding `NAME` to `daemon-config`'s `remote.nodes` (and for `logos.remote.open.tls-tcp`, requires `--admission-listener` + `--admission-provider` as `export_reference = { listener, provider }`, `PLAN-C1`); if the second write fails, the trust import stays committed and the error names the missing node entry and how to add it with `daemon config set` |
 
 - **Every writer** builds the next file with one edit and checks it as a start would, against the mark
   when there is one, so it never writes a file logosd refuses. It writes revision + 1, or nothing when the
@@ -1210,14 +1224,15 @@ change applies at the next start of logosd (B3), and the command says so.
 
 ## 6b. The TLS credential
 
-With `remote.enabled`, logosd authenticates to other Runtimes with one long-term P-256 key and a
-self-signed certificate that each peer holds as a direct anchor (owner decision B2; DECISIONS G409,
-G324). Both are in `<session>/remote/credential/`:
+With `remote.enabled`, logosd authenticates to other Runtimes with one long-term ML-DSA-65 key (FIPS 204 /
+RFC 9881; `D33`) and a self-signed certificate that each peer holds as a direct anchor (owner decision B2;
+DECISIONS G409, G324). Pre-`513c8faa` P-256 keys and certificates fail closed (`Owner A3`). Both are in
+`<session>/remote/credential/`:
 
 | File | What |
 |---|---|
-| `key.p8` | the private key, PKCS#8, mode 0600, never a link |
-| `cert.der` | the certificate: ecdsa-with-SHA256, signed by its own key; Key Usage critical digitalSignature; no Extended Key Usage; subject `CN=logos runtime <id>`, which no verifier uses; valid from 300 s before it was made |
+| `key.p8` | the private key, PKCS#8 ML-DSA-65, mode 0600, never a link |
+| `cert.der` | the certificate: ML-DSA-65, signed by its own key; Key Usage critical digitalSignature; no Extended Key Usage; subject `CN=logos runtime <id>`, which no verifier uses; valid from 300 s before it was made |
 | `peer.cbor` | `lcn.remote_peer` (§6a): the anchor (its id the certificate's BLAKE3-256) and this Runtime's enrollment record naming it with the one key, for each peer to import |
 
 - **A start with `remote.enabled` and no credential is refused** (exit 1): "remote.enabled needs a TLS
@@ -1229,9 +1244,9 @@ G324). Both are in `<session>/remote/credential/`:
 
 | Command | What it does |
 |---|---|
-| `remote credential new [--days N]` | the session's first credential, valid N days (default 3650, at most 36500), its record at revision 1. Refused when one exists |
+| `remote credential new [--days N] [--profile tls-tcp\|open-tls-tcp]` | the session's first ML-DSA-65 credential, valid N days (default 3650, at most 36500), its record at revision 1. Refused when one exists |
 | `remote credential show` | the credential, a pending rotation, and the key holder's count, without the key |
-| `remote credential rotate [--days N]` | the next credential in `remote/credential-next/`, its record at the current revision + 1 with the new key alone. Refused while one is pending |
+| `remote credential rotate [--days N] [--profile tls-tcp\|open-tls-tcp]` | the next ML-DSA-65 credential in `remote/credential-next/`, its record at the current revision + 1 with the new key alone. Refused while one is pending |
 
 - `new` and `rotate` hold the session lock and are refused while logosd runs. Each prints the
   certificate's SHA-256, the anchor id, the key and the peer file to give each peer (`logosctl remote
@@ -1257,9 +1272,9 @@ refusal, which fails that handshake.
 | `process-copy` | each TLS process, sent the key at spawn; accepted only by a logosd built with `-d:logosTestSigning` (tests) |
 
 - Each request is checked where it is signed, and in key-holder mode by logosd too: a TLS 1.3
-  CertificateVerify input for the role logosd fixed for that process (a request names none), ECDSA
-  P-256 with SHA-256 only, at most 100 a second with bursts of 200 for each process at logosd and for
-  the holder as a whole [IMPL].
+  CertificateVerify input for the role logosd fixed for that process (a request names none), ML-DSA-65
+  only, at most 100 a second with bursts of 200 for each process at logosd and for the holder as a whole
+  [IMPL].
 - The key holder takes `--session=<dir> --parent=<logosd's pid>` and its channel as descriptor 3. It
   binds itself to logosd first and exits once logosd is gone (its channel ends, or its parent changes).
   It keeps its own count in `remote/keyholder.count` (two lines, `signed N` and `refused N`, carried
@@ -1269,7 +1284,7 @@ refusal, which fails that handshake.
   process. The holder's core dumps are always off, whatever `runtime.allow_core_dumps` says (G795).
 
 **logosd holds no TLS code** (G409). It signs through BoringSSL's libcrypto
-(`transport/tls/p256.nim`) and imports no libssl binding (lint `daemon-no-ssl`). The binding compiles
+(`transport/tls/mldsa65.nim`) and imports no libssl binding (lint `daemon-no-ssl`). The binding compiles
 libssl's sources into every program that imports it. logosd's link drops them by dead stripping, and
 the binary is checked to hold none of their symbols: `test_logosd` checks plain builds, and the flake
 check `logosd-no-ssl` checks the deployed logosd. The link line still names libssl's objects.
@@ -1575,6 +1590,7 @@ lcn.ctl_command =
   lcn.ctl_held_packages_command /
   lcn.ctl_reload_trust_command /
   lcn.ctl_reload_catalog_command /
+  lcn.ctl_reload_remote_trust_command /
   lcn.ctl_configure_install_command /
   lcn.ctl_clear_install_command /
   lcn.ctl_install_config_command /
@@ -1632,6 +1648,15 @@ lcn.ctl_reload_catalog_command = {
   storage: tstr .size (1..128),
   object: bstr .size (1..4096),
   digest: bstr .size 32,
+}
+
+; [SPEC TRANSPORT §8.4; RUNTIME §9.3.7; D33] Owner-only online remote trust
+; update: validates `trust_cbor` (`logos-core-nim.remote-trust.v2`) against the
+; session's continuity mark, commits the new file and mark durably, and pushes
+; the updated snapshot to live listeners/targets via `runtimeUpdateRemoteTrust`.
+lcn.ctl_reload_remote_trust_command = {
+  op: "reload-remote-trust",
+  trust_cbor: bstr .size (1..16777216),
 }
 
 ; Generic per-module install binding operations (D1): ordered host-program,
@@ -1859,6 +1884,13 @@ lcn.ctl_reload_catalog_result = {
   storage: tstr .size (1..128),
   object: bstr .size (1..4096),
   digest: bstr .size 32,
+}
+
+lcn.ctl_reload_remote_trust_result = {
+  previous_revision: uint64,
+  revision: uint64,
+  anchors: uint32,
+  records: uint32,
 }
 
 lcn.ctl_configure_install_result = {
@@ -2514,11 +2546,13 @@ logosd must be running for it. The flag is refused on any other command.
   nothing sent. A fifth watch says on stderr that it waits (`notice: lcn_call has 4 watches open: this
   one waits for one of them to end`; in JSON `{"notice": ...}`), and its `--for` bounds the wait: past
   it, it ends (2) with nothing sent. It cannot see the other readers' calls.
-- **A refusal.** A reader's method answers `MODULE_ERROR` with no message at a query bound in all, to a
-  caller that is not one of `package_manager.readers`, and when it failed; `lcn_call` cannot tell these
-  apart and says so (5): "the Package Manager refused the query: it is at its query bound (8 page calls
-  or 16 watches in all), lcn_call is not one of its readers, or it failed; the Package Manager's log says
-  which". The log has one line naming the caller, the method and the cause, limited as the next item says.
+- **A refusal (`PM §15`; `D33`).** A reader's method returns the `package_error` arm `{"code": "denied"}`
+  (omitting `message`, retiring `[G498]` `MODULE_ERROR`) when the caller is not in `package_manager.readers`
+  after request validation (`limit: 0` fails `invalid-request` before authorization, and unauthorized
+  `inspect_package` on an absent package fails `denied`). `MODULE_ERROR` with no message remains for query
+  bounds (8 page calls or 16 watches in all) or internal failure; `lcn_call` reports `PmRefusal` (exit 5)
+  for that case. The log has one line naming the caller, the method and the cause, limited as the next item
+  says.
 - **The Package Manager's lines a caller can repeat.** Its lines for a refused call, a watch, a call the
   Runtime cancels and a reader's handoff that fails are limited for each caller and kind of line, in a
   window of a minute from the kind's first line: a refusal is written once a window, and the other lines 8
@@ -3158,22 +3192,25 @@ G143, G149).
   a segment is rotated at 10,000 entries or 16 MiB.
 
 ```cddl
-; logos-core-nim.evidence-store.v1: logosd's call-evidence store (Tier 4b step
-; 4b-6; DECISIONS G301). <session>/state/evidence/ holds segments named
-; seg-<the first seq, 20 digits>.lcr. A segment is a sequence of entries, each
-; a 4-byte big-endian length, then one Logos deterministic-CBOR lcn.ev_entry.
-; Its first entry is its header; then records and gaps, in seq order.
-; docs/DAEMON.md §9.
+; logos-core-nim.evidence-store.v2: logosd's call-evidence store (Tier 4b step
+; 4b-6; DECISIONS G301, D33, Owner A3). <session>/state/evidence/ holds segments
+; named seg-<the first seq, 20 digits>.lcr. A segment is a sequence of entries,
+; each a 4-byte big-endian length, then one Logos deterministic-CBOR
+; lcn.ev_entry. Its first entry is its header; then records and gaps, in seq
+; order. Pre-513c8faa .v1 segments fail closed (Owner A3). docs/DAEMON.md §9.
 lcn.ev_entry = lcn.ev_header / lcn.ev_record / lcn.ev_gap
 
 ; Who wrote the segment: the Runtime whose invocation boundary made its
-; records, the kid of the evidence key configured when the store opened, and
-; that open's number, counted from 1.
+; records, the kid of the evidence key configured when the store opened, that
+; open's number counted from 1, and the (common_schema, authority_schema_root)
+; pair bound into call_evidence_claim (SPEC CAPABILITY AUTHORITY §9.2; D33).
 lcn.ev_header = {
-  format: "logos-core-nim.evidence-store.v1",
+  format: "logos-core-nim.evidence-store.v2",
   producer: tstr .size (1..128),
   kid: bstr .size 16,
   boot: uint64,
+  common_schema: logos.schema_commitment,
+  authority_schema_root: bstr .size 32,
 }
 
 ; One call record as the Runtime retained it (a CAPABILITY AUTHORITY

@@ -53,7 +53,8 @@ proc meterCallRecord*(producer, decision: string, timestamp: uint64): AuditRecor
           request: commitmentOf(request), response: Opt.some(commitmentOf(response))
         ),
       ),
-      consumer: Address(runtime_instance_id: producer, module_instance_id: "orch"),
+      consumer:
+        toConsumer(Address(runtime_instance_id: producer, module_instance_id: "orch")),
       decision_id: decision,
       scopes: (scope,),
       timestamp: timestamp,

@@ -408,7 +408,10 @@ when defined(posix) or defined(windows):
       check rs.len == 1
       if rs.len == 1:
         let r = rs[0]
-        check r.consumer.module_instance_id == CliInstance
+        check r.consumer.kind ==
+          LogosNSRuntimeConsumerReferenceKind.logos_NS_runtime_Module_instance_address
+        check r.consumer.arm_logos_NS_runtime_Module_instance_address.module_instance_id ==
+          CliInstance
         check r.module == "meter_module"
         check r.instance == Opt.some(MeterInstance)
         check r.invocation.isNone

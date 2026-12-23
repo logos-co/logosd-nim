@@ -318,3 +318,42 @@ suite "daemon.evstore: the call-evidence store (G301; DAEMON.md §9)":
       "was written by Runtime another-runtime; the current evidence key belongs to Runtime " &
       made.runtimeId
     ) in other.error.message
+
+  test "[Owner A3] [D33] pre-513c8faa evidence-store.v1 segments fail closed in openStore, summarize and findRecord (and are never silently deleted); v2 headers persist (common_schema, authority_schema_root)":
+    let dir = work / "legacy-v1"
+    check ensurePrivateDir(dir).isOk
+    # Craft a framed logos-core-nim.evidence-store.v1 header entry on disk.
+    let v1Header = encodeCbor(
+      cborMap(
+        (cbor("format"), cbor("logos-core-nim.evidence-store.v1")),
+        (cbor("producer"), cbor("rt-legacy")),
+        (cbor("kid"), cbor(newSeqWith(16, 0x11'u8))),
+        (cbor("boot"), cbor(1'u64)),
+      )
+    )
+    var framed = newSeqOfCap[byte](v1Header.len + 4)
+    let n = uint32(v1Header.len)
+    framed.add(byte(n shr 24))
+    framed.add(byte(n shr 16))
+    framed.add(byte(n shr 8))
+    framed.add(byte(n))
+    framed.add(v1Header)
+    let segPath = dir / segmentName(0'u64)
+    check writeAtomic(dir, segmentName(0'u64), framed).isOk
+    let op = openStore(options(dir))
+    check op.isErr and "unsupported legacy evidence store format" in op.error
+    check fileExists(segPath) # never silently deleted
+    let sm = summarize(dir)
+    check sm.isErr and "unsupported legacy evidence store format" in sm.error
+    let fn = findRecord(dir, 0'u64)
+    check fn.isErr and "unsupported legacy evidence store format" in fn.error
+    # Verify v2 store writes (common_schema, authority_schema_root) in its header.
+    let v2Dir = work / "v2-header"
+    let st = openStore(options(v2Dir)).tryGet
+    st.offer(0, tag(0))
+    closeStore(st)
+    let sum2 = summarize(v2Dir).tryGet
+    check sum2.len == 1 and sum2[0].header.isSome
+    check sum2[0].header.get.format == StoreFormat
+    check sum2[0].header.get.authority_schema_root.len == 32
+    check sum2[0].header.get.common_schema.schema_root.len == 32

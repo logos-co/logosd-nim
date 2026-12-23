@@ -72,6 +72,7 @@ lcn.dc_policy =
     kind: "capability-authority",
     source: tstr .size (1..128),
     ? decision_validity_ms: uint64,
+    ? remote_use_decision_ttl_ms: uint64,
     ? audit: { ? records: uint64 },
     ? evaluation_deadline_ms: uint32,
     ? recovery: bool,
@@ -322,19 +323,23 @@ lcn.dc_test_diagnostics = {
   count: uint32,
 }
 
-; remote: the remote profile logos.remote.tls-tcp (G407-G410; REMOTE.md).
+; remote: the remote profiles logos.remote.tls-tcp and
+; logos.remote.open.tls-tcp (G407-G410; D33; REMOTE.md).
 ; enabled: logosd starts its remote side, which needs runtime_instance_id to be
 ; a lowercase UUID version 4 (RUNTIME l.2592-2593) and the remote trust input
 ; (section 6a), and refuses policy allow-all (G415). signing: what signs the
-; TLS handshakes with the Runtime's key; absent is "logosd". key-holder needs
-; key_holder, the logos_keyholder program, and key_holder needs key-holder;
-; "process-copy" is accepted only by a logosd built with -d:logosTestSigning.
+; TLS handshakes with the Runtime's ML-DSA-65 key; absent is "logosd".
+; key-holder needs key_holder, the logos_keyholder program, and key_holder needs
+; key-holder; "process-copy" is accepted only by a logosd built with
+; -d:logosTestSigning.
 ; listeners, exports, nodes, facades, facade_freshness_ms and
 ; max_continuation_hops (G412, G418, G355; RUNTIME §9.3.9, §9.3.10): the
 ; deployment's remote listener, provider export and remote-module facade
 ; records, lcn_call's configured remote nodes, the facade reflected-state TTL
 ; (100-3600000 ms, default 30000) and continuation hop bound (1-16, default 4),
-; only with enabled.
+; only with enabled. Open Admission (`logos.remote.open.tls-tcp`) uses
+; `export_reference = { listener, provider }` (`PLAN-C1`) and always uses a
+; dedicated provider connection (`share_control_connection: false`, `PLAN-C2`).
 lcn.dc_remote = {
   enabled: bool,
   ? signing: lcn.dc_remote_signing,
@@ -347,9 +352,15 @@ lcn.dc_remote = {
   ? max_continuation_hops: uint8,
 }
 
+lcn.dc_export_reference = {
+  listener: lcn.rt_remote_listener_address,
+  provider: lcn.rt_module_provider_id,
+}
+
 lcn.dc_remote_endpoint = {
   ? runtime_instance_id: lcn.rt_runtime_instance_id,
-  address: lcn.rc_remote_listener_address,
+  address: lcn.rt_remote_listener_address,
+  ? admission: lcn.dc_export_reference,
 }
 
 lcn.dc_remote_node = {

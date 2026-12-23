@@ -168,10 +168,11 @@ when defined(posix) or defined(windows):
     result.port = freePort()
     var dc = defaultDaemonConfig("assigned-by-init")
     dc.runtime.remote_program = Opt.some(rExe)
-    let address = LcnRcRemoteListenerAddress(
-      kind: LcnRcRemoteListenerAddressKind.lcn_Rc_tls_tcp_runtime_address,
-      arm_lcn_Rc_tls_tcp_runtime_address:
-        LcnRcTlsTcpRuntimeAddress(host: "127.0.0.1", port: result.port),
+    let address = LcnRtRemoteListenerAddress(
+      kind: LcnRtRemoteListenerAddressKind.lcn_Rt_tls_tcp_runtime_address,
+      arm_lcn_Rt_tls_tcp_runtime_address: LcnRtTlsTcpRuntimeAddress(
+        host: "127.0.0.1", port: result.port, profile: params.TlsTcpProfile
+      ),
     )
     var remote = LcnDcRemote(
       enabled: true,
@@ -266,7 +267,7 @@ when defined(posix) or defined(windows):
       # The case's directories: kept if it failed (`shortdir`).
       endCaseBases(testStatusIMPL == TestStatus.FAILED)
 
-    test "[TRN-0227] [IMPL-DECISION G411] [IMPL-DECISION G410] logosd starts an enabled listener's process, which serves an enrolled peer with logosd's certificate and signer; SIGKILL of logosd ends it and the peer's connection within 2 s and frees its lock; a restart with the peer revoked refuses its handshake":
+    test "[IMPL-DECISION G411] [IMPL-DECISION G410] logosd starts an enabled listener's process, which serves an enrolled peer with logosd's certificate and signer; SIGKILL of logosd ends it and the peer's connection within 2 s and frees its lock; a restart with the peer revoked refuses its handshake":
       let c = newCase()
       let d = c.start()
       check c.ready(d)

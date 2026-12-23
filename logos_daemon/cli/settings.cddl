@@ -27,4 +27,12 @@ lcn_call.node = {
   runtime_instance_id: tstr .size (1..128),
   host: tstr .size (1..255),
   port: uint16,
+  ? profile: "logos.remote.tls-tcp" / "logos.remote.open.tls-tcp",
+  ? admission: lcn_call.open_admission,
+}
+
+lcn_call.open_admission = {
+  host: tstr .size (1..255),
+  port: uint16,
+  provider: tstr .size (1..128),
 }

@@ -1,7 +1,7 @@
 # logosd-nim
 
 > [!WARNING]
-> **Provisional Spec Overlay (`D32` — `shared-module-host`):** `master` (`v0.7.0-rc`) builds against the published Logos Core specifications at `6cac8335` plus `logos-sdk-common`'s provisional overlay `spec/overlay/shared-module-host.patch` (awaiting spec-owner acceptance). Builds from `master` do **not** conform to the published `6cac8335` Loader, Capability Authority, or Runtime Control contracts until the amendment is accepted; conformant `6cac8335` builds live on `release/v0.6.x`. See [docs/SPEC-STATUS.md](docs/SPEC-STATUS.md) for the clean-start requirement (`Q-E` Option 1) and details.
+> **Spec Upgrade (`513c8faa` + `D32` Provisional Overlay — `D33`):** `master` (`v0.7.0-rc`) builds against the Logos Core specifications at `513c8faa` (ML-DSA-65 post-quantum TLS 1.3, `logos.runtime_trust`, `remote-use`, Open Admission `logos.remote.open.tls-tcp`, Package Manager `"denied"` error code, and call-evidence schema bindings) plus `logos-sdk-common`'s provisional `D32` overlay `spec/overlay/shared-module-host.patch`. Pre-`513c8faa` credentials (P-256), `.lgx` packages (`d517cf20…`), and durable stores (`remote-trust.v1`, `evidence-store.v1`, pre-overlay CA stores) fail closed cleanly (`Owner A3`, `G1247`); conformant `6cac8335` builds live on `release/v0.6.x`. See [docs/SPEC-STATUS.md](docs/SPEC-STATUS.md) for details.
 
 The Logos Core daemon (`logosd`), shell (`logosctl`), hosted CLI provider (`lcn_call`), and remote key holder (`logos_keyholder`) in Nim, for Linux, macOS and the Windows builds of DECISIONS G333 (docs/DEPLOYMENT.md).
 

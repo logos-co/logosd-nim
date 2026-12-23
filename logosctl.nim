@@ -142,6 +142,7 @@ online (through logosd's socket):
   held-packages
   reload-package-trust FILE
   reload-package-catalog --storage BINDING --object LOCATOR --digest HEX
+  reload-remote-trust FILE
   daemon stop [--wait]
 
 online, through the lcn_call instance (it writes the result itself):
@@ -184,11 +185,12 @@ offline (the session's files; writers hold its lock):
   remote trust anchor add CERT [--id HEX]
   remote trust anchor remove --id HEX
   remote trust enroll add @RECORD
-  remote trust enroll revoke RUNTIME [--profile tls-tcp|quic]
-  remote trust import @PEER [--node NAME --address ADDR]
-  remote credential new [--days N]
+  remote trust enroll revoke RUNTIME [--profile tls-tcp|open-tls-tcp|quic|open-quic]
+  remote trust import @PEER [--node NAME --address ADDR
+         [--admission-listener ADDR --admission-provider ID]]
+  remote credential new [--days N] [--profile tls-tcp|open-tls-tcp]
   remote credential show
-  remote credential rotate [--days N]
+  remote credential rotate [--days N] [--profile tls-tcp|open-tls-tcp]
   remote exposure list
   remote exposure reset (--listener ADDR [--provider ID] | --all)
   audit evidence ls
@@ -202,13 +204,14 @@ offline (the session's files; writers hold its lock):
 
 KID is text, or hex: and hex digits, as lcn-pkg sign --kid takes it; HEX is the
 public key's 96 hex digits, or @FILE holding them (lcn-pkg keygen's line too).
-remote trust: CERT is a DER certificate file, the anchor's id its BLAKE3-256
-unless --id names one; @RECORD is one logos.runtime_enrollment
-remote_runtime_enrollment and @PEER a logos-core-nim.remote-peer.v1 file, each
-.cbor or .diag. Every change applies at the next start of logosd.
-remote credential: this Runtime's TLS key and self-signed certificate (valid
---days, default 3650), and peer.cbor, the anchor and enrollment each peer
-imports; rotate writes the next one, taken up at the next start of logosd
+remote trust: CERT is a DER ML-DSA-65 certificate file, the anchor's id its
+BLAKE3-256 unless --id names one; @RECORD is one logos.runtime_trust
+trust_record and @PEER a logos-core-nim.remote-peer.v2 file, each .cbor or
+.diag. Offline changes apply at the next start of logosd; reload-remote-trust
+applies a new remote/trust.cbor live to a running logosd.
+remote credential: this Runtime's ML-DSA-65 TLS key and self-signed certificate
+(valid --days, default 3650), and peer.cbor, the anchor and trust record each
+peer imports; rotate writes the next one, taken up at the next start of logosd
 with remote.enabled (a cutover).
 DURATION is milliseconds, or a number with ms, s, m or h: each socket command's
 bound (default 65 s), and daemon start's whole wait (default 120 s).
@@ -1205,14 +1208,17 @@ fields); --provider names an export of that listener."""
       for x in r.routes:
         let v = x.toCbor
         all.add(jsonOf(v))
+        let consumerText =
+          case x.consumer.kind
+          of LogosNSRuntimeConsumerReferenceKind.logos_NS_runtime_Module_instance_address:
+            x.consumer.arm_logos_NS_runtime_Module_instance_address.module_instance_id
+          of LogosNSRuntimeConsumerReferenceKind.logos_NS_runtime_Admission_reference:
+            "admission:" &
+              anchorName(
+                x.consumer.arm_logos_NS_runtime_Admission_reference.admission_id
+              )
         rows.add(
-          @[
-            x.route,
-            x.module,
-            x.consumer.module_instance_id,
-            x.instance.get("-"),
-            v.textField("state"),
-          ]
+          @[x.route, x.module, consumerText, x.instance.get("-"), v.textField("state")]
         )
       if r.next_cursor.isNone:
         break
@@ -1660,6 +1666,38 @@ fields); --provider names an export of that listener."""
       $res.revision & " (" & $res.anchors & " anchor(s))"
     ok(cl.done("reload-package-trust", jsonOf(res.toCbor), text))
 
+  proc cmdReloadRemoteTrust(cl: var Client, c: Cli): Result[Done, Fail] =
+    ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7; D33] Live protected remote trust reload.
+    let path = ?c.arg(1, "the remote trust file (CBOR or diagnostic notation)")
+    var raw: seq[byte]
+    try:
+      let text = readFile(path)
+      raw = newSeq[byte](text.len)
+      if text.len > 0:
+        copyMem(addr raw[0], unsafeAddr text[0], text.len)
+    except IOError as e:
+      return err(fail(ExitUsage, path & ": " & e.msg))
+    if decodeCbor(raw).isErr:
+      var str = newString(raw.len)
+      if raw.len > 0:
+        copyMem(addr str[0], unsafeAddr raw[0], raw.len)
+      let diag = parseDiag(str).valueOr:
+        return err(
+          fail(ExitUsage, path & ": neither CBOR nor diagnostic notation: " & $error)
+        )
+      raw = encodeCbor(diag)
+    let r = cl.exchange(reloadRemoteTrustMessage(raw)).valueOr:
+      return err(error[0])
+    let bytes = ?outcomeOf(r)
+    let res = LcnCtlReloadRemoteTrustResult.decode(bytes).valueOr:
+      return
+        err(fail(ExitRc, "reload-remote-trust does not decode: " & error, $ecModule))
+    let text =
+      "reloaded remote trust: revision " & $res.previous_revision & " -> " &
+      $res.revision & " (" & $res.anchors & " anchor(s), " & $res.records &
+      " record key(s))"
+    ok(cl.done("reload-remote-trust", jsonOf(res.toCbor), text))
+
   proc cmdReloadPackageCatalog(cl: var Client, c: Cli): Result[Done, Fail] =
     ## [IMPL-DECISION G966] Online refresh of pinned pm_input.catalog digest.
     let storage = c.opt("storage").valueOr:
@@ -1868,6 +1906,8 @@ fields); --provider names an export of that listener."""
       cl.cmdReloadPackageTrust(c)
     of "reload-package-catalog":
       cl.cmdReloadPackageCatalog(c)
+    of "reload-remote-trust":
+      cl.cmdReloadRemoteTrust(c)
     of "daemon":
       cl.cmdStop(c, s)
     else:
@@ -3319,11 +3359,22 @@ fields); --provider names an export of that listener."""
       result.add("\nremote-trust-report: " & x)
 
   func profileArg(p: string): string =
-    ## `tls-tcp` and `quic` stand for the profiles' full names.
-    if p.startsWith("logos.remote."):
-      p
+    ## Shorthand names (`tls-tcp`, `open-tls-tcp`, `quic`, `open-quic`) expand
+    ## to their full `logos.remote.*` profile identifiers.
+    case p
+    of "tls-tcp":
+      TlsTcpProfile
+    of "open-tls-tcp":
+      TlsOpenTcpProfile
+    of "quic":
+      "logos.remote.quic"
+    of "open-quic":
+      "logos.remote.open.quic"
     else:
-      "logos.remote." & p
+      if p.startsWith("logos.remote."):
+        p
+      else:
+        "logos.remote." & p
 
   proc remoteWritten(
       s: Session,
@@ -3550,11 +3601,8 @@ fields); --provider names an export of that listener."""
         let spec = ?c.arg(4, "the record, @FILE")
         let bytes = ?readValue(spec)
         let rec = Enrollment.decode(bytes).valueOr:
-          return err(
-            fail(
-              ExitUsage, spec[1 .. ^1] & " is not a remote_runtime_enrollment: " & error
-            )
-          )
+          return
+            err(fail(ExitUsage, spec[1 .. ^1] & " is not a trust_record: " & error))
         var lock = ?locked(s)
         defer:
           lock.release()
@@ -3594,14 +3642,30 @@ fields); --provider names an export of that listener."""
         return err(fail(ExitUsage, spec[1 .. ^1] & ": " & error))
       let nodeOpt = c.opt("node")
       let addrOpt = c.opt("address")
+      let admListenerOpt = c.opt("admission-listener")
+      let admProviderOpt = c.opt("admission-provider")
       if nodeOpt.isSome != addrOpt.isSome:
         return err(
           usage(
             "remote trust import needs --node NAME and --address HOST:PORT together"
           )
         )
+      if admListenerOpt.isSome != admProviderOpt.isSome:
+        return err(
+          usage(
+            "remote trust import needs --admission-listener HOST:PORT and --admission-provider ID together"
+          )
+        )
+      if admListenerOpt.isSome and nodeOpt.isNone:
+        return err(
+          usage(
+            "remote trust import --admission-listener/--admission-provider requires --node and --address"
+          )
+        )
       var nodeName, nodeHost = ""
       var nodePort = 0'u16
+      var nodeProfile = TlsTcpProfile
+      var nodeAdm = Opt.none(RemoteNodeAdmission)
       if nodeOpt.isSome:
         nodeName = nodeOpt.get
         if nodeName == "local":
@@ -3618,11 +3682,41 @@ fields); --provider names an export of that listener."""
           return err(fail(ExitUsage, "--address " & addrOpt.get & ": " & error))
         nodeHost = hp[0]
         nodePort = hp[1]
-        if keyOf(peer.enrollment).profile != TlsTcpProfile:
+        nodeProfile = keyOf(peer.enrollment).profile
+        if nodeProfile notin [TlsTcpProfile, TlsOpenTcpProfile]:
           return err(
             fail(
               ExitUsage,
-              "remote trust import --node supports only " & TlsTcpProfile & " peers",
+              "remote trust import --node supports only " & TlsTcpProfile & " and " &
+                TlsOpenTcpProfile & " peers",
+            )
+          )
+        if nodeProfile == TlsOpenTcpProfile:
+          if admListenerOpt.isNone:
+            return err(
+              fail(
+                ExitUsage,
+                "remote trust import --node for " & TlsOpenTcpProfile &
+                  " requires --admission-listener HOST:PORT and --admission-provider ID",
+              )
+            )
+          let ahp = parseHostPort(admListenerOpt.get).valueOr:
+            return err(
+              fail(
+                ExitUsage, "--admission-listener " & admListenerOpt.get & ": " & error
+              )
+            )
+          nodeAdm = Opt.some(
+            RemoteNodeAdmission(
+              host: ahp[0], port: ahp[1], provider: admProviderOpt.get
+            )
+          )
+        elif admListenerOpt.isSome:
+          return err(
+            fail(
+              ExitUsage,
+              "--admission-listener/--admission-provider is only valid for " &
+                TlsOpenTcpProfile & " peers",
             )
           )
       var lock = ?locked(s)
@@ -3638,8 +3732,9 @@ fields); --provider names an export of that listener."""
       if nodeOpt.isSome:
         proc addNodeToConfig(): Result[void, string] =
           let (curDc, _) = ?readDaemonConfig(s)
-          let updated =
-            ?withRemoteNode(curDc, nodeName, peerRuntime, nodeHost, nodePort)
+          let updated = ?withRemoteNode(
+            curDc, nodeName, peerRuntime, nodeHost, nodePort, nodeProfile, nodeAdm
+          )
           let nextBytes = ?updated.encode
           let t = ?readTrust(s)
           let installDoc = ?validateModuleInstallStore(s)
@@ -3733,6 +3828,20 @@ fields); --provider names an export of that listener."""
     case sub
     of "new", "rotate":
       let days = ?daysOpt(c)
+      let profOpt = c.opt("profile")
+      let prof =
+        if profOpt.isSome:
+          profileArg(profOpt.get)
+        elif sub == "new":
+          TlsTcpProfile
+        else:
+          ""
+      if prof.len > 0 and prof notin [TlsTcpProfile, TlsOpenTcpProfile]:
+        return err(
+          usage(
+            "--profile must be tls-tcp or open-tls-tcp (or full logos.remote.* name)"
+          )
+        )
       var lock = ?locked(s)
       defer:
         lock.release()
@@ -3741,9 +3850,9 @@ fields); --provider names an export of that listener."""
       let runtime = dc.runtime.runtime_instance_id
       let made = (
         if sub == "new":
-          newCredential(s, runtime, days)
+          newCredential(s, runtime, days, prof)
         else:
-          rotateCredential(s, runtime, days)
+          rotateCredential(s, runtime, days, prof)
       ).valueOr:
         return err(fail(ExitUsage, error))
       let give =

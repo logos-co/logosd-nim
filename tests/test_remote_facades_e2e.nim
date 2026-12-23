@@ -149,11 +149,13 @@ when defined(posix) or defined(windows):
     result = uint16(s.getLocalAddr()[1])
     s.close()
 
-  func dcTlsAddr(port: uint16): LcnRcRemoteListenerAddress =
-    LcnRcRemoteListenerAddress(
-      kind: LcnRcRemoteListenerAddressKind.lcn_Rc_tls_tcp_runtime_address,
-      arm_lcn_Rc_tls_tcp_runtime_address:
-        LcnRcTlsTcpRuntimeAddress(host: "127.0.0.1", port: port),
+  func dcTlsAddr(
+      port: uint16, profile = "logos.remote.tls-tcp"
+  ): LcnRtRemoteListenerAddress =
+    LcnRtRemoteListenerAddress(
+      kind: LcnRtRemoteListenerAddressKind.lcn_Rt_tls_tcp_runtime_address,
+      arm_lcn_Rt_tls_tcp_runtime_address:
+        LcnRtTlsTcpRuntimeAddress(host: "127.0.0.1", port: port, profile: profile),
     )
 
   proc hostedMod(
@@ -206,21 +208,39 @@ when defined(posix) or defined(windows):
       started: Opt.some(started),
     )
 
-  proc connectRemoteAllow(instances, runtimes: seq[string]): LcnApRule =
+  proc connectRemoteAllow(
+      instances: seq[string], targets: openArray[(string, uint16)]
+  ): LcnApRule =
     var iset = instances
-    var rset = runtimes
     sortSet(iset)
-    sortSet(rset)
+    var scopes: seq[LcnApScope]
+    for (rid, port) in targets:
+      scopes.add(
+        LcnApScope(
+          kind: LcnApScopeKind.lcn_Ap_remote_use,
+          arm_lcn_Ap_remote_use: LcnApRemoteUse(
+            binding: LcnApRemoteBinding(
+              runtime_instance_id: rid,
+              address: LcnApRemoteAddress(
+                kind: LcnApRemoteAddressKind.Tls_tcp,
+                arm_Tls_tcp: LcnApRemoteAddressARTlsTcpMap(
+                  host: "127.0.0.1", port: port, profile: "logos.remote.tls-tcp"
+                ),
+              ),
+            )
+          ),
+        )
+      )
+    sortSet(scopes)
     LcnApRule(
       kind: LcnApRuleKind.lcn_Ap_allow,
       arm_lcn_Ap_allow: LcnApAllow(
-        subject: LcnApSubject(instances: Opt.some(iset)),
-        scopes: @[
-          LcnApScope(
-            kind: LcnApScopeKind.lcn_Ap_runtime_control,
-            arm_lcn_Ap_runtime_control: LcnApRuntimeControl(runtimes: Opt.some(rset)),
-          )
-        ],
+        subject:
+          if iset.len > 0:
+            LcnApSubject(instances: Opt.some(iset))
+          else:
+            LcnApSubject(),
+        scopes: scopes,
       ),
     )
 
@@ -655,7 +675,7 @@ when defined(posix) or defined(windows):
       else:
         @[CliInstance]
     var rulesA = @[
-      connectRemoteAllow(@[CliInstance], @[result.idB]),
+      connectRemoteAllow(localCallers, [(result.idB, result.portB)]),
       localProviderAllow(
         localCallers,
         meterRoot,
@@ -1362,6 +1382,7 @@ when defined(posix) or defined(windows):
       )
       curB.remote = Opt.some(remB)
       var rulesB = @[
+        connectRemoteAllow(@[], [(idC, portC)]),
         remoteRcAllow(
           idA,
           @[CliInstance, ConsumerInstance],
@@ -1403,7 +1424,9 @@ when defined(posix) or defined(windows):
       )
       curA.remote = Opt.some(remA)
       var rulesA = @[
-        connectRemoteAllow(@[CliInstance], @[idB, idC]),
+        connectRemoteAllow(
+          @[CliInstance, ConsumerInstance], [(idB, portB), (idC, portC)]
+        ),
         localRcAllow(@[ConsumerInstance], ["establish_route"]),
         localProviderAllow(
           @[CliInstance, ConsumerInstance],

@@ -29,7 +29,7 @@ import results
 import logos_sdk_common/base/wipe
 import logos_core/durable
 import logos_core/remote/carrier
-import logos_core/transport/tls/[p256, signing]
+import logos_core/transport/tls/[mldsa65, signing]
 import ./[credential, session]
 
 export carrier, signing
@@ -59,8 +59,8 @@ type
     limit*: RateLimit
 
   SignService* = ref object
-    ## logosd's signing service in the default mode: the key, loaded once.
-    key: P256Key
+    ## logosd's signing service in the default mode: the ML-DSA-65 key, loaded once.
+    key: MlDsa65Key
     count*: SignCount
 
   Relayed = object
@@ -95,7 +95,7 @@ func newProcessSigning*(role: TlsRole): ProcessSigning =
   ProcessSigning(role: role, limit: newRateLimit(ProcessRate, ProcessBurst))
 
 proc signWith*(
-    key: P256Key,
+    key: MlDsa65Key,
     role: TlsRole,
     alg: uint16,
     input: openArray[byte],
@@ -104,11 +104,11 @@ proc signWith*(
     now: int64,
 ): SignResult =
   ## [G410] What either signer answers: refused over the limit or when
-  ## `checkSignInput` refuses the input for `role`; otherwise the signature.
+  ## `checkSignInput` refuses the input for `role`; otherwise the ML-DSA-65 signature.
   if not limit.take(now) or checkSignInput(role, alg, input).isErr:
     inc count.refused
     return refused()
-  let sig = signP256(key, input).valueOr:
+  let sig = signMlDsa65(key, input).valueOr:
     return unavailable()
   inc count.signed
   signed(sig)
