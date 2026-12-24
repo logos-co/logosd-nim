@@ -543,6 +543,73 @@ func startEvents*(held, next: openArray[KeyState]): seq[string] =
 
 # The start ------------------------------------------------------------------------------
 
+type
+  TrustAsk* = enum ## A `remote_trust_scope` action (CA §3.4), as the policy names it.
+    taProvision = "provision"
+    taRefresh = "refresh"
+    taRevoke = "revoke"
+
+  TrustQuestion* = object
+    ## One thing a live change of the remote trust needs the authority to allow.
+    key*: EnrollmentKey
+    ask*: TrustAsk
+    newKey*: bool
+      ## a `provision` a refresh needs: its record holds a key the record in
+      ## force does not
+
+proc trustQuestions*(
+    f: LcnRemoteTrust, held: openArray[KeyState]
+): Result[seq[TrustQuestion], string] =
+  ## [SPEC CA §3.4; owner, 2026-12-23 "Yes"] What the new input `f` asks for,
+  ## against the accepted state `held` (the mark's, never the file's): for each
+  ## record, by what is in force for its key now. A record that is in force
+  ## asks nothing, and neither does a change of the anchors, which changes no
+  ## record. A key the record in force does not hold is trust in something new,
+  ## so its refresh asks for `provision` too: else two refreshes would make a
+  ## Runtime of the caller's own out of an enrolled one.
+  var asks: seq[TrustQuestion]
+  for r in f.enrollments:
+    let k = keyOf(r)
+    var now: seq[Enrollment]
+    for h in held:
+      if cmpKey(h.key, k) == 0:
+        now = h.records
+        break
+    var known = false
+    for x in now:
+      if ?sameRecord(x, r):
+        known = true
+    if known:
+      continue
+    if not r.active:
+      asks.add(TrustQuestion(key: k, ask: taRevoke))
+    elif now.len == 1 and now[0].active:
+      asks.add(TrustQuestion(key: k, ask: taRefresh))
+      let mine = keysOf(now[0])
+      for key in keysOf(r):
+        if key notin mine:
+          asks.add(TrustQuestion(key: k, ask: taProvision, newKey: true))
+          break
+    else:
+      # Nothing in force, a revoked record, or a conflict, which trusts nobody.
+      asks.add(TrustQuestion(key: k, ask: taProvision))
+  ok(asks)
+
+func `$`*(q: TrustQuestion): string =
+  $q.ask & " " & $q.key & (if q.newKey: " with a new key" else: "")
+
+func anchorChanges*(f: LcnRemoteTrust, m: LcnRemoteTrustMark): seq[string] =
+  ## For the log: the anchors `f` adds, replaces and removes.
+  for a in f.anchors:
+    let i = m.anchors.indexOfAnchor(a.id)
+    if i < 0:
+      result.add("add anchor " & anchorName(a.id))
+    elif m.anchors[i].certificate != a.certificate:
+      result.add("replace the certificate of anchor " & anchorName(a.id))
+  for a in m.anchors:
+    if f.anchors.indexOfAnchor(a.id) < 0:
+      result.add("remove anchor " & anchorName(a.id))
+
 proc confirmRemoteTrust*(
     s: Session, seen = Opt.none(seq[byte])
 ): Result[RemoteStart, string] =

@@ -1,0 +1,400 @@
+## What a live change needs, and what it says when it fails: the fixes of phase
+## 2's review (spec-513c8faa, D1 to D6, D9 to D11), on one real logosd with
+## remote transport, driven through its owner-only socket.
+##
+## - Opening an Open Admission listener or export, and turning the switch on,
+##   need the operator's rule (docs/DAEMON.md, "Permission settings"); closing
+##   does not. Every way in is tried: the commands, and Runtime Control's own
+##   method sent as it stands.
+## - A rule that gives `logosctl` itself more control authority is refused live.
+## - A trust record of a new Runtime, or a new key, needs the operator's rule.
+## - A change that fails is taken back, and one that cannot be is reported
+##   (`logos_daemon/livefaults.nim` makes the steps fail).
+##
+## Every rule under test is in the configuration before the start: the live
+## commands cannot add one, which is the point.
+
+when defined(posix):
+  import std/[json, monotimes, net, os, posix, strutils, times]
+  import unittest2
+  import results
+  import logos_sdk_common/abi/types
+  import logos_sdk_common/base/hex
+  import logos_sdk_common/cbor
+  import logos_sdk_common/iface/outcome
+  import logos_sdk_common/contracts/rc_types
+  import logos_sdk_common/testing/testdirs
+  import logos_core/testing/signals
+  import logos_core/transport/tls/mldsa65
+  from logos_core/authority/scopes import sortSet
+  import
+    logos_core/testing/[modulehostbuild, remotebuild, sanitizerenv, shortdir, slowdown]
+  import
+    ../logos_daemon/[
+      compose, config, ctlhelpers, ctlwire, daemon_config_types, remotetrust, session,
+      sessioninit,
+    ]
+  import ./support/[clibuild, daemonbuild, daemonproc, testbounds]
+
+  const
+    Load = when compileOption("mm", "refc"): 4 else: 1
+    ReadyMs = 120_000 * Slow * Load
+    StopMs = 60_000 * Slow * Load
+    CmdTimeoutMs = 90_000 * Slow * Load
+    CtlTimeout = $CmdTimeoutMs & "ms"
+    OpenProfile = "logos.remote.open.tls-tcp"
+    IdX = "0b6f3c3e-9d0f-4c1a-8f43-7a8f2b9b1a01"
+    IdY = "5d2e8c71-3a4b-4e6f-9a1b-2c3d4e5f6a02"
+    Provider = "11111111-1111-4111-8111-111111111111"
+
+  let
+    dExe = logosdProgram()
+    ctlExe = logosctlProgram()
+    hostExe = moduleHostProgram()
+    rExe = remoteProgram()
+    cliArt = cliArtifact()
+
+  template must(cond: untyped) =
+    ## `cond` once: many of them start or change something.
+    if not (cond):
+      checkpoint "FAILED must: " & astToStr(cond)
+      fail()
+      raise newException(ValueError, "must failed: " & astToStr(cond))
+
+  proc freePort(): uint16 =
+    let s = newSocket()
+    defer:
+      s.close()
+    s.bindAddr(Port(0), "127.0.0.1")
+    uint16(s.getLocalAddr[1])
+
+  func tlsAddr(port: uint16, profile: string): LcnRtRemoteListenerAddress =
+    LcnRtRemoteListenerAddress(
+      kind: LcnRtRemoteListenerAddressKind.lcn_Rt_tls_tcp_runtime_address,
+      arm_lcn_Rt_tls_tcp_runtime_address:
+        LcnRtTlsTcpRuntimeAddress(host: "127.0.0.1", port: port, profile: profile),
+    )
+
+  proc ruleOf(diag: string): LcnApRule =
+    LcnApRule.fromCbor(parseDiag(diag).expect("a diagnostic text")).expect("a rule")
+
+  proc ctlRule(
+      scope: string, kind = "allow", subject = """{"instances": ["logosctl"]}"""
+  ): string =
+    let code = if kind == "deny": """, "code": "consumer-denied"""" else: ""
+    """{"kind": """" & kind & """", "subject": """ & subject & """, "scopes": [""" &
+      scope & "]" & code & "}"
+
+  func rcPattern(methods: string): string =
+    """{"kind": "runtime-control", "methods": [""" & methods & "]}"
+
+  let
+    ListenerRule = ctlRule(rcPattern("\"set_remote_listener\""))
+    ExportRule = ctlRule(rcPattern("\"set_provider_export\""))
+    ProvisionRule = ctlRule("""{"kind": "remote-trust", "actions": ["provision"]}""")
+
+  type
+    Peer = object
+      id: string
+      cert, spki: seq[byte]
+
+    Live = object
+      root: string
+      s: Session
+      child: Child
+      faults: string
+      starts: int
+      mutual, open: uint16
+
+  proc newPeer(id: string): Peer =
+    let now = getTime().toUnix()
+    let key = newMlDsa65Key().get
+    defer:
+      key.free()
+    let cert = key.selfSignedCertificate(
+      CertificateOptions(
+        commonName: id,
+        notBefore: now - 3600,
+        notAfter: now + 365 * 86400,
+        keyUsage: "critical,digitalSignature",
+      )
+    ).get
+    Peer(id: id, cert: cert, spki: key.spkiDer().get)
+
+  proc anchor(p: Peer): LcnRemoteAnchor =
+    LcnRemoteAnchor(id: anchorIdOf(p.cert), certificate: p.cert)
+
+  proc active(p: Peer, revision: uint64, keys: seq[seq[byte]]): Enrollment =
+    activeRecord(p.id, TlsTcpProfile, revision, anchorIdOf(p.cert), keys).get
+
+  proc runCtl(l: Live, args: varargs[string]): tuple[code: int, text: string] =
+    let r = runOnce(
+      ctlExe,
+      @["--session-dir", l.s.dir, "--timeout", CtlTimeout, "--json"] & @args,
+      l.root,
+      timeoutMs = CmdTimeoutMs,
+    )
+    (r.code, r.stdout & r.stderr)
+
+  proc run(l: Live, args: varargs[string]): JsonNode =
+    ## A command that must succeed: its result.
+    let r = l.runCtl(args)
+    checkpoint args.join(" ") & ": " & r.text
+    must r.code == 0
+    parseJson(r.text.splitLines[0]){"result"}
+
+  proc refused(l: Live, code: string, args: varargs[string]): string =
+    ## A command that must fail with `code`: its text.
+    let r = l.runCtl(args)
+    checkpoint args.join(" ") & ": " & r.text
+    check r.code != 0
+    check code in r.text
+    r.text
+
+  proc start(l: var Live): bool =
+    inc l.starts
+    l.child = spawnChild(
+      dExe,
+      ["--session-dir", l.s.dir],
+      l.root,
+      "logosd-" & $l.starts,
+      env = [("LCN_LIVE_TEST_FAULTS", l.faults)],
+    )
+    let deadline = getMonoTime() + initDuration(milliseconds = ReadyMs)
+    while getMonoTime() < deadline and l.child.alive:
+      if l.runCtl("status").code == 0:
+        return true
+      sleep(100)
+    false
+
+  proc stop(l: var Live) =
+    if l.child.alive:
+      discard l.runCtl("daemon", "stop", "--wait")
+      if waitExit(l.child, StopMs) < 0:
+        killChild(l.child)
+
+  proc finish(l: var Live) =
+    l.stop()
+    try:
+      removeDir(l.root)
+    except OSError:
+      discard
+
+  proc config(l: Live): LcnDaemonConfig =
+    readDaemonConfig(l.s).expect("the configuration")[0]
+
+  proc configBytes(l: Live): string =
+    readFile(l.s.dir / DaemonConfigName)
+
+  proc log(l: Live): string =
+    readFile(l.child.errPath) & readFile(l.child.outPath)
+
+  proc arm(l: Live, steps: varargs[string]) =
+    writeFile(l.faults, steps.join("\n"))
+
+  proc disarm(l: Live) =
+    removeFile(l.faults)
+
+  proc newLive(
+      name: string,
+      rules: openArray[string],
+      anchors: seq[LcnRemoteAnchor] = @[],
+      records: seq[Enrollment] = @[],
+      listenerControl = false,
+      cli = false,
+  ): Live =
+    ## A session with remote transport and two listeners, one of each profile,
+    ## both off; `rules` are the operator's.
+    result.root = makeShortBase(
+      name,
+      deepest = "/s/run/ep/12345678/logos_logos_capability_authority.sock",
+      perCase = true,
+    )
+    result.s = Session(dir: result.root / "s")
+    result.faults = result.root / "faults"
+    result.mutual = freePort()
+    result.open = freePort()
+    while result.open == result.mutual:
+      result.open = freePort()
+    var dc = defaultDaemonConfig("assigned-by-init")
+    dc.runtime.module_host = Opt.some(hostExe)
+    dc.runtime.module_host_env = Opt.some(@SanitizerEnv)
+    dc.runtime.remote_program = Opt.some(rExe)
+    dc.runtime.stop_deadline_ms = Opt.some(uint32(10_000 * Slow))
+    dc.runtime.shutdown_grace_ms = Opt.some(uint32(10_000 * Slow))
+    dc.withTestBounds()
+    if cli:
+      dc.cli = Opt.some(LcnDcCli(artifact: Opt.some(cliArt)))
+    dc.remote = Opt.some(
+      LcnDcRemote(
+        enabled: true,
+        listeners: Opt.some(
+          @[
+            LcnRcRemoteListenerRecord(
+              address: tlsAddr(result.mutual, TlsTcpProfile),
+              enabled: false,
+              runtime_control_enabled: listenerControl,
+            ),
+            LcnRcRemoteListenerRecord(
+              address: tlsAddr(result.open, OpenProfile),
+              enabled: false,
+              runtime_control_enabled: false,
+            ),
+          ]
+        ),
+      )
+    )
+    var rs: seq[LcnApRule]
+    for r in rules:
+      rs.add(ruleOf(r))
+    sortSet(rs)
+    dc.policy.arm_Capability_authority.rules = rs
+    let made = initSession(result.s, InitOptions(config: Opt.some(dc), exe: dExe))
+    if made.isErr:
+      checkpoint made.error
+    must made.isOk
+    discard result.run("remote", "credential", "new")
+    discard result.run("remote", "trust", "init")
+    if records.len > 0:
+      must writeRemoteTrustFile(
+        result.s, LcnRemoteTrust(revision: 2, anchors: anchors, enrollments: records)
+      ).isOk
+
+  func hostPort(port: uint16): string =
+    "127.0.0.1:" & $port
+
+  proc listener(l: Live, port: uint16): JsonNode =
+    for x in l.run("remote", "listener", "ls")["listeners"]:
+      if x{"address", "port"}.getInt == int(port):
+        return x
+    newJNull()
+
+  proc someProvider(l: Live): string =
+    ## The provider of a module that runs: an export names one that exists.
+    for m in l.run("module", "ls")["modules"]:
+      let p = m{"provider", "provider"}.getStr
+      if p.len > 0:
+        return p
+
+  proc raw(l: Live, m: LcnCtlMethodKind, params: CborValue): LcnCtlOutcome =
+    ## One Runtime Control request as it stands, past `logosctl`.
+    let fd = connectCtl(l.s.socketPath, CmdTimeoutMs).expect("the owner socket")
+    defer:
+      closeFd(fd)
+    roundTrip(fd, rcMessage(m, encodeCbor(params)), CmdTimeoutMs)
+      .expect("a reply").outcome
+
+  proc rcError(o: LcnCtlOutcome): string =
+    if o.kind == LcnCtlOutcomeKind.lcn_Ctl_rc_error:
+      let e = o.arm_lcn_Ctl_rc_error
+      $errorCode(int64(e.code)).get(ecModule) & " " & e.message.get("")
+    else:
+      $o.kind
+
+  proc listenerParams(port: uint16, profile: string, enabled: bool): CborValue =
+    cborMap(
+      (
+        cbor("listener"),
+        toCbor(
+          LcnRcRemoteListenerRecord(
+            address: tlsAddr(port, profile),
+            enabled: enabled,
+            runtime_control_enabled: false,
+          )
+        ),
+      )
+    )
+
+  proc exportRecord(
+      port: uint16, profile: string, enabled: bool
+  ): LcnRcProviderExportRecord =
+    LcnRcProviderExportRecord(
+      listener: tlsAddr(port, profile),
+      provider: LcnRtModuleProviderAddress(provider: Provider),
+      enabled: enabled,
+    )
+
+  suite "live_rules.e2e: what a live change of exposure, policy and trust needs":
+    test "[SPEC CA §3.4; owner, 2026-12-23] a live trust change: a new Runtime and a new key need the operator's rule, what is enrolled is renewed and withdrawn without one":
+      let
+        x = newPeer(IdX)
+        x2 = newPeer(IdX)
+        y = newPeer(IdY)
+      for ruled in [false, true]:
+        var l = newLive(
+          (if ruled: "lr9" else: "lr8"),
+          (if ruled: @[ProvisionRule] else: @[]),
+          @[x.anchor],
+          @[x.active(1, @[x.spki])],
+        )
+        defer:
+          l.finish()
+        must l.start()
+        let trustPath = l.s.remoteTrustPath
+        proc send(
+            revision: uint64, anchors: seq[LcnRemoteAnchor], records: seq[Enrollment]
+        ): tuple[code: int, text: string] =
+          let f = l.root / "next.cbor"
+          let next =
+            LcnRemoteTrust(revision: revision, anchors: anchors, enrollments: records)
+          writeFile(f, next.encode.get)
+          let r = l.runCtl("reload-remote-trust", f)
+          checkpoint r.text
+          r
+
+        var rev = 2'u64
+        # A new Runtime, alone and together with a change that is allowed: the
+        # whole input is refused. Then a new key, as an overlap and in the two
+        # steps that would swap one Runtime for another.
+        for (anchors, records) in [
+          (@[x.anchor, y.anchor], @[x.active(1, @[x.spki]), y.active(1, @[y.spki])]),
+          (
+            @[x.anchor, y.anchor],
+            @[revokedRecord(IdX, TlsTcpProfile, 2).get, y.active(1, @[y.spki])],
+          ),
+          (@[x.anchor], @[x.active(2, @[x.spki, x2.spki])]),
+          (@[x2.anchor], @[x2.active(2, @[x2.spki])]),
+        ]:
+          let file = readFile(trustPath)
+          let mark = readFile(l.s.remoteTrustMarkPath)
+          let r = send(rev + 1, anchors, records)
+          if ruled:
+            check r.code == 0
+            break
+          check r.code != 0 and "NOT_AUTHORISED" in r.text
+          check "to provision Runtime" in r.text
+          check "\\\"actions\\\": [\\\"provision\\\"]" in r.text
+          check "With logosd stopped" in r.text
+          check readFile(trustPath) == file
+          check readFile(l.s.remoteTrustMarkPath) == mark
+        if ruled:
+          inc rev
+          let log = l.log
+          check "provision Runtime " & IdY in log
+          check "add anchor" in log
+          # With the rule a new key too: the overlap, then the old one goes.
+          let ry = y.active(1, @[y.spki])
+          check send(
+            rev + 1, @[x.anchor, y.anchor], @[x.active(2, @[x.spki, x2.spki]), ry]
+          ).code == 0
+          check send(rev + 2, @[x2.anchor, y.anchor], @[x2.active(3, @[x2.spki]), ry]).code ==
+            0
+          continue
+        # The anchors alone: a new certificate under the record's anchor changes
+        # no record, and the refresh to its key is still a new key.
+        var swapped = x.anchor
+        swapped.certificate = x2.cert
+        check send(rev + 1, @[swapped], @[x.active(1, @[x.spki])]).code == 0
+        inc rev
+        let second = send(rev + 1, @[swapped], @[x.active(2, @[x2.spki])])
+        check second.code != 0 and "to provision Runtime" in second.text
+        # A refresh of what is enrolled, and a withdrawal, need no rule.
+        check send(rev + 1, @[x.anchor], @[x.active(2, @[x.spki])]).code == 0
+        inc rev
+        check send(rev + 1, @[x.anchor], @[revokedRecord(IdX, TlsTcpProfile, 3).get]).code ==
+          0
+        inc rev
+        # Bringing it back is a new trust.
+        let again = send(rev + 1, @[x.anchor], @[x.active(4, @[x.spki])])
+        check again.code != 0 and "to provision Runtime" in again.text
+        check "revoke Runtime " & IdX in l.log

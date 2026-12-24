@@ -1354,6 +1354,19 @@ suite "dc.policy: the system rules S1 to S5, decided by the Capability Authority
     check not e.allows(execReq(OrchestratorInstance, "a", stop = true))
     e.close()
 
+  test "[SPEC CA §3.4] with remote.enabled, S3 also lets logosctl refresh and revoke remote trust, and never provision it":
+    let orch = orchestratorValue(dcOf(policyText())).get
+    let without = systemRules(orch).get
+    var added: seq[string]
+    for r in systemRules(orch, remote = true).get:
+      if r notin without:
+        added.add(toDiag(r))
+    check added ==
+      @[
+        """{"kind": "allow", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "remote-trust", "actions": ["refresh", "revoke"]}]}"""
+      ]
+    check systemRules(orch, remote = true).get.len == without.len + 1
+
   test "operator rules: what they allow, and deny over allow for the system rules":
     var e = openPolicy(policyText())
     check e.allows(rcReq("a", "list_modules"))

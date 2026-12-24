@@ -426,6 +426,7 @@ proc systemRules*(
     sandboxStarts = false,
     profileName: string = ProfileV2,
     hostGroupNames: openArray[string] = [],
+    remote = false,
 ): Result[seq[CborValue], string] =
   ## [G295] S1 to S5 (DAEMON.md §5), and S6 to S8 when the lcn_call instance
   ## is composed (`cli`; G345, G346). Every start rule holds its execution scope and
@@ -553,6 +554,17 @@ proc systemRules*(
   if hostGroupNames.len > 0:
     ctlExecScopes.add(groupExecScope(cborMap(), ["start", "stop"], hostGroupNames))
   rules.add rule("allow", ctlSubject, ctlExecScopes)
+  if remote:
+    # [SPEC CA §3.4; owner, 2026-12-23] A live change of the remote trust file
+    # may renew and withdraw what is enrolled. A Runtime, or a key, that is new
+    # needs the operator's own `provision` rule, or an offline change.
+    rules.add rule(
+      "allow",
+      ctlSubject,
+      cborMap(
+        (t("kind"), t("remote-trust")), (t("actions"), texts(["refresh", "revoke"]))
+      ),
+    )
   # S4: the shell cannot stop, restart, retire or reconfigure the bootstrap
   # services or its own instance; the Loader stays a denied target (P6-47).
   # A lifecycle request names its target's module, and the CA contains a
@@ -1043,11 +1055,21 @@ proc mergedPolicy*(
     sandboxStarts = false,
     profileName: string = ProfileV2,
     hostGroupNames: openArray[string] = [],
+    remote = false,
 ): Result[LcnAuthorityPolicy, string] =
   ## [G295] The operator's rules and options with the system rules, as one
   ## `lcn.authority_policy`, every array canonical.
-  var rules =
-    ?systemRules(orch, cli, pm, prep, views, sandboxStarts, profileName, hostGroupNames)
+  var rules = ?systemRules(
+    orch,
+    cli,
+    pm,
+    prep,
+    views,
+    sandboxStarts,
+    profileName,
+    hostGroupNames,
+    remote = remote,
+  )
   for r in p.rules:
     rules.add(toCbor(r))
   var entries: seq[CborEntry] = @[
@@ -2072,6 +2094,7 @@ proc compose*(
       sandboxStarts = enableSandboxStarts,
       profileName = profName,
       hostGroupNames = hostGroupNames,
+      remote = c.remote.enabled,
     )
     policy = LcnAppPolicy(
       kind: LcnAppPolicyKind.Capability_authority,

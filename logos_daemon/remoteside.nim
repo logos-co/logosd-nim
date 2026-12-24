@@ -24,18 +24,18 @@
 
 {.push raises: [].}
 
-import std/[locks, tables]
+import std/[locks, strutils, tables]
 import results
 import logos_sdk_common/iface/outcome
 import
   ./[
-    config, credential, daemon_config_types, remoteexposure, remotetrust, session,
-    signsvc,
+    config, credential, daemon_config_types, operatorrules, remoteexposure, remotetrust,
+    session, signsvc,
   ]
 import logos_core/runtime/host
 
 when defined(posix):
-  import std/[monotimes, os, posix, strutils, times]
+  import std/[monotimes, os, posix, times]
   import logos_sdk_common/base/parentwatch
   import logos_core/transport/tls/mldsa65
   import ./logging
@@ -49,7 +49,7 @@ when defined(posix):
 
   var ONoFollow {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
 elif defined(windows):
-  import std/[monotimes, os, strutils, times]
+  import std/[monotimes, os, times]
   import logos_sdk_common/base/parentwatch
   import logos_core/transport/io/sock except OsError
   import logos_core/transport/io/winhandoff
@@ -139,13 +139,16 @@ proc currentRemoteTrustCbor*(
 proc reloadRemoteTrust*(
     rel: RemoteTrustReloader, trustCbor: openArray[byte]
 ): Result[
-    tuple[prevRevision, revision: uint64, anchors, records: uint32], (ErrorCode, string)
+    tuple[prevRevision, revision: uint64, anchors, records: uint32, changed: string],
+    (ErrorCode, string),
 ] =
   ## [SPEC TRANSPORT §8.4; RUNTIME §9.3.7; D33] Validates `trustCbor`
   ## (`logos-core-nim.remote-trust.v2`) against the live session's continuity
   ## mark, commits the new trust file and mark durably before use, and pushes
   ## the updated snapshot to running listeners/targets via
-  ## `runtimeUpdateRemoteTrust`.
+  ## `runtimeUpdateRemoteTrust`. [SPEC CA §3.4] The authority allows each
+  ## change of a record first, as `logosctl`'s: one denial refuses the whole
+  ## input, before anything is written.
   if rel == nil or rel.rt == nil:
     return err((ecNotReady, "remote transport is not enabled in this session"))
   acquire(rel.lock)
@@ -165,19 +168,68 @@ proc reloadRemoteTrust*(
     return err((ecInvalidParams, error))
   let snapBytes = snapshotMessage(snap).encode.valueOr:
     return err((ecModule, "remote trust snapshot does not encode: " & error))
+  var changes: seq[string]
   if advance:
+    # `decideRemote` gave no state without a mark, nor with a damaged one.
+    let held = markKeys(mark.get).valueOr:
+      return err((ecModule, error))
+    let asks = trustQuestions(t.file, held).valueOr:
+      return err((ecInvalidParams, error))
+    for q in asks:
+      # One question at a time, so that a refusal names the change it is about.
+      let action =
+        case q.ask
+        of taProvision: rtaProvision
+        of taRefresh: rtaRefresh
+        of taRevoke: rtaRevoke
+      runtimeAuthorizeRemoteTrust(
+        rel.rt,
+        CtlInstance,
+        [
+          RemoteTrustChange(
+            runtimeId: q.key.runtime, profile: q.key.profile, action: action
+          )
+        ],
+      ).isOkOr:
+        if error.code == ecNotAuthorised:
+          return err((error.code, trustRefusal($q, $q.ask)))
+        return err(
+          (
+            error.code,
+            "nothing was changed: " & $q & " could not be decided: " & error.message,
+          )
+        )
+      changes.add($q)
+    changes.add(anchorChanges(t.file, mark.get))
     discard writeRemoteTrustFile(s, t.file).valueOr:
-      return err((ecModule, "cannot write remote/trust.cbor: " & error))
+      return
+        err((ecModule, "nothing was changed: cannot write remote/trust.cbor: " & error))
     writeRemoteMark(s, accepted, t.digest).isOkOr:
-      return err((ecModule, "cannot commit remote-trust-mark.cbor: " & error))
+      return err(
+        (
+          ecModule,
+          "cannot commit remote-trust-mark.cbor: " & error &
+            ". The Runtime keeps the earlier trust; remote/trust.cbor holds revision " &
+            $accepted.revision & ", which the next start of logosd takes",
+        )
+      )
   runtimeUpdateRemoteTrust(rel.rt, snapBytes).isOkOr:
-    return err((error.code, error.message))
+    return err(
+      (
+        error.code,
+        "remote/trust.cbor holds revision " & $accepted.revision &
+          ", but a part of the Runtime did not take it: " & error.message &
+          ". The other parts have it. `logosctl reload-remote-trust` with the same file, " &
+          "or the next start of logosd, applies it everywhere",
+      )
+    )
   ok(
     (
       prevRevision: prevRev,
       revision: accepted.revision,
       anchors: uint32(accepted.anchors.len),
       records: uint32(accepted.keys.len),
+      changed: changes.join("; "),
     )
   )
 

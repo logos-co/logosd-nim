@@ -3854,11 +3854,12 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
       if reloaded.isErr:
         let (code, msg) = reloaded.error
         result = rcErrorReply(
-          s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
+          s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
         )
         outcome = $code
       else:
         let r = reloaded.get
+        changed = r.changed
         logInfo(
           "logosctl: reload-remote-trust: revision " & $r.prevRevision & " -> " &
             $r.revision & " (" & $r.anchors & " anchor(s), " & $r.records &

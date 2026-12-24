@@ -238,6 +238,14 @@ when defined(posix) or defined(windows):
       ),
     )
 
+  proc ctlRule(scope: LcnApScope): LcnApRule =
+    LcnApRule(
+      kind: LcnApRuleKind.lcn_Ap_allow,
+      arm_lcn_Ap_allow: LcnApAllow(
+        subject: LcnApSubject(instances: Opt.some(@[CtlInstance])), scopes: @[scope]
+      ),
+    )
+
   proc buildModuleLgx(
       pkgName, pkgVersion, modName, artId: string,
       binBytes: seq[byte],
@@ -1681,6 +1689,35 @@ when defined(posix) or defined(windows):
         dcB.modules = Opt.some(
           @[hostedEntry("meter-1", "meter_module", meterLib, meterRoot, "meter-1")]
         )
+        # What a live enrollment, and turning Open Admission on again, need
+        # [owner, 2026-12-23].
+        let provisionRule = ctlRule(
+          LcnApScope(
+            kind: LcnApScopeKind.lcn_Ap_remote_trust,
+            arm_lcn_Ap_remote_trust: LcnApRemoteTrust(
+              actions: @[
+                LcnApRemoteTrustActionsLIChoice(
+                  kind: LcnApRemoteTrustActionsLIChoiceKind.Provision
+                )
+              ]
+            ),
+          )
+        )
+        let openRule = LcnApRule
+          .decode(
+            buildPolicyRuleCbor(
+              kind = "allow",
+              subject = SelectorSpec(instances: @[CtlInstance]),
+              scopeSpec = ScopeBuildSpec(
+                scopeKind: "runtime-control", methods: @["set_remote_listener"]
+              ),
+            )
+              .expect("the listener rule")
+          )
+          .expect("a rule")
+        var rulesB = @[provisionRule, openRule]
+        sortSet(rulesB)
+        dcB.policy.arm_Capability_authority.rules = rulesB
         var orchB = dcB.orchestration.get(LcnDcOrchestration())
         orchB.start = Opt.some(@["meter-1"])
         dcB.orchestration = Opt.some(orchB)
@@ -1717,6 +1754,7 @@ when defined(posix) or defined(windows):
         dcA.withTestBounds()
         dcA.cli = Opt.some(LcnDcCli(artifact: Opt.some(cliArt)))
         dcA.remote = Opt.some(LcnDcRemote(enabled: true))
+        dcA.policy.arm_Capability_authority.rules = @[provisionRule]
         must initSession(sA, InitOptions(config: Opt.some(dcA), exe: dExe)).isOk
         let (credARc, credAOut, credAErr) =
           runCtl(sA.dir, ["remote", "credential", "new"], root)

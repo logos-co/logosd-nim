@@ -170,6 +170,54 @@ when defined(posix) or defined(windows):
       ).get
       check Enrollment.decode(encodeCbor(more)).isErr
 
+    test "[SPEC CA §3.4; owner, 2026-12-23] what a live change asks the authority, for every state in force, and nothing when only an anchor changes":
+      proc held(records: varargs[Enrollment]): seq[KeyState] =
+        markKeys(LcnRemoteTrustMark(revision: 1, enrollments: @records)).expect(
+          "a mark"
+        )
+
+      proc asks(now: seq[KeyState], records: varargs[Enrollment]): seq[string] =
+        let f = LcnRemoteTrust(revision: 2, anchors: @[a.anchor], enrollments: @records)
+        for q in trustQuestions(f, now).expect("questions"):
+          check q.key == keyOf(records[0]) or records.len > 1
+          result.add($q.ask)
+
+      let none: seq[KeyState] = @[]
+      let two = held(a.active(2), a.active(2, @[b.spki]))
+      # The table of the fix brief, row by row.
+      check asks(none, a.active(1)) == @["provision"]
+      check asks(none, a.revoked(1)) == @["revoke"]
+      check asks(held(a.active(1)), a.active(2)) == @["refresh"]
+      check asks(held(a.active(1)), a.revoked(2)) == @["revoke"]
+      check asks(held(a.revoked(1)), a.active(2)) == @["provision"]
+      check asks(held(a.revoked(1)), a.revoked(2)) == @["revoke"]
+      check asks(two, a.active(3)) == @["provision"]
+      check asks(two, a.revoked(3)) == @["revoke"]
+      check asks(held(a.active(1)), a.active(1)).len == 0
+      check asks(two, a.active(2)).len == 0
+      # A key the record in force does not hold: alone, or as an overlap.
+      let both = @[a.spki, b.spki]
+      check asks(held(a.active(1)), a.active(2, @[b.spki])) == @["refresh", "provision"]
+      check asks(held(a.active(1)), a.active(2, both)) == @["refresh", "provision"]
+      check asks(held(a.active(1, both)), a.active(2, @[b.spki])) == @["refresh"]
+      check asks(held(a.active(1, both)), a.active(2, @[b.spki, a.spki])) == @[
+        "refresh"
+      ]
+      # Another anchor id, the same key.
+      let moved =
+        activeRecord(a.id, TlsTcpProfile, 2, anchorIdOf(b.cert), @[a.spki]).get
+      check asks(held(a.active(1)), moved) == @["refresh"]
+      # The other profile is another record, and other Runtimes are asked for
+      # each by itself.
+      check asks(held(a.active(1)), a.active(1, profile = TlsOpenTcpProfile)) ==
+        @["provision"]
+      check asks(held(a.active(1)), a.active(1), b.active(1)) == @["provision"]
+      check asks(held(a.active(1), b.active(1)), a.active(2), b.revoked(2)) ==
+        @["refresh", "revoke"]
+      # Another record at the revision in force makes a conflict, which trusts
+      # nobody; it is asked for as what it holds.
+      check asks(held(a.active(1)), a.active(1, @[b.spki])) == @["refresh", "provision"]
+
     test "[RUN-0497] [RUN-0498] [RUN-0499] [RUN-0500] [IMPL-DECISION G299] [IMPL-DECISION G408] every row of the start table, with the mark unchanged where the start is refused; a withdrawal by a higher revision; mark loss, init and reestablish":
       let s = newSession()
       # No mark: refused, whatever the file.
