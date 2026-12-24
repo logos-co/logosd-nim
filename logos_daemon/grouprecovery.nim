@@ -60,7 +60,7 @@ const
   StartupTimeout = "startup-timeout"
     ## [RUNTIME §3.4 l.633] The Runtime ends the host of a start that takes too
     ## long: the member shows the failure a little before the host is gone.
-  HostEndMs = 10_000'i64 ## the longest wait for that end
+  HostEndMs = 10_000'i64 ## the longest wait for the report of that end
   UndecidedFailureKinds =
     ["authority-evaluation-failed", "authority-expired", "prerequisite-unavailable"]
     ## Recovered again, but no crash of the member: it did not run, or was
@@ -249,16 +249,12 @@ proc hostEndWaits(c: GroupRecoveryCoordinator, groupName: string): bool =
         return true
   false
 
-proc hostEndComes(
-    c: GroupRecoveryCoordinator, groupName: string, startGen: uint64
-): bool =
-  ## Waits for that report; `false`: none came. A cancel ends the wait too.
+proc awaitHostEnd(c: GroupRecoveryCoordinator, groupName: string, startGen: uint64) =
+  ## Waits for that report, a cancel, or `HostEndMs`.
   let deadline = getMonoTime() + initDuration(milliseconds = HostEndMs)
-  while getMonoTime() < deadline:
-    if c.hostEndWaits(groupName) or c.isCancelled(groupName, startGen):
-      return true
+  while getMonoTime() < deadline and not c.hostEndWaits(groupName) and
+      not c.isCancelled(groupName, startGen):
     c.bell.wait(Opt.some(getMonoTime() + initDuration(milliseconds = PollSliceMs)))
-  false
 
 # Runtime Control helpers (via ctlmodule's S3 binding) ------------------------
 
@@ -716,19 +712,24 @@ proc processGroup(
   # as the group's crash; here it would look like a failure of that member alone.
   # A member whose start timed out takes the host with it: started again before the
   # host is gone, it would run without its bootstrap member, which would then be
-  # charged with the next failure.
-  var endDue = false
+  # charged with the next failure. So such a failure waits for the report, whatever
+  # the status says: a host that has ended reads as gone before the Runtime has
+  # told any member. What was read is old after the wait, so the next pass reads
+  # again, also when no report came.
+  var timedOut = false
   for s in snaps:
     if s.state == LogosNSRuntimeControlStateKind.Error and
         s.failureKind == StartupTimeout and
         track.timedOut.getOrDefault(s.instance, uint64.high) != s.execRevision:
       track.timedOut[s.instance] = s.execRevision
-      endDue = st.hostAlive
-  if not hostEndedUnexpected and (
-    c.hostEndWaits(cfg.name) or
-    (endDue and rec.mode != grmDisabled and c.hostEndComes(cfg.name, startGen))
-  ):
-    return
+      timedOut = true
+  if not hostEndedUnexpected:
+    if c.hostEndWaits(cfg.name):
+      return
+    if timedOut and rec.mode != grmDisabled:
+      c.awaitHostEnd(cfg.name, startGen)
+      c.bell.ring()
+      return
 
   # Check manual-start exoneration for quarantined members (plan §5.3 item 3)
   var doc = readStoreLocked(mgr).valueOr:

@@ -34,7 +34,10 @@ when defined(posix) or defined(windows):
     import std/posix
   elif defined(windows):
     import ../logos_daemon/winutil
+  import std/[atomics, tables]
+  import logos_sdk_common/contracts/rc_types
   import logos_core/runtime/host
+  import ../logos_daemon/grouprecovery {.all.}
   import
     ../logos_daemon/[
       assemble, ctlmodule, ctlwire, host_groups_types, hostgroups, moduleinstall,
@@ -231,6 +234,67 @@ when defined(posix) or defined(windows):
       discard kill(Pid(pid), SIGKILL)
     elif defined(windows):
       discard winTerminatePid(pid)
+
+  # The Runtime Control of one coordinator that a test drives itself: the member it
+  # asks for has a start that timed out, until `recover_module` starts it again.
+  var
+    fakeRecovers: Atomic[int]
+    fakeReport: Thread[GroupRecoveryCoordinator]
+
+  proc fakeRc(
+      methodName: string, params: seq[byte], deadlineMs: int
+  ): RcCallOutcome {.nimcall, gcsafe, raises: [].} =
+    result.code = ecModule
+    if methodName == "recover_module":
+      let req = LogosNSRuntimeControlRecoverModuleRequest.decode(params).valueOr:
+        return
+      let answer = LogosNSRuntimeControlRecoverModuleResponse(
+        kind: LogosNSRuntimeControlRecoverModuleResponseKind.Map_instance_module_state,
+        arm_Map_instance_module_state: LogosNSRuntimeControlRecoverModuleResponseARMapInstanceModuleStateMap(
+          instance: req.instance,
+          module: req.module,
+          state: LogosNSRuntimeControlState(kind: LogosNSRuntimeControlStateKind.Ready),
+        ),
+      )
+      result.response = answer.encode.valueOr:
+        return
+      fakeRecovers.atomicInc
+      result.code = ecOk
+    elif methodName == "get_readiness":
+      let req = LogosNSRuntimeControlGetReadinessRequest.decode(params).valueOr:
+        return
+      let again = fakeRecovers.load > 0
+      let answer = LogosNSRuntimeControlGetReadinessResponse(
+        module: req.module,
+        instance: req.instance,
+        state: LogosNSRuntimeControlState(
+          kind:
+            if again:
+              LogosNSRuntimeControlStateKind.Ready
+            else:
+              LogosNSRuntimeControlStateKind.Error
+        ),
+        failure:
+          if again:
+            Opt.none(string)
+          else:
+            Opt.some("startup-timeout"),
+        execution: Opt.some(
+          LogosNSRuntimeControlExecutionState(
+            intent: LogosNSRuntimeControlExecutionStateIntentChoice(
+              kind: LogosNSRuntimeControlExecutionStateIntentChoiceKind.Requested
+            ),
+            revision: if again: 6'u64 else: 5'u64,
+          )
+        ),
+      )
+      result.response = answer.encode.valueOr:
+        return
+      result.code = ecOk
+
+  proc reportHostEnd(co: GroupRecoveryCoordinator) {.thread.} =
+    sleep(500)
+    hostGroupEventCallback(cast[pointer](co), hgeHostEnded, "slow_grp", 1'u64, true)
 
   suite "logosd host groups (Phase 4 Step D2: G1240-G1249, D2-C1..C6)":
     teardown:
@@ -1448,6 +1512,49 @@ when defined(posix) or defined(windows):
       let eps = doc.recovery_episodes.get(@[])
       check eps.len == 1 and eps[0].crash_timestamps_ms.len == 1
       c.stop(d)
+
+    test "[G1378] a start that timed out waits for the report of its host's end, also when the host reads as gone":
+      # Between the end of a host and the Runtime's report of it the host reads as
+      # gone and the member as timed out. The Runtime here never started the group,
+      # which reads the same; the member's answers and the report are the test's.
+      let c = slowCase(quarantineAfter = 1)
+      var sl = lockSession(c.s).expect("lock session")
+      var ad = assembleDaemon(c.s).expect("assemble in-process")
+      check startDaemon(ad).isOk
+      defer:
+        discard runtimeRequestShutdown(ad.rt)
+        discard runtimeWaitForShutdown(ad.rt)
+        discard destroyRuntime(ad)
+        ad.release()
+        sl.release()
+      let mgr = currentHostGroupManager()
+      let co = newGroupRecoveryCoordinator(mgr, fakeRc)
+      defer:
+        freeGroupRecoveryCoordinator(co)
+      check not runtimeHostGroupStatus(mgr.rtOf, "slow_grp").expect("status").hostAlive
+      let cfg = mgr.findGroupConfig("slow_grp").expect("group")
+      let modules = {"grp_boot": "meter_module"}.toTable
+      var track = GroupRuntimeTrack()
+      fakeRecovers.store(0)
+
+      createThread(fakeReport, reportHostEnd, co)
+      processGroup(co, cfg, modules, track, false, false, false)
+      let recovered = fakeRecovers.load
+      let waited = co.hostEndWaits("slow_grp")
+      joinThread(fakeReport)
+      check recovered == 0
+      check waited
+      check readHostGroupsStore(c.s)
+        .expect("store reads").recovery_episodes
+        .get(@[]).len == 0
+
+      # The pass that has the report counts the end once and starts the member.
+      processGroup(co, cfg, modules, track, true, false, false)
+      check fakeRecovers.load == 1
+      let eps =
+        readHostGroupsStore(c.s).expect("store reads").recovery_episodes.get(@[])
+      check eps.len == 1 and eps[0].crash_timestamps_ms.len == 1 and
+        eps[0].bootstrap_crashes == 0'u32
 
     test "GRP-08 [Q-E Option 1]: clean-start refusal on synthetic pre-overlay v0.6.x CA meta.cbor and offline daemon config set fail-closed on stale admissions":
       let c = newCase()
