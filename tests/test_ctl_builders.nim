@@ -798,6 +798,8 @@ suite "ctl_builders.policy: standalone & daemon-config --file, RDC-F7 --merge-in
         checkpoint text
         check "allows nothing" in text
         check "--scope remote-use --remote-runtime" in text and "--address" in text
+        # Whoever named this Runtime by its own id reads what to write instead.
+        check "For this Runtime, leave --remote-runtime out" in text
     let denied = buildPolicyRuleCbor(
         kind = "deny", subject = whom, scopeSpec = far(@[Farther, Far])
       )

@@ -668,10 +668,12 @@ proc encodeInlineModuleConfig*(
 # Policy Rule & Grant Scope Builders ------------------------------------------
 
 const FarControl =
-  "a runtime-control scope for another Runtime allows nothing: before a module " &
-  "reaches that Runtime, this one asks for remote use, with the address. Write " &
-  "--scope remote-use --remote-runtime R --address HOST:PORT"
-  ## [G1384] The way out for who has the form from before 513c8faa.
+  "a runtime-control scope with --remote-runtime allows nothing. For another " &
+  "Runtime, write --scope remote-use --remote-runtime R --address HOST:PORT: before " &
+  "a module reaches it, this one asks for remote use, with the address. For this " &
+  "Runtime, leave --remote-runtime out"
+  ## [G1384] The way out for who has the form from before 513c8faa, or who names
+  ## this Runtime by its own id, which `runtimes` never means (G574).
 
 type
   SelectorSpec* = object
