@@ -283,11 +283,15 @@ Items 1, 5b, 5c, 10b, 12b and 16a.
 - **Does continued execution depend on current package-signing trust acceptance** (PM l.408; updated at `RDC-F3`)?
   1. **Already-running realizations and ongoing authority (`RDC-F3`):** When a package trust anchor or
      package name is withdrawn live (`logosctl trust anchor remove|remove-names` or `reload-package-trust`),
-     `logosd` stops `package_manager` and calls `runtimeInvalidatePackageTrust`, immediately clearing the
-     withdrawn signer trust from running package-backed instances' authority attributes and invalidating
-     cached CA decisions (so signer-gated routes/calls fail immediately) before persisting and restarting
-     `package_manager`. Already-running module processes are not force-killed by trust withdrawal alone,
-     but lose signer-gated authority immediately and cannot restart or recover under the withdrawn signer.
+     `logosd` stops `package_manager`, writes the new trust and its mark, and calls
+     `runtimeInvalidatePackageTrust`, which clears the withdrawn signer from running package-backed
+     instances' authority attributes and invalidates cached CA decisions (so signer-gated routes/calls fail
+     immediately), before it starts `package_manager` again. Already-running module processes are not
+     force-killed by trust withdrawal alone, but lose signer-gated authority immediately and cannot restart
+     or recover under the withdrawn signer. Only rules that select by `signers` react: a rule that names the
+     package alone, or no package, keeps allowing a running instance whatever its signer's trust is now. A
+     deployment that wants a withdrawal to end what a running package may do names the signer in its rules,
+     or stops the instance. The same key identifier with another public key is a withdrawal of the old key.
   2. **Subsequent starts, restarts, and recoveries of package-backed instances: yes.** Every start, restart,
      or recovery of a package-backed instance requests a fresh authenticated Package Manager handoff
      (`get_runtime_handoff`, D2 / TF-44), which verifies the installed package against the trust the
@@ -324,18 +328,22 @@ commands on the `logosctl` socket ([DAEMON.md](DAEMON.md) §7b) replace protecte
 `logosd` runs, serialized under a mutex and guarded by BLAKE3 disk digests (`conflict` fail-closed on
 external offline edits):
 - **Package trust and catalog (`reload-package-trust`, `reload-package-catalog`, auto-online `logosctl trust anchor ...`):**
-  validates the new value as a start would, stops `package_manager`, invokes `runtimeInvalidatePackageTrust`
-  (clearing withdrawn signer trust and invalidating cached authority decisions before restarting PM, `RDC-F3`),
-  writes `trust.cbor` or `daemon-config.cbor` atomically, swaps `package_manager`'s protected input, advances
-  `trust-mark.cbor` (file -> swap -> mark), and restarts `package_manager` without interrupting sibling
-  modules. `development`, `catalog.selected`, and `provenance.selected` changes remain strictly offline-only (`[D27]`).
+  validates the new value as a start would, stops `package_manager`, writes `trust.cbor` or
+  `daemon-config.cbor` atomically and, for the trust, advances `trust-mark.cbor` and invokes
+  `runtimeInvalidatePackageTrust` (clearing withdrawn signer trust and invalidating cached authority
+  decisions, `RDC-F3`), swaps `package_manager`'s protected input, and restarts `package_manager` without
+  interrupting sibling modules (file -> mark -> Runtime -> swap). A trust change never goes back once its
+  file is written: after a failure `package_manager` stays stopped, and the same reload again, or a restart
+  of logosd, finishes it. `development`, `catalog.selected`, and `provenance.selected` changes remain strictly offline-only (`[D27]`).
 - **Authority policy (`logosctl policy replace|add-rule|remove-rule`):** mutates operator policy rules only,
   always recomposing mandatory system rules S1–S22 and deny guards (S4, S5, S7, S8, S12, S16), persists
-  atomically to `daemon-config.cbor`, and applies immediately via `runtimeReplacePolicy`.
+  atomically to `daemon-config.cbor`, and applies immediately via `runtimeReplacePolicy`. A change that
+  gives `logosctl` itself more control authority is refused live and made offline (§17).
 - **Remote trust & exposure (`reload-remote-trust`, auto-online `logosctl remote trust ...`, `remote listener|export|open-admission|facade|node`):**
   live remote trust reloads via `runtimeUpdateRemoteTrust` close revoked peers' PQ TLS connections and
   invalidate CA forwarded-consumer evaluation immediately; `--persist` listener/export updates also sync
-  `ExposureSink` digests (`RDC-F2`) so subsequent non-`--persist` disables survive restart.
+  `ExposureSink` digests (`RDC-F2`) so subsequent non-`--persist` disables survive restart. Enrolling a
+  Runtime, a peer's new key, and opening anything under Open Admission need an operator rule (§17).
 - **Host groups, orchestration, routing, ordering, stop-deadlines, declarations:** validated via `prepareDaemon`,
   persisted atomically, and pushed live (`runtimeUpdateHostGroup`/`runtimeRemoveHostGroup`,
   `runtimeUpdateOrchestration` while preserving S5's raw RC denial, and `lcn_call` `sync-nodes`).
@@ -1082,6 +1090,29 @@ Items 18a–18c and 19.
   authenticate the peer via the operating system: the peer must run as the session's user, and nothing
   finer is checked. Whoever runs as that user can use both, and whoever can write the session can change
   everything logosd does.
+- **What the holder of the `logosctl` socket can do.** Any program that runs as the session's user can,
+  with logosd running and without another question:
+  - start, stop, create and retire every module that is not a system one, and change host groups,
+    orchestration, routing, ordering and stop deadlines;
+  - add, replace and remove operator policy rules, and so give any *other* module any authority the policy
+    can express, except what the system deny rules keep (S4, S5, S7, S8, S12, S16);
+  - add and withdraw package-signing anchors and package names, and so decide whose packages this Runtime
+    runs;
+  - open, change and close remote listeners and exports for enrolled Runtimes, close those of Open
+    Admission and turn it off, renew and revoke enrollments, add and remove remote anchors, nodes and
+    facades.
+
+  It cannot, unless the operator wrote the rule into the configuration with logosd stopped
+  ([DAEMON.md](DAEMON.md) §5): enroll a Runtime or accept a peer's new key; open a listener or an export
+  under Open Admission, or turn Open Admission on; change an instance's permission settings; or give
+  `logosctl` itself any such rule. These limits hold against the socket, not against the user: the same
+  user can stop logosd and edit the session's files. A deployment that needs a boundary there runs what
+  it does not trust as another user, or as sandboxed modules.
+- **A removed facade's provider id can be used again after a restart.** While logosd runs, the id of a
+  facade that `logosctl remote facade remove` took away is not given to another target. That is kept in
+  memory only: after a restart of logosd, as after an offline edit, a new facade may have the same id and
+  name another Runtime. Consumers' rules that select the id then apply to the new target. An operator who
+  reuses an id checks the rules that name it first.
   - **The `logosctl` socket** ([DAEMON.md](DAEMON.md) §7, §7b). Under an offline `issue` rule naming
     `lcn_call`, `logosctl grant issue` invokes `logos_capability_authority.issue_grant` via S15 within what
     the rule allows (Step 5-8 Option 2), and under an offline `revoke` rule `logosctl grant revoke`
@@ -1128,7 +1159,7 @@ Items 18a–18c and 19.
     [DAEMON.md](DAEMON.md) §7, "Activation": mechanism, admission (peer uid), selection (one instance; the
     eighteen methods; logosd's own commands `daemon-info`, `set-package-pin`, `clear-package-pin`,
     `revoke-auto-grants`, `host-stats`, `reload-package-trust` and `reload-package-catalog` (§7b there),
-    `view-pairs` and `held-packages` (§7c there);
+    `view-pairs` and `held-packages` (§7c there), and its live administration commands (§7b there);
     live operator permission updates via `logosctl permissions set` only under an operator rule; system
     instances denied by S4, S5, S8 and S12), presentation handoff (socket path, worker count, idle timeout,
     deployment, trust revision, version, start time; nothing that authenticates), failure behaviour.
@@ -1503,9 +1534,9 @@ G469–G476, G479 and G481; the library's `logos_module/README.md`).
 Items 26 and 27 (`BCP-0110`, `BCP-0111`; `513c8faa` + `D33`; `PLAN-C1..PLAN-C3`).
 
 - **Enablement, exports, and target trust provisioning (`BCP-0110`):**
-  - Open Admission is disabled by default. Enabling it requires `remote.enabled: true`, `runtime.remote_program`, an ML-DSA-65 credential created with `logosctl remote credential new --profile open-tls-tcp`, at least one enabled `logos.remote.open.tls-tcp` listener in `remote.listeners` (Control listener with `runtime_control_enabled: true`, and Invocation listener with `runtime_control_enabled: false`), and enabled provider exports in `remote.exports` naming `export_reference = { listener, provider }` (`PLAN-C1`; no `export_name` string).
+  - Open Admission is disabled by default. Enabling it requires `remote.enabled: true`, `runtime.remote_program`, an ML-DSA-65 credential created with `logosctl remote credential new --profile open-tls-tcp`, at least one enabled `logos.remote.open.tls-tcp` listener in `remote.listeners` (Control listener with `runtime_control_enabled: true`, and Invocation listener with `runtime_control_enabled: false`), and enabled provider exports in `remote.exports` naming `export_reference = { listener, provider }` (`PLAN-C1`; no `export_name` string). Those are in the configuration before the start, or opened live under an operator rule that names `set_remote_listener` and `set_provider_export` for the `logosctl` instance; without it the live commands answer `NOT_AUTHORISED` ([DAEMON.md](DAEMON.md) §5, "Open Admission"). `logosctl remote open-admission off` closes all of it without a rule, and stays off across a restart (`remote.open_admission`); `on` needs the rule.
   - Target providers MUST explicitly opt in via `accepts_admission_reference: true` in their call surface; non-opting providers and unauthorized exports fail closed uniformly with `NOT_AUTHORISED`. Separate exporter-bound provider connections are enforced unconditionally (`share_control_connection: false` only; no `true` configuration knob is offered, `PLAN-C2`).
-  - Source-side target trust is provisioned in `<session>/remote/trust.cbor` (`logos-core-nim.remote-trust.v2`, `logos.runtime_trust.trust_record`) via `logosctl remote trust import @peer --node NAME --address CTRL_HOST:PORT --admission-listener INV_HOST:PORT --admission-provider PROVIDER` (or `remote trust anchor add` / `enroll add`), with ML-DSA-65 key rotation cutover (`remote credential rotate`) and withdrawal offline (`remote trust enroll revoke` / `anchor remove`) or live (`logosctl reload-remote-trust <file>` -> `host.runtimeUpdateRemoteTrust`). Pre-`513c8faa` P-256 keys/certs and `.v1` trust inputs fail closed (`Owner A3`).
+  - Source-side target trust is provisioned in `<session>/remote/trust.cbor` (`logos-core-nim.remote-trust.v2`, `logos.runtime_trust.trust_record`) via `logosctl remote trust import @peer --node NAME --address CTRL_HOST:PORT --admission-listener INV_HOST:PORT --admission-provider PROVIDER` (or `remote trust anchor add` / `enroll add`), with ML-DSA-65 key rotation cutover (`remote credential rotate`) and withdrawal offline (`remote trust enroll revoke` / `anchor remove`) or live (`logosctl reload-remote-trust <file>` -> `host.runtimeUpdateRemoteTrust`). Live, a new target and a target's new key need the operator's `remote-trust` rule for `provision`; a withdrawal does not. Pre-`513c8faa` P-256 keys/certs and `.v1` trust inputs fail closed (`Owner A3`).
 - **Evaluation limits, exhaustion behavior, and shared resources (`BCP-0111`):**
   - Active Open Admission associations are bounded by finite per-listener and per-Runtime pools (`open_max_associations_per_listener`, `open_max_associations_total`, and per-listener handshake/connection/rate bounds in [REMOTE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/REMOTE.md)); exhaustion refuses new admissions fail-closed without closing existing valid associations or disclosing policy state.
   - Admission policy evaluations (`admission_scope`) share the Runtime's single Capability Authority instance, its evaluation concurrency/deadline bounds, and its audit retention queue/backlog (4,096 records; §12) with ordinary local and Mutual Runtime Enrollment operations.
