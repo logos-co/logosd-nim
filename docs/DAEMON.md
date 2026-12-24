@@ -924,6 +924,14 @@ policy add-rule --file <session>/daemon-config.cbor …` (§8), or `daemon confi
 `policy.rules` and `daemon config set`; then start logosd. The offline commands ask for no rule: whoever
 can write the session's files is the operator.
 
+**A stored rule that the authority refuses** stops the start. The Capability Authority's loader refuses
+rules that would not do what they say, for example a deny pattern that lists a Runtime Control method and an
+event (DECISIONS G1381; such a rule loaded before, so a daemon that has one does not start after the upgrade
+until the pattern is split in two). logosd ends with exit 1 and logs `the derived host configuration is
+refused: policy: rules[N].scopes[M]: <reason>`; `logosctl daemon start` prints that line, and `logosctl daemon
+config check` says the same without a start. `N` counts logosd's own rules first, then the operator's in their
+order.
+
 **allow-all** gives every operation to everyone (RUNTIME l.1547). logosd accepts it only with the
 development switch on (§6).
 
@@ -1474,13 +1482,17 @@ relays them. The shell never holds a route, ticket or endpoint: for `call` and `
 `shutdown_runtime`. Nothing else (`evaluate` and the remote methods) can be encoded. `list_routes`
 returns no invocation in any record (R l.3223).
 
-`permissions set INSTANCE (@FILE | --permission NAME[=@FILE]... | --clear) [--revision N]` updates an
+`permissions set INSTANCE (@FILE | --permission NAME[=@FILE|=SPEC]... | --clear) [--revision N]` updates an
 operator instance's permission settings live (`update_permission_settings`), when an operator rule allows
 it (§5, "Permission settings"; without one, `NOT_AUTHORISED`, exit 4). When `--revision` is
 omitted, the shell reads the current revision via `get_permission_settings` first. `@FILE` (`.cbor` or
 `.diag`) supplies a CBOR array of `{permission, constraints}` maps in wire order; repeatable
-`--permission NAME[=@FILE]` entries default `constraints` to empty map `{}` (`h'a0'`, for
-`logos-core-nim.host-ambient`) and are sorted strictly ascending by UTF-8 permission bytes; `--clear`
+`--permission NAME[=@FILE|=SPEC]` entries are sorted strictly ascending by UTF-8 permission bytes. A bare
+`--permission NAME` writes empty `constraints` (`h'a0'`) for `host-ambient`, which has no limits, and for
+`display`, where they are the basic access.
+For `net-listen`, `net-outbound`, `process-spawn` and `resources` empty constraints mean no limit at all, so
+the command wants that said: `--permission net-outbound=any` (DECISIONS G1383); the bare name is refused.
+`--permission` and its short forms (`--net-listen SPEC` and the others) exclude `@FILE` and `--clear`. `--clear`
 sends an empty array (stopping a running instance and refusing subsequent starts until permissions are
 restored). System instances are protected by S4, S5, S8 and S12 (`NOT_AUTHORISED`, exit 4); a stale
 revision returns the typed `stale-revision` refusal (exit 4).
@@ -2991,9 +3003,11 @@ logosd must be running for it. The flag is refused on any other command.
 
 ### Grants & Audit (`logosctl grant ...`, `logosctl audit query`, `RDC-F6`)
 
-`logosctl grant issue --target INSTANCE [--scope provider-access|runtime-control|module-execution|remote-trust|remote-use|permission] ... [--expires-in DURATION]`
+`logosctl grant issue --target INSTANCE [--scope provider-access|runtime-control|module-execution|remote-trust|remote-use] ... [--expires-in DURATION]`
 routes through `lcn_call` to `logos_capability_authority.issue_grant` on `authority`, permitted by
-system rule S15 (§5). All six non-admission scope kinds are supported, `--contract` accepts raw 64-hex
+system rule S15 (§5). A grant of a start names the module's permissions beside it (`--scope module-execution
+--action start --permission NAME…`): the authority allows a start only by one rule or grant that holds both,
+so there is no `--scope permission` (DECISIONS G1386). `--contract` accepts raw 64-hex
 commitments or `@FILE.lcnbd`/`@FILE.cddl`, and `--method`/`--publish-event`/`--subscribe-event` accept
 either method/event names (resolved from the contract document) or 64-hex roots. `--admission` /
 `--scope admission` is strictly refused with `INVALID_PARAMS` (CA §3.6 l.472).
@@ -3601,9 +3615,24 @@ and `recovery` policy (`G1245`).
 
 ## 8. Administration
 
-The session owner administers `logosd` either **online** over the owner-only `logosctl.sock` (`policy`, `remote`, `trust`, `group`, `orchestration`, `daemon`, `permissions`, `config`, `reload-package-trust`, `reload-package-catalog`, `reload-remote-trust`; see §7b) or **offline / standalone** using `logosctl`'s first-class configuration builders (`logos_daemon/builders.nim`), without hand-crafting CBOR or external scripts. Every builder encodes deterministic RFC 8949 CBOR, recomputes all contract, subtree, and value roots directly from CDDL/`.lcnbd` via `logos_sdk_common`, sorts and deduplicates canonical CA sets (`[SPEC CA §3]`), validates through `checkDaemonConfig` / `prepareDaemon` / `loadPolicy` / CDDL schemas before writing, and persists atomically (`0600` + fsync). The `ui_views` sockets administer nothing (§7c; [DEPLOYMENT.md](DEPLOYMENT.md) §17).
+The session owner administers `logosd` either **online** over the owner-only `logosctl.sock` (`policy`, `remote`, `trust`, `group`, `orchestration`, `daemon`, `permissions`, `config`, `reload-package-trust`, `reload-package-catalog`, `reload-remote-trust`; see §7b) or **offline / standalone** using `logosctl`'s first-class configuration builders (`logos_daemon/builders.nim`), without hand-crafting CBOR or external scripts. Every builder encodes deterministic RFC 8949 CBOR, computes all contract, subtree, and value roots from the CDDL text, or from the schema that a `.lcnbd` carries (a file whose stored root differs is refused; DECISIONS G1388), sorts and deduplicates canonical CA sets (`[SPEC CA §3]`), validates through `checkDaemonConfig` / `prepareDaemon` / `loadPolicy` / CDDL schemas before writing, and replaces the file whole (`0600` + fsync, through a temporary file of a random name; a target that is a symbolic link is refused; G1390). Outside a session the checks cannot see the session's files, so they run as for a development deployment; `daemon config check @FILE` then lists what it did not check (`not_checked`; G1392). The `ui_views` sockets administer nothing (§7c; [DEPLOYMENT.md](DEPLOYMENT.md) §17).
 
 ### Standalone & Offline Configuration Builders (`Track B`)
+
+A command writes exactly what was typed, or refuses (DECISIONS G1382 to G1392):
+
+- **Options.** Each command, and each kind of rule and of scope, reads its own options
+  (`logos_daemon/ctloptions.nim`). An option it does not read, a word too many, a value on a flag, a
+  single value given twice, and an option beside the `@FILE` that replaces it are errors (exit 1), and
+  nothing is written.
+- **Nothing left out means everything.** A subject, a recipient, a target of a start or a longest
+  validity that is missing is asked for: `--subject-any`, `--recipient-any`, `--target-any` and `--ttl
+  any` say it. A permission without limits needs the word `any` (`net-listen`, `net-outbound`,
+  `process-spawn`, `resources`). What needs no word: a `provider-access` scope without a provider or a
+  method is for every one, and a `runtime-control` scope without a target is for every module.
+- **The session's lock.** A target file inside a session directory, `daemon-config.cbor` above all, is
+  edited under that session's lock, so not while logosd runs (G1389).
+- **`init` makes a file and never replaces one** (G1390).
 
 - **Schema & root introspection (`logosctl schema …`):**
   - `schema roots <FILE.cddl|FILE.lcnbd> [--interface FILE.cddl]... [--supporting FILE.cddl]... [--extends FILE.cddl]... [--method NAME]... [--event NAME]... [--json]` — recomputes and prints primary, `implements`, and `extends` contract roots plus method/event declaration subtree roots (and embedded configuration roots from `.lcnbd`).
@@ -3611,20 +3640,25 @@ The session owner administers `logosd` either **online** over the owner-only `lo
   - `schema encode-config (--decl @DECL.cbor | --cddl FILE.cddl --root RULE) (--json STR | --json-file FILE | --patch-json STR | --set KEY=VAL...) [--base @CUR.cbor] --out FILE.cbor` — validates typed JSON/KV/deep-merge patches directly against the CDDL schema and computes `value_root` before atomic write.
 - **Daemon config builders (`logosctl daemon config …`):**
   - `daemon config init --out FILE.cbor [--runtime-id UUID] [--policy-source NAME] [--allow-all] [--permissions-profile v1|v2|v3] [--module-host PATH] [--startup-deadline-ms N]`
-  - `daemon config merge --base @A.cbor --overlay @B.cbor [--modules LIST] [--host-program NAME]... [--module-host PATH] [--startup-deadline-ms N] [--exclude-policy-subjects LIST] [--auto-start] [--widen-issuer INST] --out FILE.cbor` — merges modules, declarations, ordering, `permissions.initial`, `orchestration.{start,overrides}`, `runtime.host_programs`, `host_program_assignments`, `host_channels`, `resource_folders`, and `policy.rules` (canonically sorted, deduplicated, and validated via `checkDaemonConfig` + `prepareDaemon` before atomic write).
+  - `daemon config merge --base @A.cbor --overlay @B.cbor [--modules LIST] [--host-program NAME]... [--module-host PATH] [--startup-deadline-ms N] [--exclude-policy-subjects LIST] [--auto-start] [--widen-issuer INST] --out FILE.cbor` — merges modules, declarations, ordering, `permissions.initial`, `orchestration.{start,overrides}`, `runtime.host_programs`, `host_program_assignments`, `host_channels`, `resource_folders`, and `policy.rules` (canonically sorted, deduplicated, and validated via `checkDaemonConfig` + `prepareDaemon` before atomic write). Everything else of the overlay is left out, and the command prints each part it left out (`notes`). It refuses an instance id that both files have, unless `--modules` leaves it out of the overlay; an overlay rule for an instance of the base; and a deny rule of the overlay when the base is `allow-all`. `--exclude-policy-subjects` takes the listed instances out of a rule's subject and keeps the rule for the others. `--widen-issuer INST` adds the overlay's patterns to the base's one issue rule of INST, with that rule's recipients and longest validity; without exactly one such rule it refuses (G1391).
   - `daemon config diff @A.cbor @B.cbor` — structural diff (text or `--json`).
-  - `daemon config set-runtime [--file F] [--startup-deadline-ms N] [--module-host PATH] [--add-host-program NAME=PATH[:ENV,...]]... [--remove-host-program NAME]...`
-  - `daemon config add-module / remove-module [--file F] --instance ID --module NAME --lib PATH --contract @FILE|HEX [--implements @FILE|HEX]... [--extends @FILE|HEX]... [--config-decl @FILE] [--config-json STR | --config-file PATH] [--state-assignment ID] [--placement direct|process|sandbox] [--host-program NAME] [--auto-start] [--after ID]... [--permission NAME[=@FILE]]...` — computes artifact BLAKE3 in-process, extracts contract roots from `.lcnbd`/`.cddl`, and validates config against `--config-decl` before writing.
+  - `daemon config set-runtime [--file F] [--runtime-id UUID] [--startup-deadline-ms N] [--stop-deadline-ms N] [--shutdown-grace-ms N] [--apply-deadline-ms N] [--max-payload-depth N] [--module-host PATH] [--remote-program PATH] [--allow-core-dumps true|false] [--require-host-assignment true|false] [--add-host-program NAME=PATH[:ENV,...]]... [--remove-host-program NAME]...`
+  - `daemon config add-module / remove-module [--file F] --instance ID --module NAME --lib PATH --contract @FILE|HEX [--implements @FILE|HEX]... [--extends @FILE|HEX]... [--config-decl @FILE] [--config-json STR | --config-file PATH] [--state-assignment ID] [--placement direct|process|sandbox] [--host-program NAME] [--auto-start] [--after ID]... [--permission NAME[=@FILE]]...` — computes artifact BLAKE3 in-process, extracts contract roots from `.lcnbd`/`.cddl`, and validates config against `--config-decl` before writing. `--contract @FILE.lcnbd` takes the module's primary contract; the command lists the interfaces and extended contracts that the file names and the entry does not. `remove-module` lists what still names the instance (policy rules, host channels, folders, stop deadlines): a later module of the same id would inherit it (G1392).
   - `daemon config add-group / remove-group [--file F] GROUP …`
   - `daemon config module-config [--file F] INSTANCE (@FILE | --json STR | --json-file FILE | --patch-json STR | --set KEY=VAL... | --remove)` — validates against the module's embedded `configuration` declaration before atomic write.
 - **Offline / standalone policy builder (`logosctl policy … --file PATH`):**
-  - `policy init --out FILE.cbor`, `policy show --file PATH`, `policy diff --file PATH @OTHER`, `policy add-rule --file PATH [--merge-into-existing] [--include-extends] …`, and `policy remove-rule --file PATH (--index N | @RULE | …)`.
-  - Operates on both standalone `logos-core-nim.authority-policy.v1` files (validated via `loadPolicy`) and `daemon-config.cbor`'s `policy.rules` (validated via `prepareDaemon`). `--merge-into-existing` unions new scopes into an existing matching `issue` or `allow` rule with canonical set sorting and `[I148]` `discover` splitting; `--contract @FILE.lcnbd --method <name>` / `--event <name>` resolves subtree roots directly in both `policy add-rule` and `grant issue`.
+  - `policy init --out FILE.cbor`, `policy show --file PATH`, `policy diff --file PATH @OTHER`, `policy add-rule --file PATH [--merge-into-existing] [--include-extends] …`, and `policy remove-rule --file PATH (--index N | @RULE | …)`. The options of a rule are in the usage text (`logosctl --help`); `policy add-rule` prints the rule it wrote, in diagnostic notation, and has it as `rule` in the JSON result, online and offline (G1387).
+  - Operates on both standalone `logos-core-nim.authority-policy.v1` files (validated via `loadPolicy`) and `daemon-config.cbor`'s `policy.rules` (validated via `prepareDaemon`). `--merge-into-existing` adds the new scopes to the one `issue` or `allow` rule with the same subject, recipients and longest validity. A rule that holds a start, a stop or a permission is never merged, nor is anything merged into one: the authority allows a start with its permissions by one rule, so joined rules would allow each start with every permission of both (G1386).
+  - **A start and its permissions** are one call: `--scope module-execution --action start --target-instance I --permission NAME…`. There is no `--scope permission`.
+  - **`discover`** names no provider and no method (`[I148]`): beside them the command writes it as a scope of its own, for every provider, and says so. In a deny rule it is refused beside them.
+  - **`--include-extends`** writes the same scope for each contract that the module extends, with each method and event looked up in that contract; it refuses when one of them lacks a name (G1385).
+  - **`runtime-control`**: `--method` in an allow or an issue rule also allows every Runtime Control event, so `--event` beside it is refused there; a deny with both writes a pattern for each (G1386).
+  - `--contract @FILE.lcnbd --method <name>` / `--event <name>` resolves subtree roots directly in both `policy add-rule` and `grant issue`.
 - **Permissions constraint builder (`logosctl permissions encode …`):**
-  - `permissions encode NAME [--paths … | --protocols … --scope … --tcp-ports … | --max-processes N | --max-memory N … | --features …] [--out FILE.cbor | --diag]` — encodes and validates all v1/v2/v3 permission constraint schemas (`host-ambient`, `fs-read`, `fs-write`, `net-listen`, `net-outbound`, `process-spawn`, `resources`, `display`) against `logos_core/permissions` (`profileV3`).
+  - `permissions encode NAME [--paths … | --protocols … --scope … --tcp-ports … | --max-processes N | --max-memory N … | --features … | --spec SPEC | --spec any] [--out FILE.cbor] [--diag]` — encodes and validates all v1/v2/v3 permission constraint schemas (`host-ambient`, `fs-read`, `fs-write`, `net-listen`, `net-outbound`, `process-spawn`, `resources`, `display`) against `logos_core/permissions` (`profileV3`).
 - **Standalone trust & remote trust builders:**
   - `remote trust build-record --runtime UUID --profile logos.remote.tls-tcp|logos.remote.open.tls-tcp --revision N [--anchor HEX|@CERT] [--spki @CERT|HEX]... [--revoked] --out FILE.cbor` (supports 1–2 SPKIs for key-rotation overlap and both remote profiles).
-  - `--build-only --out FILE.cbor [--from FILE.cbor] [--revision N]` on `logosctl trust …` and `logosctl remote trust …` builds validated candidate `package-trust.v2` / `remote-trust.v2` files (e.g. for `reload-package-trust` / `reload-remote-trust`) without mutating any session.
+  - `--build-only --out FILE.cbor [--from FILE.cbor] [--revision N]` on `logosctl trust …` and `logosctl remote trust …` builds validated candidate `package-trust.v2` / `remote-trust.v2` files (e.g. for `reload-package-trust` / `reload-remote-trust`) without mutating any session. Without `--from` and without a session it starts from an empty trust file. `--build-only` and `--offline` exclude each other, and the commands that make keys (`trust evidence-keys rotate`, `remote trust init`, `remote credential new|rotate`) have no `--build-only`.
 
 - **Authentication** of the offline path is the operating system's: the files are the session owner's, mode
   0600 in 0700 directories, and logosd refuses a session others can access.

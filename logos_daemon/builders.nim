@@ -9,11 +9,11 @@
 ## - Fail-closed schema & deployment validation (`checkDaemonConfig` /
 ##   `prepareDaemon` / `parseHostConfig` -> `loadPolicy` / CDDL schema checks)
 ##   BEFORE writing anything to disk
-## - Atomic `0600` + fsync writes (`durable.writeAtomic`)
+## - Atomic `0600` + fsync writes (`writeAtomicFile`, `writeNewFile`)
 
 {.push raises: [].}
 
-import std/[algorithm, json, os, sets, strutils, tables]
+import std/[algorithm, json, os, sequtils, sets, strutils, sysrand, tables]
 import results
 from logos_sdk_common/abi/host import AppConfigFormat
 import logos_sdk_common/base/hex
@@ -34,6 +34,11 @@ import
     compose, config, ctlhelpers, daemon_config_types, remotetrust, session, sessioninit,
     trustfile,
   ]
+
+when defined(posix):
+  from std/posix import errno, strerror
+elif defined(windows):
+  import std/winlean
 
 export results
 
@@ -149,6 +154,7 @@ type
     remoteUseDecisionTtlMs*: Opt[uint64]
     rulesCbor*: seq[byte]
     ruleCount*: int
+    joined*: Opt[CborValue] ## the rule a merge put the new scopes in, as it is now
 
   BuiltTrustRecord* = object
     record*: Enrollment
@@ -199,18 +205,91 @@ proc readCborOrDiagFile*(spec: string): Result[seq[byte], string] =
       return ok(bytes)
   err(path & " is not deterministic CBOR: " & v.error.msg)
 
-proc writeAtomicFile*(path: string, bytes: openArray[byte]): Result[void, string] =
-  ## Writes `bytes` atomically with `0600` mode + fsync (and parent dir fsync).
+when defined(posix):
+  proc cRename(src, dst: cstring): cint {.importc: "rename", header: "<stdio.h>".}
+
+proc replaceFile(src, dst: string): Result[void, string] =
+  ## `src` takes the place of `dst`, in one step.
+  when defined(posix):
+    if cRename(cstring(src), cstring(dst)) != 0:
+      return err($strerror(errno))
+  elif defined(windows):
+    # Refused while a reader, an indexer or a scanner has `dst` open: tried for
+    # two seconds, as core's `writeAtomic` does.
+    let (wsrc, wdst) = (newWideCString(src), newWideCString(dst))
+    const Busy = [5'i32, 32'i32] # access denied, sharing violation
+    for i in 1 .. 40:
+      if moveFileExW(wsrc, wdst, MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH) !=
+          0:
+        return ok()
+      let e = getLastError()
+      if i == 40 or e notin Busy:
+        return err("Windows error " & $e)
+      sleep(50)
+  ok()
+
+proc parentOf(path: string): Result[string, string] =
+  ## The directory a file goes to, made when missing.
   let (dir, name) = splitPath(path)
   if name.len == 0:
     return err("output path must name a file: " & path)
-  let targetDir = if dir.len == 0: "." else: dir
-  if not dirExists(targetDir):
+  let target = if dir.len == 0: "." else: dir
+  if not dirExists(target):
     try:
-      createDir(targetDir)
+      createDir(target)
     except CatchableError as e:
-      return err("cannot create directory " & targetDir & ": " & e.msg)
-  writeAtomic(targetDir, name, bytes)
+      return err("cannot create directory " & target & ": " & e.msg)
+  ok(target)
+
+proc writeNewFile*(path: string, bytes: openArray[byte]): Result[void, string] =
+  ## [IMPL-DECISION G1390] Writes a file that is not there yet, for this user
+  ## alone; a name that is there, a link's included, is refused and kept.
+  let dir = ?parentOf(path)
+  if entryExists(path):
+    return err(path & " exists; it is kept as it is")
+  ?createPrivateFile(path, bytes)
+  syncDir(dir)
+
+proc writeAtomicFile*(path: string, bytes: openArray[byte]): Result[void, string] =
+  ## [IMPL-DECISION G1390] Replaces or makes `path` whole, for this user alone:
+  ## 0600 whatever was there. The builders write in directories others may write
+  ## too, so the bytes go to a file made here under a name nobody can prepare
+  ## (core's `writeAtomic` is for private directories), and a link in place of
+  ## the target is refused.
+  let dir = ?parentOf(path)
+  if symlinkExists(path):
+    return err(path & " is a link: name the file itself")
+  var salt: array[8, byte]
+  if not urandom(salt):
+    return err("no random bytes for the temporary file's name")
+  let tmp = path & "." & toHex(salt).toLowerAscii & TmpSuffix
+  ?createPrivateFile(tmp, bytes)
+  let moved = replaceFile(tmp, path)
+  if moved.isErr:
+    discard removeIfPresent(tmp)
+    return err("cannot write " & path & ": " & moved.error)
+  syncDir(dir)
+
+proc sessionHolding*(path: string): Opt[Session] =
+  ## [IMPL-DECISION G1389] The session whose directory holds `path`, if one does:
+  ## the nearest directory above it with a session's `keys` and `state`. A linked
+  ## directory counts as the one it names.
+  var dir: string
+  try:
+    dir = absolutePath(path).normalizedPath.parentDir
+    if dirExists(dir):
+      dir = expandFilename(dir)
+  except CatchableError:
+    return Opt.none(Session)
+  while dir.len > 0:
+    let s = Session(dir: dir)
+    if dirExists(s.keysDir) and dirExists(s.stateDir):
+      return Opt.some(s)
+    let up = dir.parentDir
+    if up == dir:
+      break
+    dir = up
+  Opt.none(Session)
 
 func syntheticBaseDir(): string =
   when defined(windows): "C:\\lcn-validate" else: "/lcn-validate"
@@ -243,12 +322,35 @@ proc checkPolicyRulesInvariants(rules: openArray[LcnApRule]): Result[void, strin
             )
   ok()
 
+type StandIns = object ## Programs a daemon-config needs and does not say where.
+  moduleHost, remoteProgram: bool
+
+proc standIns(dc: LcnDaemonConfig, exe: string): StandIns =
+  const Hosted = {
+    LcnAppImplementationKind.Process_hosted_dynamic,
+    LcnAppImplementationKind.Sandbox_hosted_dynamic,
+    LcnAppImplementationKind.Process_package, LcnAppImplementationKind.Sandbox_package,
+  }
+  if exe.len == 0:
+    return
+  if dc.runtime.module_host.isNone and defaultModuleHost(exe).isNone:
+    for m in dc.modules.get(@[]):
+      if m.implementation.kind in Hosted:
+        result.moduleHost = true
+    for d in dc.declarations.get(@[]):
+      if d.implementation.kind in Hosted:
+        result.moduleHost = true
+  result.remoteProgram =
+    dc.remote.isSome and dc.remote.get.enabled and dc.runtime.remote_program.isNone and
+    defaultRemoteProgram(exe).isNone
+
 proc validateDaemonConfigStandalone*(
     bytes: openArray[byte], exe = "", sessionOpt = Opt.none(Session)
 ): Result[Prepared, string] =
   ## Validates `daemon-config.cbor` via `decodeDaemonConfig`, `checkDaemonConfig`,
   ## and `prepareDaemon` (which runs `compose` and `parseHostConfig` -> `loadPolicy`,
   ## ordering acyclicity, module configuration schema validation, and permission checks).
+  ## What only a session can answer is `notCheckedStandalone`'s.
   var dc = ?decodeDaemonConfig(bytes)
   if dc.policy.kind == LcnDcPolicyKind.Capability_authority:
     ?checkPolicyRulesInvariants(dc.policy.arm_Capability_authority.rules)
@@ -266,44 +368,18 @@ proc validateDaemonConfigStandalone*(
   # module_host/remote_program ONLY on the validation copy if unset. Never
   # override an operator-supplied path (so bad paths still fail checkProgramFile).
   var valBytes = @bytes
-  var valDc = dc
-  var patched = false
   let effExe =
     if exe.len > 0:
       exe
     else:
       getAppFilename()
-  if valDc.runtime.module_host.isNone and defaultModuleHost(effExe).isNone:
-    var needsHost = false
-    for m in valDc.modules.get(@[]):
-      if m.implementation.kind in {
-        LcnAppImplementationKind.Process_hosted_dynamic,
-        LcnAppImplementationKind.Sandbox_hosted_dynamic,
-        LcnAppImplementationKind.Process_package,
-        LcnAppImplementationKind.Sandbox_package,
-      }:
-        needsHost = true
-        break
-    if not needsHost:
-      for d in valDc.declarations.get(@[]):
-        if d.implementation.kind in {
-          LcnAppImplementationKind.Process_hosted_dynamic,
-          LcnAppImplementationKind.Sandbox_hosted_dynamic,
-          LcnAppImplementationKind.Process_package,
-          LcnAppImplementationKind.Sandbox_package,
-        }:
-          needsHost = true
-          break
-    if needsHost and effExe.len > 0:
-      valDc.runtime.module_host = Opt.some(effExe)
-      patched = true
-  if valDc.remote.isSome and valDc.remote.get.enabled and
-      valDc.runtime.remote_program.isNone and defaultRemoteProgram(effExe).isNone and
-      effExe.len > 0:
-    valDc.runtime.remote_program = Opt.some(effExe)
-    patched = true
-  if patched:
-    valBytes = ?valDc.encode
+  let missing = standIns(dc, effExe)
+  if missing.moduleHost:
+    dc.runtime.module_host = Opt.some(effExe)
+  if missing.remoteProgram:
+    dc.runtime.remote_program = Opt.some(effExe)
+  if missing != StandIns():
+    valBytes = ?dc.encode
   prepareDaemon(
     s,
     valBytes,
@@ -313,6 +389,34 @@ proc validateDaemonConfigStandalone*(
     exe = effExe,
     pmCompanion = true,
   )
+
+proc notCheckedStandalone*(dc: LcnDaemonConfig): seq[string] =
+  ## [IMPL-DECISION G1392] What `validateDaemonConfigStandalone` took for granted:
+  ## a start may still refuse the configuration for it.
+  if dc.policy.kind == LcnDcPolicyKind.Allow_all:
+    result.add(
+      "policy allow-all starts only in a session with the development switch " &
+        "(logosctl trust development on)"
+    )
+  if dc.test_hooks.isSome:
+    result.add(
+      "test_hooks start only with a logosd built with them, in a session with the " &
+        "development switch"
+    )
+  let missing = standIns(dc, getAppFilename())
+  if missing.moduleHost:
+    result.add(
+      "a module needs a Module Host: runtime.module_host names none, and none lies " &
+        "beside this logosctl"
+    )
+  if missing.remoteProgram:
+    result.add(
+      "remote needs its program: runtime.remote_program names none, and none lies " &
+        "beside this logosctl"
+    )
+  if dc.call_audit.isSome and dc.call_audit.get.evidence.isSome:
+    result.add("the evidence key in the session's keys directory")
+  result.add("the session's trust file, installed modules and host groups")
 
 proc validateStandalonePolicy*(bytes: openArray[byte]): Result[void, string] =
   ## Validates a standalone `logos-core-nim.authority-policy.v1` CBOR document
@@ -478,6 +582,11 @@ proc inspectSchemaRoots*(
   ## `logos_sdk_common` (zero hardcoded constants).
   var report: SchemaRootsReport
   if path.endsWith(".lcnbd"):
+    if ifacePaths.len + suppPaths.len + extPaths.len > 0:
+      return err(
+        "--interface, --supporting and --extends belong to a .cddl file; " & path &
+          " carries its own"
+      )
     let raw = ?readBytesFile(path)
     let (desc, _) = readDescription(raw).valueOr:
       return err(path & ": " & error)
@@ -1142,6 +1251,73 @@ proc removeModuleFromConfig*(
   let bytes = ?next.encode
   ok((next, bytes))
 
+func namesInstance(v: CborValue, id: string): bool =
+  ## Whether `id` is a text in `v`, names of modules and programs left out: they
+  ## are often spelled like an instance.
+  case v.kind
+  of ckText:
+    result = v.text == id
+  of ckArray:
+    for x in v.items:
+      if x.namesInstance(id):
+        return true
+  of ckMap:
+    for (k, x) in v.entries:
+      if k.kind == ckText and
+          k.text in ["kind", "module", "modules", "target_module", "name", "program"]:
+        continue
+      if x.namesInstance(id):
+        return true
+  else:
+    discard
+
+proc leftOf*(dc: LcnDaemonConfig, instance: string): seq[string] =
+  ## [IMPL-DECISION G1392] What still names a module instance after
+  ## `removeModuleFromConfig`: a later module with the same id would inherit it.
+  if dc.policy.kind == LcnDcPolicyKind.Capability_authority:
+    for i, r in dc.policy.arm_Capability_authority.rules:
+      let v = canonicalPolicyCbor(toCbor(r))
+      if v.namesInstance(instance):
+        result.add("policy rule " & $i & ": " & toDiag(v))
+  for (k, v) in toCbor(dc).entries:
+    if k.text in ["format", "runtime", "policy", "modules", "declarations"]:
+      continue
+    let parts =
+      case v.kind
+      of ckArray:
+        v.items
+      of ckMap:
+        v.entries.mapIt(cborMap([it]))
+      else:
+        @[v]
+    for x in parts:
+      if x.namesInstance(instance):
+        result.add(k.text & ": " & toDiag(x))
+
+proc notListed*(dc: LcnDaemonConfig, instance, contractSpec: string): seq[string] =
+  ## [G1392] The interfaces and extended contracts that a `.lcnbd` describes and
+  ## the module's entry does not name: `--contract` takes its primary contract.
+  if not (contractSpec.startsWith("@") and contractSpec.endsWith(".lcnbd")):
+    return
+  let raw = readBytesFile(contractSpec[1 .. ^1], maxBytes = 16 * 1024 * 1024).valueOr:
+    return
+  let (d, _) = readDescription(raw).valueOr:
+    return
+  var named: HashSet[seq[byte]]
+  for m in dc.modules.get(@[]):
+    if m.instance == instance:
+      if m.primary_contract.isSome:
+        named.incl(@(m.primary_contract.get.schema_root))
+      for c in m.implements.get(@[]) & m.extends.get(@[]):
+        named.incl(@(c.schema_root))
+  for (docs, option) in [(d.interfaces, "--implements"), (d.extends, "--extends")]:
+    for c in docs:
+      if @(c.root) notin named:
+        result.add(
+          c.model.namespace & " (" & hex.toHex(c.root) & ") is not in the entry: give " &
+            option & " HEX if the module declares it"
+        )
+
 proc addGroupToConfig*(
     dc: LcnDaemonConfig, grp: LcnDcHostGroup
 ): Result[(LcnDaemonConfig, seq[byte]), string] =
@@ -1295,40 +1471,52 @@ func ruleMergeKey(r: CborValue): Opt[(string, seq[byte], seq[byte], seq[byte])] 
       newSeq[byte]()
   Opt.some((kind, subjBytes, tgtsBytes, mvBytes))
 
+func standsAlone(r: CborValue): bool =
+  ## [IMPL-DECISION G1386; G207] A start is allowed by one rule that holds it and
+  ## every permission it asks for, and a grant likewise by one issue rule. So the
+  ## start and permission scopes of two rules together allow what neither does.
+  for sc in r.lookup("scopes").get(cborArray(@[])).items:
+    let kind = sc.lookup("kind").get(cbor("")).text
+    if kind == "module-execution" or kind == "permission":
+      return true
+  false
+
+type MergedRules* = object
+  rules*: seq[CborValue]
+  joined*: Opt[CborValue] ## the rule that holds the new scopes too, as it is now
+
 proc mergeRuleIntoExisting*(
     rules: openArray[CborValue], newRule: CborValue
-): Result[seq[CborValue], string] =
+): MergedRules =
   ## [RDC-F7] Merges `newRule`'s scopes into the first existing matching `issue`
   ## or `allow` rule (matching kind + subject + targets/commitment + max_validity_ms),
-  ## canonically deduplicating & sorting scopes and rules per `[SPEC CA §3]`.
+  ## canonically deduplicating & sorting scopes and rules per `[SPEC CA §3]`. A
+  ## rule that `standsAlone` is never joined to another, nor another to it: the
+  ## new rule is then added beside them.
   let canonNew = canonicalPolicyCbor(newRule)
-  let keyOpt = ruleMergeKey(canonNew)
+  let key = ruleMergeKey(canonNew)
+  let joins = key.isSome and not canonNew.standsAlone
   var outRules: seq[CborValue]
-  var merged = false
-  if keyOpt.isSome:
-    let wantKey = keyOpt.get
-    let newScopesOpt = canonNew.lookup("scopes")
-    if newScopesOpt.isSome and newScopesOpt.get.kind == ckArray:
-      for existing in rules:
-        let canonEx = canonicalPolicyCbor(existing)
-        if not merged and ruleMergeKey(canonEx) == keyOpt:
-          var combined = canonEx.lookup("scopes").get(cborArray(@[])).items
-          combined.add(newScopesOpt.get.items)
-          var entries: seq[CborEntry]
-          for (k, v) in canonEx.entries:
-            if k.kind == ckText and k.text == "scopes":
-              entries.add((k, cborArray(sortDedupCbor(combined))))
-            else:
-              entries.add((k, v))
-          outRules.add(canonicalPolicyCbor(cborMap(entries)))
-          merged = true
+  for existing in rules:
+    let own = canonicalPolicyCbor(existing)
+    if joins and result.joined.isNone and ruleMergeKey(own) == key and
+        not own.standsAlone:
+      var combined = own.lookup("scopes").get(cborArray(@[])).items
+      combined.add(canonNew.lookup("scopes").get(cborArray(@[])).items)
+      var entries: seq[CborEntry]
+      for (k, v) in own.entries:
+        if k.kind == ckText and k.text == "scopes":
+          entries.add((k, cborArray(sortDedupCbor(combined))))
         else:
-          outRules.add(canonEx)
-  if not merged:
-    for existing in rules:
-      outRules.add(canonicalPolicyCbor(existing))
+          entries.add((k, v))
+      let rule = canonicalPolicyCbor(cborMap(entries))
+      result.joined = Opt.some(rule)
+      outRules.add(rule)
+    else:
+      outRules.add(own)
+  if result.joined.isNone:
     outRules.add(canonNew)
-  ok(sortDedupCbor(outRules))
+  result.rules = sortDedupCbor(outRules)
 
 # Merge Daemon Configs (100% parity with merge-node-config.py + RDC-F7) -------
 
@@ -1359,15 +1547,50 @@ func clientScopesCbor(root: openArray[byte], provider: string): seq[CborValue] =
     ),
   ]
 
+proc sameCbor[T](a, b: T): bool =
+  encodeCbor(toCbor(a)) == encodeCbor(toCbor(b))
+
+proc leftOut(base, overlay: LcnDaemonConfig): seq[string] =
+  ## [G1391] The parts of the overlay that a merge does not read and that are not
+  ## the base's.
+  const taken = {
+    "runtime": @["host_programs", "runtime_instance_id"],
+    "orchestration": @["start", "overrides"],
+    "permissions": @["initial"],
+    "policy": @["rules", "kind"],
+  }.toTable
+  const whole = [
+    "format", "modules", "declarations", "ordering", "host_program_assignments",
+    "host_channels", "resource_folders",
+  ]
+  func same(a, b: Opt[CborValue]): bool =
+    a.isSome and b.isSome and encodeCbor(a.get) == encodeCbor(b.get)
+
+  let (b, o) = (toCbor(base), toCbor(overlay))
+  for (k, v) in o.entries:
+    if k.text in whole or same(b.lookup(k.text), Opt.some(v)):
+      continue
+    if k.text in taken:
+      for (k2, v2) in v.entries:
+        if k2.text notin taken.getOrDefault(k.text) and
+            not same(b.lookup(k.text).get(cborMap()).lookup(k2.text), Opt.some(v2)):
+          result.add("not taken: " & k.text & "." & k2.text & " " & toDiag(v2))
+    else:
+      result.add("not taken: " & k.text & " " & toDiag(v))
+
 proc mergeDaemonConfigs*(
     baseDc, overlayDc: LcnDaemonConfig, spec: MergeConfigSpec
-): Result[(LcnDaemonConfig, seq[byte]), string] =
-  ## Merges `overlayDc` into `baseDc` with exact parity with `merge-node-config.py`:
+): Result[(LcnDaemonConfig, seq[byte], seq[string]), string] =
+  ## Merges `overlayDc` into `baseDc`; the texts say what the result does not take
+  ## from the overlay as it stands there [IMPL-DECISION G1391]. It takes
   ## modules, declarations, ordering, permissions.initial, orchestration.start/overrides,
   ## runtime.host_programs, host_program_assignments, host_channels, resource_folders,
   ## and policy.rules (filtering `--exclude-policy-subjects`, optional `--widen-issuer`,
   ## canonical set sorting, and full `checkDaemonConfig`/`prepareDaemon` validation).
+  ## An instance id that both files have is refused: it would give one module the
+  ## other's permissions and rules.
   var next = baseDc
+  var notes: seq[string]
 
   if spec.startupDeadlineMs.isSome:
     let cur = next.runtime.startup_deadline_ms.get(0'u32)
@@ -1386,6 +1609,10 @@ proc mergeDaemonConfigs*(
     if p.name notin progNames:
       progs.add(p)
       progNames.incl(p.name)
+    elif not progs.anyIt(sameCbor(it, p)):
+      notes.add(
+        "host program " & p.name & ": the base's is kept, the overlay's differs"
+      )
   for hpName in spec.hostPrograms:
     if hpName notin progNames:
       let hostPath =
@@ -1435,10 +1662,26 @@ proc mergeDaemonConfigs*(
   var allInsts = initHashSet[string]()
   for m in mods:
     allInsts.incl(m.instance)
-  for inst in selectedInsts:
+  var shared: seq[string] # in both files, the overlay's not asked for
+  for inst in overlayOrder:
     if inst notin allInsts:
-      mods.add(overlayByInst.getOrDefault(inst))
-      allInsts.incl(inst)
+      continue
+    if inst in selectedSet:
+      return err(
+        "both files have a module instance " & inst & ": the base's would get the " &
+          "permissions and rules of the overlay's. Rename or remove one, or name the " &
+          "overlay's modules to take with --modules"
+      )
+    shared.add(inst)
+  for inst in selectedInsts:
+    mods.add(overlayByInst.getOrDefault(inst))
+    allInsts.incl(inst)
+  if selectedInsts.len < overlayOrder.len:
+    var others: seq[string]
+    for inst in overlayOrder:
+      if inst notin selectedSet:
+        others.add(inst)
+    notes.add("modules not taken: " & others.join(", "))
   if mods.len > 0:
     next.modules = Opt.some(mods)
 
@@ -1452,6 +1695,10 @@ proc mergeDaemonConfigs*(
         (spec.modules.len == 0 or d.module in selectedModNames):
       decls.add(d)
       declNames.incl(d.module)
+    elif d.module in declNames and not decls.anyIt(sameCbor(it, d)):
+      notes.add(
+        "declaration " & d.module & ": the base's is kept, the overlay's differs"
+      )
   if decls.len > 0:
     next.declarations = Opt.some(decls)
 
@@ -1490,6 +1737,11 @@ proc mergeDaemonConfigs*(
     let depOk = o.dependent in allInsts or (hasPm and o.dependent == PmInstance)
     if preOk and depOk:
       ord.add(o)
+    else:
+      notes.add(
+        "ordering not taken: " & o.prerequisite & " before " & o.dependent &
+          ", one of them is not in the result"
+      )
   if ord.len > 0:
     next.ordering = Opt.some(?sortDedupTyped(ord))
 
@@ -1570,8 +1822,29 @@ proc mergeDaemonConfigs*(
     next.resource_folders = Opt.some(?sortDedupTyped(folders))
 
   # Merge policy.rules.
-  if next.policy.kind == LcnDcPolicyKind.Capability_authority and
-      overlayDc.policy.kind == LcnDcPolicyKind.Capability_authority:
+  let baseHasRules = next.policy.kind == LcnDcPolicyKind.Capability_authority
+  let overlayHasRules = overlayDc.policy.kind == LcnDcPolicyKind.Capability_authority
+  if overlayHasRules and not baseHasRules:
+    let rules = overlayDc.policy.arm_Capability_authority.rules
+    for r in rules:
+      if r.kind == LcnApRuleKind.lcn_Ap_deny:
+        return err(
+          "the base allows everything (allow-all) and has no place for the overlay's " &
+            "deny rule: " & toDiag(toCbor(r))
+        )
+    if rules.len > 0:
+      notes.add(
+        "the base allows everything (allow-all): the overlay's " & $rules.len &
+          " policy rule(s) are not taken"
+      )
+  if baseHasRules and not overlayHasRules:
+    notes.add(
+      "the overlay allows everything (allow-all); the result keeps the base's rules, " &
+        "so its modules have what these rules give them"
+    )
+  if spec.widenIssuer.isSome and not (baseHasRules and overlayHasRules):
+    return err("--widen-issuer needs policy rules in both files")
+  if baseHasRules and overlayHasRules:
     var excludeSet = initHashSet[string]()
     for s in spec.excludePolicySubjects:
       excludeSet.incl(s)
@@ -1579,18 +1852,58 @@ proc mergeDaemonConfigs*(
     for r in next.policy.arm_Capability_authority.rules:
       ruleVals.add(canonicalPolicyCbor(toCbor(r)))
     for r in overlayDc.policy.arm_Capability_authority.rules:
-      let rv = canonicalPolicyCbor(toCbor(r))
-      var skip = false
-      let subjOpt = rv.lookup("subject")
-      if subjOpt.isSome and subjOpt.get.kind == ckMap:
-        let instsOpt = subjOpt.get.lookup("instances")
-        if instsOpt.isSome and instsOpt.get.kind == ckArray:
-          for item in instsOpt.get.items:
-            if item.kind == ckText and item.text in excludeSet:
-              skip = true
-              break
-      if not skip:
-        ruleVals.add(rv)
+      var rv = canonicalPolicyCbor(toCbor(r))
+      let subject = rv.lookup("subject").get(cborMap())
+      let instances = subject.lookup("instances")
+      if instances.isSome:
+        var kept, dropped: seq[CborValue]
+        for x in instances.get.items:
+          if x.text in excludeSet:
+            dropped.add(x)
+          else:
+            kept.add(x)
+        if kept.len == 0:
+          notes.add("rule not taken, its subject is excluded: " & toDiag(rv))
+          continue
+        if dropped.len > 0:
+          # The rule still holds for the others: a deny above all.
+          var own, entries: seq[CborEntry]
+          for (k, v) in subject.entries:
+            own.add(
+              (
+                k,
+                if k.text == "instances":
+                  cborArray(kept)
+                else:
+                  v,
+              )
+            )
+          for (k, v) in rv.entries:
+            entries.add(
+              (
+                k,
+                if k.text == "subject":
+                  cborMap(own)
+                else:
+                  v,
+              )
+            )
+          rv = canonicalPolicyCbor(cborMap(entries))
+          notes.add("rule taken without the excluded subjects: " & toDiag(rv))
+        for x in kept:
+          if x.text in shared:
+            return err(
+              "an overlay rule for " & x.text & " would hold for the base's module of " &
+                "that id: leave it out with --exclude-policy-subjects " & x.text
+            )
+      if spec.modules.len > 0:
+        var others = instances.isNone
+        if instances.isSome:
+          for x in instances.get.items:
+            others = others or (x.text notin selectedSet and x.text notin excludeSet)
+        if others:
+          notes.add("rule taken, for more than the modules named: " & toDiag(rv))
+      ruleVals.add(rv)
 
     # Optional `--widen-issuer INSTANCE` (e.g. `lcn_call`): widen that instance's
     # `issue` rule with client_scopes for all merged modules' primary & `extends`
@@ -1626,14 +1939,34 @@ proc mergeDaemonConfigs*(
                   let sr = cMap.get.lookup("schema_root")
                   if sr.isSome and sr.get.kind == ckBytes and sr.get.bytes in mergedRoots:
                     extraScopes.add(sc)
-      if extraScopes.len > 0:
-        let widenRule = cborMap(
-          (cbor("kind"), cbor("issue")),
-          (cbor("subject"), cborMap((cbor("instances"), cborArray([cbor(issuer)])))),
-          (cbor("targets"), cborMap()),
-          (cbor("scopes"), cborArray(sortDedupCbor(extraScopes))),
+      # The operator's own rule grows by the scopes alone: who may get the grant
+      # and for how long stay as they are.
+      var at: seq[int]
+      let who = encodeCbor(cborMap((cbor("instances"), cborArray([cbor(issuer)]))))
+      for i, rv in ruleVals:
+        if rv.lookup("kind").get(cbor("")).text == "issue" and
+            encodeCbor(rv.lookup("subject").get(cborMap())) == who:
+          at.add(i)
+      if at.len != 1:
+        return err(
+          "--widen-issuer " & issuer & " widens the one issue rule for " & issuer &
+            ", and there are " & $at.len & ". Write it first: logosctl policy add-rule " &
+            "--kind issue --subject-instance " & issuer & " …"
         )
-        ruleVals = ?mergeRuleIntoExisting(ruleVals, widenRule)
+      if ruleVals[at[0]].standsAlone:
+        return err(
+          "--widen-issuer " & issuer & ": its issue rule holds a start or a " &
+            "permission, and such a rule is not widened"
+        )
+      if extraScopes.len > 0:
+        var entries: seq[CborEntry]
+        for (k, v) in ruleVals[at[0]].entries:
+          if k.text == "scopes":
+            entries.add((k, cborArray(sortDedupCbor(v.items & extraScopes))))
+          else:
+            entries.add((k, v))
+        ruleVals[at[0]] = canonicalPolicyCbor(cborMap(entries))
+        notes.add("issue rule widened: " & toDiag(ruleVals[at[0]]))
 
     var mergedRules: seq[LcnApRule]
     for rv in sortDedupCbor(ruleVals):
@@ -1642,9 +1975,10 @@ proc mergeDaemonConfigs*(
       mergedRules.add(r)
     next.policy.arm_Capability_authority.rules = mergedRules
 
+  notes.add(leftOut(baseDc, overlayDc))
   let bytes = ?next.encode
   discard ?validateDaemonConfigStandalone(bytes)
-  ok((next, bytes))
+  ok((next, bytes, notes))
 
 # Structural Diff -------------------------------------------------------------
 
@@ -1815,33 +2149,40 @@ proc detectPolicyFileKind(v: CborValue, path: string): Result[PolicyFileKind, st
       " or " & DaemonConfigFormat & ")"
   )
 
+proc checkedPolicy(pol: LcnAuthorityPolicy): Result[seq[byte], string] =
+  ## The policy's bytes, held to `loadPolicy`'s rules. It wants a rule; a file
+  ## without one is checked with one in its place.
+  if pol.rules.len > 0:
+    let bytes = ?pol.encode
+    ?validateStandalonePolicy(bytes)
+    return ok(bytes)
+  var full = pol
+  full.rules = @[
+    ?LcnApRule.fromCbor(
+      cborMap(
+        (cbor("kind"), cbor("inspect")),
+        (cbor("subject"), cborMap((cbor("instances"), cborArray([cbor("logosctl")])))),
+        (cbor("policy_changes"), cbor(true)),
+      )
+    )
+  ]
+  ?validateStandalonePolicy(?full.encode)
+  pol.encode
+
 proc policyFileInit*(
     path: string,
     source = DefaultPolicySource,
     decisionValidityMs = Opt.none(uint64),
     remoteUseTtlMs = Opt.none(uint64),
 ): Result[PolicyFileInfo, string] =
+  ## A new policy file without rules; an existing file is refused [G1390].
   let pol = LcnAuthorityPolicy(
     source: source,
     decision_validity_ms: decisionValidityMs,
     remote_use_decision_ttl_ms: remoteUseTtlMs,
     rules: @[],
   )
-  let bytes = ?pol.encode
-  # Validate source & timing bounds via loadPolicy using a temporary placeholder
-  # allow rule (since loadPolicy requires non-empty rules on loaded policies).
-  var checkPol = pol
-  let placeholderRule = LcnApRule.fromCbor(
-    cborMap(
-      (cbor("kind"), cbor("inspect")),
-      (cbor("subject"), cborMap((cbor("instances"), cborArray([cbor("logosctl")])))),
-      (cbor("policy_changes"), cbor(true)),
-    )
-  ).valueOr:
-    return err("placeholder rule failed: " & error)
-  checkPol.rules = @[placeholderRule]
-  ?validateStandalonePolicy(?checkPol.encode)
-  ?writeAtomicFile(path, bytes)
+  ?writeNewFile(path, ?checkedPolicy(pol))
   ok(
     PolicyFileInfo(
       fileKind: pfkStandalone,
@@ -1901,163 +2242,107 @@ proc policyFileShow*(path: string): Result[PolicyFileInfo, string] =
       )
     )
 
+type RuleEdit = proc(rules: seq[CborValue]): Result[MergedRules, string]
+
+proc editRules(path: string, edit: RuleEdit): Result[PolicyFileInfo, string] =
+  ## The rules of a policy file or a daemon-config, changed by `edit`, checked,
+  ## then written.
+  if path.endsWith(".diag"):
+    return err(
+      path & " would be overwritten with CBOR, which a .diag file cannot hold: edit " &
+        "a .cbor file"
+    )
+  let raw = ?readCborOrDiagFile(path)
+  let v = decodeCbor(raw).valueOr:
+    return err(path & ": " & error.msg)
+  let kind = ?detectPolicyFileKind(v, path)
+  var pol: LcnAuthorityPolicy
+  var dc: LcnDaemonConfig
+  var rules: seq[LcnApRule]
+  case kind
+  of pfkStandalone:
+    pol = LcnAuthorityPolicy.fromCbor(v).valueOr:
+      return err(path & " is not a valid authority-policy.v1: " & error)
+    rules = pol.rules
+  of pfkDaemonConfig:
+    dc = ?decodeDaemonConfig(raw)
+    if dc.policy.kind != LcnDcPolicyKind.Capability_authority:
+      return err(path & " uses policy kind allow-all, not capability-authority")
+    rules = dc.policy.arm_Capability_authority.rules
+  var current: seq[CborValue]
+  for r in rules:
+    current.add(canonicalPolicyCbor(toCbor(r)))
+  let edited = ?edit(current)
+  rules = @[]
+  for rv in edited.rules:
+    rules.add(
+      LcnApRule.fromCbor(rv).valueOr do:
+        return err("policy rule decode failed: " & error)
+    )
+  var info = PolicyFileInfo(
+    fileKind: kind,
+    rulesCbor: encodeCbor(cborArray(edited.rules)),
+    ruleCount: rules.len,
+    joined: edited.joined,
+  )
+  case kind
+  of pfkStandalone:
+    pol.rules = rules
+    ?writeAtomicFile(path, ?checkedPolicy(pol))
+    info.source = pol.source
+    info.decisionValidityMs = pol.decision_validity_ms
+    info.remoteUseDecisionTtlMs = pol.remote_use_decision_ttl_ms
+  of pfkDaemonConfig:
+    dc.policy.arm_Capability_authority.rules = rules
+    let bytes = ?dc.encode
+    discard ?validateDaemonConfigStandalone(bytes)
+    ?writeAtomicFile(path, bytes)
+    let p = dc.policy.arm_Capability_authority
+    info.source = p.source
+    info.decisionValidityMs = p.decision_validity_ms
+    info.remoteUseDecisionTtlMs = p.remote_use_decision_ttl_ms
+  ok(info)
+
 proc policyFileAddRule*(
     path: string, ruleBytes: openArray[byte], mergeIntoExisting = false
 ): Result[PolicyFileInfo, string] =
   let newRuleVal = decodeCbor(ruleBytes).valueOr:
     return err("rule is not valid CBOR: " & error.msg)
-  let canonNew = canonicalPolicyCbor(newRuleVal)
-  discard LcnApRule.fromCbor(canonNew).valueOr:
+  let rule = canonicalPolicyCbor(newRuleVal)
+  discard LcnApRule.fromCbor(rule).valueOr:
     return err("invalid policy rule: " & error)
-
-  let raw = ?readCborOrDiagFile(path)
-  let v = decodeCbor(raw).valueOr:
-    return err(path & ": " & error.msg)
-  let fk = ?detectPolicyFileKind(v, path)
-  case fk
-  of pfkStandalone:
-    var pol = LcnAuthorityPolicy.fromCbor(v).valueOr:
-      return err(path & " is not a valid authority-policy.v1: " & error)
-    var curVals: seq[CborValue]
-    for r in pol.rules:
-      curVals.add(canonicalPolicyCbor(toCbor(r)))
-    let nextVals =
+  editRules(
+    path,
+    proc(rules: seq[CborValue]): Result[MergedRules, string] =
       if mergeIntoExisting:
-        ?mergeRuleIntoExisting(curVals, canonNew)
+        ok(mergeRuleIntoExisting(rules, rule))
       else:
-        sortDedupCbor(curVals & @[canonNew])
-    var nextRules: seq[LcnApRule]
-    for rv in nextVals:
-      let r = LcnApRule.fromCbor(rv).valueOr:
-        return err("policy rule decode failed: " & error)
-      nextRules.add(r)
-    pol.rules = nextRules
-    let outBytes = ?pol.encode
-    ?validateStandalonePolicy(outBytes)
-    ?writeAtomicFile(path, outBytes)
-    ok(
-      PolicyFileInfo(
-        fileKind: pfkStandalone,
-        source: pol.source,
-        decisionValidityMs: pol.decision_validity_ms,
-        remoteUseDecisionTtlMs: pol.remote_use_decision_ttl_ms,
-        rulesCbor: encodeCbor(cborArray(nextVals)),
-        ruleCount: nextRules.len,
-      )
-    )
-  of pfkDaemonConfig:
-    var dc = ?decodeDaemonConfig(raw)
-    if dc.policy.kind != LcnDcPolicyKind.Capability_authority:
-      return err(path & " uses policy kind allow-all, not capability-authority")
-    var curVals: seq[CborValue]
-    for r in dc.policy.arm_Capability_authority.rules:
-      curVals.add(canonicalPolicyCbor(toCbor(r)))
-    let nextVals =
-      if mergeIntoExisting:
-        ?mergeRuleIntoExisting(curVals, canonNew)
-      else:
-        sortDedupCbor(curVals & @[canonNew])
-    var nextRules: seq[LcnApRule]
-    for rv in nextVals:
-      let r = LcnApRule.fromCbor(rv).valueOr:
-        return err("policy rule decode failed: " & error)
-      nextRules.add(r)
-    dc.policy.arm_Capability_authority.rules = nextRules
-    let outBytes = ?dc.encode
-    discard ?validateDaemonConfigStandalone(outBytes)
-    ?writeAtomicFile(path, outBytes)
-    ok(
-      PolicyFileInfo(
-        fileKind: pfkDaemonConfig,
-        source: dc.policy.arm_Capability_authority.source,
-        decisionValidityMs: dc.policy.arm_Capability_authority.decision_validity_ms,
-        remoteUseDecisionTtlMs:
-          dc.policy.arm_Capability_authority.remote_use_decision_ttl_ms,
-        rulesCbor: encodeCbor(cborArray(nextVals)),
-        ruleCount: nextRules.len,
-      )
-    )
+        ok(MergedRules(rules: sortDedupCbor(rules & @[rule]))),
+  )
 
 proc policyFileRemoveRule*(
     path: string, idx: Opt[uint32], ruleBytes: Opt[seq[byte]]
 ): Result[PolicyFileInfo, string] =
-  let raw = ?readCborOrDiagFile(path)
-  let v = decodeCbor(raw).valueOr:
-    return err(path & ": " & error.msg)
-  let fk = ?detectPolicyFileKind(v, path)
-
-  proc removeFrom(
-      rules: seq[LcnApRule]
-  ): Result[(seq[LcnApRule], seq[CborValue]), string] =
-    var curVals: seq[CborValue]
-    for r in rules:
-      curVals.add(canonicalPolicyCbor(toCbor(r)))
-    if idx.isSome:
-      let i = int(idx.get)
-      if i < 0 or i >= curVals.len:
-        return err("rule index " & $i & " out of range (0..<" & $curVals.len & ")")
-      curVals.delete(i)
-    elif ruleBytes.isSome:
-      let targetV = decodeCbor(ruleBytes.get).valueOr:
-        return err("rule does not decode: " & error.msg)
-      let targetEnc = encodeCbor(canonicalPolicyCbor(targetV))
-      var found = -1
-      for i, rv in curVals:
-        if encodeCbor(rv) == targetEnc:
-          found = i
-          break
-      if found < 0:
-        return err("matching policy rule not found")
-      curVals.delete(found)
-    else:
-      return err("policy remove-rule requires --index N or a rule specification")
-    let sorted = sortDedupCbor(curVals)
-    var outRules: seq[LcnApRule]
-    for rv in sorted:
-      let r = LcnApRule.fromCbor(rv).valueOr:
-        return err("policy rule decode failed: " & error)
-      outRules.add(r)
-    ok((outRules, sorted))
-
-  case fk
-  of pfkStandalone:
-    var pol = LcnAuthorityPolicy.fromCbor(v).valueOr:
-      return err(path & " is not a valid authority-policy.v1: " & error)
-    let (nextRules, nextVals) = ?removeFrom(pol.rules)
-    pol.rules = nextRules
-    let outBytes = ?pol.encode
-    ?validateStandalonePolicy(outBytes)
-    ?writeAtomicFile(path, outBytes)
-    ok(
-      PolicyFileInfo(
-        fileKind: pfkStandalone,
-        source: pol.source,
-        decisionValidityMs: pol.decision_validity_ms,
-        remoteUseDecisionTtlMs: pol.remote_use_decision_ttl_ms,
-        rulesCbor: encodeCbor(cborArray(nextVals)),
-        ruleCount: nextRules.len,
-      )
-    )
-  of pfkDaemonConfig:
-    var dc = ?decodeDaemonConfig(raw)
-    if dc.policy.kind != LcnDcPolicyKind.Capability_authority:
-      return err(path & " uses policy kind allow-all, not capability-authority")
-    let (nextRules, nextVals) = ?removeFrom(dc.policy.arm_Capability_authority.rules)
-    dc.policy.arm_Capability_authority.rules = nextRules
-    let outBytes = ?dc.encode
-    discard ?validateDaemonConfigStandalone(outBytes)
-    ?writeAtomicFile(path, outBytes)
-    ok(
-      PolicyFileInfo(
-        fileKind: pfkDaemonConfig,
-        source: dc.policy.arm_Capability_authority.source,
-        decisionValidityMs: dc.policy.arm_Capability_authority.decision_validity_ms,
-        remoteUseDecisionTtlMs:
-          dc.policy.arm_Capability_authority.remote_use_decision_ttl_ms,
-        rulesCbor: encodeCbor(cborArray(nextVals)),
-        ruleCount: nextRules.len,
-      )
-    )
+  editRules(
+    path,
+    proc(rules: seq[CborValue]): Result[MergedRules, string] =
+      var kept = rules
+      if idx.isSome:
+        let i = int(idx.get)
+        if i < 0 or i >= kept.len:
+          return err("rule index " & $i & " out of range (0..<" & $kept.len & ")")
+        kept.delete(i)
+      elif ruleBytes.isSome:
+        let target = decodeCbor(ruleBytes.get).valueOr:
+          return err("rule does not decode: " & error.msg)
+        let i = kept.find(canonicalPolicyCbor(target))
+        if i < 0:
+          return err("matching policy rule not found")
+        kept.delete(i)
+      else:
+        return err("policy remove-rule requires --index N or a rule specification")
+      ok(MergedRules(rules: sortDedupCbor(kept))),
+  )
 
 # Area 4: Permissions Constraint Builder (reuses encodeInlinePermission) ------
 
@@ -2077,13 +2362,52 @@ proc encodePermissionConstraint*(
 ): Result[LogosNSRuntimeControlPermissionSetting, string] =
   ## Encodes and validates any v1/v2/v3 permission constraint directly against
   ## `logos_core/permissions` (`profileV3`), delegating to `encodeInlinePermission`.
+  ## [G1383] A limit the permission does not have is refused.
+  let fullName = fullPermissionName(permName)
+  var given: seq[string]
+  if paths.len > 0:
+    given.add("paths")
+  if protocols.len > 0:
+    given.add("protocols")
+  if tcpPorts.len > 0:
+    given.add("tcp-ports")
+  if features.len > 0:
+    given.add("features")
+  if scope.isSome:
+    given.add("scope")
+  for (name, limit) in [
+    ("max-processes", maxProcesses),
+    ("max-memory", maxMemory),
+    ("max-open-files", maxOpenFiles),
+    ("max-file-size", maxFileSize),
+    ("max-cpu-seconds", maxCpuSeconds),
+  ]:
+    if limit.isSome:
+      given.add(name)
   if rawSpec.isSome:
-    return encodeInlinePermission(permName, rawSpec.get)
-  let fullName =
-    if permName.startsWith("logos-core-nim."):
-      permName
+    if given.len > 0:
+      return err("--spec says the whole; it excludes --" & given[0])
+    return encodeInlinePermission(fullName, rawSpec.get)
+  let own =
+    case fullName
+    of FsRead, FsWrite:
+      @["paths"]
+    of NetListen, NetOutbound:
+      @["protocols", "scope", "tcp-ports"]
+    of ProcessSpawn:
+      @["max-processes"]
+    of Resources:
+      @["max-memory", "max-open-files", "max-file-size", "max-cpu-seconds"]
+    of Display:
+      @["features"]
     else:
-      "logos-core-nim." & permName
+      @[]
+  for name in given:
+    if name notin own:
+      return err(
+        fullName & " has no limit --" & name &
+          (if own.len > 0: "; it has --" & own.join(", --") else: "")
+      )
   case fullName
   of HostAmbient:
     encodeInlinePermission(fullName, "")

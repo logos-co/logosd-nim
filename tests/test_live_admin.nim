@@ -1182,7 +1182,7 @@ when defined(posix) or defined(windows):
         s.dir,
         [
           "policy", "add-rule", "--kind", "inspect", "--subject-instance", CliInstance,
-          "--inspect-grants", "--inspect-audit",
+          "--inspect-grants", "--inspect-audit", "--target-any",
         ],
         root,
       )

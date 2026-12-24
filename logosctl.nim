@@ -46,7 +46,7 @@
 
 {.push raises: [].}
 
-import std/[algorithm, json, os, parseopt, sets, strutils, sysrand, tables]
+import std/[algorithm, json, os, sequtils, sets, strutils, sysrand, tables]
 import results
 import logos_core/coredumps
 import logos_sdk_common/base/entrymarks
@@ -83,9 +83,9 @@ when defined(posix) or defined(windows):
     logos_core/runtime/stateadmin
   import
     ./logos_daemon/[
-      builders, compose, credential, ctlhelpers, ctlwire, evexport, evkey, evstore,
-      hostgroups, moduleinstall, packagepins, remoteexposure, remotetrust, render,
-      session, sessioninit, signsvc, trustfile,
+      builders, compose, credential, ctlhelpers, ctloptions, ctlwire, evexport, evkey,
+      evstore, hostgroups, moduleinstall, packagepins, remoteexposure, remotetrust,
+      render, session, sessioninit, signsvc, trustfile,
     ]
   import ./logos_daemon/cli/[cli_types, daemonstart, launcher, startwait]
   from logos_core/orchestration/prepare import DefaultPrepareGraceMs, HandoffMs
@@ -103,6 +103,7 @@ when defined(posix) or defined(windows):
   const
     Usage =
       """usage: logosctl [--session-dir DIR] [--json | --text] [--timeout DURATION] <command> ...
+       logosctl --help | --version
 
 starting logosd (detached; its log in <session>/logs/logosd.log):
   daemon start [--wait-ready] [--log-level error|warn|info]
@@ -140,14 +141,38 @@ online (through logosd's socket):
   policy show [--file PATH]
   policy revision
   policy init --out FILE.cbor [--source NAME] [--decision-validity-ms N] [--remote-use-ttl-ms N]
-  policy replace @FILE
-  policy add-rule [--file PATH] [--merge-into-existing] [--include-extends]
-         [--kind allow|deny|issue|revoke|inspect] [--deny-code consumer-denied|target-denied]
-         [--subject-instance I]... [--subject-module M]... [--subject-package P]...
-         [--subject-signer HEX]... [--subject-runtime R]... [--subject-admission]
-         [--scope provider-access|runtime-control|module-execution|remote-trust|remote-use|admission|permission]
-         ...
-  policy remove-rule [--file PATH] (--index N | @RULE | ...)
+  policy replace @FILE [--decision-validity-ms N | --clear-decision-validity]
+         [--remote-use-ttl-ms N | --clear-remote-use-ttl]
+  policy add-rule [--file PATH] [--merge-into-existing] (@RULE | RULE)
+  policy remove-rule [--file PATH] (--index N | @RULE | RULE)
+  RULE: [--kind allow|deny] SUBJECT SCOPE [--deny-code consumer-denied|target-denied]
+        --kind issue SUBJECT RECIPIENT (--ttl DURATION | --ttl any) SCOPE
+        --kind revoke SUBJECT TARGET
+        --kind inspect SUBJECT [TARGET] [--inspect-grants] [--inspect-audit] [--inspect-policy-changes]
+  SUBJECT, who asks: --subject-instance I, --subject-module M, --subject-package P,
+        --subject-signer HEX, --subject-runtime R, --subject-admission, or --subject-any
+  RECIPIENT, who may get the grant: --recipient-instance I, --recipient-module M,
+        --recipient-package P, --recipient-signer HEX, --recipient-runtime R,
+        --recipient-self or --recipient-any
+  TARGET: --target-instance I, --target-module M, --target-package P,
+        --target-signer HEX, or --target-any; for revoke and inspect also
+        --target-runtime R and --target-literal self|issued
+  SCOPE: [--scope provider-access] --contract CONTRACT
+              --action discover,establish-route,renew-route,call,publish-event,subscribe-event
+              [--provider-instance I] [--provider-module M] [--provider-package P] [--provider-signer HEX]
+              [--method NAME|HEX] [--event NAME|HEX] [--publish-event NAME|HEX] [--subscribe-event NAME|HEX]
+              [--include-extends [--extends FILE.cddl]...]
+        --scope runtime-control (--method NAME | --event NAME | --remote-runtime R)
+              [--target-instance I] [--target-module M] [--target-package P] [--target-signer HEX]
+        --scope module-execution TARGET --action start,stop [--mode MODE]
+              [--placement P] [--host-group G] [PERMISSION]...
+        --scope remote-trust --remote-runtime R --profile P --action provision,refresh,revoke
+        --scope remote-use --remote-runtime R --address HOST:PORT [--profile P] [--server-name N]
+              [--admission-listener HOST:PORT --admission-provider ID]
+        --admission --address HOST:PORT --provider ID --ttl DURATION [--profile P] [--server-name N]
+  CONTRACT: HEX, @FILE.lcnbd, runtime-control, capability-authority, or @FILE.cddl
+        [--interface FILE.cddl]... [--supporting FILE.cddl]...
+  PERMISSION: --permission NAME[=@FILE|=SPEC] and the options of permissions set
   policy diff [--file PATH] @FILE
   orchestration show
   orchestration set-restart (disabled | backoff [--initial-delay-ms N] [--max-delay-ms N]
@@ -158,20 +183,32 @@ online (through logosd's socket):
   daemon ordering (--pair BEFORE:AFTER... | @ORDERING_FILE | --clear)
   daemon stop-deadline [--instance I | --module M] (--ms N | --clear)
   daemon register-declaration @FILE
-  remote listener ls|set|enable|disable [--rc-enabled|--no-rc-enabled] [--persist] ...
-  remote export ls|set|enable|disable [--persist] ...
+  remote listener ls
+  remote listener set|enable|disable HOST:PORT [--profile P] [--server-name N]
+         [--enabled true|false (set)] [--rc-enabled | --no-rc-enabled] [--persist]
+  remote export ls [--listener HOST:PORT [--profile P] [--server-name N]]
+  remote export set|enable|disable HOST:PORT PROVIDER [--profile P] [--server-name N]
+         [--enabled true|false (set)] [--persist]
   remote open-admission on|off|status
-  remote facade ls|add|remove ...
-  remote node ls|add|remove ...
+  remote facade ls
+  remote facade add (@FILE | PROVIDER --module NAME --contract HEX|@FILE.lcnbd|@FILE.cddl
+         --remote-runtime R --address HOST:PORT [--profile P] [--server-name N]
+         [--remote-provider ID] [--remote-module NAME] [--started])
+  remote facade remove PROVIDER
+  remote node ls
+  remote node add (@FILE | NAME --runtime R --address HOST:PORT [--profile P] [--server-name N]
+         [--admission-listener HOST:PORT --admission-provider ID])
+  remote node remove NAME
   route ls [--module M]
   permissions get INSTANCE
-  permissions set INSTANCE (@FILE | --permission NAME[=@FILE]... | --fs-read PATH... | --fs-write PATH...
+  permissions set INSTANCE (@FILE | --permission NAME[=@FILE|=SPEC]... | --fs-read PATH... | --fs-write PATH...
         | --net-listen SPEC | --net-outbound SPEC | --process-spawn SPEC | --resources SPEC
         | --display FEATURES | --host-ambient | --clear) [--revision N]
+        SPEC is KEY=VALUE pairs, or any for no limit
   permissions encode NAME [--paths P,...] [--protocols P,...] [--scope loopback|any]
         [--tcp-ports N,...] [--max-processes N] [--max-memory N] [--max-open-files N]
-        [--max-file-size N] [--max-cpu-seconds N] [--features F,...] [--spec SPEC]
-        [--out FILE.cbor | --diag]
+        [--max-file-size N] [--max-cpu-seconds N] [--features F,...]
+        [--spec SPEC | --spec any | --json STR] [--out FILE.cbor] [--diag]
   config schema|summary|get INSTANCE
   config stage INSTANCE (@VALUE | --json JSON | --patch-json JSON | --set KEY=VAL...) [--revision N --schema HEX]
   config discard INSTANCE [--revision N --schema HEX]
@@ -202,14 +239,15 @@ online, through the lcn_call instance (it writes the result itself):
   package handoff PACKAGE VERSION MODULE
   package watch [--count N] [--for DURATION]
   catalog list [PACKAGE]
-  grant issue --target INSTANCE [--scope provider-access|runtime-control|module-execution|remote-trust|remote-use|permission]
-        [--contract HEX|@FILE.lcnbd|@FILE.cddl] [--action ACTION]...
-        [--provider ID]... [--method NAME|HEX]... [--publish-event NAME|HEX]...
-        [--subscribe-event NAME|HEX]... [--expires-in DURATION] ...
-  grant ls|list [--target INSTANCE]
+  grant issue --target INSTANCE [--expires-in DURATION] SCOPE
+        SCOPE as in a rule, but exact: --provider ID, one --target-instance and one
+        --target-package for a start, and no --include-extends, --provider-module,
+        --provider-package, --provider-signer, --target-signer or --admission
+  grant ls|list [--target INSTANCE] [--status STATUS] [--limit N]
   grant get GRANT_ID
   grant revoke GRANT_ID
-  audit query [--consumer INSTANCE] [--kind KIND] [--from MS] [--to MS] [--limit N]
+  audit query [--consumer INSTANCE] [--target INSTANCE] [--kind KIND] [--from MS] [--to MS]
+        [--decision-id ID] [--grant-id ID] [--limit N]
 
 offline (the session's files; writers hold its lock):
   init [--config @FILE] [--policy @FILE] [--module-config INSTANCE=@FILE]... [--development]
@@ -218,12 +256,13 @@ offline (the session's files; writers hold its lock):
          [--extends FILE.cddl]... [--method NAME]... [--event NAME]... [--json]
   schema config-decl --cddl FILE.cddl --root RULE [--default-json JSON|@FILE] [--live] --out FILE.cbor
   schema encode-config (--decl @DECL.cbor | --cddl FILE.cddl --root RULE)
-         (--json STR | --json-file FILE | --patch-json STR | --set KEY=VAL...) [--base @CUR.cbor] --out FILE.cbor
+         (--json STR | --json-file FILE | [--patch-json STR] [--set KEY=VAL]... [--base @CUR.cbor]) --out FILE.cbor
   daemon config init --out FILE.cbor [--runtime-id UUID] [--policy-source NAME] [--allow-all]
          [--permissions-profile v1|v2|v3] [--module-host PATH] [--startup-deadline-ms N]
   daemon config merge --base @A.cbor --overlay @B.cbor [--modules LIST] [--host-program NAME]...
          [--module-host PATH] [--startup-deadline-ms N] [--exclude-policy-subjects LIST]
          [--auto-start] [--widen-issuer INST] --out FILE.cbor
+         (it prints what it left out of the overlay)
   daemon config diff @A.cbor @B.cbor
   daemon config set-runtime [--file F] [--runtime-id UUID] [--startup-deadline-ms N]
          [--stop-deadline-ms N] [--shutdown-grace-ms N] [--apply-deadline-ms N]
@@ -232,7 +271,8 @@ offline (the session's files; writers hold its lock):
          [--add-host-program NAME=PATH[:ENV,...]]... [--remove-host-program NAME]...
   daemon config add-module [--file F] --instance ID --module NAME --lib PATH
          --contract @FILE|HEX [--implements @FILE|HEX]... [--extends @FILE|HEX]...
-         [--config-decl @FILE] [--config-json STR | --config-file PATH] [--state-assignment ID]
+         [--artifact-id ID] [--config-decl @FILE [--config-json STR | --config-file PATH]]
+         [--state-assignment ID]
          [--placement direct|process|sandbox] [--host-program NAME] [--auto-start]
          [--after ID]... [--permission NAME[=@FILE]]...
   daemon config remove-module [--file F] INSTANCE
@@ -276,6 +316,13 @@ offline (the session's files; writers hold its lock):
   pin remove MODULE
   version
 
+policy: a rule holds what was typed. Several values go in one option, parted by
+commas, or in the option again. A provider-access scope without a provider or a
+method is for every one, and discover is always for the whole contract. A
+runtime-control scope with --method in an allow or issue rule also allows every
+Runtime Control event. A start and its permissions are one rule. The command
+prints the rule it wrote. --file edits a file of its own, or
+<session>/daemon-config.cbor while logosd is stopped.
 KID is text, or hex: and hex digits, as lcn-pkg sign --kid takes it; HEX is the
 public key's 96 hex digits, or @FILE holding them (lcn-pkg keygen's line too).
 remote trust: CERT is a DER ML-DSA-65 certificate file, the anchor's id its
@@ -313,25 +360,20 @@ startup-only / offline-only settings (require logosd restart):
     ExitRc = 4
     ExitInterrupted = 130
     MaxFileArgs = 14 ## [G344] 16 descriptors, stdout and stderr included
-    NoValue = [
-      "json", "text", "wait", "development", "remove", "print-template", "help",
-      "version", "yes", "all", "progress", "wait-ready", "clear", "even-if-held",
-      "clear-host-channels", "describe-provider", "force", "offline", "stop-removed",
-      "persist", "rc-enabled", "no-rc-enabled", "admission", "subject-admission",
-      "host-ambient", "allow-solo-fallback", "allow-runtime-admission", "started",
-      "clear-decision-validity", "clear-remote-use-ttl", "inspect-grants",
-      "inspect-audit", "inspect-policy-changes", "live", "auto-start", "allow-all",
-      "merge-into-existing", "include-extends", "diag", "revoked", "build-only",
-    ]
 
   type
     Cli = object
       sessionFlag: string
       json: bool
       timeoutMs: int
+      timeoutGiven: bool
+      path: string ## the command's words, as its row in `ctloptions.Rows` has them
+      row: Row
+      line: Line ## the whole command line, for the rule and grant checks
       args: seq[string]
       opts: Table[string, seq[string]]
       flags: HashSet[string]
+      read: ref HashSet[string] ## the options the command has read
 
     Fail = object
       exit: int
@@ -357,21 +399,72 @@ startup-only / offline-only settings (require logosd restart):
   func usage(message: string): Fail =
     fail(ExitUsage, message & "\n" & Usage)
 
+  proc reads(c: Cli, name: string) =
+    ## [G1382] The command reads this option. A name its row does not have could
+    ## never be given, so the command's row is wrong: a build that is not a
+    ## release stops there.
+    when not defined(release):
+      doAssert c.row.reads(name),
+        "\"" & c.path & "\" reads --" & name & ", which its row in ctloptions.nim lacks"
+    if c.read != nil:
+      c.read[].incl(name)
+
+  proc given(c: Cli, name: string): bool =
+    ## Whether the option was typed, for the choice of the command alone.
+    name in c.opts or name in c.flags
+
+  proc unread(c: Cli): seq[string] =
+    ## [G1382] The options that were typed and that the command did not read.
+    if c.read == nil:
+      return
+    for name in c.opts.keys:
+      if name notin GlobalOptions and name notin c.read[]:
+        result.add(name)
+    for name in c.flags:
+      if name notin GlobalOptions and name notin c.read[]:
+        result.add(name)
+
+  proc settled(c: Cli) =
+    ## [G1382] After a command that is done, in a build that is not a release:
+    ## an option it left unread has a place in its row or a refusal missing.
+    when not defined(release):
+      let xs = c.unread
+      doAssert xs.len == 0, "\"" & c.path & "\" never read --" & xs.join(", --")
+
   proc opt(c: Cli, name: string): Opt[string] =
+    c.reads(name)
     let xs = c.opts.getOrDefault(name)
     if xs.len > 0:
       return Opt.some(xs[^1])
     Opt.none(string)
 
   proc optAll(c: Cli, name: string): seq[string] =
+    c.reads(name)
     c.opts.getOrDefault(name)
 
-  proc firstOpt(c: Cli, a, b: string): Opt[string] =
-    let oa = c.opt(a)
-    if oa.isSome:
-      oa
-    else:
-      c.opt(b)
+  proc flag(c: Cli, name: string): bool =
+    c.reads(name)
+    name in c.flags
+
+  proc firstOpt(c: Cli, a, b: string): Result[Opt[string], Fail] =
+    ## Two names of one option.
+    let (x, y) = (c.opt(a), c.opt(b))
+    if x.isSome and y.isSome:
+      return err(usage("--" & a & " and --" & b & " are the same option: give one"))
+    ok(if x.isSome: x else: y)
+
+  proc listOpt(c: Cli, name: string): Result[seq[string], Fail] =
+    ## A repeatable option whose value may hold several, `a,b`. An empty one
+    ## (`,`) is refused: it would leave the list empty, and an empty list means
+    ## everything in most places.
+    var r: seq[string]
+    for raw in c.optAll(name):
+      for part in raw.split(','):
+        let one = part.strip()
+        if one.len == 0:
+          return err(usage("--" & name & " has an empty value in \"" & raw & "\""))
+        r.add(one)
+    ok(r)
 
   proc uintOpt(c: Cli, name: string): Result[Opt[uint64], Fail] =
     let v = c.opt(name)
@@ -381,6 +474,22 @@ startup-only / offline-only settings (require logosd restart):
       ok(Opt.some(parseBiggestUInt(v.get).uint64))
     except ValueError:
       err(usage("--" & name & " takes a non-negative integer"))
+
+  proc uint32Opt(c: Cli, name: string): Result[Opt[uint32], Fail] =
+    let v = ?c.uintOpt(name)
+    if v.isNone:
+      return ok(Opt.none(uint32))
+    if v.get > high(uint32).uint64:
+      return err(usage("--" & name & " is at most " & $high(uint32)))
+    ok(Opt.some(uint32(v.get)))
+
+  proc uint16Opt(c: Cli, name: string): Result[Opt[uint16], Fail] =
+    let v = ?c.uintOpt(name)
+    if v.isNone:
+      return ok(Opt.none(uint16))
+    if v.get > high(uint16).uint64:
+      return err(usage("--" & name & " is at most " & $high(uint16)))
+    ok(Opt.some(uint16(v.get)))
 
   proc durationMs(name, value: string, most: uint64): Result[uint64, Fail] =
     ## [G349] A duration: milliseconds, or a number with `ms`, `s`, `m` or
@@ -432,6 +541,29 @@ startup-only / offline-only settings (require logosd restart):
       return ok(c.args[i])
     err(usage("missing " & what))
 
+  proc wordOrOption(c: Cli, i: int, name, what: string): Result[string, Fail] =
+    ## A value that is the word at `i` or `--name`: given once.
+    let v = c.opt(name)
+    if v.isNone:
+      return c.arg(i, what & " or --" & name)
+    if i < c.args.len:
+      return err(
+        usage("the word " & c.args[i] & " and --" & name & " are the same: give one")
+      )
+    ok(v.get)
+
+  proc boolOpt(c: Cli, name: string): Result[Opt[bool], Fail] =
+    let v = c.opt(name)
+    if v.isNone:
+      return ok(Opt.none(bool))
+    case v.get.toLowerAscii
+    of "true", "1", "yes", "on":
+      ok(Opt.some(true))
+    of "false", "0", "no", "off":
+      ok(Opt.some(false))
+    else:
+      err(usage("--" & name & " takes true or false"))
+
   # Value files ------------------------------------------------------------------------
 
   proc readValue(spec: string): Result[seq[byte], Fail] =
@@ -458,6 +590,20 @@ startup-only / offline-only settings (require logosd restart):
         return err(fail(ExitUsage, path & " is not deterministic CBOR: " & error.msg))
       return ok(bytes)
     err(usage(path & ": a value file ends in .cbor or .diag"))
+
+  proc groupFile(c: Cli, i: int): Result[Opt[(string, seq[byte])], Fail] =
+    ## `@FILE` or `GROUP @FILE` at the word `i`: the file's value, and the name
+    ## typed before it.
+    if i < c.args.len and c.args[i].startsWith("@"):
+      return ok(Opt.some(("", ?readValue(c.args[i]))))
+    if i + 1 < c.args.len:
+      return ok(Opt.some((c.args[i], ?readValue(c.args[i + 1]))))
+    ok(Opt.none((string, seq[byte])))
+
+  proc sameGroup(typed, inFile: string): Result[void, Fail] =
+    if typed.len > 0 and typed != inFile:
+      return err(usage("the file's group is \"" & inFile & "\", not " & typed))
+    ok()
 
   proc writeOut(path: string, data: openArray[byte]): Result[void, Fail] =
     ## [IMPL] `--out`: a new file, 0600 (Windows: protected self-only DACL); an existing one is refused.
@@ -1082,7 +1228,7 @@ startup-only / offline-only settings (require logosd restart):
           rb.config_field = Opt.some(resField.get)
         cmd.resource = Opt.some(rb)
       let chanSpecs = c.optAll("host-channel")
-      let clearChans = "clear-host-channels" in c.flags
+      let clearChans = c.flag("clear-host-channels")
       if clearChans and chanSpecs.len > 0:
         return err(usage("--clear-host-channels and --host-channel exclude each other"))
       if clearChans:
@@ -1216,7 +1362,7 @@ startup-only / offline-only settings (require logosd restart):
       var cmd: LcnCtlGrantProviderAccessCommand
       cmd.consumer = consumer
       cmd.provider = provider
-      if "describe-provider" in c.flags:
+      if c.flag("describe-provider"):
         cmd.describe_provider = Opt.some(true)
       let actSpecs = c.optAll("action")
       if actSpecs.len > 0:
@@ -1385,7 +1531,7 @@ startup-only / offline-only settings (require logosd restart):
       let (rev, schema) = ?cl.schemaGuard(c, t)
       var req: LogosNSRuntimeControlUpdateConfigurationRequest
       if sub == "stage":
-        let jsonOpt = c.firstOpt("value-json", "json")
+        let jsonOpt = c.opt("value-json")
         let hasJson = jsonOpt.isSome
         let hasPatch = c.opt("patch-json").isSome
         let setArgs = c.optAll("set")
@@ -1492,7 +1638,7 @@ startup-only / offline-only settings (require logosd restart):
       LogosNSRuntimeControlShutdownRuntimeResponse,
     )
     var text = "shutdown accepted"
-    if "wait" in c.flags:
+    if c.flag("wait"):
       when defined(windows):
         let process = block:
           let p = peerOf(cl.fd)
@@ -1555,54 +1701,66 @@ startup-only / offline-only settings (require logosd restart):
       perms.add(ps)
     ok(perms)
 
-  proc parsePermissionSpecs(
-      specs: seq[string]
-  ): Result[seq[LogosNSRuntimeControlPermissionSetting], Fail] =
-    ## Parses repeatable `--permission NAME[=@FILE]` options, sorts strictly
-    ## ascending by UTF-8 `permission` bytes, and refuses duplicate names.
-    var perms: seq[LogosNSRuntimeControlPermissionSetting]
+  proc permissionSpec(spec: string, pattern: bool): Result[PermissionBuildSpec, Fail] =
+    ## [IMPL-DECISION G1383] One `--permission NAME[=LIMITS|=@FILE]`. A name alone
+    ## is enough where the empty constraints give the least (`host-ambient`,
+    ## `display`); where they allow everything it needs the word `any`. In a
+    ## policy `pattern`, `NAME=any` admits every constraints of that permission.
+    let eq = spec.find('=')
+    let name = fullPermissionName(
+      if eq < 0:
+        spec
+      else:
+        spec[0 ..< eq]
+    )
+    let limits =
+      if eq < 0:
+        ""
+      else:
+        spec[eq + 1 .. ^1]
+    if name.len == 0:
+      return err(usage("--permission requires a non-empty permission name"))
+    if eq >= 0 and limits.len == 0:
+      return err(usage("--permission " & spec & " has no limits after the ="))
+    if pattern and limits == NoLimit:
+      return ok(PermissionBuildSpec(permission: name))
+    if limits.startsWith("@"):
+      return ok(
+        PermissionBuildSpec(permission: name, constraints: Opt.some(?readValue(limits)))
+      )
+    let ps = encodeInlinePermission(name, limits).valueOr:
+      return err(fail(ExitUsage, "--permission " & spec & ": " & error))
+    ok(
+      PermissionBuildSpec(
+        permission: ps.permission, constraints: Opt.some(ps.constraints)
+      )
+    )
+
+  proc permissionOptions(
+      c: Cli, pattern = false
+  ): Result[seq[PermissionBuildSpec], Fail] =
+    ## The permissions given as options, by name.
+    var specs: seq[string]
+    if c.flag("host-ambient"):
+      specs.add("host-ambient")
+    for name in ["fs-read", "fs-write"]:
+      let paths = c.optAll(name)
+      if paths.len > 0:
+        specs.add(name & "=" & paths.join(","))
+    for name in ["net-listen", "net-outbound", "process-spawn", "resources", "display"]:
+      let limits = c.opt(name)
+      if limits.isSome:
+        specs.add(name & "=" & limits.get)
+    specs.add(c.optAll("permission"))
+    var perms: seq[PermissionBuildSpec]
     var seen = initHashSet[string]()
     for spec in specs:
-      let eq = spec.find('=')
-      var name: string
-      var constraints: seq[byte]
-      if eq < 0:
-        name =
-          if spec in [
-            "host-ambient", "fs-read", "fs-write", "net-listen", "net-outbound",
-            "process-spawn", "resources", "display",
-          ]:
-            "logos-core-nim." & spec
-          else:
-            spec
-        constraints = @AmbientConstraints
-      else:
-        let rawName = spec[0 ..< eq]
-        name =
-          if rawName in [
-            "host-ambient", "fs-read", "fs-write", "net-listen", "net-outbound",
-            "process-spawn", "resources", "display",
-          ]:
-            "logos-core-nim." & rawName
-          else:
-            rawName
-        let fileSpec = spec[eq + 1 .. ^1]
-        if not fileSpec.startsWith("@"):
-          return err(
-            usage("--permission constraints must be given as NAME=@FILE, got " & spec)
-          )
-        constraints = ?readValue(fileSpec)
-      if name.len == 0:
-        return err(usage("--permission requires a non-empty permission name"))
-      if seen.containsOrIncl(name):
-        return err(usage("duplicate --permission " & name))
-      perms.add(
-        LogosNSRuntimeControlPermissionSetting(
-          permission: name, constraints: constraints
-        )
-      )
+      let p = ?permissionSpec(spec, pattern)
+      if seen.containsOrIncl(p.permission):
+        return err(usage("duplicate permission " & p.permission))
+      perms.add(p)
     perms.sort(
-      proc(a, b: LogosNSRuntimeControlPermissionSetting): int =
+      proc(a, b: PermissionBuildSpec): int =
         cmp(a.permission, b.permission)
     )
     ok(perms)
@@ -1611,45 +1769,16 @@ startup-only / offline-only settings (require logosd restart):
       c: Cli
   ): Result[seq[LogosNSRuntimeControlPermissionSetting], Fail] =
     var perms: seq[LogosNSRuntimeControlPermissionSetting]
-    var seen = initHashSet[string]()
-    template addPerm(ps: LogosNSRuntimeControlPermissionSetting) =
-      if seen.containsOrIncl(ps.permission):
-        return err(usage("duplicate permission " & ps.permission))
-      perms.add(ps)
-
-    if "host-ambient" in c.flags:
-      let ps = encodeInlinePermission("host-ambient", "{}").valueOr:
-        return err(fail(ExitUsage, error))
-      addPerm(ps)
-    for (flag, pName) in [
-      ("fs-read", "fs-read"),
-      ("fs-write", "fs-write"),
-      ("net-listen", "net-listen"),
-      ("net-outbound", "net-outbound"),
-      ("process-spawn", "process-spawn"),
-      ("resources", "resources"),
-      ("display", "display"),
-    ]:
-      let vals = c.optAll(flag)
-      if vals.len > 0:
-        let merged =
-          if pName in ["fs-read", "fs-write"]:
-            vals.join(",")
-          else:
-            vals[^1]
-        let ps = encodeInlinePermission(pName, merged).valueOr:
-          return err(fail(ExitUsage, error))
-        addPerm(ps)
-    for ps in ?parsePermissionSpecs(c.optAll("permission")):
-      addPerm(ps)
-    perms.sort(
-      proc(a, b: LogosNSRuntimeControlPermissionSetting): int =
-        cmp(a.permission, b.permission)
-    )
+    for p in ?c.permissionOptions():
+      perms.add(
+        LogosNSRuntimeControlPermissionSetting(
+          permission: p.permission, constraints: p.constraints.get(@[])
+        )
+      )
     ok(perms)
 
   proc hasInlinePermFlags(c: Cli): bool =
-    if "host-ambient" in c.flags or c.optAll("permission").len > 0:
+    if c.flag("host-ambient") or c.optAll("permission").len > 0:
       return true
     for flag in [
       "fs-read", "fs-write", "net-listen", "net-outbound", "process-spawn", "resources",
@@ -1677,7 +1806,7 @@ startup-only / offline-only settings (require logosd restart):
         return err(usage("unexpected argument " & c.args[4]))
       let hasFile = c.args.len == 4
       let hasInline = c.hasInlinePermFlags()
-      let hasClear = "clear" in c.flags
+      let hasClear = c.flag("clear")
       let modes = ord(hasFile) + ord(hasInline) + ord(hasClear)
       if modes == 0:
         return err(
@@ -1961,16 +2090,9 @@ startup-only / offline-only settings (require logosd restart):
 
   # Phase 2 Live Admin Helpers & Commands ---------------------------------------
 
-  proc parseCsvOpt(c: Cli, name: string): seq[string] =
-    for raw in c.optAll(name):
-      for part in raw.split(','):
-        let trimmed = part.strip()
-        if trimmed.len > 0:
-          result.add(trimmed)
-
   proc parseSignerList(c: Cli, name: string): Result[seq[seq[byte]], Fail] =
     var outSeq: seq[seq[byte]]
-    for h in c.parseCsvOpt(name):
+    for h in ?c.listOpt(name):
       let b = hex.fromHex(h).valueOr:
         return err(usage("--" & name & ": " & error))
       if b.len != PackageSignerKeyLen:
@@ -1978,203 +2100,289 @@ startup-only / offline-only settings (require logosd restart):
       outSeq.add(b)
     ok(outSeq)
 
-  proc parseScopeBuildSpec(
-      c: Cli, defaultKind = "provider-access"
-  ): Result[ScopeBuildSpec, Fail] =
-    var spec: ScopeBuildSpec
-    spec.scopeKind = c.opt("scope").get(defaultKind)
-    if "admission" in c.flags:
-      spec.scopeKind = "admission"
-    let cSpec = c.opt("contract")
-    if cSpec.isSome:
-      let resolved = resolveContractSpec(
-        cSpec.get, c.optAll("interface"), c.optAll("supporting")
-      ).valueOr:
-        return err(fail(ExitUsage, error))
-      spec.contract = Opt.some(resolved)
-    spec.actions = c.parseCsvOpt("action")
-    let provSigners = ?c.parseSignerList("provider-signer")
-    spec.providers = SelectorSpec(
-      instances: c.parseCsvOpt("provider-instance") & c.parseCsvOpt("provider"),
-      modules: c.parseCsvOpt("provider-module"),
-      packages: c.parseCsvOpt("provider-package"),
-      signers: provSigners,
-    )
-    let tgtSigners = ?c.parseSignerList("target-signer")
-    spec.targets = SelectorSpec(
-      instances: c.parseCsvOpt("target-instance"),
-      modules: c.parseCsvOpt("target-module") & c.parseCsvOpt("module"),
-      packages: c.parseCsvOpt("target-package") & c.parseCsvOpt("package"),
-      signers: tgtSigners,
-    )
-    spec.methods = c.parseCsvOpt("method")
-    spec.publishEvents = c.parseCsvOpt("publish-event")
-    spec.subscribeEvents = c.parseCsvOpt("subscribe-event")
-    spec.events = c.parseCsvOpt("event")
-    spec.modes = c.parseCsvOpt("mode")
-    spec.placements = c.parseCsvOpt("placement")
-    spec.hostGroups = c.parseCsvOpt("host-group")
-    spec.runtimes = c.parseCsvOpt("remote-runtime")
-    spec.profiles = c.parseCsvOpt("profile")
-    let addrOpt = c.opt("address")
-    if addrOpt.isSome:
-      let (h, p) = parseHostPortSpec(addrOpt.get).valueOr:
-        return err(usage("--address: " & error))
-      let prof =
-        if spec.scopeKind == "admission":
-          c.opt("profile").get(TlsOpenTcpProfile)
-        else:
-          c.opt("profile").get(TlsTcpProfile)
-      let lCbor = makeListenerAddressCbor(h, p, prof, c.opt("server-name"))
-      spec.bindingListener = Opt.some(lCbor)
-      if c.opt("provider").isSome:
-        spec.admissionExport = Opt.some(
-          cborMap(
-            (cbor("listener"), lCbor), (cbor("provider"), cbor(c.opt("provider").get))
+  proc scopeSpecOf(c: Cli, kind: string, grant = false): Result[ScopeBuildSpec, Fail] =
+    ## The scope a rule or a grant is given by options. It reads what
+    ## `ctloptions.ScopeRows` (a grant: `GrantRows`) has for `kind`.
+    var spec = ScopeBuildSpec(scopeKind: kind)
+    case kind
+    of "provider-access":
+      let contract = c.opt("contract")
+      let (ifaces, supporting) = (c.optAll("interface"), c.optAll("supporting"))
+      if contract.isSome:
+        let extends =
+          if grant:
+            @[]
+          else:
+            c.optAll("extends")
+        let resolved = resolveContractSpec(contract.get, ifaces, supporting, extends).valueOr:
+          return err(fail(ExitUsage, error))
+        spec.contract = Opt.some(resolved)
+      if not grant:
+        spec.includeExtends = c.flag("include-extends")
+      spec.actions = ?c.listOpt("action")
+      spec.providers.instances =
+        ?c.listOpt("provider") & ?c.listOpt("provider-instance")
+      if not grant:
+        spec.providers.modules = ?c.listOpt("provider-module")
+        spec.providers.packages = ?c.listOpt("provider-package")
+        spec.providers.signers = ?c.parseSignerList("provider-signer")
+      spec.methods = ?c.listOpt("method")
+      spec.publishEvents = ?c.listOpt("publish-event")
+      spec.subscribeEvents = ?c.listOpt("subscribe-event")
+      spec.events = ?c.listOpt("event")
+    of "runtime-control", "module-execution":
+      if kind == "runtime-control":
+        spec.methods = ?c.listOpt("method")
+        spec.events = ?c.listOpt("event")
+      else:
+        spec.actions = ?c.listOpt("action")
+        spec.modes = ?c.listOpt("mode")
+        spec.placements = ?c.listOpt("placement")
+        spec.hostGroups = ?c.listOpt("host-group")
+        spec.permissions = ?c.permissionOptions(pattern = not grant)
+      if kind == "runtime-control" or grant:
+        spec.runtimes = ?c.listOpt("remote-runtime")
+      spec.targets.instances = ?c.listOpt("target-instance")
+      spec.targets.modules = ?c.listOpt("target-module") & ?c.listOpt("module")
+      if kind == "module-execution" or not grant:
+        spec.targets.packages = ?c.listOpt("target-package") & ?c.listOpt("package")
+      if not grant:
+        spec.targets.signers = ?c.parseSignerList("target-signer")
+      elif kind == "module-execution" and
+          (spec.targets.instances.len > 1 or spec.targets.packages.len > 1):
+        return err(usage("a grant of a start names one instance and one package"))
+    of "remote-trust":
+      spec.actions = ?c.listOpt("action")
+      spec.runtimes = ?c.listOpt("remote-runtime")
+      spec.profiles = ?c.listOpt("profile")
+    of "remote-use", "admission":
+      let address = c.opt("address")
+      let profile = c.opt("profile")
+      let serverName = c.opt("server-name")
+      if address.isSome:
+        let (h, p) = parseHostPortSpec(address.get).valueOr:
+          return err(usage("--address: " & error))
+        let default = if kind == "admission": TlsOpenTcpProfile else: TlsTcpProfile
+        spec.bindingListener =
+          Opt.some(makeListenerAddressCbor(h, p, profile.get(default), serverName))
+      if kind == "admission":
+        discard c.flag("admission")
+        let provider = c.opt("provider")
+        if spec.bindingListener.isSome and provider.isSome:
+          spec.admissionExport = Opt.some(
+            cborMap(
+              (cbor("listener"), spec.bindingListener.get),
+              (cbor("provider"), cbor(provider.get)),
+            )
           )
-        )
-    if c.opt("remote-runtime").isSome:
-      spec.bindingRuntime = c.opt("remote-runtime").get
-    if c.opt("admission-listener").isSome and c.opt("admission-provider").isSome:
-      let (ah, ap) = parseHostPortSpec(c.opt("admission-listener").get).valueOr:
-        return err(usage("--admission-listener: " & error))
-      let alCbor =
-        makeListenerAddressCbor(ah, ap, TlsOpenTcpProfile, c.opt("server-name"))
-      spec.bindingAdmission = Opt.some(
-        cborMap(
-          (cbor("listener"), alCbor),
-          (cbor("provider"), cbor(c.opt("admission-provider").get)),
-        )
-      )
-    let ttlOpt = c.firstOpt("ttl", "validity-ms")
-    if ttlOpt.isSome:
-      spec.validityMs =
-        Opt.some(?durationMs("ttl", ttlOpt.get, 365'u64 * 86_400_000'u64))
-    let inlinePerms =
-      if c.hasInlinePermFlags() and c.opt("permission").isNone:
-        ?c.collectInlinePermissions()
+        let ttl = ?c.firstOpt("ttl", "validity-ms")
+        if ttl.isSome:
+          spec.validityMs =
+            Opt.some(?durationMs("ttl", ttl.get, 365'u64 * 86_400_000'u64))
       else:
-        @[]
-    if inlinePerms.len == 1 and spec.scopeKind == "permission":
-      spec.permission = inlinePerms[0].permission
-      spec.constraints = Opt.some(inlinePerms[0].constraints)
-    elif c.opt("permission").isSome:
-      let pSpec = c.opt("permission").get
-      let eq = pSpec.find('=')
-      if eq > 0:
-        spec.permission = pSpec[0 ..< eq]
-        let rhs = pSpec[eq + 1 .. ^1]
-        if rhs.startsWith("@"):
-          spec.constraints = Opt.some(?readValue(rhs))
-        else:
-          let ep = encodeInlinePermission(spec.permission, rhs).valueOr:
-            return err(fail(ExitUsage, error))
-          spec.permission = ep.permission
-          spec.constraints = Opt.some(ep.constraints)
-      else:
-        spec.permission = pSpec
-        if c.opt("constraints").isSome:
-          spec.constraints = Opt.some(?readValue(c.opt("constraints").get))
-        elif spec.scopeKind == "permission" and
-            spec.permission in ["host-ambient", "logos-core-nim.host-ambient"]:
-          spec.permission = "logos-core-nim.host-ambient"
-          spec.constraints = Opt.some(@AmbientConstraints)
+        spec.bindingRuntime = c.opt("remote-runtime").get("")
+        let listener = c.opt("admission-listener")
+        let provider = c.opt("admission-provider")
+        if listener.isSome and provider.isSome:
+          let (h, p) = parseHostPortSpec(listener.get).valueOr:
+            return err(usage("--admission-listener: " & error))
+          spec.bindingAdmission = Opt.some(
+            cborMap(
+              (
+                cbor("listener"),
+                makeListenerAddressCbor(h, p, TlsOpenTcpProfile, serverName),
+              ),
+              (cbor("provider"), cbor(provider.get)),
+            )
+          )
+    else:
+      discard # `holdsRule` and `holdsGrant` have refused it
     ok(spec)
 
-  proc parsePolicyRuleFromCli(c: Cli, argIdx: int): Result[seq[byte], Fail] =
-    if c.args.len > argIdx and c.args[argIdx].startsWith("@"):
+  proc whose(
+      c: Cli, sel: SelectorSpec, everyone, what, options: string
+  ): Result[void, Fail] =
+    ## [IMPL-DECISION G1384] An empty selector means everyone, so it is typed as a
+    ## word, never left out.
+    let all = c.flag(everyone)
+    let some = selectorNonEmpty(sel)
+    if all and some:
+      return err(usage("--" & everyone & " stands alone: " & what & " is given twice"))
+    if not all and not some:
+      return
+        err(usage("say " & what & ": " & options & ", or --" & everyone & " for all"))
+    ok()
+
+  type RuleTyped = object ## A rule as the command line gives it.
+    bytes: seq[byte]
+    notes: seq[string] ## what the rule holds that the options do not say
+
+  proc discoverNote(spec: ScopeBuildSpec, what: string): seq[string] =
+    ## [I148]
+    if spec.splitsDiscover:
+      result.add(
+        "discover names no provider, method or event: " & what & " allows the " &
+          "discovery of the contract at every provider"
+      )
+
+  proc parsePolicyRuleFromCli(c: Cli, argIdx: int): Result[RuleTyped, Fail] =
+    ## A rule from `@RULE`, or from options that say it whole: an option its kind
+    ## and scope do not read is refused, and so is a part that is missing and
+    ## would then mean everything [G1382, G1384].
+    if c.args.len > argIdx:
+      if not c.args[argIdx].startsWith("@"):
+        return err(usage("a rule is @RULE or options, got " & c.args[argIdx]))
       let raw = ?readValue(c.args[argIdx])
       let v = decodeCbor(raw).valueOr:
         return err(fail(ExitUsage, error.msg))
       let canon = canonicalPolicyCbor(v)
       discard LcnApRule.fromCbor(canon).valueOr:
         return err(fail(ExitUsage, "invalid policy rule: " & error))
-      return ok(encodeCbor(canon))
-    let kind = c.firstOpt("kind", "effect").get("allow")
-    let subjSigners = ?c.parseSignerList("subject-signer")
-    let subj = SelectorSpec(
-      instances: c.parseCsvOpt("subject-instance"),
-      modules: c.parseCsvOpt("subject-module"),
-      packages: c.parseCsvOpt("subject-package"),
-      signers: subjSigners,
-      runtimes: c.parseCsvOpt("subject-runtime"),
-      admission: "subject-admission" in c.flags,
+      return ok(RuleTyped(bytes: encodeCbor(canon)))
+    let kind = (?c.firstOpt("kind", "effect")).get("allow")
+    let scoped = kind in ["allow", "deny", "issue"]
+    var scope = ""
+    if scoped:
+      let named = c.opt("scope")
+      scope =
+        if c.flag("admission"):
+          "admission"
+        else:
+          named.get("provider-access")
+      if named.get(scope) != scope:
+        return
+          err(usage("--admission and --scope " & named.get & " exclude each other"))
+    c.line.holdsRule(kind, scope, ["file", "index", "merge-into-existing"]).isOkOr:
+      return err(usage(error))
+
+    let subject = SelectorSpec(
+      instances: ?c.listOpt("subject-instance"),
+      modules: ?c.listOpt("subject-module"),
+      packages: ?c.listOpt("subject-package"),
+      signers: ?c.parseSignerList("subject-signer"),
+      runtimes: ?c.listOpt("subject-runtime"),
+      admission: kind in ["allow", "deny"] and c.flag("subject-admission"),
     )
-    let scopeSpec = ?c.parseScopeBuildSpec()
-    let tgtSigners = ?c.parseSignerList("target-signer")
-    let tgt = SelectorSpec(
-      instances: c.parseCsvOpt("target-instance"),
-      modules: c.parseCsvOpt("target-module"),
-      packages: c.parseCsvOpt("target-package"),
-      signers: tgtSigners,
-      runtimes: c.parseCsvOpt("target-runtime"),
+    ?c.whose(
+      subject,
+      "subject-any",
+      "whom the rule is for",
+      "--subject-instance, --subject-module, --subject-package, --subject-signer or " &
+        "--subject-runtime",
     )
-    if "include-extends" in c.flags and scopeSpec.scopeKind == "provider-access" and
-        c.opt("contract").isSome and c.opt("contract").get.startsWith("@"):
-      let cPath = c.opt("contract").get[1 .. ^1]
-      let rep = inspectSchemaRoots(
-        cPath, c.optAll("interface"), c.optAll("supporting"), c.optAll("extends")
-      ).valueOr:
-        return err(fail(ExitUsage, error))
-      var combinedScopes: seq[CborValue]
-      let baseScopes = buildPolicyScopesCbor(scopeSpec).valueOr:
-        return err(fail(ExitUsage, error))
-      combinedScopes.add(baseScopes)
-      for extDoc in rep.extends:
-        var extSpec = scopeSpec
-        extSpec.contract = Opt.some(
-          ResolvedContract(
-            root: extDoc.root,
-            methods: initTable[string, seq[byte]](),
-            events: initTable[string, seq[byte]](),
+    var spec: ScopeBuildSpec
+    if scoped:
+      spec = ?c.scopeSpecOf(scope)
+      if scope == "module-execution":
+        ?c.whose(
+          spec.targets, "target-any", "what may be started or stopped",
+          "--target-instance, --target-module, --target-package or --target-signer",
+        )
+    var denyCode = Opt.none(string)
+    var ttl = Opt.none(uint64)
+    var target: SelectorSpec
+    var literal = Opt.none(string)
+    case kind
+    of "deny":
+      denyCode = ?c.firstOpt("deny-code", "code")
+    of "issue":
+      # [G1384] Whom the grant is for; `--target-*` say what the scope covers.
+      target = SelectorSpec(
+        instances: ?c.listOpt("recipient-instance"),
+        modules: ?c.listOpt("recipient-module"),
+        packages: ?c.listOpt("recipient-package"),
+        signers: ?c.parseSignerList("recipient-signer"),
+        runtimes: ?c.listOpt("recipient-runtime"),
+      )
+      if c.flag("recipient-self"):
+        if selectorNonEmpty(target) or c.flag("recipient-any"):
+          return err(usage("--recipient-self stands alone"))
+        literal = Opt.some("self")
+      else:
+        ?c.whose(
+          target,
+          "recipient-any",
+          "who may get the grant",
+          "--recipient-instance, --recipient-module, --recipient-package, " &
+            "--recipient-signer, --recipient-runtime or --recipient-self",
+        )
+      let longest = (?c.firstOpt("ttl", "validity-ms")).valueOr:
+        return err(
+          usage(
+            "say how long a grant may last: --ttl DURATION, or --ttl any for no limit"
           )
         )
-        extSpec.methods = @[]
-        extSpec.publishEvents = @[]
-        extSpec.subscribeEvents = @[]
-        extSpec.events = @[]
-        let extScopes = buildPolicyScopesCbor(extSpec).valueOr:
-          return err(fail(ExitUsage, error))
-        combinedScopes.add(extScopes)
-      let baseRuleBytes = buildPolicyRuleCbor(
-        kind = kind,
-        subject = subj,
-        scopeSpec = scopeSpec,
-        denyCode = c.firstOpt("deny-code", "code"),
-        ttlMs = scopeSpec.validityMs,
-        target = Opt.some(tgt),
-        targetLiteral = c.opt("target-literal"),
-        inspectGrants = "inspect-grants" in c.flags,
-        inspectAudit = "inspect-audit" in c.flags,
-        inspectPolicyChanges = "inspect-policy-changes" in c.flags,
-      ).valueOr:
-        return err(fail(ExitUsage, error))
-      let rv = decodeCbor(baseRuleBytes).valueOr:
-        return err(fail(ExitUsage, error.msg))
-      var entries: seq[CborEntry]
-      for (k, v) in rv.entries:
-        if k.kind == ckText and k.text == "scopes":
-          entries.add((k, cborArray(sortDedupCbor(combinedScopes))))
-        else:
-          entries.add((k, v))
-      let finalV = canonicalPolicyCbor(cborMap(entries))
-      discard LcnApRule.fromCbor(finalV).valueOr:
-        return err(fail(ExitUsage, "invalid policy rule: " & error))
-      return ok(encodeCbor(finalV))
-    let ruleBytes = buildPolicyRuleCbor(
+      if longest != NoLimit:
+        ttl = Opt.some(?durationMs("ttl", longest, 365'u64 * 86_400_000'u64))
+    of "revoke", "inspect":
+      target = SelectorSpec(
+        instances: ?c.listOpt("target-instance"),
+        modules: ?c.listOpt("target-module") & ?c.listOpt("module"),
+        packages: ?c.listOpt("target-package") & ?c.listOpt("package"),
+        signers: ?c.parseSignerList("target-signer"),
+        runtimes: ?c.listOpt("target-runtime"),
+      )
+      literal = c.opt("target-literal")
+      let reads =
+        kind == "revoke" or c.flag("inspect-grants") or c.flag("inspect-audit")
+      let given = selectorNonEmpty(target) or literal.isSome or c.flag("target-any")
+      if not reads and given:
+        return err(
+          usage(
+            "a target belongs to --inspect-grants and --inspect-audit; policy " &
+              "changes have none"
+          )
+        )
+      if literal.isSome and (selectorNonEmpty(target) or c.flag("target-any")):
+        return err(usage("--target-literal stands alone"))
+      if reads and literal.isNone:
+        ?c.whose(
+          target,
+          "target-any",
+          "whose grants or records",
+          "--target-instance, --target-module, --target-package, --target-signer, " &
+            "--target-runtime or --target-literal self|issued",
+        )
+    else:
+      discard
+    let bytes = buildPolicyRuleCbor(
       kind = kind,
-      subject = subj,
-      scopeSpec = scopeSpec,
-      denyCode = c.firstOpt("deny-code", "code"),
-      ttlMs = scopeSpec.validityMs,
-      target = Opt.some(tgt),
-      targetLiteral = c.opt("target-literal"),
-      inspectGrants = "inspect-grants" in c.flags,
-      inspectAudit = "inspect-audit" in c.flags,
-      inspectPolicyChanges = "inspect-policy-changes" in c.flags,
+      subject = subject,
+      scopeSpec = spec,
+      denyCode = denyCode,
+      ttlMs = ttl,
+      target = Opt.some(target),
+      targetLiteral = literal,
+      inspectGrants = kind == "inspect" and c.flag("inspect-grants"),
+      inspectAudit = kind == "inspect" and c.flag("inspect-audit"),
+      inspectPolicyChanges = kind == "inspect" and c.flag("inspect-policy-changes"),
     ).valueOr:
       return err(fail(ExitUsage, error))
-    ok(ruleBytes)
+    ok(RuleTyped(bytes: bytes, notes: discoverNote(spec, "the rule")))
+
+  proc indexAlone(c: Cli): Result[void, Fail] =
+    ## `--index N` names the rule to remove; a rule beside it could be another.
+    for name in c.line.givenNames:
+      if name notin ["index", "file"]:
+        return
+          err(usage("--index names the rule: --" & name & " has no effect beside it"))
+    if c.args.len > 2:
+      return err(usage("--index names the rule: give it or " & c.args[2]))
+    ok()
+
+  proc ruleShown(rule: RuleTyped, merged = Opt.none(seq[byte])): (JsonNode, string) =
+    ## [IMPL-DECISION G1387] The rule a command wrote, for its JSON result and as
+    ## text; `merged`: the rule it was joined to, as it is now.
+    var j = %*{"rule": jsonOfBytes(rule.bytes)}
+    var text = "\nrule: " & diagOf(rule.bytes)
+    if merged.isSome:
+      j["merged_rule"] = jsonOfBytes(merged.get)
+      text.add("\nnow one rule: " & diagOf(merged.get))
+    if rule.notes.len > 0:
+      j["notes"] = %rule.notes
+      for n in rule.notes:
+        text.add("\nnote: " & n)
+    (j, text)
 
   proc parsePolicyFileForReplace(
       spec: string
@@ -2263,8 +2471,8 @@ startup-only / offline-only settings (require logosd restart):
           rulesBytes,
           effValMs,
           effRuMs,
-          "clear-decision-validity" in c.flags,
-          "clear-remote-use-ttl" in c.flags,
+          c.flag("clear-decision-validity"),
+          c.flag("clear-remote-use-ttl"),
         )
       ).valueOr:
         return err(error[0])
@@ -2276,8 +2484,10 @@ startup-only / offline-only settings (require logosd restart):
         $res.policy_revision & " (" & $res.rules & " operator rule(s))"
       ok(cl.done("policy replace", jsonOf(res.toCbor), text))
     of "add-rule":
-      let ruleBytes = ?c.parsePolicyRuleFromCli(2)
-      if "merge-into-existing" in c.flags:
+      let rule = ?c.parsePolicyRuleFromCli(2)
+      var joined = Opt.none(seq[byte])
+      var res: LcnCtlPolicyMutateResult
+      if c.flag("merge-into-existing"):
         let showR = cl.exchange(policyShowMessage()).valueOr:
           return err(error[0])
         let showBytes = ?outcomeOf(showR)
@@ -2286,37 +2496,38 @@ startup-only / offline-only settings (require logosd restart):
         let curArr = decodeCbor(showRes.rules_cbor).valueOr:
           return
             err(fail(ExitRc, "current rules do not decode: " & error.msg, $ecModule))
-        let newV = decodeCbor(ruleBytes).valueOr:
+        let newV = decodeCbor(rule.bytes).valueOr:
           return err(fail(ExitUsage, error.msg))
-        let merged = mergeRuleIntoExisting(curArr.items, newV).valueOr:
-          return err(fail(ExitUsage, error))
+        let merged = mergeRuleIntoExisting(curArr.items, newV)
+        joined = merged.joined.map(encodeCbor)
         let r = cl.exchange(
           policyReplaceMessage(
-            encodeCbor(cborArray(merged)),
+            encodeCbor(cborArray(merged.rules)),
             showRes.decision_validity_ms,
             showRes.remote_use_decision_ttl_ms,
-            false,
-            false,
           )
         ).valueOr:
           return err(error[0])
         let bytes = ?outcomeOf(r)
-        let res = LcnCtlPolicyMutateResult.decode(bytes).valueOr:
+        res = LcnCtlPolicyMutateResult.decode(bytes).valueOr:
           return
             err(fail(ExitRc, "policy-replace does not decode: " & error, $ecModule))
-        let text =
-          "policy rule merged: revision " & $res.previous_revision & " -> " &
-          $res.policy_revision & " (" & $res.rules & " operator rule(s))"
-        return ok(cl.done("policy add-rule", jsonOf(res.toCbor), text))
-      let r = cl.exchange(policyAddRuleMessage(ruleBytes)).valueOr:
-        return err(error[0])
-      let bytes = ?outcomeOf(r)
-      let res = LcnCtlPolicyMutateResult.decode(bytes).valueOr:
-        return err(fail(ExitRc, "policy-add-rule does not decode: " & error, $ecModule))
+      else:
+        let r = cl.exchange(policyAddRuleMessage(rule.bytes)).valueOr:
+          return err(error[0])
+        let bytes = ?outcomeOf(r)
+        res = LcnCtlPolicyMutateResult.decode(bytes).valueOr:
+          return
+            err(fail(ExitRc, "policy-add-rule does not decode: " & error, $ecModule))
+      let (own, shown) = ruleShown(rule, joined)
+      var j = jsonOf(res.toCbor)
+      for k, v in own.pairs:
+        j[k] = v
       let text =
-        "policy rule added: revision " & $res.previous_revision & " -> " &
-        $res.policy_revision & " (" & $res.rules & " operator rule(s))"
-      ok(cl.done("policy add-rule", jsonOf(res.toCbor), text))
+        "policy rule " & (if joined.isSome: "merged" else: "added") & ": revision " &
+        $res.previous_revision & " -> " & $res.policy_revision & " (" & $res.rules &
+        " operator rule(s))" & shown
+      ok(cl.done("policy add-rule", j, text))
     of "remove-rule":
       let idxOpt = ?c.uintOpt("index")
       var idx32 = Opt.none(uint32)
@@ -2324,9 +2535,10 @@ startup-only / offline-only settings (require logosd restart):
       if idxOpt.isSome:
         if idxOpt.get > uint64(high(uint32)):
           return err(usage("--index out of range"))
+        ?c.indexAlone()
         idx32 = Opt.some(uint32(idxOpt.get))
       else:
-        ruleOpt = Opt.some(?c.parsePolicyRuleFromCli(2))
+        ruleOpt = Opt.some((?c.parsePolicyRuleFromCli(2)).bytes)
       let r = cl.exchange(policyRemoveRuleMessage(idx32, ruleOpt)).valueOr:
         return err(error[0])
       let bytes = ?outcomeOf(r)
@@ -2417,11 +2629,7 @@ startup-only / offline-only settings (require logosd restart):
         )
         ok(cl.done("remote listener ls", jsonOfBytes(bytes), diagOf(bytes)))
       of "set", "enable", "disable":
-        let hp =
-          if c.opt("address").isSome:
-            c.opt("address").get
-          else:
-            ?c.arg(3, "HOST:PORT")
+        let hp = ?c.wordOrOption(3, "address", "HOST:PORT")
         let profile = c.opt("profile").get(TlsTcpProfile)
         let lAddr = ?makeRcListenerAddress(hp, profile, c.opt("server-name"))
         let enabled =
@@ -2430,23 +2638,19 @@ startup-only / offline-only settings (require logosd restart):
           elif op == "disable":
             false
           else:
-            let enOpt = c.opt("enabled")
-            if enOpt.isSome:
-              enOpt.get == "true"
-            else:
-              true
+            (?c.boolOpt("enabled")).get(true)
         # [G1369] Without a flag logosd keeps the listener's own value.
         let rcEnabled =
-          if "rc-enabled" in c.flags:
+          if c.flag("rc-enabled"):
             Opt.some(true)
-          elif "no-rc-enabled" in c.flags:
+          elif c.flag("no-rc-enabled"):
             Opt.some(false)
           else:
             Opt.none(bool)
         let addrBytes = lAddr.encode.valueOr:
           return err(fail(ExitUsage, "failed to encode listener address: " & error))
         let (bytes, persisted) = ?cl.setExposure(
-          setListenerMessage(addrBytes, enabled, rcEnabled, "persist" in c.flags)
+          setListenerMessage(addrBytes, enabled, rcEnabled, c.flag("persist"))
         )
         let made = LogosNSRuntimeControlSetRemoteListenerResponse.decode(bytes).valueOr:
           return err(fail(ExitRc, "the response does not decode: " & error, $ecModule))
@@ -2476,16 +2680,14 @@ startup-only / offline-only settings (require logosd restart):
         )
         ok(cl.done("remote export ls", jsonOfBytes(bytes), diagOf(bytes)))
       of "set", "enable", "disable":
+        let listener = ?c.firstOpt("listener", "address")
         let hp =
-          if c.firstOpt("listener", "address").isSome:
-            c.firstOpt("listener", "address").get
+          if listener.isSome:
+            listener.get
           else:
             ?c.arg(3, "HOST:PORT")
         let prov =
-          if c.opt("provider").isSome:
-            c.opt("provider").get
-          else:
-            ?c.arg(4, "PROVIDER")
+          ?c.wordOrOption((if listener.isSome: 3 else: 4), "provider", "PROVIDER")
         let profile = c.opt("profile").get(TlsTcpProfile)
         let lAddr = ?makeRcListenerAddress(hp, profile, c.opt("server-name"))
         let enabled =
@@ -2494,7 +2696,7 @@ startup-only / offline-only settings (require logosd restart):
           elif op == "disable":
             false
           else:
-            c.opt("enabled").get("true") == "true"
+            (?c.boolOpt("enabled")).get(true)
         let rec = LogosNSRuntimeControlProviderExportRecord(
           listener: lAddr,
           provider: LogosNSRuntimeModuleProviderAddress(provider: prov),
@@ -2503,7 +2705,7 @@ startup-only / offline-only settings (require logosd restart):
         let recBytes = rec.encode.valueOr:
           return err(fail(ExitUsage, "failed to encode export record: " & error))
         let (bytes, persisted) =
-          ?cl.setExposure(setExportMessage(recBytes, "persist" in c.flags))
+          ?cl.setExposure(setExportMessage(recBytes, c.flag("persist")))
         let text =
           "remote export " & prov & " on " & hp & " (" & profile & ") enabled=" &
           $enabled & (if persisted: " (persisted)" else: "")
@@ -2565,13 +2767,7 @@ startup-only / offline-only settings (require logosd restart):
         if c.args.len > 3 and c.args[3].startsWith("@"):
           facBytes = ?readValue(c.args[3])
         else:
-          let prov =
-            if c.opt("provider").isSome:
-              c.opt("provider").get
-            elif c.args.len > 3:
-              c.args[3]
-            else:
-              return err(usage("remote facade add requires @FILE or --provider ID"))
+          let prov = ?c.wordOrOption(3, "provider", "@FILE, PROVIDER")
           let modName = c.opt("module").valueOr:
             return err(usage("remote facade add requires --module NAME"))
           let cSpec = c.opt("contract").valueOr:
@@ -2584,7 +2780,7 @@ startup-only / offline-only settings (require logosd restart):
             return err(
               usage("remote facade --contract must resolve to a 32-byte schema root")
             )
-          let remRt = c.firstOpt("remote-runtime", "runtime").valueOr:
+          let remRt = (?c.firstOpt("remote-runtime", "runtime")).valueOr:
             return err(usage("remote facade add requires --remote-runtime UUID"))
           let hp = c.opt("address").valueOr:
             return err(usage("remote facade add requires --address HOST:PORT"))
@@ -2605,7 +2801,7 @@ startup-only / offline-only settings (require logosd restart):
             (cbor("primary_contract"), commitmentCbor(resolved.root)),
             (cbor("target"), cborMap(targetEntries)),
           ]
-          if "started" in c.flags:
+          if c.flag("started"):
             fEntries.add((cbor("started"), cbor(true)))
           facBytes = encodeCbor(cborMap(fEntries))
         let r = cl.exchange(facadeAddMessage(facBytes)).valueOr:
@@ -2659,7 +2855,7 @@ startup-only / offline-only settings (require logosd restart):
           nodeBytes = ?readValue(c.args[3])
         else:
           let nm = ?c.arg(3, "NODE_NAME")
-          let rtId = c.firstOpt("runtime", "remote-runtime").valueOr:
+          let rtId = (?c.firstOpt("runtime", "remote-runtime")).valueOr:
             return err(usage("remote node add requires --runtime UUID"))
           let hp = c.opt("address").valueOr:
             return err(usage("remote node add requires --address HOST:PORT"))
@@ -2829,7 +3025,7 @@ startup-only / offline-only settings (require logosd restart):
       cl.cmdStop(c, s)
     of "routing":
       var routingBytes: seq[byte]
-      if "clear" in c.flags:
+      if c.flag("clear"):
         routingBytes = encodeCbor(cborArray(@[]))
       else:
         routingBytes = ?readValue(?c.arg(2, "@ROUTING_FILE"))
@@ -2847,7 +3043,7 @@ startup-only / offline-only settings (require logosd restart):
       )
     of "ordering":
       var ordBytes: seq[byte]
-      if "clear" in c.flags:
+      if c.flag("clear"):
         ordBytes = encodeCbor(cborArray(@[]))
       elif c.optAll("pair").len > 0:
         var items: seq[CborValue]
@@ -2880,8 +3076,8 @@ startup-only / offline-only settings (require logosd restart):
       let modOpt = c.opt("module")
       let instOpt = c.opt("instance")
       var msOpt = Opt.none(uint64)
-      if "clear" notin c.flags:
-        let rawMs = c.firstOpt("ms", "deadline-ms")
+      if not c.flag("clear"):
+        let rawMs = ?c.firstOpt("ms", "deadline-ms")
         if rawMs.isNone:
           return err(usage("daemon stop-deadline requires --ms N or --clear"))
         msOpt = Opt.some(?durationMs("ms", rawMs.get, uint64(high(uint32))))
@@ -2996,7 +3192,7 @@ startup-only / offline-only settings (require logosd restart):
           return err(usage("--signer must be 48 bytes (96 hex characters)"))
         signerOpt = Opt.some(sb)
       let stopRem =
-        if "stop-removed" in c.flags:
+        if c.flag("stop-removed"):
           Opt.some(true)
         else:
           Opt.none(bool)
@@ -3017,7 +3213,7 @@ startup-only / offline-only settings (require logosd restart):
     of "stop":
       let group = ?c.arg(2, "GROUP")
       let forceOpt =
-        if "force" in c.flags:
+        if c.flag("force"):
           Opt.some(true)
         else:
           Opt.none(bool)
@@ -3061,8 +3257,14 @@ startup-only / offline-only settings (require logosd restart):
       ok(cl.done("group clear-quarantine", jsonOfBytes(bytes), text))
     of "create":
       var gBytes: seq[byte]
-      if c.args.len > 2 and c.args[2].startsWith("@"):
-        gBytes = ?readValue(c.args[2])
+      let file = ?c.groupFile(2)
+      if file.isSome:
+        gBytes = file.get[1]
+        let v = decodeCbor(gBytes).valueOr:
+          return err(fail(ExitUsage, error.msg))
+        let name = v.lookup("name")
+        if name.isSome and name.get.kind == ckText:
+          ?sameGroup(file.get[0], name.get.text)
       else:
         let name = ?c.arg(2, "GROUP_NAME")
         var membersArr: seq[CborValue]
@@ -3088,9 +3290,9 @@ startup-only / offline-only settings (require logosd restart):
           entries.add((cbor("program"), cbor(c.opt("program").get)))
         if c.opt("bootstrap-member").isSome:
           entries.add((cbor("bootstrap_member"), cbor(c.opt("bootstrap-member").get)))
-        if "allow-solo-fallback" in c.flags:
+        if c.flag("allow-solo-fallback"):
           entries.add((cbor("allow_solo_fallback"), cbor(true)))
-        if "allow-runtime-admission" in c.flags:
+        if c.flag("allow-runtime-admission"):
           entries.add((cbor("allow_runtime_admission"), cbor(true)))
         if c.hasInlinePermFlags():
           var ctrls: seq[CborValue]
@@ -3102,7 +3304,7 @@ startup-only / offline-only settings (require logosd restart):
               )
             )
           entries.add((cbor("controls"), cborArray(ctrls)))
-        let recMode = c.firstOpt("recovery-mode", "restart-policy")
+        let recMode = ?c.firstOpt("recovery-mode", "restart-policy")
         if recMode.isSome:
           entries.add((cbor("recovery"), cborMap((cbor("mode"), cbor(recMode.get)))))
         gBytes = encodeCbor(cborMap(entries))
@@ -3137,7 +3339,7 @@ startup-only / offline-only settings (require logosd restart):
     of "set-controls":
       let group = ?c.arg(2, "GROUP")
       var rcPerms: seq[LogosNSRuntimeControlPermissionSetting]
-      if "clear" in c.flags:
+      if c.flag("clear"):
         rcPerms = @[]
       elif c.args.len > 3 and c.args[3].startsWith("@"):
         rcPerms = ?parsePermissionsFile(c.args[3])
@@ -3375,7 +3577,7 @@ startup-only / offline-only settings (require logosd restart):
       if parseLevel(level.get).isErr:
         return err(usage("--log-level is error, warn or info"))
       args.add("--log-level=" & level.get)
-    let ms = if c.opts.hasKey("timeout"): c.timeoutMs else: DaemonStartMs
+    let ms = if c.timeoutGiven: c.timeoutMs else: DaemonStartMs
     let deadline = getMonoTime() + initDuration(milliseconds = ms)
     # A directory that is no session is left as it was: no lock file, no logs/.
     checkSession(s).isOkOr:
@@ -3502,7 +3704,7 @@ startup-only / offline-only settings (require logosd restart):
       "status": status.result,
     }
     var watch = watchList(starting)
-    if "wait-ready" in c.flags:
+    if c.flag("wait-ready"):
       # [G560; startwait] The start list: ready, failed or stopped.
       pause = 20
       while true:
@@ -3600,7 +3802,7 @@ startup-only / offline-only settings (require logosd restart):
         return err(f)
     var text =
       "logosd started: pid " & $pid & "\nlog: " & s.logPath & "\n\n" & status.text
-    if "wait-ready" in c.flags and watch.len > 0:
+    if c.flag("wait-ready") and watch.len > 0:
       var records: seq[LogosNSRuntimeControlModuleRecord]
       var stopped: seq[string]
       for w in watch:
@@ -3790,13 +3992,7 @@ startup-only / offline-only settings (require logosd restart):
       if rest.len > 1:
         cmd.version = Opt.some(rest[1])
 
-    let progress = "progress" in c.flags
-    if progress and action notin ["install", "remove", "update"]:
-      return err(usage("--progress is for package install, remove and update"))
-    if c.opt("to").isSome and action != "update":
-      return err(usage("--to is for package update"))
-    if "even-if-held" in c.flags and action notin ["remove", "update"]:
-      return err(usage("--even-if-held is for package remove and update"))
+    let progress = action in ["install", "remove", "update"] and c.flag("progress")
     case action
     of "list":
       cmd.action = LcnCliPackageAction(kind: LcnCliPackageActionKind.List)
@@ -3962,7 +4158,8 @@ startup-only / offline-only settings (require logosd restart):
       )
     if c.args.len > 2:
       return err(usage("grant issue takes options only, no extra positional arguments"))
-    if "admission" in c.flags or c.firstOpt("scope", "kind").get("") == "admission":
+    let named = ?c.firstOpt("scope", "kind")
+    if c.flag("admission") or named.get("") == "admission":
       return err(
         fail(
           ExitUsage,
@@ -3970,6 +4167,9 @@ startup-only / offline-only settings (require logosd restart):
           $ecInvalidParams,
         )
       )
+    let scope = named.get("provider-access")
+    c.line.holdsGrant(scope, ["target", "expires-in", "scope", "kind", "node"]).isOkOr:
+      return err(usage(error))
     let target = c.opt("target")
     if target.isNone or target.get.len == 0:
       return err(usage("grant issue requires --target INSTANCE"))
@@ -3978,9 +4178,7 @@ startup-only / offline-only settings (require logosd restart):
     if expOpt.isSome:
       expiresInMs =
         Opt.some(?durationMs("expires-in", expOpt.get, 365'u64 * 86_400_000'u64))
-    var scopeSpec = ?c.parseScopeBuildSpec(defaultKind = "provider-access")
-    if c.opt("scope").isNone and c.opt("kind").isSome:
-      scopeSpec.scopeKind = c.opt("kind").get
+    let scopeSpec = ?c.scopeSpecOf(scope, grant = true)
     let scopesBytes = buildGrantScopesCbor(scopeSpec).valueOr:
       let code =
         if "INVALID_PARAMS" in error:
@@ -4145,6 +4343,40 @@ startup-only / offline-only settings (require logosd restart):
         fail(ExitUsage, e)
     )
 
+  proc lockTarget(path: string): Result[DurableLock, Fail] =
+    ## [IMPL-DECISION G1389] A file in a session's directory belongs to who holds
+    ## that session: the lock is taken before the file is read, and logosd's own
+    ## refuses the command. Elsewhere there is nothing to hold.
+    let held = sessionHolding(path)
+    if held.isNone:
+      return ok(DurableLock())
+    lockSession(held.get).mapErr(
+      proc(e: string): Fail =
+        fail(
+          ExitUsage,
+          path & " belongs to the session " & held.get.dir & ": " & e &
+            "; the same command without --file changes a session that runs, where " &
+            "it can",
+        )
+    )
+
+  proc writeTarget(
+      path: string, bytes: openArray[byte], fresh = false
+  ): Result[void, Fail] =
+    ## A file a command makes, under its session's lock if it goes into one;
+    ## `fresh`: it must not be there yet [G1390].
+    var lock = ?lockTarget(path)
+    defer:
+      lock.release()
+    let written =
+      if fresh:
+        writeNewFile(path, bytes)
+      else:
+        writeAtomicFile(path, bytes)
+    written.isOkOr:
+      return err(fail(ExitUsage, error))
+    ok()
+
   proc check(s: Session, bytes: openArray[byte]): Result[Prepared, Fail] =
     let t = readTrust(s).valueOr:
       return err(fail(ExitUsage, "the trust file: " & error))
@@ -4221,7 +4453,7 @@ startup-only / offline-only settings (require logosd restart):
 }"""
 
   proc cmdInit(c: Cli, s: Session): Result[Done, Fail] =
-    if "print-template" in c.flags:
+    if c.flag("print-template"):
       return ok(
         Done(
           deployment: "production",
@@ -4230,7 +4462,7 @@ startup-only / offline-only settings (require logosd restart):
           text: configTemplate(),
         )
       )
-    var o = InitOptions(development: "development" in c.flags, exe: getAppFilename())
+    var o = InitOptions(development: c.flag("development"), exe: getAppFilename())
     let cfg = c.opt("config")
     if cfg.isSome:
       let bytes = ?readValue(cfg.get)
@@ -4312,8 +4544,8 @@ startup-only / offline-only settings (require logosd restart):
         c.optAll("interface"),
         c.optAll("supporting"),
         c.optAll("extends"),
-        c.parseCsvOpt("method"),
-        c.parseCsvOpt("event"),
+        ?c.listOpt("method"),
+        ?c.listOpt("event"),
       ).valueOr:
         return err(fail(ExitUsage, error))
       var j = newJObject()
@@ -4365,11 +4597,10 @@ startup-only / offline-only settings (require logosd restart):
       let outPath = c.opt("out").valueOr:
         return err(usage("schema config-decl requires --out FILE.cbor"))
       let built = buildConfigDecl(
-        cddlPath, rootRule, c.opt("default-json"), "live" in c.flags
+        cddlPath, rootRule, c.opt("default-json"), c.flag("live")
       ).valueOr:
         return err(fail(ExitUsage, error))
-      writeAtomicFile(outPath, built.bytes).isOkOr:
-        return err(fail(ExitUsage, error))
+      ?writeTarget(outPath, built.bytes)
       var j = %*{
         "out": outPath,
         "root": built.root,
@@ -4399,8 +4630,7 @@ startup-only / offline-only settings (require logosd restart):
         setArgs = c.optAll("set"),
       ).valueOr:
         return err(fail(ExitUsage, error))
-      writeAtomicFile(outPath, encoded.bytes).isOkOr:
-        return err(fail(ExitUsage, error))
+      ?writeTarget(outPath, encoded.bytes)
       let j = %*{
         "out": outPath,
         "root": encoded.root,
@@ -4419,42 +4649,32 @@ startup-only / offline-only settings (require logosd restart):
   proc cmdPermissionsEncode(c: Cli): Result[Done, Fail] =
     let permName = ?c.arg(2, "PERMISSION_NAME")
     let maxProcs = ?c.uintOpt("max-processes")
-    let maxMem =
-      if c.opt("max-memory").isSome:
-        ?c.uintOpt("max-memory")
-      else:
-        ?c.uintOpt("max-memory-bytes")
+    let maxMem = (?c.uintOpt("max-memory"), ?c.uintOpt("max-memory-bytes"))
     let maxFds = ?c.uintOpt("max-open-files")
-    let maxFsize =
-      if c.opt("max-file-size").isSome:
-        ?c.uintOpt("max-file-size")
-      else:
-        ?c.uintOpt("max-file-size-bytes")
+    let maxFsize = (?c.uintOpt("max-file-size"), ?c.uintOpt("max-file-size-bytes"))
+    discard ?c.firstOpt("max-memory", "max-memory-bytes")
+    discard ?c.firstOpt("max-file-size", "max-file-size-bytes")
     let maxCpu = ?c.uintOpt("max-cpu-seconds")
-    let rawSpec =
-      if c.opt("value-json").isSome:
-        c.opt("value-json")
-      else:
-        c.opt("spec")
+    let rawSpec = ?c.firstOpt("value-json", "spec")
     let ps = encodePermissionConstraint(
       permName = permName,
-      paths = c.parseCsvOpt("paths"),
-      protocols = c.parseCsvOpt("protocols"),
-      tcpPorts = c.parseCsvOpt("tcp-ports"),
-      features = c.parseCsvOpt("features"),
+      paths = ?c.listOpt("paths"),
+      protocols = ?c.listOpt("protocols"),
+      tcpPorts = ?c.listOpt("tcp-ports"),
+      features = ?c.listOpt("features"),
       scope = c.opt("scope"),
       maxProcesses = maxProcs,
-      maxMemory = maxMem,
+      maxMemory = (if maxMem[0].isSome: maxMem[0] else: maxMem[1]),
       maxOpenFiles = maxFds,
-      maxFileSize = maxFsize,
+      maxFileSize = (if maxFsize[0].isSome: maxFsize[0]
+      else: maxFsize[1]),
       maxCpuSeconds = maxCpu,
       rawSpec = rawSpec,
     ).valueOr:
       return err(fail(ExitUsage, error))
     let outPath = c.opt("out")
     if outPath.isSome:
-      writeAtomicFile(outPath.get, ps.constraints).isOkOr:
-        return err(fail(ExitUsage, error))
+      ?writeTarget(outPath.get, ps.constraints)
     let diag = diagOf(ps.constraints)
     let hexStr = toHex(ps.constraints).toLowerAscii
     var j = %*{
@@ -4466,7 +4686,7 @@ startup-only / offline-only settings (require logosd restart):
     if outPath.isSome:
       j["out"] = %outPath.get
     let text =
-      if "diag" in c.flags:
+      if c.flag("diag"):
         diag
       elif outPath.isSome:
         "written " & outPath.get & " (" & ps.permission & ": " & diag & ")"
@@ -4478,8 +4698,11 @@ startup-only / offline-only settings (require logosd restart):
     let sub = ?c.arg(1, "init, show, add-rule, remove-rule, or diff")
     case sub
     of "init":
-      let outPath = c.firstOpt("out", "file").valueOr:
+      let outPath = (?c.firstOpt("out", "file")).valueOr:
         return err(usage("policy init requires --out FILE.cbor"))
+      var lock = ?lockTarget(outPath)
+      defer:
+        lock.release()
       let source = c.opt("source").get(DefaultPolicySource)
       let dv = ?c.uintOpt("decision-validity-ms")
       let ru = ?c.uintOpt("remote-use-ttl-ms")
@@ -4515,21 +4738,24 @@ startup-only / offline-only settings (require logosd restart):
     of "add-rule":
       let filePath = c.opt("file").valueOr:
         return err(usage("offline policy add-rule requires --file PATH"))
-      let ruleBytes = ?c.parsePolicyRuleFromCli(2)
-      let mergeFlag = "merge-into-existing" in c.flags
-      let info = policyFileAddRule(filePath, ruleBytes, mergeFlag).valueOr:
+      let rule = ?c.parsePolicyRuleFromCli(2)
+      let merge = c.flag("merge-into-existing")
+      var lock = ?lockTarget(filePath)
+      defer:
+        lock.release()
+      let info = policyFileAddRule(filePath, rule.bytes, merge).valueOr:
         return err(fail(ExitUsage, error))
-      let verb = if mergeFlag: "merged into" else: "added to"
+      let (j, shown) = ruleShown(rule, info.joined.map(encodeCbor))
+      j["file"] = %filePath
+      j["format"] = %($info.fileKind)
+      j["rules"] = %info.ruleCount
+      j["merged"] = %info.joined.isSome
+      let verb = if info.joined.isSome: "merged into " else: "added to "
       ok(
         standaloneDone(
           "policy add-rule",
-          %*{
-            "file": filePath,
-            "format": $info.fileKind,
-            "rules": info.ruleCount,
-            "merged": mergeFlag,
-          },
-          "policy rule " & verb & " " & filePath & " (" & $info.ruleCount & " rule(s))",
+          j,
+          "policy rule " & verb & filePath & " (" & $info.ruleCount & " rule(s))" & shown,
         )
       )
     of "remove-rule":
@@ -4541,9 +4767,13 @@ startup-only / offline-only settings (require logosd restart):
       if idxOpt.isSome:
         if idxOpt.get > uint64(high(uint32)):
           return err(usage("--index out of range"))
+        ?c.indexAlone()
         idx32 = Opt.some(uint32(idxOpt.get))
       else:
-        ruleOpt = Opt.some(?c.parsePolicyRuleFromCli(2))
+        ruleOpt = Opt.some((?c.parsePolicyRuleFromCli(2)).bytes)
+      var lock = ?lockTarget(filePath)
+      defer:
+        lock.release()
       let info = policyFileRemoveRule(filePath, idx32, ruleOpt).valueOr:
         return err(fail(ExitUsage, error))
       ok(
@@ -4604,23 +4834,12 @@ startup-only / offline-only settings (require logosd restart):
     else:
       err(usage("unknown offline policy command " & sub))
 
-  proc parseBoolOptVal(c: Cli, name: string): Result[Opt[bool], Fail] =
-    let v = c.opt(name)
-    if v.isNone:
-      return ok(Opt.none(bool))
-    case v.get.toLowerAscii
-    of "true", "1", "yes", "on":
-      ok(Opt.some(true))
-    of "false", "0", "no", "off":
-      ok(Opt.some(false))
-    else:
-      err(usage("--" & name & " takes true or false"))
-
   proc parseHostGroupFromCli(c: Cli, nameIdx: int): Result[LcnDcHostGroup, Fail] =
-    if c.args.len > nameIdx and c.args[nameIdx].startsWith("@"):
-      let raw = ?readValue(c.args[nameIdx])
-      let g = LcnDcHostGroup.decode(raw).valueOr:
+    let file = ?c.groupFile(nameIdx)
+    if file.isSome:
+      let g = LcnDcHostGroup.decode(file.get[1]).valueOr:
         return err(fail(ExitUsage, "invalid host group file: " & error))
+      ?sameGroup(file.get[0], g.name)
       return ok(g)
     let name = ?c.arg(nameIdx, "GROUP_NAME")
     var members: seq[LcnAppHostGroupMember]
@@ -4672,8 +4891,15 @@ startup-only / offline-only settings (require logosd restart):
         )
       controlsOpt = Opt.some(ctrls)
     var recOpt = Opt.none(LcnDcGroupRecovery)
-    let recMode = c.firstOpt("recovery-mode", "restart-policy")
-    if recMode.isSome:
+    let recMode = ?c.firstOpt("recovery-mode", "restart-policy")
+    if recMode.isNone:
+      for name in [
+        "settle-ms", "crash-window-ms", "max-group-restarts", "quarantine-after",
+        "backoff-initial-ms", "backoff-max-ms",
+      ]:
+        if c.opt(name).isSome:
+          return err(usage("--" & name & " has no effect without --recovery-mode"))
+    else:
       let modeChoice =
         case recMode.get
         of "bootstrap-only":
@@ -4692,39 +4918,21 @@ startup-only / offline-only settings (require logosd restart):
           LcnDcGroupRecoveryModeChoice(kind: LcnDcGroupRecoveryModeChoiceKind.Disabled)
         else:
           return err(usage("unknown --recovery-mode " & recMode.get))
-      let settle = ?c.uintOpt("settle-ms")
-      let crashWin = ?c.uintOpt("crash-window-ms")
-      let maxR = ?c.uintOpt("max-group-restarts")
-      let quar = ?c.uintOpt("quarantine-after")
-      let bInit = ?c.uintOpt("backoff-initial-ms")
-      let bMax = ?c.uintOpt("backoff-max-ms")
+      let settle = ?c.uint32Opt("settle-ms")
+      let crashWin = ?c.uint32Opt("crash-window-ms")
+      let maxR = ?c.uint32Opt("max-group-restarts")
+      let quar = ?c.uint32Opt("quarantine-after")
+      let bInit = ?c.uint32Opt("backoff-initial-ms")
+      let bMax = ?c.uint32Opt("backoff-max-ms")
       recOpt = Opt.some(
         LcnDcGroupRecovery(
           mode: modeChoice,
-          settle_ms: settle.map(
-            proc(x: uint64): uint32 =
-              uint32(x)
-          ),
-          crash_window_ms: crashWin.map(
-            proc(x: uint64): uint32 =
-              uint32(x)
-          ),
-          max_group_restarts: maxR.map(
-            proc(x: uint64): uint32 =
-              uint32(x)
-          ),
-          quarantine_after: quar.map(
-            proc(x: uint64): uint32 =
-              uint32(x)
-          ),
-          backoff_initial_ms: bInit.map(
-            proc(x: uint64): uint32 =
-              uint32(x)
-          ),
-          backoff_max_ms: bMax.map(
-            proc(x: uint64): uint32 =
-              uint32(x)
-          ),
+          settle_ms: settle,
+          crash_window_ms: crashWin,
+          max_group_restarts: maxR,
+          quarantine_after: quar,
+          backoff_initial_ms: bInit,
+          backoff_max_ms: bMax,
         )
       )
     ok(
@@ -4735,14 +4943,84 @@ startup-only / offline-only settings (require logosd restart):
         bootstrap_member: c.opt("bootstrap-member"),
         members: members,
         allow_solo_fallback:
-          (if "allow-solo-fallback" in c.flags: Opt.some(true)
+          (if c.flag("allow-solo-fallback"): Opt.some(true)
           else: Opt.none(bool)),
         allow_runtime_admission:
-          (if "allow-runtime-admission" in c.flags: Opt.some(true)
+          (if c.flag("allow-runtime-admission"): Opt.some(true)
           else: Opt.none(bool)),
         recovery: recOpt,
       )
     )
+
+  type ConfigEdit = proc(
+    dc: LcnDaemonConfig, standalone: bool
+  ): Result[(LcnDaemonConfig, seq[byte]), string]
+    ## A change of a daemon-config; `standalone`: of a file, not of a session's
+
+  proc editConfig(
+      c: Cli,
+      s: Session,
+      command: string,
+      about: JsonNode,
+      said: string,
+      edit: ConfigEdit,
+      after: proc(dc: LcnDaemonConfig): seq[string] = nil,
+  ): Result[Done, Fail] =
+    ## One change of `--file FILE`, or of the session's daemon-config: read,
+    ## changed, checked and written under the session's lock. `after`: what the
+    ## operator should know of the result.
+    let file = c.opt("file")
+    var j = about
+    var notes: seq[string]
+    var text = said
+    if file.isSome:
+      let path = file.get.strip(trailing = false, chars = {'@'})
+      if path.endsWith(".diag"):
+        return err(
+          usage(
+            path & " would be overwritten with CBOR, which a .diag file cannot hold: " &
+              "edit a .cbor file"
+          )
+        )
+      var lock = ?lockTarget(path)
+      defer:
+        lock.release()
+      let raw = readCborOrDiagFile(path).valueOr:
+        return err(fail(ExitUsage, error))
+      let dc = decodeDaemonConfig(raw).valueOr:
+        return err(fail(ExitUsage, error))
+      let (next, bytes) = edit(dc, true).valueOr:
+        return err(fail(ExitUsage, error))
+      discard validateDaemonConfigStandalone(bytes).valueOr:
+        return err(fail(ExitUsage, error))
+      writeAtomicFile(path, bytes).isOkOr:
+        return err(fail(ExitUsage, error))
+      j["file"] = %path
+      text.add(" in " & path)
+      if after != nil:
+        notes = after(next)
+    else:
+      var lock = ?locked(s)
+      defer:
+        lock.release()
+      let (dc, _) = readDaemonConfig(s).valueOr:
+        return err(fail(ExitUsage, error))
+      let (next, bytes) = edit(dc, false).valueOr:
+        return err(fail(ExitUsage, error))
+      discard ?check(s, bytes)
+      writeAtomic(s.dir, DaemonConfigName, bytes).isOkOr:
+        return err(fail(ExitUsage, error))
+      text.add("; it applies at the next start")
+      if after != nil:
+        notes = after(next)
+    if notes.len > 0:
+      j["notes"] = %notes
+      for n in notes:
+        text.add("\nnote: " & n)
+    if file.isSome:
+      ok(standaloneDone(command, j, text))
+    else:
+      ok(s.offline(command, j, text))
 
   proc cmdDaemonConfig(c: Cli, s: Session): Result[Done, Fail] =
     let sub = ?c.arg(2, "a daemon config command")
@@ -4750,31 +5028,21 @@ startup-only / offline-only settings (require logosd restart):
     of "init":
       let outPath = c.opt("out").valueOr:
         return err(usage("daemon config init requires --out FILE.cbor"))
-      let startMs = ?c.uintOpt("startup-deadline-ms")
-      let stopMs = ?c.uintOpt("stop-deadline-ms")
-      let graceMs = ?c.uintOpt("shutdown-grace-ms")
+      let startMs = ?c.uint32Opt("startup-deadline-ms")
+      let stopMs = ?c.uint32Opt("stop-deadline-ms")
+      let graceMs = ?c.uint32Opt("shutdown-grace-ms")
       let (dc, bytes) = initDaemonConfig(
         runtimeId = c.opt("runtime-id"),
         policySource = c.opt("policy-source").get(DefaultPolicySource),
-        allowAll = "allow-all" in c.flags,
+        allowAll = c.flag("allow-all"),
         permissionsProfile = c.opt("permissions-profile"),
         moduleHost = c.opt("module-host"),
-        startupDeadlineMs = startMs.map(
-          proc(x: uint64): uint32 =
-            uint32(x)
-        ),
-        stopDeadlineMs = stopMs.map(
-          proc(x: uint64): uint32 =
-            uint32(x)
-        ),
-        shutdownGraceMs = graceMs.map(
-          proc(x: uint64): uint32 =
-            uint32(x)
-        ),
+        startupDeadlineMs = startMs,
+        stopDeadlineMs = stopMs,
+        shutdownGraceMs = graceMs,
       ).valueOr:
         return err(fail(ExitUsage, error))
-      writeAtomicFile(outPath, bytes).isOkOr:
-        return err(fail(ExitUsage, error))
+      ?writeTarget(outPath, bytes, fresh = true)
       ok(
         standaloneDone(
           "daemon config init",
@@ -4801,23 +5069,19 @@ startup-only / offline-only settings (require logosd restart):
         return err(fail(ExitUsage, "base config: " & error))
       let overlayDc = decodeDaemonConfig(overlayBytes).valueOr:
         return err(fail(ExitUsage, "overlay config: " & error))
-      let startMs = ?c.uintOpt("startup-deadline-ms")
+      let startMs = ?c.uint32Opt("startup-deadline-ms")
       let mSpec = MergeConfigSpec(
-        modules: c.parseCsvOpt("modules"),
-        hostPrograms: c.parseCsvOpt("host-program"),
+        modules: ?c.listOpt("modules"),
+        hostPrograms: ?c.listOpt("host-program"),
         moduleHost: c.opt("module-host"),
-        startupDeadlineMs: startMs.map(
-          proc(x: uint64): uint32 =
-            uint32(x)
-        ),
-        excludePolicySubjects: c.parseCsvOpt("exclude-policy-subjects"),
-        autoStart: "auto-start" in c.flags,
+        startupDeadlineMs: startMs,
+        excludePolicySubjects: ?c.listOpt("exclude-policy-subjects"),
+        autoStart: c.flag("auto-start"),
         widenIssuer: c.opt("widen-issuer"),
       )
-      let (merged, bytes) = mergeDaemonConfigs(baseDc, overlayDc, mSpec).valueOr:
+      let (merged, bytes, notes) = mergeDaemonConfigs(baseDc, overlayDc, mSpec).valueOr:
         return err(fail(ExitUsage, error))
-      writeAtomicFile(outPath, bytes).isOkOr:
-        return err(fail(ExitUsage, error))
+      ?writeTarget(outPath, bytes)
       let modCount = merged.modules.get(@[]).len
       let ruleCount =
         if merged.policy.kind == LcnDcPolicyKind.Capability_authority:
@@ -4828,10 +5092,14 @@ startup-only / offline-only settings (require logosd restart):
         standaloneDone(
           "daemon config merge",
           %*{
-            "out": outPath, "modules": modCount, "rules": ruleCount, "bytes": bytes.len
+            "out": outPath,
+            "modules": modCount,
+            "rules": ruleCount,
+            "bytes": bytes.len,
+            "notes": notes,
           },
           "written " & outPath & " (" & $modCount & " module(s), " & $ruleCount &
-            " policy rule(s))",
+            " policy rule(s))" & notes.mapIt("\nnote: " & it).join,
         )
       )
     of "diff":
@@ -4872,90 +5140,43 @@ startup-only / offline-only settings (require logosd restart):
         )
       )
     of "set-runtime":
-      let fileOpt = c.opt("file")
-      let startMs = ?c.uintOpt("startup-deadline-ms")
-      let stopMs = ?c.uintOpt("stop-deadline-ms")
-      let graceMs = ?c.uintOpt("shutdown-grace-ms")
-      let applyMs = ?c.uintOpt("apply-deadline-ms")
-      let depthOpt = ?c.uintOpt("max-payload-depth")
+      let startMs = ?c.uint32Opt("startup-deadline-ms")
+      let stopMs = ?c.uint32Opt("stop-deadline-ms")
+      let graceMs = ?c.uint32Opt("shutdown-grace-ms")
+      let applyMs = ?c.uint32Opt("apply-deadline-ms")
+      let depthOpt = ?c.uint16Opt("max-payload-depth")
       var addProgs: seq[LcnAppHostProgram]
       for ps in c.optAll("add-host-program"):
         let hp = parseHostProgramSpec(ps).valueOr:
           return err(fail(ExitUsage, error))
         addProgs.add(hp)
-      let allowCoreDumpsOpt = ?c.parseBoolOptVal("allow-core-dumps")
-      let reqHostAssignOpt = ?c.parseBoolOptVal("require-host-assignment")
+      let allowCoreDumpsOpt = ?c.boolOpt("allow-core-dumps")
+      let reqHostAssignOpt = ?c.boolOpt("require-host-assignment")
       let rSpec = RuntimeEditSpec(
         runtimeId: c.opt("runtime-id"),
-        startupDeadlineMs: startMs.map(
-          proc(x: uint64): uint32 =
-            uint32(x)
-        ),
-        stopDeadlineMs: stopMs.map(
-          proc(x: uint64): uint32 =
-            uint32(x)
-        ),
-        shutdownGraceMs: graceMs.map(
-          proc(x: uint64): uint32 =
-            uint32(x)
-        ),
-        applyDeadlineMs: applyMs.map(
-          proc(x: uint64): uint32 =
-            uint32(x)
-        ),
-        maxPayloadDepth: depthOpt.map(
-          proc(x: uint64): uint16 =
-            uint16(x)
-        ),
+        startupDeadlineMs: startMs,
+        stopDeadlineMs: stopMs,
+        shutdownGraceMs: graceMs,
+        applyDeadlineMs: applyMs,
+        maxPayloadDepth: depthOpt,
         moduleHost: c.opt("module-host"),
         remoteProgram: c.opt("remote-program"),
         allowCoreDumps: allowCoreDumpsOpt,
         requireHostAssignment: reqHostAssignOpt,
         addHostPrograms: addProgs,
-        removeHostPrograms: c.parseCsvOpt("remove-host-program"),
+        removeHostPrograms: ?c.listOpt("remove-host-program"),
       )
-      if fileOpt.isSome:
-        let targetPath =
-          if fileOpt.get.startsWith("@"):
-            fileOpt.get[1 .. ^1]
-          else:
-            fileOpt.get
-        let raw = readCborOrDiagFile(targetPath).valueOr:
-          return err(fail(ExitUsage, error))
-        let dc = decodeDaemonConfig(raw).valueOr:
-          return err(fail(ExitUsage, error))
-        let (_, bytes) = editRuntimeConfig(dc, rSpec, allowRuntimeIdChange = true).valueOr:
-          return err(fail(ExitUsage, error))
-        discard validateDaemonConfigStandalone(bytes).valueOr:
-          return err(fail(ExitUsage, error))
-        writeAtomicFile(targetPath, bytes).isOkOr:
-          return err(fail(ExitUsage, error))
-        return ok(
-          standaloneDone(
-            "daemon config set-runtime",
-            %*{"file": targetPath, "written": true},
-            "updated runtime settings in " & targetPath,
-          )
-        )
-      var lock = ?locked(s)
-      defer:
-        lock.release()
-      let (dc, _) = readDaemonConfig(s).valueOr:
-        return err(fail(ExitUsage, error))
-      let (_, bytes) = editRuntimeConfig(dc, rSpec, allowRuntimeIdChange = false).valueOr:
-        return err(fail(ExitUsage, error))
-      discard ?check(s, bytes)
-      writeAtomic(s.dir, DaemonConfigName, bytes).isOkOr:
-        return err(fail(ExitUsage, error))
-      ok(
-        s.offline(
-          "daemon config set-runtime",
-          %*{"written": true},
-          "written; it applies at the next start",
-        )
+      c.editConfig(
+        s,
+        "daemon config set-runtime",
+        %*{"written": true},
+        "updated the runtime settings",
+        proc(
+            dc: LcnDaemonConfig, standalone: bool
+        ): Result[(LcnDaemonConfig, seq[byte]), string] =
+          editRuntimeConfig(dc, rSpec, allowRuntimeIdChange = standalone),
       )
     of "add-module":
-      let fileOpt = c.opt("file")
       let inst = c.opt("instance").valueOr:
         return err(usage("daemon config add-module requires --instance ID"))
       let modName = c.opt("module").valueOr:
@@ -4988,182 +5209,60 @@ startup-only / offline-only settings (require logosd restart):
         stateAssignment: c.opt("state-assignment"),
         placement: c.opt("placement").get("process"),
         hostProgram: c.opt("host-program"),
-        autoStart: "auto-start" in c.flags,
-        afterInstances: c.parseCsvOpt("after"),
+        autoStart: c.flag("auto-start"),
+        afterInstances: ?c.listOpt("after"),
         permissions: appPerms,
       )
-      if fileOpt.isSome:
-        let targetPath =
-          if fileOpt.get.startsWith("@"):
-            fileOpt.get[1 .. ^1]
-          else:
-            fileOpt.get
-        let raw = readCborOrDiagFile(targetPath).valueOr:
-          return err(fail(ExitUsage, error))
-        let dc = decodeDaemonConfig(raw).valueOr:
-          return err(fail(ExitUsage, error))
-        let (_, bytes) = addModuleToConfig(dc, mSpec).valueOr:
-          return err(fail(ExitUsage, error))
-        discard validateDaemonConfigStandalone(bytes).valueOr:
-          return err(fail(ExitUsage, error))
-        writeAtomicFile(targetPath, bytes).isOkOr:
-          return err(fail(ExitUsage, error))
-        return ok(
-          standaloneDone(
-            "daemon config add-module",
-            %*{"file": targetPath, "instance": inst, "module": modName},
-            "added module instance " & inst & " (" & modName & ") to " & targetPath,
-          )
-        )
-      var lock = ?locked(s)
-      defer:
-        lock.release()
-      let (dc, _) = readDaemonConfig(s).valueOr:
-        return err(fail(ExitUsage, error))
-      let (_, bytes) = addModuleToConfig(dc, mSpec).valueOr:
-        return err(fail(ExitUsage, error))
-      discard ?check(s, bytes)
-      writeAtomic(s.dir, DaemonConfigName, bytes).isOkOr:
-        return err(fail(ExitUsage, error))
-      ok(
-        s.offline(
-          "daemon config add-module",
-          %*{"instance": inst, "module": modName},
-          "added module instance " & inst & "; it applies at the next start",
-        )
+      c.editConfig(
+        s,
+        "daemon config add-module",
+        %*{"instance": inst, "module": modName},
+        "added module instance " & inst & " (" & modName & ")",
+        proc(
+            dc: LcnDaemonConfig, standalone: bool
+        ): Result[(LcnDaemonConfig, seq[byte]), string] =
+          addModuleToConfig(dc, mSpec),
+        after = proc(dc: LcnDaemonConfig): seq[string] =
+          dc.notListed(inst, contractSpec),
       )
     of "remove-module":
-      let fileOpt = c.opt("file")
-      let inst =
-        if c.opt("instance").isSome:
-          c.opt("instance").get
-        else:
-          ?c.arg(3, "INSTANCE")
-      if fileOpt.isSome:
-        let targetPath =
-          if fileOpt.get.startsWith("@"):
-            fileOpt.get[1 .. ^1]
-          else:
-            fileOpt.get
-        let raw = readCborOrDiagFile(targetPath).valueOr:
-          return err(fail(ExitUsage, error))
-        let dc = decodeDaemonConfig(raw).valueOr:
-          return err(fail(ExitUsage, error))
-        let (_, bytes) = removeModuleFromConfig(dc, inst).valueOr:
-          return err(fail(ExitUsage, error))
-        discard validateDaemonConfigStandalone(bytes).valueOr:
-          return err(fail(ExitUsage, error))
-        writeAtomicFile(targetPath, bytes).isOkOr:
-          return err(fail(ExitUsage, error))
-        return ok(
-          standaloneDone(
-            "daemon config remove-module",
-            %*{"file": targetPath, "instance": inst},
-            "removed module instance " & inst & " from " & targetPath,
-          )
-        )
-      var lock = ?locked(s)
-      defer:
-        lock.release()
-      let (dc, _) = readDaemonConfig(s).valueOr:
-        return err(fail(ExitUsage, error))
-      let (_, bytes) = removeModuleFromConfig(dc, inst).valueOr:
-        return err(fail(ExitUsage, error))
-      discard ?check(s, bytes)
-      writeAtomic(s.dir, DaemonConfigName, bytes).isOkOr:
-        return err(fail(ExitUsage, error))
-      ok(
-        s.offline(
-          "daemon config remove-module",
-          %*{"instance": inst},
-          "removed module instance " & inst & "; it applies at the next start",
-        )
+      let inst = ?c.wordOrOption(3, "instance", "INSTANCE")
+      c.editConfig(
+        s,
+        "daemon config remove-module",
+        %*{"instance": inst},
+        "removed module instance " & inst,
+        proc(
+            dc: LcnDaemonConfig, standalone: bool
+        ): Result[(LcnDaemonConfig, seq[byte]), string] =
+          removeModuleFromConfig(dc, inst),
+        after = proc(dc: LcnDaemonConfig): seq[string] =
+          for x in dc.leftOf(inst):
+            result.add("still names " & inst & ", " & x),
       )
     of "add-group":
-      let fileOpt = c.opt("file")
       let grp = ?c.parseHostGroupFromCli(3)
-      if fileOpt.isSome:
-        let targetPath =
-          if fileOpt.get.startsWith("@"):
-            fileOpt.get[1 .. ^1]
-          else:
-            fileOpt.get
-        let raw = readCborOrDiagFile(targetPath).valueOr:
-          return err(fail(ExitUsage, error))
-        let dc = decodeDaemonConfig(raw).valueOr:
-          return err(fail(ExitUsage, error))
-        let (_, bytes) = addGroupToConfig(dc, grp).valueOr:
-          return err(fail(ExitUsage, error))
-        discard validateDaemonConfigStandalone(bytes).valueOr:
-          return err(fail(ExitUsage, error))
-        writeAtomicFile(targetPath, bytes).isOkOr:
-          return err(fail(ExitUsage, error))
-        return ok(
-          standaloneDone(
-            "daemon config add-group",
-            %*{"file": targetPath, "group": grp.name},
-            "added host group " & grp.name & " to " & targetPath,
-          )
-        )
-      var lock = ?locked(s)
-      defer:
-        lock.release()
-      let (dc, _) = readDaemonConfig(s).valueOr:
-        return err(fail(ExitUsage, error))
-      let (_, bytes) = addGroupToConfig(dc, grp).valueOr:
-        return err(fail(ExitUsage, error))
-      discard ?check(s, bytes)
-      writeAtomic(s.dir, DaemonConfigName, bytes).isOkOr:
-        return err(fail(ExitUsage, error))
-      ok(
-        s.offline(
-          "daemon config add-group",
-          %*{"group": grp.name},
-          "added host group " & grp.name & "; it applies at the next start",
-        )
+      c.editConfig(
+        s,
+        "daemon config add-group",
+        %*{"group": grp.name},
+        "added host group " & grp.name,
+        proc(
+            dc: LcnDaemonConfig, standalone: bool
+        ): Result[(LcnDaemonConfig, seq[byte]), string] =
+          addGroupToConfig(dc, grp),
       )
     of "remove-group":
-      let fileOpt = c.opt("file")
       let grpName = ?c.arg(3, "GROUP")
-      if fileOpt.isSome:
-        let targetPath =
-          if fileOpt.get.startsWith("@"):
-            fileOpt.get[1 .. ^1]
-          else:
-            fileOpt.get
-        let raw = readCborOrDiagFile(targetPath).valueOr:
-          return err(fail(ExitUsage, error))
-        let dc = decodeDaemonConfig(raw).valueOr:
-          return err(fail(ExitUsage, error))
-        let (_, bytes) = removeGroupFromConfig(dc, grpName).valueOr:
-          return err(fail(ExitUsage, error))
-        discard validateDaemonConfigStandalone(bytes).valueOr:
-          return err(fail(ExitUsage, error))
-        writeAtomicFile(targetPath, bytes).isOkOr:
-          return err(fail(ExitUsage, error))
-        return ok(
-          standaloneDone(
-            "daemon config remove-group",
-            %*{"file": targetPath, "group": grpName},
-            "removed host group " & grpName & " from " & targetPath,
-          )
-        )
-      var lock = ?locked(s)
-      defer:
-        lock.release()
-      let (dc, _) = readDaemonConfig(s).valueOr:
-        return err(fail(ExitUsage, error))
-      let (_, bytes) = removeGroupFromConfig(dc, grpName).valueOr:
-        return err(fail(ExitUsage, error))
-      discard ?check(s, bytes)
-      writeAtomic(s.dir, DaemonConfigName, bytes).isOkOr:
-        return err(fail(ExitUsage, error))
-      ok(
-        s.offline(
-          "daemon config remove-group",
-          %*{"group": grpName},
-          "removed host group " & grpName & "; it applies at the next start",
-        )
+      c.editConfig(
+        s,
+        "daemon config remove-group",
+        %*{"group": grpName},
+        "removed host group " & grpName,
+        proc(
+            dc: LcnDaemonConfig, standalone: bool
+        ): Result[(LcnDaemonConfig, seq[byte]), string] =
+          removeGroupFromConfig(dc, grpName),
       )
     of "get":
       let (_, bytes) = readDaemonConfig(s).valueOr:
@@ -5200,11 +5299,15 @@ startup-only / offline-only settings (require logosd restart):
       if s.dir.len == 0 or not dirExists(s.dir):
         discard validateDaemonConfigStandalone(bytes).valueOr:
           return err(fail(ExitUsage, error))
+        let dc = decodeDaemonConfig(bytes).valueOr:
+          return err(fail(ExitUsage, error))
+        let open = notCheckedStandalone(dc)
         return ok(
           standaloneDone(
             "daemon config check",
-            %*{"valid": true},
-            "the daemon-config passes logosd's checks",
+            %*{"valid": true, "not_checked": open},
+            "the daemon-config passes the checks that need no session; not checked:\n- " &
+              open.join("\n- "),
           )
         )
       discard ?check(s, bytes)
@@ -5244,8 +5347,7 @@ startup-only / offline-only settings (require logosd restart):
       )
     of "module-config":
       let instance = ?c.arg(3, "INSTANCE")
-      let fileOpt = c.opt("file")
-      let removeFlag = "remove" in c.flags
+      let removeFlag = c.flag("remove")
       let hasJson = c.opt("value-json").isSome or c.opt("json-file").isSome
       let hasPatch = c.opt("patch-json").isSome or c.optAll("set").len > 0
       let fileArg =
@@ -5259,63 +5361,19 @@ startup-only / offline-only settings (require logosd restart):
             "daemon config module-config requires @FILE, --json, --json-file, --patch-json, --set KEY=VAL, or --remove"
           )
         )
-      if fileOpt.isSome:
-        let targetPath =
-          if fileOpt.get.startsWith("@"):
-            fileOpt.get[1 .. ^1]
-          else:
-            fileOpt.get
-        let raw = readCborOrDiagFile(targetPath).valueOr:
-          return err(fail(ExitUsage, error))
-        let dc = decodeDaemonConfig(raw).valueOr:
-          return err(fail(ExitUsage, error))
-        let (_, bytes) = editModuleConfig(
-          dc,
-          instance,
-          removeFlag,
-          fileArg,
-          c.opt("value-json"),
-          c.opt("json-file"),
-          c.opt("patch-json"),
-          c.optAll("set"),
-        ).valueOr:
-          return err(fail(ExitUsage, error))
-        discard validateDaemonConfigStandalone(bytes).valueOr:
-          return err(fail(ExitUsage, error))
-        writeAtomicFile(targetPath, bytes).isOkOr:
-          return err(fail(ExitUsage, error))
-        return ok(
-          standaloneDone(
-            "daemon config module-config",
-            %*{"file": targetPath, "instance": instance},
-            "updated module-config for " & instance & " in " & targetPath,
-          )
-        )
-      var lock = ?locked(s)
-      defer:
-        lock.release()
-      var (dc, _) = readDaemonConfig(s).valueOr:
-        return err(fail(ExitUsage, error))
-      let (_, bytes) = editModuleConfig(
-        dc,
-        instance,
-        removeFlag,
-        fileArg,
-        c.opt("value-json"),
-        c.opt("json-file"),
-        c.opt("patch-json"),
-        c.optAll("set"),
-      ).valueOr:
-        return err(fail(ExitUsage, error))
-      discard ?check(s, bytes)
-      writeAtomic(s.dir, DaemonConfigName, bytes).isOkOr:
-        return err(fail(ExitUsage, error))
-      ok(
-        s.offline(
-          "daemon config module-config",
-          %*{"instance": instance},
-          "written; it applies at the next start",
-        )
+      let (json, jsonFile) = (c.opt("value-json"), c.opt("json-file"))
+      let (patch, sets) = (c.opt("patch-json"), c.optAll("set"))
+      c.editConfig(
+        s,
+        "daemon config module-config",
+        %*{"instance": instance},
+        (if removeFlag: "removed" else: "updated") & " the configuration of " & instance,
+        proc(
+            dc: LcnDaemonConfig, standalone: bool
+        ): Result[(LcnDaemonConfig, seq[byte]), string] =
+          editModuleConfig(
+            dc, instance, removeFlag, fileArg, json, jsonFile, patch, sets
+          ),
       )
     else:
       err(usage("unknown daemon config command " & sub))
@@ -5536,7 +5594,7 @@ startup-only / offline-only settings (require logosd restart):
           err(usage("trust anchor remove takes no NAME; remove-names removes names"))
       if op != "remove" and names.len == 0:
         return err(usage("trust anchor " & op & " needs at least one NAME"))
-      if "build-only" in c.flags:
+      if c.flag("build-only"):
         let outPath = c.opt("out").valueOr:
           return err(usage("--build-only requires --out FILE.cbor"))
         let baseFile = ?loadBasePackageTrust(c, s)
@@ -5548,7 +5606,7 @@ startup-only / offline-only settings (require logosd restart):
                 kid: kid,
                 public_key: key,
                 packages: names,
-                development: "development" in c.flags,
+                development: c.flag("development"),
               )
             )
           of "remove":
@@ -5562,8 +5620,7 @@ startup-only / offline-only settings (require logosd restart):
         let explicitRev = ?c.uintOpt("revision")
         let (st, bytes) = buildPackageTrustCandidate(baseFile, f, explicitRev).valueOr:
           return err(fail(ExitUsage, error))
-        writeAtomicFile(outPath, bytes).isOkOr:
-          return err(fail(ExitUsage, error))
+        ?writeTarget(outPath, bytes)
         return ok(
           standaloneDone(
             "trust anchor " & op,
@@ -5579,7 +5636,7 @@ startup-only / offline-only settings (require logosd restart):
           )
         )
       # [RDC-F3] Auto-online when logosd is running (unless --offline is set).
-      if "offline" notin c.flags:
+      if not c.flag("offline"):
         let conn = connect(s, c)
         if conn.isOk:
           var cl = conn.get
@@ -5602,7 +5659,7 @@ startup-only / offline-only settings (require logosd restart):
                   kid: kid,
                   public_key: key,
                   packages: names,
-                  development: "development" in c.flags,
+                  development: c.flag("development"),
                 )
               )
             of "remove":
@@ -5671,7 +5728,7 @@ startup-only / offline-only settings (require logosd restart):
               kid: kid,
               public_key: key,
               packages: names,
-              development: "development" in c.flags,
+              development: c.flag("development"),
             )
           )
         of "remove":
@@ -5701,7 +5758,7 @@ startup-only / offline-only settings (require logosd restart):
       let v = ?c.arg(2, "on or off")
       if v notin ["on", "off"]:
         return err(usage("trust development takes on or off"))
-      if "build-only" in c.flags:
+      if c.flag("build-only"):
         let outPath = c.opt("out").valueOr:
           return err(usage("--build-only requires --out FILE.cbor"))
         let baseFile = ?loadBasePackageTrust(c, s)
@@ -5710,8 +5767,7 @@ startup-only / offline-only settings (require logosd restart):
           baseFile, baseFile.withDevelopment(v == "on"), explicitRev
         ).valueOr:
           return err(fail(ExitUsage, error))
-        writeAtomicFile(outPath, bytes).isOkOr:
-          return err(fail(ExitUsage, error))
+        ?writeTarget(outPath, bytes)
         return ok(
           standaloneDone(
             "trust development",
@@ -6095,11 +6151,10 @@ startup-only / offline-only settings (require logosd restart):
         revision = revOpt.get,
         anchorSpec = c.opt("anchor"),
         spkiSpecs = c.optAll("spki"),
-        revoked = "revoked" in c.flags,
+        revoked = c.flag("revoked"),
       ).valueOr:
         return err(fail(ExitUsage, error))
-      writeAtomicFile(outPath, built.bytes).isOkOr:
-        return err(fail(ExitUsage, error))
+      ?writeTarget(outPath, built.bytes)
       let j =
         %*{"out": outPath, "record": recordJson(built.record), "bytes": built.bytes.len}
       let kindWord = if built.record.active: "active" else: "revoked"
@@ -6118,7 +6173,7 @@ startup-only / offline-only settings (require logosd restart):
         let path = ?c.arg(4, "the anchor's DER certificate file")
         let der = ?readDer(path)
         let id = (?c.idOpt).get(anchorIdOf(der))
-        if "build-only" in c.flags:
+        if c.flag("build-only"):
           let outPath = c.opt("out").valueOr:
             return err(usage("--build-only requires --out FILE.cbor"))
           let baseFile = ?loadBaseRemoteTrust(c, s, requireExisting = false)
@@ -6129,8 +6184,7 @@ startup-only / offline-only settings (require logosd restart):
           let explicitRev = ?c.uintOpt("revision")
           let (st, bytes) = buildRemoteTrustCandidate(baseFile, nextFile, explicitRev).valueOr:
             return err(fail(ExitUsage, error))
-          writeAtomicFile(outPath, bytes).isOkOr:
-            return err(fail(ExitUsage, error))
+          ?writeTarget(outPath, bytes)
           return ok(
             standaloneDone(
               "remote trust anchor add",
@@ -6145,7 +6199,7 @@ startup-only / offline-only settings (require logosd restart):
                 ", anchor " & lowerHex(id) & ")",
             )
           )
-        if "offline" notin c.flags:
+        if not c.flag("offline"):
           let conn = connect(s, c)
           if conn.isOk:
             var cl = conn.get
@@ -6221,7 +6275,7 @@ startup-only / offline-only settings (require logosd restart):
       of "remove":
         let id = (?c.idOpt).valueOr:
           return err(usage("remote trust anchor remove needs --id HEX"))
-        if "build-only" in c.flags:
+        if c.flag("build-only"):
           let outPath = c.opt("out").valueOr:
             return err(usage("--build-only requires --out FILE.cbor"))
           let baseFile = ?loadBaseRemoteTrust(c, s, requireExisting = true)
@@ -6230,8 +6284,7 @@ startup-only / offline-only settings (require logosd restart):
           let explicitRev = ?c.uintOpt("revision")
           let (st, bytes) = buildRemoteTrustCandidate(baseFile, nextFile, explicitRev).valueOr:
             return err(fail(ExitUsage, error))
-          writeAtomicFile(outPath, bytes).isOkOr:
-            return err(fail(ExitUsage, error))
+          ?writeTarget(outPath, bytes)
           return ok(
             standaloneDone(
               "remote trust anchor remove",
@@ -6246,7 +6299,7 @@ startup-only / offline-only settings (require logosd restart):
                 ", removed anchor " & lowerHex(id) & ")",
             )
           )
-        if "offline" notin c.flags:
+        if not c.flag("offline"):
           let conn = connect(s, c)
           if conn.isOk:
             var cl = conn.get
@@ -6326,7 +6379,7 @@ startup-only / offline-only settings (require logosd restart):
         let rec = Enrollment.decode(bytes).valueOr:
           return
             err(fail(ExitUsage, spec[1 .. ^1] & " is not a trust_record: " & error))
-        if "build-only" in c.flags:
+        if c.flag("build-only"):
           let outPath = c.opt("out").valueOr:
             return err(usage("--build-only requires --out FILE.cbor"))
           let baseFile = ?loadBaseRemoteTrust(c, s, requireExisting = false)
@@ -6337,8 +6390,7 @@ startup-only / offline-only settings (require logosd restart):
             baseFile, nextFile, explicitRev
           ).valueOr:
             return err(fail(ExitUsage, error))
-          writeAtomicFile(outPath, outBytes).isOkOr:
-            return err(fail(ExitUsage, error))
+          ?writeTarget(outPath, outBytes)
           return ok(
             standaloneDone(
               "remote trust enroll add",
@@ -6353,7 +6405,7 @@ startup-only / offline-only settings (require logosd restart):
                 ", " & $keyOf(rec) & ")",
             )
           )
-        if "offline" notin c.flags:
+        if not c.flag("offline"):
           let conn = connect(s, c)
           if conn.isOk:
             var cl = conn.get
@@ -6424,7 +6476,7 @@ startup-only / offline-only settings (require logosd restart):
       of "revoke":
         let runtime = ?c.arg(4, "the Runtime id")
         let profile = profileArg(c.opt("profile").get(TlsTcpProfile))
-        if "build-only" in c.flags:
+        if c.flag("build-only"):
           let outPath = c.opt("out").valueOr:
             return err(usage("--build-only requires --out FILE.cbor"))
           let baseFile = ?loadBaseRemoteTrust(c, s, requireExisting = true)
@@ -6435,8 +6487,7 @@ startup-only / offline-only settings (require logosd restart):
             baseFile, nextFile, explicitRev
           ).valueOr:
             return err(fail(ExitUsage, error))
-          writeAtomicFile(outPath, outBytes).isOkOr:
-            return err(fail(ExitUsage, error))
+          ?writeTarget(outPath, outBytes)
           return ok(
             standaloneDone(
               "remote trust enroll revoke",
@@ -6452,7 +6503,7 @@ startup-only / offline-only settings (require logosd restart):
                 ", revoked " & runtime & ")",
             )
           )
-        if "offline" notin c.flags:
+        if not c.flag("offline"):
           let conn = connect(s, c)
           if conn.isOk:
             var cl = conn.get
@@ -6610,7 +6661,7 @@ startup-only / offline-only settings (require logosd restart):
                 TlsOpenTcpProfile & " peers",
             )
           )
-      if "build-only" in c.flags:
+      if c.flag("build-only"):
         let outPath = c.opt("out").valueOr:
           return err(usage("--build-only requires --out FILE.cbor"))
         let baseFile = ?loadBaseRemoteTrust(c, s, requireExisting = false)
@@ -6619,8 +6670,7 @@ startup-only / offline-only settings (require logosd restart):
         let explicitRev = ?c.uintOpt("revision")
         let (st, outBytes) = buildRemoteTrustCandidate(baseFile, nextFile, explicitRev).valueOr:
           return err(fail(ExitUsage, error))
-        writeAtomicFile(outPath, outBytes).isOkOr:
-          return err(fail(ExitUsage, error))
+        ?writeTarget(outPath, outBytes)
         return ok(
           standaloneDone(
             "remote trust import",
@@ -6636,7 +6686,7 @@ startup-only / offline-only settings (require logosd restart):
               ", imported " & $keyOf(peer.enrollment) & ")",
           )
         )
-      if "offline" notin c.flags:
+      if not c.flag("offline"):
         let conn = connect(s, c)
         if conn.isOk:
           var cl = conn.get
@@ -6945,7 +6995,7 @@ startup-only / offline-only settings (require logosd restart):
           table(["LISTENER", "PROVIDER", "OFF", "SINCE", "BY"], rows)
       ok(s.offline("remote exposure list", %*{"entries": a}, text))
     of "reset":
-      let all = "all" in c.flags
+      let all = c.flag("all")
       let listener = c.opt("listener")
       let provider = c.opt("provider")
       if all == listener.isSome or (all and provider.isSome):
@@ -7165,7 +7215,7 @@ startup-only / offline-only settings (require logosd restart):
       for m in dc.modules.get(@[]):
         if m.state_assignment.isSome:
           configured.add(m.state_assignment.get)
-      if "yes" notin c.flags:
+      if not c.flag("yes"):
         if not isTerminal(0):
           return
             err(fail(ExitUsage, "state purge deletes module state for good: add --yes"))
@@ -7267,54 +7317,24 @@ startup-only / offline-only settings (require logosd restart):
   # Main --------------------------------------------------------------------------------
 
   proc parse(): Result[Cli, Fail] =
+    ## [G1382] The command line, held to the command's row in `ctloptions.Rows`.
     var c = Cli(timeoutMs: DefaultTimeoutMs)
-    let rawParams = commandLineParams()
-    var normParams = newSeqOfCap[string](rawParams.len)
-    var seenValueJsonCmd = false
-    var i = 0
-    while i < rawParams.len:
-      let tok = rawParams[i]
-      if tok in ["stage", "encode-config", "module-config", "encode"]:
-        seenValueJsonCmd = true
-      if seenValueJsonCmd and tok == "--json" and i + 1 < rawParams.len and (
-        rawParams[i + 1].startsWith("{") or rawParams[i + 1].startsWith("[") or
-        rawParams[i + 1].startsWith("\"")
-      ):
-        normParams.add("--value-json")
-        normParams.add(rawParams[i + 1])
-        inc(i, 2)
-        continue
-      elif seenValueJsonCmd and tok.startsWith("--json="):
-        normParams.add("--value-json=" & tok[7 .. ^1])
-        inc(i)
-        continue
-      normParams.add(tok)
-      inc(i)
-    var p = initOptParser(normParams, longNoVal = @NoValue)
-    while true:
-      p.next()
-      case p.kind
-      of cmdEnd:
-        break
-      of cmdLongOption, cmdShortOption:
-        if p.key in NoValue:
-          c.flags.incl(p.key)
-        elif p.val.len == 0:
-          return err(usage("--" & p.key & " takes a value"))
-        else:
-          c.opts.mgetOrPut(p.key, @[]).add(p.val)
-      of cmdArgument:
-        c.args.add(p.key)
-    if "json" in c.flags and "text" in c.flags:
-      return err(usage("--json and --text exclude each other"))
+    let line = parseLine(commandLineParams()).valueOr:
+      return err(usage(error))
+    c.path = line.path
+    c.row = line.row
+    c.line = line
+    c.args = line.words
+    c.opts = line.opts
+    c.flags = line.flags
+    new(c.read)
     c.json = "json" in c.flags or ("text" notin c.flags and not isTerminal(1))
-    let sd = c.opt("session-dir")
-    if sd.isSome:
-      c.sessionFlag = sd.get
+    for dir in c.opts.getOrDefault("session-dir"):
+      c.sessionFlag = dir
     # [G560] A duration, as `--for` takes: a bare number is milliseconds.
-    let t = c.opt("timeout")
-    if t.isSome:
-      c.timeoutMs = int(?durationMs("timeout", t.get, 3_600_000'u64))
+    for t in c.opts.getOrDefault("timeout"):
+      c.timeoutMs = int(?durationMs("timeout", t, 3_600_000'u64))
+      c.timeoutGiven = true
     ok(c)
 
   # [IMPL] Every result and failure line through `terminalSafe`, as lcn_call's
@@ -7398,28 +7418,28 @@ startup-only / offline-only settings (require logosd restart):
     if c.args.len < 2 or c.args[0] != "daemon" or c.args[1] != "start":
       settleCoreDumps(allow = false).isOkOr:
         say("logosctl: " & error)
-    if "version" in c.flags or (c.args.len > 0 and c.args[0] == "version"):
+    if c.flag("version") or (c.args.len > 0 and c.args[0] == "version"):
       show("logosctl " & lcnVersion)
       return ExitOk
-    if "help" in c.flags or c.args.len == 0:
+    if c.flag("help") or c.args.len == 0:
       show(Usage)
-      return (if c.args.len == 0 and "help" notin c.flags: ExitUsage else: ExitOk)
+      return (if c.args.len == 0 and not c.flag("help"): ExitUsage else: ExitOk)
     let command = c.args.join(" ")
     # Truly standalone builder commands do not require an initialized session or $HOME.
     let isStandalone =
       c.args[0] == "schema" or
       (c.args[0] == "permissions" and c.args.len > 1 and c.args[1] == "encode") or (
         c.args[0] == "policy" and
-        (c.opt("file").isSome or (c.args.len > 1 and c.args[1] == "init"))
+        (c.given("file") or (c.args.len > 1 and c.args[1] == "init"))
       ) or (
         c.args[0] == "daemon" and c.args.len > 2 and c.args[1] == "config" and (
-          c.args[2] in ["init", "merge", "diff"] or c.opt("file").isSome or
+          c.args[2] in ["init", "merge", "diff"] or c.given("file") or
           (c.args[2] == "check" and c.args.len > 3)
         )
       ) or (
         c.args[0] == "remote" and c.args.len > 2 and c.args[1] == "trust" and
         c.args[2] == "build-record"
-      ) or ("build-only" in c.flags and c.args[0] in ["trust", "remote"])
+      ) or (c.given("build-only") and c.args[0] in ["trust", "remote"])
     let s =
       if isStandalone:
         let sr = resolveSession(c.sessionFlag)
@@ -7436,7 +7456,7 @@ startup-only / offline-only settings (require logosd restart):
         (c.args[0] == "audit" and c.args.len > 1 and c.args[1] == "query"):
       if c.args[0] == "package" and c.args.len == 4 and c.args[1] in [
         "remove", "update"
-      ] and "even-if-held" notin c.flags:
+      ] and not c.flag("even-if-held"):
         let g = guardHeld(c, s)
         if g.isErr:
           c.emitFail(command, "unknown", g.error)
@@ -7446,6 +7466,7 @@ startup-only / offline-only settings (require logosd restart):
         if r.error.exit != ExitInterrupted:
           c.emitFail(command, "unknown", r.error)
         return r.error.exit
+      c.settled()
       return r.get
     let r =
       case c.args[0]
@@ -7469,7 +7490,7 @@ startup-only / offline-only settings (require logosd restart):
       of "catalog":
         online(c, s)
       of "policy":
-        if c.opt("file").isSome or (c.args.len > 1 and c.args[1] == "init"):
+        if c.given("file") or (c.args.len > 1 and c.args[1] == "init"):
           cmdPolicyOffline(c)
         else:
           online(c, s)
@@ -7482,7 +7503,7 @@ startup-only / offline-only settings (require logosd restart):
       of "pin":
         cmdPin(c, s)
       of "group":
-        if c.args.len > 1 and c.args[1] == "remove" and "offline" in c.flags:
+        if c.args.len > 1 and c.args[1] == "remove" and c.flag("offline"):
           cmdGroupRemoveOffline(c, s)
         else:
           online(c, s)
@@ -7509,6 +7530,7 @@ startup-only / offline-only settings (require logosd restart):
           "unknown"
       c.emitFail(command, deployment, r.error)
       return r.error.exit
+    c.settled()
     c.emit(r.get)
     ExitOk
 

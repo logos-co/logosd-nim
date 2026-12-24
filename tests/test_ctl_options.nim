@@ -1,0 +1,1079 @@
+## `logosctl` writes exactly what was typed, or refuses (G1382 to G1392): the
+## program itself, called with the argument lists that wrote something wider
+## before, and the bytes of each rule it writes.
+##
+## 1. The option table (`logos_daemon/ctloptions.nim`): each command refuses what
+##    it does not read, and `logosctl.nim` reads no name the table lacks.
+## 2. The rules of `policy add-rule`: subjects, targets, extended contracts,
+##    Runtime Control, starts with their permissions, merges.
+## 3. Permission limits: "no limit" is the word `any`.
+## 4. Files: a session's lock, existing files, links and temporary files.
+## 5. `daemon config`: numbers, merges, what a check leaves open.
+
+import std/[json, os, sequtils, sets, strutils, tables]
+when defined(posix):
+  import std/posix
+import unittest2
+import results
+import logos_sdk_common/base/hex
+import logos_sdk_common/cbor
+import logos_sdk_common/codegen/describe
+import logos_sdk_common/iface/accept
+import logos_core/durable
+import
+  ../logos_daemon/
+    [builders, config, ctlhelpers, ctloptions, daemon_config_types, session]
+import support/[ctlfixture, daemonbuild, daemonproc]
+
+const LogosctlSource = staticRead("../logosctl.nim")
+
+type World = object
+  dir: string ## the contract files, and what the case writes
+
+proc open(): World =
+  World(dir: makeTestFixtureDir())
+
+proc close(w: World) =
+  removeDir(w.dir)
+
+proc `/`(w: World, name: string): string =
+  w.dir / name
+
+proc run(w: World, args: varargs[string]): Ran =
+  ## The program, with a session directory that is not there: no argument list
+  ## here may make it. A bare file name of the case, `@` before it or not, is
+  ## given with its directory.
+  var full = @["--session-dir", w / "session"]
+  for a in args:
+    let at = if a.startsWith("@"): "@" else: ""
+    let name = a[at.len .. ^1]
+    if name.len > 0 and DirSep notin name and fileExists(w / name):
+      full.add(at & w / name)
+    else:
+      full.add(a)
+  runOnce(logosctlProgram(), full, w.dir, timeoutMs = 120_000)
+
+proc said(r: Ran): string =
+  r.stdout & r.stderr
+
+proc ok(w: World, args: varargs[string]): JsonNode =
+  let r = w.run(@["--json"] & @args)
+  if r.code != 0:
+    checkpoint(@args.join(" ") & ": " & r.said)
+  doAssert r.code == 0, @args.join(" ") & ": " & r.said
+  parseJson(r.stdout)["result"]
+
+proc newPolicy(w: World, name = "p.cbor"): string =
+  result = w / name
+  removeFile(result)
+  discard w.ok("policy", "init", "--out", result)
+
+proc rules(path: string): seq[CborValue] =
+  decodeCbor(policyFileShow(path).expect("policy file").rulesCbor).expect("rules").items
+
+proc ruleOf(w: World, args: varargs[string]): string =
+  ## The rule `policy add-rule` writes for `args`, in diagnostic notation.
+  let p = w.newPolicy()
+  discard w.ok(@["policy", "add-rule", "--file", p] & @args)
+  let rs = rules(p)
+  doAssert rs.len == 1
+  toDiag(rs[0])
+
+proc diag(text: string): string =
+  ## `text` as the policy's canonical bytes have it.
+  let v = parseDiag(text).valueOr:
+    raiseAssert error & ": " & text
+  toDiag(decodeCbor(encodeCbor(canonicalPolicyCbor(v))).expect("cbor"))
+
+proc refuses(w: World, part: string, args: varargs[string]): bool =
+  ## Whether `args` end with exit code 1, `part` in the message, and every file
+  ## of the case as it was.
+  proc files(): Table[string, string] =
+    for p in walkDirRec(w.dir):
+      let name = p.relativePath(w.dir)
+      if not name.startsWith("run"):
+        result[name] = readFile(p)
+
+  let before = files()
+  let r = w.run(args)
+  result =
+    r.code == 1 and part in r.said and files() == before and not dirExists(
+      w / "session"
+    )
+  if not result:
+    checkpoint(@args.join(" ") & ": exit " & $r.code & ", " & r.said.substr(0, 400))
+
+proc root(w: World, file: string): string =
+  toHex(inspectSchemaRoots(w / file).expect("roots").primary.get.root).toLowerAscii
+
+proc commitment(rootHex: string): string =
+  toDiag(commitmentCbor(hex.fromHex(rootHex).expect("hex")))
+
+# 1. The option table --------------------------------------------------------------
+
+proc typed(r: Row): seq[string] =
+  r.paths[0].splitWhitespace()
+
+proc value(name: string): string =
+  "--" & name & "=x"
+
+suite "ctl_options.table: a command reads what its row names, and nothing else (G1382)":
+  test "[G1382] every command refuses an unknown option, a word too many, a value twice and a value on a flag":
+    for r in Rows:
+      let own = r.typed
+      check parseLine(own & @["--no-such-option", "x"]).isErr
+      check parseLine(own & @["--no-such-option"]).isErr
+      if r.words < 1000:
+        check parseLine(own & newSeqWith(r.words + 1, "w")).isErr
+      for x in r.one:
+        check parseLine(own & @[value(x), value(x)]).isErr
+        check parseLine(own & @["--" & x]).isErr
+        check parseLine(own & @["--" & x, "--json"]).isErr
+      for x in r.flags:
+        check parseLine(own & @["--" & x & "=false"]).isErr
+        check parseLine(own & @["--" & x & ":no"]).isErr
+      for x in optionNames():
+        if not r.reads(x):
+          let given =
+            if parseLine(@["--" & x]).isOk:
+              "--" & x
+            else:
+              value(x)
+          check parseLine(own & @[given]).isErr
+
+  test "[G1382] a file replaces the options: none is read beside it":
+    for r in Rows:
+      if r.file < 0:
+        continue
+      let line = r.typed & newSeqWith(r.file, "w") & @["@f.cbor"]
+      check parseLine(line).isOk
+      for x in r.one & r.many:
+        if x notin r.beside and x notin ["index"]:
+          check parseLine(line & @[value(x)]).isErr
+      for x in r.flags:
+        if x notin r.beside:
+          check parseLine(line & @["--" & x]).isErr
+
+  test "[G1382] a rule reads the options of its kind and of its scope's kind alone":
+    let add = parseLine(["policy", "add-rule"]).expect("policy add-rule").row
+    const Own = ["file", "merge-into-existing"]
+    for kind in RuleRows:
+      let scopes =
+        if "scope" in kind.one:
+          ScopeRows.mapIt(it.path)
+        else:
+          @[""]
+      for scope in scopes:
+        for x in add.one & add.many & add.flags:
+          if x in Own or x in ["scope", "kind", "effect"]:
+            continue
+          var reads = kind.reads(x)
+          for s in ScopeRows:
+            if s.path == scope and s.reads(x):
+              reads = true
+          let arg =
+            if x in add.flags:
+              "--" & x
+            else:
+              value(x)
+          let line = parseLine(["policy", "add-rule", arg]).expect(x)
+          let held = line.holdsRule(kind.path, scope, Own)
+          if reads:
+            check held.isOk or "has no effect without" in held.error
+          else:
+            check held.isErr
+
+  test "[G1382] logosctl.nim reads no option the table lacks, and the table names none that it does not read":
+    let known = optionNames().toHashSet
+    var read: HashSet[string]
+    for getter in [
+      "opt", "optAll", "flag", "listOpt", "uintOpt", "uint32Opt", "uint16Opt",
+      "boolOpt", "durationOpt", "firstOpt", "parseSignerList", "given",
+    ]:
+      for start in ["c." & getter & "(\""]:
+        var at = LogosctlSource.find(start)
+        while at >= 0:
+          let close = LogosctlSource.find(')', at)
+          let quoted = LogosctlSource[at + start.len - 1 ..< close].split('"')
+          for i in countup(1, quoted.high, 2):
+            read.incl(quoted[i])
+          at = LogosctlSource.find(start, close)
+    check read.len > 150
+    for x in read:
+      checkpoint(x)
+      check x in known
+    for x in known:
+      checkpoint(x)
+      check "\"" & x & "\"" in LogosctlSource
+
+  test "[G1382] the usage text names every option of the table, and no other":
+    # Second names of an option, which the text leaves out.
+    const Second = [
+      "code", "effect", "max-file-size-bytes", "max-memory-bytes", "restart-policy",
+      "validity-ms", "value-json",
+    ]
+    let at = LogosctlSource.find("\"\"\"usage: logosctl")
+    let text = LogosctlSource[at ..< LogosctlSource.find("\"\"\"", at + 3)]
+    var named: HashSet[string]
+    for part in text.split("--")[1 .. ^1]:
+      var n = 0
+      while n < part.len and part[n] in {'a' .. 'z', '-'}:
+        inc n
+      named.incl(part[0 ..< n])
+    let known = optionNames().toHashSet
+    for x in named:
+      checkpoint(x)
+      check x in known
+    for x in known:
+      if x notin Second:
+        checkpoint(x)
+        check x in named
+
+  test "[G1382] every command of the program refuses an unknown option and a word too many, and makes nothing":
+    let w = open()
+    defer:
+      w.close()
+    for r in Rows:
+      check w.refuses(
+        "unknown option --no-such-option", r.typed & @["--no-such-option=x"]
+      )
+    for args in [
+      @["status", "w"],
+      @["module", "ls", "w"],
+      @["grant", "issue", "w"],
+      @["policy", "init", "w"],
+      @["trust", "evidence-keys", "rotate", "w"],
+    ]:
+      check w.refuses("does not read the word", args)
+    check w.refuses("unknown command", "no-such-command")
+    check w.refuses("unknown policy command", "policy", "no-such-command")
+
+# 2. Rules --------------------------------------------------------------------------
+
+suite "ctl_options.rules: the rule holds what was typed":
+  setup:
+    let w = open()
+  teardown:
+    w.close()
+
+  test "[G1382] mistyped options, flags with a value and stray words write no rule":
+    let p = w.newPolicy()
+    let add = @["policy", "add-rule", "--file", p]
+    let base = add & @["--subject-instance", "ui", "--contract", "@acme_mod.lcnbd"]
+    check w.refuses(
+      "unknown option --subject-instances",
+      add &
+        @[
+          "--subject-instances", "ui", "--contract", "@acme_mod.lcnbd", "--providers",
+          "acme", "--methods", "balance", "--action", "call",
+        ],
+    )
+    check w.refuses(
+      "unknown option --include-extend",
+      base &
+        @[
+          "--provider", "acme", "--action", "call", "--include-extend", "--method",
+          "acme_mod.balance",
+        ],
+    )
+    check w.refuses(
+      "takes no value", base & @["--action", "call", "--include-extends=false"]
+    )
+    check w.refuses(
+      "does not read --target-instance",
+      base & @["--action", "call", "--target-instance", "acme"],
+    )
+    check w.refuses(
+      "does not read --provider",
+      add &
+        @[
+          "--subject-instance", "o", "--scope", "module-execution", "--target-instance",
+          "a", "--action", "start", "--provider", "acme",
+        ],
+    )
+    check w.refuses("does not read --ttl", base & @["--action", "call", "--ttl", "60s"])
+    check w.refuses(
+      "does not read --deny-code",
+      base & @["--action", "call", "--deny-code", "target-denied"],
+    )
+    check w.refuses(
+      "has no effect without --include-extends",
+      base & @["--action", "call", "--extends", "extends.cddl"],
+    )
+    check w.refuses(
+      "empty value",
+      add &
+        @[
+          "--subject-instance", ",", "--contract", "@acme_mod.lcnbd", "--action", "call"
+        ],
+    )
+    check w.refuses(
+      "is given twice", base & @["--contract", "@iface.cddl", "--action", "call"]
+    )
+    check w.refuses(
+      "a rule is @RULE or options", add & @["ui", "--subject-any", "--action", "call"]
+    )
+
+  test "[G1382] nothing is read beside @RULE, and an index stands alone":
+    let p = w.newPolicy()
+    writeFile(
+      w / "r.diag",
+      """{"kind": "inspect", "subject": {"instances": ["a"]}, "policy_changes": true}""",
+    )
+    check w.refuses(
+      "has no effect beside", "policy", "add-rule", "--file", p, "@r.diag",
+      "--subject-instance", "b",
+    )
+    discard w.ok("policy", "add-rule", "--file", p, "@r.diag")
+    check w.refuses(
+      "is given twice", "policy", "remove-rule", "--file", p, "--index", "0", "--index",
+      "1",
+    )
+    check w.refuses(
+      "names the rule", "policy", "remove-rule", "--file", p, "--index", "0",
+      "--subject-instance", "a",
+    )
+    check w.refuses(
+      "has no effect beside", "policy", "remove-rule", "--file", p, "--index", "0",
+      "@r.diag",
+    )
+    # The last rule of a policy file can go too: `policy init` writes none.
+    check w.ok("policy", "remove-rule", "--file", p, "--index", "0")["rules"].getInt == 0
+    check rules(p).len == 0
+
+  test "[G1384] everyone, every module and no longest validity are words":
+    let p = w.newPolicy()
+    let add = @["policy", "add-rule", "--file", p]
+    let access =
+      @["--contract", "@iface.cddl", "--provider", "acme", "--action", "call"]
+    check w.refuses("say whom the rule is for", add & access)
+    check w.refuses(
+      "stands alone", add & access & @["--subject-any", "--subject-instance", "ui"]
+    )
+    check w.refuses(
+      "say what may be started",
+      add &
+        @["--subject-instance", "o", "--scope", "module-execution", "--action", "start"],
+    )
+    let issue = add & @["--kind", "issue", "--subject-instance", "lcn_call"] & access
+    check w.refuses("say who may get the grant", issue & @["--ttl", "60s"])
+    check w.refuses("say how long a grant may last", issue & @["--recipient-any"])
+    check w.refuses(
+      "does not read --target-instance", issue & @["--target-instance", "b"]
+    )
+    check w.refuses(
+      "say whose grants",
+      add & @["--kind", "inspect", "--subject-instance", "a", "--inspect-grants"],
+    )
+    check w.refuses(
+      "the target is self or issued",
+      add &
+        @["--kind", "revoke", "--subject-instance", "a", "--target-literal", "everyone"],
+    )
+
+    let scope =
+      """[{"kind": "provider-access", "contract": """ & commitment(w.root("iface.cddl")) &
+      """, "actions": ["call"], "providers": {"instances": ["acme"]}}]"""
+    check w.ruleOf(access & @["--subject-any"]) ==
+      diag("""{"kind": "allow", "subject": {}, "scopes": """ & scope & "}")
+    check w.ruleOf(
+      @["--kind", "issue", "--subject-instance", "lcn_call", "--recipient-any"] &
+        @["--ttl", "any"] & access
+    ) ==
+      diag(
+        """{"kind": "issue", "subject": {"instances": ["lcn_call"]}, "targets": {}, "scopes": """ &
+          scope & "}"
+      )
+    check w.ruleOf(
+      @["--kind", "issue", "--subject-instance", "lcn_call", "--recipient-self"] &
+        @["--ttl", "60s"] & access
+    ) ==
+      diag(
+        """{"kind": "issue", "subject": {"instances": ["lcn_call"]}, "targets": "self", "max_validity_ms": 60000, "scopes": """ &
+          scope & "}"
+      )
+
+  test "[G1384] an issue rule says apart what the scope covers and who may get the grant":
+    check w.ruleOf(
+      "--kind", "issue", "--subject-instance", "o", "--scope", "module-execution",
+      "--action", "start", "--target-instance", "a", "--recipient-any", "--ttl", "60s",
+    ) ==
+      diag(
+        """{"kind": "issue", "subject": {"instances": ["o"]}, "targets": {}, "max_validity_ms": 60000,
+            "scopes": [{"kind": "module-execution", "actions": ["start"], "targets": {"instances": ["a"]}}]}"""
+      )
+
+  test "[G1385] --include-extends holds the names to each extended contract, or refuses":
+    let own = inspectSchemaRoots(w / "acme_mod.lcnbd").expect("roots")
+    proc methodRoot(d: ContractDocRoots, name: string): string =
+      for m in d.methods:
+        if m.name == name:
+          return toHex(m.subtree).toLowerAscii
+      raiseAssert name
+
+    proc scope(d: ContractDocRoots): string =
+      """{"kind": "provider-access", "contract": """ &
+        commitment(toHex(d.root).toLowerAscii) &
+        """, "actions": ["call"], "providers": {"instances": ["acme"]}, "access": {"methods": [h'""" &
+        d.methodRoot("acme_mod.balance") & """']}}"""
+
+    let args = @[
+      "--subject-instance", "wallet", "--contract", "@acme_mod.lcnbd", "--provider",
+      "acme", "--action", "call", "--include-extends",
+    ]
+    check w.ruleOf(args & @["--method", "acme_mod.balance"]) ==
+      diag(
+        """{"kind": "allow", "subject": {"instances": ["wallet"]}, "scopes": [""" &
+          scope(own.primary.get) & ", " & scope(own.extends[0]) & "]}"
+      )
+    # The older contract has no transfer: it would have been allowed whole.
+    let p = w.newPolicy()
+    check w.refuses(
+      "transfer",
+      @["policy", "add-rule", "--file", p] & args & @["--method", "acme_mod.transfer"],
+    )
+
+  test "[G1386] a Runtime Control pattern refuses or allows what its words say":
+    let p = w.newPolicy()
+    let add =
+      @["policy", "add-rule", "--file", p, "--subject-instance", "a", "--scope"] &
+      @["runtime-control"]
+    check w.refuses("--method", add)
+    check w.refuses(
+      "--event", add & @["--method", "list_modules", "--event", "module_state_changed"]
+    )
+    # A deny with both would refuse the event alone.
+    check w.ruleOf(
+      "--kind", "deny", "--subject-instance", "a", "--scope", "runtime-control",
+      "--method", "stop_module", "--event", "module_state_changed",
+    ) ==
+      diag(
+        """{"kind": "deny", "subject": {"instances": ["a"]}, "scopes": [
+            {"kind": "runtime-control", "methods": ["stop_module"]},
+            {"kind": "runtime-control", "methods": [], "events": ["module_state_changed"]}]}"""
+      )
+    check w.ruleOf(
+      "--subject-instance", "a", "--scope", "runtime-control", "--method",
+      "stop_module", "--target-instance", "b",
+    ) ==
+      diag(
+        """{"kind": "allow", "subject": {"instances": ["a"]}, "scopes": [
+            {"kind": "runtime-control", "methods": ["stop_module"], "targets": {"instances": ["b"]}}]}"""
+      )
+
+  test "[G1386] a start and its permissions are one rule, and no rule is merged with one":
+    let start = @[
+      "--subject-instance", "orch", "--scope", "module-execution", "--action", "start"
+    ]
+    let expected = """{"kind": "allow", "subject": {"instances": ["orch"]}, "scopes": [
+          {"kind": "module-execution", "actions": ["start"], "targets": {"instances": ["appA"]}},
+          {"kind": "permission", "permission": "logos-core-nim.host-ambient", "constraints": h'a0'}]}"""
+    check w.ruleOf(
+      start & @["--target-instance", "appA", "--permission", "host-ambient"]
+    ) == diag(expected)
+
+    for kind in ["allow", "issue"]:
+      let more =
+        if kind == "issue":
+          @["--kind", "issue", "--recipient-any", "--ttl", "any"]
+        else:
+          @["--kind", "allow"]
+      let p = w.newPolicy()
+      let add = @["policy", "add-rule", "--file", p, "--merge-into-existing"] & more
+      check w.refuses(
+        "a permission alone",
+        add &
+          @[
+            "--subject-instance", "orch", "--scope", "permission", "--permission",
+            "host-ambient",
+          ],
+      )
+      let one = w.ok(add & start & @["--target-instance", "appA"])
+      check not one["merged"].getBool
+      let two = w.ok(
+        add & start & @["--target-instance", "appB", "--permission", "host-ambient"]
+      )
+      check not two["merged"].getBool
+      check rules(p).len == 2
+      # Nor does an access scope join them; access scopes join each other.
+      let access =
+        @["--subject-instance", "orch", "--contract", "@iface.cddl", "--action"]
+      check not w.ok(add & access & @["call"])["merged"].getBool
+      check rules(p).len == 3
+      let last = w.ok(add & access & @["establish-route"])
+      check last["merged"].getBool
+      check last["merged_rule"]["scopes"].len == 2
+      check rules(p).len == 3
+
+  test "[G1387] the command shows the rule it wrote, in text and in JSON":
+    let p = w.newPolicy()
+    let args = @[
+      "policy", "add-rule", "--file", p, "--subject-instance", "ui", "--contract",
+      "@acme_mod.lcnbd", "--provider", "acme", "--action", "call", "--action",
+      "discover",
+    ]
+    let shown = w.run(@["--text"] & args)
+    check shown.code == 0
+    check toDiag(rules(p)[0]) in shown.stdout
+    check "at every provider" in shown.stdout # [I148] discovery names none
+    let p2 = w.newPolicy("p2.cbor")
+    var again = args
+    again[3] = p2
+    let j = w.ok(again)
+    check j["rule"]["kind"].getStr == "allow"
+    check j["rule"]["scopes"].len == 2
+    check j["notes"].len == 1
+    # Denied so, every provider's discovery would go.
+    check w.refuses("discover", again & @["--kind", "deny"])
+
+  test "[G1388] a contract's roots are computed from the file, never read from it":
+    # A `.lcnbd` whose stored root is another's.
+    let raw = readFile(w / "acme_mod.lcnbd")
+    let own = hex.fromHex(w.root("acme_mod.lcnbd")).expect("hex")
+    var text = newString(own.len)
+    for i, b in own:
+      text[i] = char(b)
+    check text in raw
+    var other = text
+    other[0] = char(ord(other[0]) xor 1)
+    writeFile(w / "other.lcnbd", raw.replace(text, other))
+    let p = w.newPolicy()
+    check w.refuses(
+      "other.lcnbd", "policy", "add-rule", "--file", p, "--subject-instance", "ui",
+      "--contract", "@other.lcnbd", "--action", "call",
+    )
+    check w.refuses("other.lcnbd", "schema", "roots", "other.lcnbd")
+
+  test "[G1382] grant issue holds its options to the scope's kind before it asks logosd":
+    let issue = @["grant", "issue", "--target", "b"]
+    let access = @["--contract", "@acme_mod.lcnbd", "--provider", "acme", "--action"]
+    check w.refuses(
+      "unknown option --methods", issue & access & @["call", "--methods", "balance"]
+    )
+    check w.refuses(
+      "does not read --target-module",
+      issue & access & @["call", "--target-module", "acme_mod"],
+    )
+    check w.refuses(
+      "a grant of a permission alone",
+      issue & @["--scope", "permission", "--permission", "host-ambient"],
+    )
+
+# 3. Permissions --------------------------------------------------------------------
+
+suite "ctl_options.permissions: no limit is the word any (G1383)":
+  setup:
+    let w = open()
+  teardown:
+    w.close()
+
+  test "[G1383] permissions encode refuses what it does not understand":
+    for (part, args) in [
+      ("any", @["net-outbound"]),
+      ("unknown option --ports", @["net-outbound", "--ports", "443"]),
+      ("protocol", @["net-outbound", "--spec", "protocol=tcp;port=443"]),
+      ("any", @["net-outbound", "--spec", ";"]),
+      ("max_procs", @["process-spawn", "--spec", "max_procs=2"]),
+      ("has no limit --paths", @["net-listen", "--paths", "/x", "--max-processes", "3"]),
+      ("any", @["resources"]),
+      ("any", @["resources", "--spec", "{}"]),
+      ("has no limit --paths", @["host-ambient", "--paths", "/only/this"]),
+      ("excludes", @["net-outbound", "--spec", "any", "--tcp-ports", "443"]),
+    ]:
+      check w.refuses(part, @["permissions", "encode"] & args)
+    for name in ["net-listen", "net-outbound", "process-spawn", "resources"]:
+      check w.ok("permissions", "encode", name, "--spec", "any")["diag"].getStr == "{}"
+    for name in ["display", "host-ambient"]:
+      check w.ok("permissions", "encode", name)["diag"].getStr == "{}"
+    check w.ok("permissions", "encode", "net-outbound", "--tcp-ports", "443")["diag"].getStr ==
+      """{"tcp_ports": [443]}"""
+
+  test "[G1383] so do the inline form, the bare name and the policy pattern":
+    discard w.ok(
+      "daemon",
+      "config",
+      "init",
+      "--out",
+      w / "dc.cbor",
+      "--module-host",
+      getAppFilename(),
+      "--permissions-profile",
+      "v3",
+    )
+    let add = @[
+      "daemon",
+      "config",
+      "add-module",
+      "--file",
+      w / "dc.cbor",
+      "--instance",
+      "acme",
+      "--module",
+      "acme_mod",
+      "--lib",
+      w / "libacme_mod.so",
+      "--contract",
+      "@acme_mod.lcnbd",
+    ]
+    check w.refuses("any", add & @["--permission", "net-outbound"])
+    check w.refuses("any", add & @["--permission", "process-spawn"])
+    check w.refuses("protocol", add & @["--net-outbound", "protocol=tcp;port=443"])
+    check w.refuses("/only", add & @["--permission", "host-ambient=/only"])
+    # Understood now, and refused for what it is: this profile enforces none.
+    check w.refuses("is not enforced", add & @["--permission", "net-outbound=any"])
+    # [G1392] What else the description names, and the entry does not.
+    let notes = w.ok(add & @["--permission", "host-ambient"])["notes"]
+    check notes.len == 2
+    for (note, option, file) in [
+      (notes[0].getStr, "--implements", "iface.cddl"),
+      (notes[1].getStr, "--extends", ""),
+    ]:
+      check option in note
+      check file.len == 0 or w.root(file) in note.toLowerAscii
+    let dc = decodeDaemonConfig(readBytesFile(w / "dc.cbor").expect("dc")).expect("dc")
+    let given = dc.permissions.get.initial.get[0].permissions
+    check given.len == 1
+    check given[0].permission == "logos-core-nim.host-ambient"
+    check given[0].constraints == @[0xA0'u8]
+
+    let p = w.newPolicy()
+    let start = @[
+      "--subject-instance", "o", "--scope", "module-execution", "--action", "start",
+      "--target-instance", "a",
+    ]
+    check w.refuses(
+      "any",
+      @["policy", "add-rule", "--file", p] & start & @["--permission", "net-outbound"],
+    )
+    check w.ruleOf(start & @["--permission", "net-outbound=any"]) ==
+      diag(
+        """{"kind": "allow", "subject": {"instances": ["o"]}, "scopes": [
+            {"kind": "module-execution", "actions": ["start"], "targets": {"instances": ["a"]}},
+            {"kind": "permission", "permission": "logos-core-nim.net-outbound"}]}"""
+      )
+
+# 4. Files --------------------------------------------------------------------------
+
+proc bytesOf(path: string): seq[byte] =
+  readBytesFile(path).expect(path)
+
+suite "ctl_options.files: a session's file is under its lock, and no file is lost":
+  setup:
+    let w = open()
+  teardown:
+    w.close()
+
+  test "[G1389] a target in a session's directory needs that session's lock":
+    let dir = w / "held"
+    let r = runOnce(logosctlProgram(), ["--session-dir", dir, "init"], w.dir)
+    check r.code == 0
+    let config = dir / "daemon-config.cbor"
+    let before = bytesOf(config)
+    discard w.newPolicy()
+    let rule =
+      @["policy", "add-rule", "--subject-any", "--contract", "@iface.cddl", "--action"] &
+      @["call"]
+    let commands = @[
+      rule & @["--file", config],
+      @["policy", "remove-rule", "--index", "0", "--file", config],
+      @["daemon", "config", "set-runtime", "--stop-deadline-ms", "5000", "--file"] &
+        @[config],
+      @["daemon", "config", "remove-module", "a", "--file", config],
+      @["policy", "init", "--out", dir / "new.cbor"],
+      @["daemon", "config", "init", "--out", dir / "new.cbor"],
+      @["permissions", "encode", "display", "--out", dir / "run" / "new.cbor"],
+    ]
+    block held:
+      # As logosd holds it, for as long as it runs.
+      var lock = lockSession(Session(dir: dir)).expect("the lock")
+      defer:
+        lock.release()
+      for c in commands:
+        check w.refuses("holds this session", c)
+      when defined(posix):
+        # The same directory by another name.
+        createSymlink(dir, w / "alias")
+        check w.refuses(
+          "holds this session", rule & @["--file", w / "alias" / "daemon-config.cbor"]
+        )
+    check bytesOf(config) == before
+    discard w.ok(commands[0])
+    check bytesOf(config) != before
+
+  test "[G1390] init makes a new file and keeps an old one":
+    let p = w.newPolicy()
+    discard w.ok(
+      "policy", "add-rule", "--file", p, "--subject-any", "--contract", "@iface.cddl",
+      "--action", "call",
+    )
+    check w.refuses("exists", "policy", "init", "--file", p)
+    check w.refuses("exists", "policy", "init", "--out", p)
+    check w.refuses("exists", "daemon", "config", "init", "--out", p)
+    check rules(p).len == 1
+
+  test "[G1390] a .diag file is not overwritten with CBOR":
+    writeFile(w / "p.diag", toDiag(decodeCbor(bytesOf(w.newPolicy())).expect("cbor")))
+    check w.refuses(
+      ".diag",
+      "policy",
+      "add-rule",
+      "--file",
+      w / "p.diag",
+      "--subject-any",
+      "--contract",
+      "@iface.cddl",
+      "--action",
+      "call",
+    )
+    check w.refuses(
+      ".diag",
+      "daemon",
+      "config",
+      "set-runtime",
+      "--file",
+      w / "p.diag",
+      "--stop-deadline-ms",
+      "5000",
+    )
+
+  when defined(posix):
+    test "[G1390] neither a link nor a file prepared beside the target is written to":
+      proc mode(path: string): int =
+        var st: Stat
+        doAssert lstat(cstring(path), st) == 0
+        int(st.st_mode) and 0o7777
+
+      let encode = @["permissions", "encode", "host-ambient", "--out"]
+      writeFile(w / "victim", "kept")
+      createSymlink(w / "victim", w / "u.cbor.tmp")
+      discard w.ok(encode & @[w / "u.cbor"])
+      check readFile(w / "victim") == "kept"
+      check not symlinkExists(w / "u.cbor")
+      writeFile(w / "t.cbor.tmp", "")
+      check chmod(cstring(w / "t.cbor.tmp"), 0o666) == 0
+      discard w.ok(encode & @[w / "t.cbor"])
+      check mode(w / "t.cbor") == 0o600
+      createSymlink(w / "victim", w / "l.cbor")
+      check w.refuses("is a link", encode & @[w / "l.cbor"])
+      check w.refuses("exists", "policy", "init", "--out", w / "l.cbor")
+      # What was there with more rights does not pass them on.
+      writeFile(w / "o.cbor", "old")
+      check chmod(cstring(w / "o.cbor"), 0o644) == 0
+      discard w.ok(encode & @[w / "o.cbor"])
+      check mode(w / "o.cbor") == 0o600
+      for x in walkDir(w.dir):
+        check not (
+          x.path.endsWith(".tmp") and
+          x.path.extractFilename notin ["u.cbor.tmp", "t.cbor.tmp"]
+        )
+
+  test "[G1382] --build-only belongs to the commands that have it":
+    for args in [
+      @["trust", "evidence-keys", "rotate"],
+      @["remote", "trust", "init"],
+      @["remote", "credential", "new"],
+    ]:
+      check w.refuses("--build-only", args & @["--build-only"])
+      check w.refuses("does not read", args & @["--out", w / "c.cbor"])
+    # And what makes a file only there needs the word.
+    check w.refuses(
+      "has no effect without --build-only",
+      "trust",
+      "development",
+      "on",
+      "--out",
+      w / "c.cbor",
+    )
+
+# 5. daemon config ------------------------------------------------------------------
+
+proc moduleSpec(w: World, instance: string): ModuleAddSpec =
+  ModuleAddSpec(
+    instance: instance,
+    module: "acme_mod",
+    libPath: w / "libacme_mod.so",
+    contractSpec: "@" & w / "acme_mod.lcnbd",
+    placement: "process",
+  )
+
+proc config(w: World, name: string, instances: varargs[string]): string =
+  ## A daemon-config with these modules, no rules.
+  var dc = initDaemonConfig(moduleHost = Opt.some(getAppFilename())).expect("init")[0]
+  for x in instances:
+    dc = addModuleToConfig(dc, w.moduleSpec(x)).expect(x)[0]
+  result = w / name
+  writeAtomicFile(result, dc.encode.expect("encode")).expect(name)
+
+proc edit(path: string, change: proc(dc: var LcnDaemonConfig)) =
+  var dc = decodeDaemonConfig(bytesOf(path)).expect("decode")
+  change(dc)
+  writeAtomicFile(path, dc.encode.expect("encode")).expect(path)
+
+proc addRule(path, text: string) =
+  let v = parseDiag(text).expect("diag")
+  discard policyFileAddRule(path, encodeCbor(v)).expect(text)
+
+suite "ctl_options.daemon_config: a merge says what it leaves out, a check what it did not do":
+  setup:
+    let w = open()
+    let scope =
+      """[{"kind": "provider-access", "contract": """ & commitment(w.root("iface.cddl")) &
+      """, "actions": ["call"], "providers": {"instances": ["extra"]}}]"""
+  teardown:
+    w.close()
+
+  proc merge(w: World, base, overlay: string, args: varargs[string]): seq[string] =
+    @[
+      "daemon",
+      "config",
+      "merge",
+      "--base",
+      "@" & base,
+      "--overlay",
+      "@" & overlay,
+      "--out",
+      w / "out.cbor",
+    ] & @args
+
+  proc notes(j: JsonNode): string =
+    for x in j["notes"]:
+      result.add(x.getStr & "\n")
+
+  test "[G1382] a number too large is refused, never cut":
+    let dc = w.config("dc.cbor")
+    for (name, value) in [
+      ("startup-deadline-ms", "4295087296"),
+      ("stop-deadline-ms", "4294977296"),
+      ("shutdown-grace-ms", "4294977296"),
+      ("apply-deadline-ms", "4294977296"),
+      ("max-payload-depth", "65736"),
+    ]:
+      check w.refuses(
+        "is at most",
+        "daemon",
+        "config",
+        "set-runtime",
+        "--file",
+        dc,
+        "--" & name,
+        value,
+      )
+    check w.refuses(
+      "is at most",
+      "daemon",
+      "config",
+      "init",
+      "--out",
+      w / "n.cbor",
+      "--startup-deadline-ms",
+      "4295087296",
+    )
+    let group =
+      @["daemon", "config", "add-group", "--file", dc, "ui", "--member", "acme_mod"]
+    check w.refuses(
+      "is at most",
+      group & @["--recovery-mode", "disabled", "--settle-ms", "4294977296"],
+    )
+    check w.refuses("without --recovery-mode", group & @["--settle-ms", "5"])
+
+  test "[G1382] a number of a JSON value stays a number, or is refused":
+    writeFile(w / "wide.cddl", "acme_mod.wide = { name: uint64 / tstr }\n")
+    proc encoded(value: string): string =
+      discard w.ok(
+        "schema",
+        "encode-config",
+        "--cddl",
+        w / "wide.cddl",
+        "--root",
+        "acme_mod.wide",
+        "--out",
+        w / "wide.cbor",
+        "--json",
+        """{"name": """ & value & "}",
+      )
+      toDiag(decodeCbor(readBytesFile(w / "wide.cbor").expect("file")).expect("cbor"))
+
+    check encoded("9223372036854775808") == """{"name": 9223372036854775808}"""
+    check encoded("18446744073709551615") == """{"name": 18446744073709551615}"""
+    check encoded("\"9223372036854775808\"") == """{"name": "9223372036854775808"}"""
+    check w.refuses(
+      "past 64 bits",
+      "schema",
+      "encode-config",
+      "--cddl",
+      w / "wide.cddl",
+      "--root",
+      "acme_mod.wide",
+      "--out",
+      w / "wide2.cbor",
+      "--json",
+      """{"name": 18446744073709551616}""",
+    )
+
+  test "[G1382] one source of a value, and a switch that is true or false":
+    let dc = w.config("dc.cbor", "acme")
+    check w.refuses(
+      "exclude each other", "daemon", "config", "module-config", "--file", dc, "acme",
+      "--json", """{"port": 1}""", "--set", "port=5",
+    )
+    check w.refuses(
+      "exclude each other",
+      "schema",
+      "encode-config",
+      "--cddl",
+      w / "config.cddl",
+      "--root",
+      "acme_mod.configuration",
+      "--out",
+      w / "c.cbor",
+      "--json",
+      """{"port": 1}""",
+      "--set",
+      "port=5",
+    )
+    check w.refuses(
+      "takes no value",
+      "daemon",
+      "config",
+      "init",
+      "--out",
+      w / "n.cbor",
+      "--allow-all=false",
+    )
+    check w.refuses(
+      "the same", "daemon", "config", "remove-module", "--file", dc, "acme",
+      "--instance", "acme",
+    )
+    writeFile(
+      w / "g.diag",
+      """{"name": "ui", "placement": "process", "members": [{"module": "acme_mod", "signer": h'""" &
+        "ab".repeat(48) & """'}]}""",
+    )
+    let group = @["daemon", "config", "add-group", "--file", dc]
+    check w.refuses("the file's group", group & @["other", "@g.diag"])
+    check w.refuses("takes @FILE", group & @["ui", "other"])
+    check w.ok(group & @["ui", "@g.diag"])["group"].getStr == "ui"
+
+  test "[G1391] a merge refuses one instance id in both files, and takes the modules named":
+    let base = w.config("base.cbor", "storage")
+    let overlay = w.config("overlay.cbor", "storage", "extra")
+    check w.refuses("both files", w.merge(base, overlay))
+    check w.refuses(
+      "does not read --module", w.merge(base, overlay, "--module", "extra")
+    )
+    let j = w.ok(w.merge(base, overlay, "--modules", "extra"))
+    check j["modules"].getInt == 2
+    check "modules not taken: storage" in j.notes
+    # Its rules would hold for the base's module of that name.
+    overlay.addRule(
+      """{"kind": "allow", "subject": {"instances": ["storage"]}, "scopes": """ & scope &
+        "}"
+    )
+    check w.refuses(
+      "would hold for the base's module", w.merge(base, overlay, "--modules", "extra")
+    )
+    discard w.ok(
+      w.merge(
+        base, overlay, "--modules", "extra", "--exclude-policy-subjects", "storage"
+      )
+    )
+
+  test "[G1391] an excluded subject takes no rule from the others":
+    let base = w.config("base.cbor", "storage")
+    let overlay = w.config("overlay.cbor", "extra")
+    overlay.addRule(
+      """{"kind": "deny", "subject": {"instances": ["extra", "lcn_call"]}, "scopes": """ &
+        scope & "}"
+    )
+    overlay.addRule(
+      """{"kind": "allow", "subject": {"instances": ["lcn_call"]}, "scopes": """ & scope &
+        "}"
+    )
+    let j = w.ok(w.merge(base, overlay, "--exclude-policy-subjects", "lcn_call"))
+    let merged = rules(w / "out.cbor").mapIt(toDiag(it))
+    check merged ==
+      @[
+        diag(
+          """{"kind": "deny", "subject": {"instances": ["extra"]}, "scopes": """ & scope &
+            "}"
+        )
+      ]
+    check "without the excluded subjects" in j.notes
+    check "its subject is excluded" in j.notes
+
+  test "[G1391] a base that allows everything does not swallow a deny rule":
+    let base = w.config("base.cbor", "storage")
+    base.edit(
+      proc(dc: var LcnDaemonConfig) =
+        dc.policy = LcnDcPolicy(kind: LcnDcPolicyKind.Allow_all)
+    )
+    let overlay = w.config("overlay.cbor", "extra")
+    overlay.addRule(
+      """{"kind": "allow", "subject": {"instances": ["extra"]}, "scopes": """ & scope &
+        "}"
+    )
+    check "1 policy rule(s) are not taken" in w.ok(w.merge(base, overlay)).notes
+    overlay.addRule(
+      """{"kind": "deny", "subject": {"instances": ["extra"]}, "scopes": """ & scope &
+        "}"
+    )
+    check w.refuses("allow-all", w.merge(base, overlay))
+
+  test "[G1391] --widen-issuer widens the operator's own rule, its limits kept":
+    let base = w.config("base.cbor", "storage")
+    let overlay = w.config("overlay.cbor", "extra")
+    check w.refuses("there are 0", w.merge(base, overlay, "--widen-issuer", "lcn_call"))
+    base.addRule(
+      """{"kind": "issue", "subject": {"instances": ["lcn_call"]}, "targets": {"instances": ["ui"]},
+          "max_validity_ms": 60000, "scopes": """ &
+        scope & "}"
+    )
+    let j = w.ok(w.merge(base, overlay, "--widen-issuer", "lcn_call"))
+    let merged = rules(w / "out.cbor")
+    check merged.len == 1
+    check toDiag(merged[0].lookup("targets").get) == """{"instances": ["ui"]}"""
+    check merged[0].lookup("max_validity_ms").get.getUint64.get == 60_000
+    check merged[0].lookup("scopes").get.items.len > 1
+    check "issue rule widened" in j.notes
+
+  test "[G1391] what a merge does not take, it names":
+    let base = w.config("base.cbor", "storage")
+    let overlay = w.config("overlay.cbor", "extra")
+    overlay.edit(
+      proc(dc: var LcnDaemonConfig) =
+        dc.runtime.stop_deadline_ms = Opt.some(7000'u32)
+        dc.runtime.shutdown_grace_ms = Opt.some(8000'u32)
+        dc.remote = Opt.some(LcnDcRemote(enabled: false))
+    )
+    let j = w.ok(w.merge(base, overlay))
+    check "not taken: runtime.stop_deadline_ms 7000" in j.notes
+    check "not taken: runtime.shutdown_grace_ms 8000" in j.notes
+    check "not taken: remote " in j.notes
+    check "module_host" notin j.notes # the same in both
+
+  test "[G1392] remove-module names what still names the instance":
+    let dc = w.config("dc.cbor", "extra", "storage")
+    dc.addRule(
+      """{"kind": "allow", "subject": {"instances": ["ui"]}, "scopes": """ & scope & "}"
+    )
+    let j = w.ok("daemon", "config", "remove-module", "--file", dc, "extra")
+    check "still names extra, policy rule 0" in j.notes
+    check "notes" notin
+      w.ok("daemon", "config", "remove-module", "--file", dc, "storage")
+
+  test "[G1392] a check without a session says what a start may still refuse":
+    let dc = w.config("dc.cbor", "extra")
+    proc open(w: World, path: string): string =
+      for x in w.ok("daemon", "config", "check", "@" & path)["not_checked"]:
+        result.add(x.getStr & "\n")
+
+    check "trust file" in w.open(dc)
+    check "development switch" notin w.open(dc)
+    check "module_host" notin w.open(dc)
+    dc.edit(
+      proc(dc: var LcnDaemonConfig) =
+        dc.policy = LcnDcPolicy(kind: LcnDcPolicyKind.Allow_all)
+        dc.runtime.module_host = Opt.none(string)
+    )
+    check "development switch" in w.open(dc)
+    check "module_host" in w.open(dc)

@@ -2029,8 +2029,7 @@ when defined(posix) or defined(windows):
       # The flag is for remove and update alone.
       let wrong = c.ctl("package", "list", "--even-if-held")
       checkpoint wrong.stderr
-      check wrong.code == 1 and
-        "--even-if-held is for package remove and update" in wrong.stderr
+      check wrong.code == 1 and "does not read --even-if-held" in wrong.stderr
 
       # [condition 1] With its pin cleared, the instance still holds it.
       check c.ctl("clear-package-pin", "meter_module").code == 0

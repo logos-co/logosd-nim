@@ -10,11 +10,12 @@
 
 {.push raises: [], gcsafe.}
 
-import std/[algorithm, json, sets, strutils, tables]
+import std/[algorithm, json, sequtils, sets, strutils, tables]
 import results
 import logos_sdk_common/base/hex
 import logos_sdk_common/cbor
 from logos_sdk_common/cbor/encode import cmpBytes
+from logos_sdk_common/codegen/describe import readDescription
 import logos_sdk_common/codegen/nimrt
 import logos_sdk_common/commitment
 import logos_sdk_common/contracts/rc_types
@@ -29,8 +30,12 @@ export results
 type ResolvedContract* = object
   named*: string ## "runtime-control" or "capability-authority", else ""
   root*: seq[byte] ## 32-byte schema_root when named == ""
-  methods*: Table[string, seq[byte]] ## bare and qualified name -> 32-byte subtree root
-  events*: Table[string, seq[byte]] ## bare and qualified name -> 32-byte subtree root
+  methods*: Table[string, seq[byte]]
+    ## bare and qualified name -> 32-byte subtree root; empty where two documents
+    ## of one kind declare the bare name
+  events*: Table[string, seq[byte]] ## the same for events
+  extended*: seq[ResolvedContract]
+    ## the earlier contracts the module still provides, each with its own names
 
 func sortDedupCbor*(items: openArray[CborValue]): seq[CborValue] =
   var keyed: seq[(seq[byte], CborValue)]
@@ -79,150 +84,137 @@ func bareOf(name, ns: string): string =
     else:
       name
 
-proc resolveFromLcnbd(path: string): Result[ResolvedContract, string] =
-  var raw: string
-  try:
-    raw = readFile(path)
-  except IOError as e:
-    return err("cannot read " & path & ": " & e.msg)
-  var bytes = newSeq[byte](raw.len)
-  if raw.len > 0:
-    copyMem(addr bytes[0], unsafeAddr raw[0], raw.len)
-  let v = decodeCbor(bytes).valueOr:
-    return err(path & " is not valid CBOR: " & error.msg)
-  if v.kind != ckMap:
-    return err(path & " is not a binding description map")
-  let fmt = v.lookup("format")
-  if fmt.isNone or fmt.get.kind != ckText or fmt.get.text != "logos-binding-description":
-    return err(path & " is not a logos-binding-description (.lcnbd)")
-  let docsOpt = v.lookup("documents")
-  if docsOpt.isNone or docsOpt.get.kind != ckArray or docsOpt.get.items.len == 0:
-    return err(path & " has no documents")
-  var res = ResolvedContract(
-    methods: initTable[string, seq[byte]](), events: initTable[string, seq[byte]]()
-  )
-  for doc in docsOpt.get.items:
-    if doc.kind != ckMap:
-      continue
-    let place = doc.lookup("place")
-    let placeStr = if place.isSome and place.get.kind == ckText: place.get.text else: ""
-    let nsOpt = doc.lookup("namespace")
-    let ns = if nsOpt.isSome and nsOpt.get.kind == ckText: nsOpt.get.text else: ""
-    let rootOpt = doc.lookup("root")
-    if res.root.len == 0 and (placeStr == "primary" or placeStr == "interface") and
-        rootOpt.isSome and rootOpt.get.kind == ckBytes and rootOpt.get.bytes.len == 32:
-      res.root = rootOpt.get.bytes
-    if placeStr in ["primary", "interface", "extends"]:
-      let decls = doc.lookup("declarations")
-      if decls.isSome and decls.get.kind == ckArray:
-        for d in decls.get.items:
-          if d.kind != ckMap:
-            continue
-          let kOpt = d.lookup("kind")
-          let nOpt = d.lookup("name")
-          let sOpt = d.lookup("subtree")
-          if kOpt.isNone or nOpt.isNone or sOpt.isNone:
-            continue
-          if kOpt.get.kind != ckText or nOpt.get.kind != ckText or
-              sOpt.get.kind != ckBytes or sOpt.get.bytes.len != 32:
-            continue
-          let nm = nOpt.get.text
-          let bare = bareOf(nm, ns)
-          if kOpt.get.text == "method":
-            if placeStr != "extends" or nm notin res.methods:
-              res.methods[nm] = sOpt.get.bytes
-            if placeStr != "extends" or bare notin res.methods:
-              res.methods[bare] = sOpt.get.bytes
-          elif kOpt.get.text == "event":
-            let shortNm =
-              if nm.endsWith("_event"):
-                nm[0 ..< nm.len - 6]
-              else:
-                nm
-            let shortBare =
-              if bare.endsWith("_event"):
-                bare[0 ..< bare.len - 6]
-              else:
-                bare
-            for k in [nm, bare, shortNm, shortBare]:
-              if placeStr != "extends" or k notin res.events:
-                res.events[k] = sOpt.get.bytes
-  if res.root.len != 32:
-    return err(path & " does not contain a primary or interface contract root")
-  ok(res)
+func eventNames(name: string): seq[string] =
+  ## An event's name, and without its `_event` ending.
+  result = @[name]
+  if name.endsWith("_event"):
+    result.add(name[0 ..< name.len - "_event".len])
 
-proc resolveFromCddl(
-    path: string,
-    ifacePaths: openArray[string] = @[],
-    suppPaths: openArray[string] = @[],
-): Result[ResolvedContract, string] =
-  var primarySrc: string
-  var ifaces, supp: seq[string]
-  try:
-    primarySrc = readFile(path)
-    for p in ifacePaths:
-      ifaces.add(readFile(p))
-    for p in suppPaths:
-      supp.add(readFile(p))
-  except IOError as e:
-    return err("cannot read CDDL file: " & e.msg)
-  let set = acceptContractSet(primarySrc, ifaces, supp, AcceptOptions(byOwnName: true)).valueOr:
-    return err(path & ": " & error)
-  var res = ResolvedContract(
-    root: @(set.primary.root),
-    methods: initTable[string, seq[byte]](),
-    events: initTable[string, seq[byte]](),
-  )
-  proc addDoc(c: Contract) =
+func addNames(t: var Table[string, seq[byte]], own: Table[string, seq[byte]]) =
+  ## The names of further documents: what is there keeps its name.
+  for name, root in own:
+    if name notin t:
+      t[name] = root
+
+func addName(t: var Table[string, seq[byte]], name: string, root: seq[byte]) =
+  ## Within documents of one kind: a name that means two declarations means
+  ## neither.
+  if t.getOrDefault(name, root) == root:
+    t[name] = root
+  else:
+    t[name] = @[]
+
+proc namesOf(
+    docs: openArray[Contract]
+): (Table[string, seq[byte]], Table[string, seq[byte]]) =
+  for c in docs:
     for d in c.model.declarations:
       let sub = @(declarationRoot(c.model, d))
-      let bare = bareOf(d.name, c.model.namespace)
-      if d.kind == dkMethod:
-        res.methods[d.name] = sub
-        res.methods[bare] = sub
-      elif d.kind == dkEvent:
-        let shortNm =
-          if d.name.endsWith("_event"):
-            d.name[0 ..< d.name.len - 6]
-          else:
-            d.name
-        let shortBare =
-          if bare.endsWith("_event"):
-            bare[0 ..< bare.len - 6]
-          else:
-            bare
-        res.events[d.name] = sub
-        res.events[bare] = sub
-        res.events[shortNm] = sub
-        res.events[shortBare] = sub
+      for name in [d.name, bareOf(d.name, c.model.namespace)]:
+        case d.kind
+        of dkMethod:
+          result[0].addName(name, sub)
+        of dkEvent:
+          for x in eventNames(name):
+            result[1].addName(x, sub)
+        else:
+          discard
 
-  addDoc(set.primary)
-  for ic in set.interfaces:
-    addDoc(ic)
+proc resolvedOf(
+    path: string, primary: Opt[Contract], interfaces, extends: seq[Contract]
+): Result[ResolvedContract, string] =
+  ## The contract a file describes, every root computed from its schema. The
+  ## root is the primary contract's; a module without one provides interfaces,
+  ## and only a single one can be meant.
+  var res: ResolvedContract
+  if primary.isSome:
+    res.root = @(primary.get.root)
+    (res.methods, res.events) = namesOf([primary.get])
+  elif interfaces.len == 1:
+    res.root = @(interfaces[0].root)
+  else:
+    return err(
+      path & " has no contract of its own and " & $interfaces.len &
+        " interfaces: give the one you mean, as its own file or its 64-hex root"
+    )
+  for docs in [interfaces, extends]:
+    let (methods, events) = namesOf(docs)
+    res.methods.addNames(methods)
+    res.events.addNames(events)
+  for c in extends:
+    let (methods, events) = namesOf([c])
+    res.extended.add(
+      ResolvedContract(root: @(c.root), methods: methods, events: events)
+    )
   ok(res)
+
+proc readText(path: string): Result[string, string] =
+  try:
+    ok(readFile(path))
+  except IOError as e:
+    err("cannot read " & path & ": " & e.msg)
+
+proc resolveFromLcnbd(path: string): Result[ResolvedContract, string] =
+  ## [IMPL-DECISION G1388] The roots are computed from the schema the file
+  ## carries (`readDescription`), never taken from the file.
+  let raw = ?readText(path)
+  let (d, _) = readDescription(raw.toOpenArrayByte(0, raw.high)).valueOr:
+    return err(
+      path & ": " & error &
+        ". Describe the module again with this SDK, or give the contract's 64-hex root"
+    )
+  resolvedOf(path, d.primary, d.interfaces, d.extends)
+
+proc resolveFromCddl(
+    path: string, ifacePaths, suppPaths, extPaths: openArray[string]
+): Result[ResolvedContract, string] =
+  let primary = ?readText(path)
+  var ifaces, supp, exts: seq[string]
+  for p in ifacePaths:
+    ifaces.add(?readText(p))
+  for p in suppPaths:
+    supp.add(?readText(p))
+  for p in extPaths:
+    exts.add(?readText(p))
+  let set = acceptContractSet(primary, ifaces, supp, AcceptOptions(byOwnName: true)).valueOr:
+    return err(path & ": " & error)
+  if exts.len == 0:
+    return resolvedOf(path, Opt.some(set.primary), set.interfaces, @[])
+  let b = acceptBinding(
+    set.primary.model.moduleName.get("module"),
+    Opt.some(primary),
+    ifaces,
+    supp,
+    AcceptOptions(byOwnName: true),
+    exts,
+  ).valueOr:
+    return err(path & ": " & error)
+  resolvedOf(path, b.primary, b.interfaces, b.extends)
 
 proc resolveContractSpec*(
     spec: string,
     ifacePaths: openArray[string] = @[],
     suppPaths: openArray[string] = @[],
+    extPaths: openArray[string] = @[],
 ): Result[ResolvedContract, string] =
   ## Resolves `--contract` from `"runtime-control"`, `"capability-authority"`,
-  ## `@FILE.lcnbd`, `@FILE.cddl`, or 64-hex root.
-  if spec == "runtime-control" or spec == "capability-authority":
-    return ok(
-      ResolvedContract(
-        named: spec,
-        methods: initTable[string, seq[byte]](),
-        events: initTable[string, seq[byte]](),
-      )
+  ## `@FILE.lcnbd`, `@FILE.cddl`, or 64-hex root. The further files belong to a
+  ## `.cddl`; the others say all by themselves.
+  let isCddl = spec.startsWith("@") and not spec.endsWith(".lcnbd")
+  if not isCddl and ifacePaths.len + suppPaths.len + extPaths.len > 0:
+    return err(
+      "--interface, --supporting and --extends FILE.cddl belong to --contract " &
+        "@FILE.cddl, not to " & spec
     )
+  if spec == "runtime-control" or spec == "capability-authority":
+    return ok(ResolvedContract(named: spec))
   if spec.startsWith("@"):
     let path = spec[1 .. ^1]
     if path.len == 0:
       return err("--contract @FILE requires a path")
     if path.endsWith(".lcnbd"):
       return resolveFromLcnbd(path)
-    return resolveFromCddl(path, ifacePaths, suppPaths)
+    return resolveFromCddl(path, ifacePaths, suppPaths, extPaths)
   let b = hex.fromHex(spec).valueOr:
     return err(
       "--contract must be @FILE.lcnbd, @FILE.cddl, 64-hex root, runtime-control, or capability-authority: " &
@@ -230,39 +222,36 @@ proc resolveContractSpec*(
     )
   if b.len != 32:
     return err("--contract hex root must be 32 bytes (64 hex characters)")
-  ok(
-    ResolvedContract(
-      root: b,
-      methods: initTable[string, seq[byte]](),
-      events: initTable[string, seq[byte]](),
-    )
+  ok(ResolvedContract(root: b))
+
+proc resolveRoot(
+    what, spec: string, names: Table[string, seq[byte]]
+): Result[seq[byte], string] =
+  if spec in names:
+    let root = names.getOrDefault(spec)
+    if root.len == 0:
+      return err(
+        what & " " & spec & " is declared in several documents of --contract: give " &
+          "its name with the namespace"
+      )
+    return ok(root)
+  let b = hex.fromHex(spec)
+  if b.isOk and b.get.len == 32:
+    return ok(b.get)
+  err(
+    what & " " & spec &
+      " is not a 64-hex root and could not be resolved from --contract (@FILE.lcnbd or @FILE.cddl)"
   )
 
 proc resolveMethodRoot*(
     spec: string, contract: Opt[ResolvedContract]
 ): Result[seq[byte], string] =
-  let b = hex.fromHex(spec)
-  if b.isOk and b.get.len == 32:
-    return ok(b.get)
-  if contract.isSome and spec in contract.get.methods:
-    return ok(contract.get.methods.getOrDefault(spec))
-  err(
-    "method " & spec &
-      " is not a 64-hex root and could not be resolved from --contract (@FILE.lcnbd or @FILE.cddl)"
-  )
+  resolveRoot("method", spec, contract.get(ResolvedContract()).methods)
 
 proc resolveEventRoot*(
     spec: string, contract: Opt[ResolvedContract]
 ): Result[seq[byte], string] =
-  let b = hex.fromHex(spec)
-  if b.isOk and b.get.len == 32:
-    return ok(b.get)
-  if contract.isSome and spec in contract.get.events:
-    return ok(contract.get.events.getOrDefault(spec))
-  err(
-    "event " & spec &
-      " is not a 64-hex root and could not be resolved from --contract (@FILE.lcnbd or @FILE.cddl)"
-  )
+  resolveRoot("event", spec, contract.get(ResolvedContract()).events)
 
 # Network address & export helpers --------------------------------------------
 
@@ -316,6 +305,12 @@ proc jsonToCborGeneric*(j: JsonNode): Result[CborValue, string] =
   of JFloat:
     err("CBOR deterministic values do not accept floating-point numbers")
   of JString:
+    # `std/json` keeps a number past `int64` as a text that it prints unquoted.
+    if not ($j).startsWith("\""):
+      try:
+        return ok(cbor(uint64(parseBiggestUInt(j.str))))
+      except ValueError:
+        return err("the number " & j.str & " is past 64 bits")
     ok(cbor(j.str))
   of JArray:
     var items: seq[CborValue]
@@ -329,17 +324,29 @@ proc jsonToCborGeneric*(j: JsonNode): Result[CborValue, string] =
       entries.add((cbor(k), cv))
     ok(cborMap(entries))
 
-proc parseKvSpec(spec: string): Result[Table[string, string], string] =
+proc parseKvSpec(
+    what, spec: string, known: openArray[string]
+): Result[Table[string, string], string] =
+  ## `KEY=VALUE` pairs parted by `;` or `,`. A key that is not one of `known`, a
+  ## key given twice, and a key without a value are refused: each would leave a
+  ## limit out.
   var t = initTable[string, string]()
-  for rawPart in spec.split(';'):
-    for subPart in rawPart.split(','):
-      let part = subPart.strip()
-      if part.len == 0:
-        continue
-      let eq = part.find('=')
-      if eq <= 0:
-        return err("expected KEY=VALUE in " & spec)
-      t[part[0 ..< eq].strip()] = part[eq + 1 .. ^1].strip()
+  for rawPart in spec.split({';', ','}):
+    let part = rawPart.strip()
+    if part.len == 0:
+      continue
+    let eq = part.find('=')
+    if eq <= 0:
+      return err(what & ": expected KEY=VALUE in " & spec)
+    let key = part[0 ..< eq].strip()
+    let value = part[eq + 1 .. ^1].strip()
+    if key notin known:
+      return err(what & " has no limit " & key & "; it has " & known.join(", "))
+    if value.len == 0:
+      return err(what & ": " & key & " has no value")
+    if key in t:
+      return err(what & ": " & key & " is given twice")
+    t[key] = value
   ok(t)
 
 proc splitListTokens(s: string): seq[string] =
@@ -348,12 +355,36 @@ proc splitListTokens(s: string): seq[string] =
     if t.len > 0:
       result.add(t)
 
+const
+  NoLimit* = "any" ## the word for a permission without a limit
+  Limitable* = [NetListen, NetOutbound, ProcessSpawn, Resources]
+    ## [IMPL-DECISION G1383] The permissions whose empty constraints allow
+    ## everything: they need the word.
+
+func fullPermissionName*(name: string): string =
+  ## The permission's name; the Runtime's own may be given without
+  ## `logos-core-nim.`.
+  const own = [
+    HostAmbient, FsRead, FsWrite, NetListen, NetOutbound, ProcessSpawn, Resources,
+    Display,
+  ]
+  if "logos-core-nim." & name in own:
+    "logos-core-nim." & name
+  else:
+    name
+
+func noLimitText(fullName: string): string =
+  fullName & " without a limit allows everything: write its limits, or " & NoLimit &
+    " if it is to have none"
+
 proc encodeInlinePermission*(
     permName, spec: string
 ): Result[LogosNSRuntimeControlPermissionSetting, string] =
   ## Encodes one inline permission (`host-ambient`, `fs-read`, `fs-write`,
   ## `net-listen`, `net-outbound`, `process-spawn`, `resources`, `display`)
   ## and validates it directly against `logos_core/permissions` (`profileV3`).
+  ## [IMPL-DECISION G1383] What it does not understand it refuses, and a
+  ## permission without a limit needs the word `any`.
   let fullName =
     if permName.startsWith("logos-core-nim."):
       permName
@@ -379,9 +410,17 @@ proc encodeInlinePermission*(
         else:
           entries.add((k, v))
       val = cborMap(entries)
+    if fullName in Limitable and val.kind == ckMap and val.entries.len == 0:
+      return err(noLimitText(fullName))
+  elif fullName in Limitable and trimmed == NoLimit:
+    val = cborMap()
+  elif fullName in Limitable and trimmed.len == 0:
+    return err(noLimitText(fullName))
   else:
     case fullName
     of HostAmbient:
+      if trimmed.len > 0:
+        return err(fullName & " takes no limits, got " & trimmed)
       val = cborMap()
     of FsRead, FsWrite:
       var paths: seq[CborValue]
@@ -393,12 +432,15 @@ proc encodeInlinePermission*(
         return err(fullName & " requires at least one normalized absolute path")
       val = cborMap((cbor("paths"), cborArray(sortDedupCbor(paths))))
     of NetListen, NetOutbound:
-      if trimmed.len == 0 or trimmed == "any":
-        val = cborMap()
-      elif trimmed == "loopback":
+      if trimmed == "loopback":
         val = cborMap((cbor("scope"), cbor("loopback")))
       else:
-        let kv = ?parseKvSpec(trimmed)
+        let kv =
+          ?parseKvSpec(fullName, trimmed, ["protocols", "scope", "tcp_ports", "ports"])
+        if kv.len == 0:
+          return err(noLimitText(fullName))
+        if "tcp_ports" in kv and "ports" in kv:
+          return err(fullName & ": tcp_ports and ports are the same limit: give one")
         var entries: seq[CborEntry]
         if "protocols" in kv:
           var ps: seq[CborValue]
@@ -428,44 +470,38 @@ proc encodeInlinePermission*(
           entries.add((cbor("tcp_ports"), cborArray(sortDedupCbor(ports))))
         val = cborMap(entries)
     of ProcessSpawn:
-      if trimmed.len == 0:
-        val = cborMap()
-      else:
-        var nStr = trimmed
-        if trimmed.contains('='):
-          let kv = ?parseKvSpec(trimmed)
-          nStr =
-            if "max_processes" in kv:
-              kv.getOrDefault("max_processes")
-            elif "max" in kv:
-              kv.getOrDefault("max")
-            else:
-              ""
-        if nStr.len == 0:
-          val = cborMap()
-        else:
-          var n: int
-          try:
-            n = parseInt(nStr)
-          except ValueError:
-            return err(fullName & ": invalid max_processes " & nStr)
-          if n < 1 or n > int(MaxSandboxProcesses):
-            return err(fullName & ": max_processes must be 1.." & $MaxSandboxProcesses)
-          val = cborMap((cbor("max_processes"), cbor(uint64(n))))
+      var nStr = trimmed
+      if trimmed.contains('='):
+        let kv = ?parseKvSpec(fullName, trimmed, ["max_processes", "max"])
+        if kv.len != 1:
+          return err(fullName & ": max_processes and max are the same limit: give one")
+        for v in kv.values:
+          nStr = v
+      var n: int
+      try:
+        n = parseInt(nStr)
+      except ValueError:
+        return err(fullName & ": invalid max_processes " & nStr)
+      if n < 1 or n > int(MaxSandboxProcesses):
+        return err(fullName & ": max_processes must be 1.." & $MaxSandboxProcesses)
+      val = cborMap((cbor("max_processes"), cbor(uint64(n))))
     of Resources:
-      if trimmed.len == 0:
-        val = cborMap()
-      else:
-        let kv = ?parseKvSpec(trimmed)
-        var entries: seq[CborEntry]
-        for k, vStr in kv:
-          var n: uint64
-          try:
-            n = parseBiggestUInt(vStr).uint64
-          except ValueError:
-            return err(fullName & ": " & k & " expects unsigned integer, got " & vStr)
-          entries.add((cbor(k), cbor(n)))
-        val = cborMap(entries)
+      let kv = ?parseKvSpec(
+        fullName,
+        trimmed,
+        ["max_memory_bytes", "max_open_files", "max_file_size_bytes", "max_cpu_seconds"],
+      )
+      if kv.len == 0:
+        return err(noLimitText(fullName))
+      var entries: seq[CborEntry]
+      for k, vStr in kv:
+        var n: uint64
+        try:
+          n = parseBiggestUInt(vStr).uint64
+        except ValueError:
+          return err(fullName & ": " & k & " expects unsigned integer, got " & vStr)
+        entries.add((cbor(k), cbor(n)))
+      val = cborMap(entries)
     of Display:
       if trimmed.len == 0 or trimmed == "default" or trimmed == "base":
         val = cborMap()
@@ -576,6 +612,8 @@ proc encodeInlineModuleConfig*(
   ## directly against the module's configuration schema before staging.
   var val = cborMap()
   if jsonStr.isSome:
+    if patchJsonStr.isSome or setArgs.len > 0:
+      return err("a whole JSON value and --patch-json or --set exclude each other")
     var j: JsonNode
     try:
       j = parseJson(jsonStr.get)
@@ -619,10 +657,15 @@ type
     runtimes*: seq[string]
     admission*: bool
 
+  PermissionBuildSpec* = object
+    permission*: string
+    constraints*: Opt[seq[byte]] ## none: any constraints (a policy pattern alone)
+
   ScopeBuildSpec* = object
     scopeKind*: string
     contract*: Opt[ResolvedContract]
     actions*: seq[string]
+    includeExtends*: bool ## the same for each earlier contract of `contract`
     providers*: SelectorSpec
     targets*: SelectorSpec
     methods*: seq[string]
@@ -641,6 +684,8 @@ type
     validityMs*: Opt[uint64]
     permission*: string
     constraints*: Opt[seq[byte]]
+    permissions*: seq[PermissionBuildSpec]
+      ## beside a module-execution scope: what the start may bring with it
 
 func buildSelectorCbor(s: SelectorSpec): CborValue =
   var entries: seq[CborEntry]
@@ -673,120 +718,230 @@ func buildSelectorCbor(s: SelectorSpec): CborValue =
     entries.add((cbor("admission"), cbor(true)))
   cborMap(entries)
 
-func selectorNonEmpty(s: SelectorSpec): bool =
+func selectorNonEmpty*(s: SelectorSpec): bool =
   s.instances.len > 0 or s.modules.len > 0 or s.packages.len > 0 or s.signers.len > 0 or
     s.runtimes.len > 0 or s.admission
 
-proc buildPolicyScopesCbor*(spec: ScopeBuildSpec): Result[seq[CborValue], string] =
+func textArray(xs: openArray[string]): CborValue =
+  var items: seq[CborValue]
+  for x in xs:
+    items.add(cbor(x))
+  cborArray(sortDedupCbor(items))
+
+proc accessOf(spec: ScopeBuildSpec, byName: bool): Result[seq[CborEntry], string] =
+  ## The method and event lists of a provider-access scope. `byName`: the
+  ## Runtime's own contracts, whose policy patterns name their methods. An option
+  ## for which the scope has no action is refused: it would limit nothing.
+  template needs(option: string, given: bool, action: string) =
+    if given and action notin spec.actions and "establish-route" notin spec.actions and
+        "renew-route" notin spec.actions:
+      return err(
+        option & " limits --action " & action &
+          ", establish-route or renew-route, and none of them is given"
+      )
+
+  needs("--method", spec.methods.len > 0, "call")
+  needs("--publish-event", spec.publishEvents.len > 0, "publish-event")
+  needs("--subscribe-event", spec.subscribeEvents.len > 0, "subscribe-event")
+  var pubEvents = spec.publishEvents
+  var subEvents = spec.subscribeEvents
+  if spec.events.len > 0:
+    if pubEvents.len + subEvents.len > 0:
+      return err(
+        "--event is for the event actions given: beside --publish-event or " &
+          "--subscribe-event, use these two alone"
+      )
+    if "publish-event" in spec.actions:
+      pubEvents = spec.events
+    else:
+      needs("--event", true, "subscribe-event")
+    if "subscribe-event" in spec.actions or "publish-event" notin spec.actions:
+      subEvents = spec.events
+  var entries: seq[CborEntry]
+  template add(key: string, names: seq[string], resolve: untyped) =
+    if names.len > 0:
+      var xs: seq[CborValue]
+      for name in names:
+        xs.add(
+          if byName:
+            cbor(name)
+          else:
+            cbor(?resolve(name, spec.contract))
+        )
+      entries.add((cbor(key), cborArray(sortDedupCbor(xs))))
+
+  add("methods", spec.methods, resolveMethodRoot)
+  add("publish_events", pubEvents, resolveEventRoot)
+  add("subscribe_events", subEvents, resolveEventRoot)
+  ok(entries)
+
+func splitsDiscover*(spec: ScopeBuildSpec): bool =
+  ## [I148] Discovery names no provider, no method and no event: beside any of
+  ## them it stands in a scope of its own, and then for every provider.
+  spec.scopeKind == "provider-access" and "discover" in spec.actions and (
+    selectorNonEmpty(spec.providers) or
+    spec.methods.len + spec.events.len + spec.publishEvents.len +
+    spec.subscribeEvents.len > 0
+  )
+
+proc providerScopes(
+    spec: ScopeBuildSpec,
+    contract: CborValue,
+    providers: Opt[CborValue],
+    access: seq[CborEntry],
+): seq[CborValue] =
+  func scope(actions: seq[string]): seq[CborEntry] =
+    @[
+      (cbor("kind"), cbor("provider-access")),
+      (cbor("contract"), contract),
+      (cbor("actions"), textArray(actions)),
+    ]
+
+  var actions = spec.actions
+  if spec.splitsDiscover:
+    result.add(cborMap(scope(@["discover"])))
+    actions.keepItIf(it != "discover")
+  if actions.len > 0:
+    var entries = scope(actions)
+    if providers.isSome:
+      entries.add((cbor("providers"), providers.get))
+    if access.len > 0:
+      entries.add((cbor("access"), cborMap(access)))
+    result.add(cborMap(entries))
+
+proc extendedSpecs(spec: ScopeBuildSpec): Result[seq[ScopeBuildSpec], string] =
+  ## [IMPL-DECISION G1385] `--include-extends`: the same scope for each earlier
+  ## contract, each method and event looked up in that contract. One that lacks
+  ## a name refuses the whole: without the name the scope would hold every method.
+  let c = spec.contract.get(ResolvedContract())
+  if c.extended.len == 0:
+    return err("--include-extends: the contract extends no earlier one")
+  var specs: seq[ScopeBuildSpec]
+  for e in c.extended:
+    let root = hex.toHex(e.root)
+    proc has(names: seq[string], table: Table[string, seq[byte]]): Opt[string] =
+      for name in names:
+        let r = hex.fromHex(name)
+        var found = table.getOrDefault(name).len > 0
+        if r.isOk:
+          for x in table.values:
+            found = found or x == r.get
+        if not found:
+          return Opt.some(name)
+      Opt.none(string)
+
+    let noMethod = has(spec.methods, e.methods)
+    if noMethod.isSome:
+      return err(
+        "--include-extends: the earlier contract " & root & " has no method " &
+          noMethod.get & ": write a rule for it alone, without --include-extends"
+      )
+    let noEvent = has(spec.events & spec.publishEvents & spec.subscribeEvents, e.events)
+    if noEvent.isSome:
+      return err(
+        "--include-extends: the earlier contract " & root & " has no event " &
+          noEvent.get & ": write a rule for it alone, without --include-extends"
+      )
+    var own = spec
+    own.contract = Opt.some(e)
+    own.includeExtends = false
+    specs.add(own)
+  ok(specs)
+
+func permissionScopes(spec: ScopeBuildSpec): seq[CborValue] =
+  for p in spec.permissions:
+    var entries: seq[CborEntry] =
+      @[(cbor("kind"), cbor("permission")), (cbor("permission"), cbor(p.permission))]
+    if p.constraints.isSome:
+      entries.add((cbor("constraints"), cbor(p.constraints.get)))
+    result.add(cborMap(entries))
+
+proc buildPolicyScopesCbor*(
+    spec: ScopeBuildSpec, deny = false
+): Result[seq[CborValue], string] =
   ## Builds canonical `lcn.ap_scope` patterns for ALL 7 CA policy scope kinds.
   ## Automatically splits `discover` without `providers` per `[I148]`.
+  if spec.includeExtends and spec.scopeKind != "provider-access":
+    return err("--include-extends belongs to --scope provider-access")
+  if spec.permissions.len > 0 and spec.scopeKind != "module-execution":
+    return err("permission options belong to --scope module-execution")
   case spec.scopeKind
   of "provider-access":
     if spec.contract.isNone:
       return err("provider-access scope requires --contract")
     if spec.actions.len == 0:
       return err("provider-access scope requires at least one --action")
-    let contractVal =
-      if spec.contract.get.named.len > 0:
-        cbor(spec.contract.get.named)
+    if deny and spec.splitsDiscover:
+      return err(
+        "a rule cannot refuse the discovery of one provider or method: a " &
+          "discovery names neither, so it is refused at every provider or at none. " &
+          "Leave discover out, or refuse it by a rule of its own without them"
+      )
+    let named = spec.contract.get.named
+    let contract =
+      if named.len > 0:
+        cbor(named)
       else:
         commitmentCbor(spec.contract.get.root)
-    var accessEntries: seq[CborEntry]
-    if spec.methods.len > 0:
-      var ms: seq[CborValue]
-      for m in spec.methods:
-        if spec.contract.get.named.len > 0:
-          ms.add(cbor(m))
-        else:
-          ms.add(cbor(?resolveMethodRoot(m, spec.contract)))
-      accessEntries.add((cbor("methods"), cborArray(sortDedupCbor(ms))))
-    var pubEvents = spec.publishEvents
-    var subEvents = spec.subscribeEvents
-    if spec.events.len > 0 and pubEvents.len == 0 and subEvents.len == 0:
-      if "publish-event" in spec.actions:
-        pubEvents = spec.events
-      if "subscribe-event" in spec.actions or "publish-event" notin spec.actions:
-        subEvents = spec.events
-    if pubEvents.len > 0:
-      var pe: seq[CborValue]
-      for ev in pubEvents:
-        if spec.contract.get.named.len > 0:
-          pe.add(cbor(ev))
-        else:
-          pe.add(cbor(?resolveEventRoot(ev, spec.contract)))
-      accessEntries.add((cbor("publish_events"), cborArray(sortDedupCbor(pe))))
-    if subEvents.len > 0:
-      var se: seq[CborValue]
-      for ev in subEvents:
-        if spec.contract.get.named.len > 0:
-          se.add(cbor(ev))
-        else:
-          se.add(cbor(?resolveEventRoot(ev, spec.contract)))
-      accessEntries.add((cbor("subscribe_events"), cborArray(sortDedupCbor(se))))
-
-    var hasDiscover = false
-    var otherActs: seq[CborValue]
-    var allActs: seq[CborValue]
-    for a in spec.actions:
-      allActs.add(cbor(a))
-      if a == "discover":
-        hasDiscover = true
+    let providers =
+      if selectorNonEmpty(spec.providers):
+        Opt.some(buildSelectorCbor(spec.providers))
       else:
-        otherActs.add(cbor(a))
-    allActs = sortDedupCbor(allActs)
-    otherActs = sortDedupCbor(otherActs)
-
-    var scopes: seq[CborValue]
-    if selectorNonEmpty(spec.providers):
-      let provSel = buildSelectorCbor(spec.providers)
-      if hasDiscover:
-        # [I148] Discovery names no provider; split into its own pattern.
-        scopes.add(
-          cborMap(
-            (cbor("kind"), cbor("provider-access")),
-            (cbor("contract"), contractVal),
-            (cbor("actions"), cborArray([cbor("discover")])),
-          )
-        )
-      if otherActs.len > 0:
-        var entries: seq[CborEntry] = @[
-          (cbor("kind"), cbor("provider-access")),
-          (cbor("contract"), contractVal),
-          (cbor("actions"), cborArray(otherActs)),
-          (cbor("providers"), provSel),
-        ]
-        if accessEntries.len > 0:
-          entries.add((cbor("access"), cborMap(accessEntries)))
-        scopes.add(cborMap(entries))
-    else:
-      var entries: seq[CborEntry] = @[
-        (cbor("kind"), cbor("provider-access")),
-        (cbor("contract"), contractVal),
-        (cbor("actions"), cborArray(allActs)),
-      ]
-      if accessEntries.len > 0:
-        entries.add((cbor("access"), cborMap(accessEntries)))
-      scopes.add(cborMap(entries))
+        Opt.none(CborValue)
+    var scopes =
+      providerScopes(spec, contract, providers, ?accessOf(spec, named.len > 0))
+    if spec.includeExtends:
+      for own in ?extendedSpecs(spec):
+        scopes.add(?buildPolicyScopesCbor(own, deny))
     ok(sortDedupCbor(scopes))
   of "runtime-control":
-    var entries: seq[CborEntry] = @[(cbor("kind"), cbor("runtime-control"))]
-    var ms: seq[CborValue]
-    for m in spec.methods:
-      ms.add(cbor(m))
-    entries.add((cbor("methods"), cborArray(sortDedupCbor(ms))))
-    if spec.events.len > 0:
-      var es: seq[CborValue]
-      for e in spec.events:
-        es.add(cbor(e))
-      entries.add((cbor("events"), cborArray(sortDedupCbor(es))))
-    if selectorNonEmpty(spec.targets):
-      entries.add((cbor("targets"), buildSelectorCbor(spec.targets)))
+    # [IMPL-DECISION G1386] A request names one method or one event, never both
+    # (core's `authscopes.nim`): `methods` alone covers its methods and, in an
+    # allow, every event; `methods: []` with `events` covers these events alone.
+    let (m, e) = (spec.methods.len > 0, spec.events.len > 0)
     if spec.runtimes.len > 0:
-      var rs: seq[CborValue]
-      for r in spec.runtimes:
-        rs.add(cbor(r))
-      entries.add((cbor("runtimes"), cborArray(sortDedupCbor(rs))))
-    ok(@[cborMap(entries)])
+      # [G574] A remote Runtime is asked for whole.
+      if m or e or selectorNonEmpty(spec.targets):
+        return err(
+          "--remote-runtime in a runtime-control scope stands alone: control of a " &
+            "remote Runtime is given or refused whole, without --method, --event or " &
+            "a target"
+        )
+      return ok(
+        @[
+          cborMap(
+            (cbor("kind"), cbor("runtime-control")),
+            (cbor("runtimes"), textArray(spec.runtimes)),
+          )
+        ]
+      )
+    if not m and not e:
+      return err(
+        "runtime-control scope requires --method or --event (or --remote-runtime): " &
+          "without them it would hold every event"
+      )
+    if m and e and not deny:
+      return err(
+        "a rule that names methods allows every Runtime Control event with them, so " &
+          "--event beside --method would limit nothing. Give the method alone, or " &
+          "write a rule for the event alone"
+      )
+    proc pattern(methods: seq[string], events: seq[string]): CborValue =
+      var entries: seq[CborEntry] = @[
+        (cbor("kind"), cbor("runtime-control")), (cbor("methods"), textArray(methods))
+      ]
+      if events.len > 0:
+        entries.add((cbor("events"), textArray(events)))
+      if selectorNonEmpty(spec.targets):
+        entries.add((cbor("targets"), buildSelectorCbor(spec.targets)))
+      cborMap(entries)
+
+    var scopes: seq[CborValue]
+    if m:
+      scopes.add(pattern(spec.methods, @[]))
+    if e:
+      scopes.add(pattern(@[], spec.events))
+    ok(sortDedupCbor(scopes))
   of "module-execution":
     if spec.actions.len == 0:
       return err("module-execution scope requires --action start|stop")
@@ -813,7 +968,11 @@ proc buildPolicyScopesCbor*(spec: ScopeBuildSpec): Result[seq[CborValue], string
       for x in spec.hostGroups:
         xs.add(cbor(x))
       entries.add((cbor("host_groups"), cborArray(sortDedupCbor(xs))))
-    ok(@[cborMap(entries)])
+    # [G207, G378] A start is allowed by one rule that holds it and each of its
+    # permissions.
+    if spec.permissions.len > 0 and "start" notin spec.actions:
+      return err("permission options need --action start: a stop brings none")
+    ok(sortDedupCbor(@[cborMap(entries)] & permissionScopes(spec)))
   of "remote-trust":
     if spec.runtimes.len != 1:
       return err("remote-trust scope requires --remote-runtime UUID")
@@ -899,13 +1058,18 @@ proc buildPolicyRuleCbor*(
     return err("rule kind must be allow, deny, issue, revoke, or inspect")
   var entries: seq[CborEntry] =
     @[(cbor("kind"), cbor(kind)), (cbor("subject"), buildSelectorCbor(subject))]
+  if targetLiteral.isSome:
+    if targetLiteral.get notin ["self", "issued"]:
+      return err("the target is self or issued, got " & targetLiteral.get)
+    if targetLiteral.get == "issued" and kind == "issue":
+      return err("issued is a target of revoke and inspect rules, not of issue rules")
+    if target.isSome and selectorNonEmpty(target.get):
+      return err("the target " & targetLiteral.get & " stands alone")
   let targetVal =
-    if targetLiteral.isSome and targetLiteral.get in ["self", "issued"]:
+    if targetLiteral.isSome:
       cbor(targetLiteral.get)
-    elif target.isSome:
-      buildSelectorCbor(target.get)
     else:
-      cborMap()
+      buildSelectorCbor(target.get(SelectorSpec()))
   case kind
   of "allow":
     var sp = scopeSpec
@@ -914,7 +1078,7 @@ proc buildPolicyRuleCbor*(
     let scopes = ?buildPolicyScopesCbor(sp)
     entries.add((cbor("scopes"), cborArray(scopes)))
   of "deny":
-    let scopes = ?buildPolicyScopesCbor(scopeSpec)
+    let scopes = ?buildPolicyScopesCbor(scopeSpec, deny = true)
     entries.add((cbor("scopes"), cborArray(scopes)))
     if denyCode.isSome:
       entries.add((cbor("code"), cbor(denyCode.get)))
@@ -924,7 +1088,7 @@ proc buildPolicyRuleCbor*(
     let scopes = ?buildPolicyScopesCbor(scopeSpec)
     entries.add((cbor("targets"), targetVal))
     entries.add((cbor("scopes"), cborArray(scopes)))
-    if ttlMs.isSome and ttlMs.get > 0'u64:
+    if ttlMs.isSome:
       entries.add((cbor("max_validity_ms"), cbor(ttlMs.get)))
   of "revoke":
     entries.add((cbor("targets"), targetVal))
@@ -936,8 +1100,10 @@ proc buildPolicyRuleCbor*(
     if inspectPolicyChanges:
       entries.add((cbor("policy_changes"), cbor(true)))
     if not inspectGrants and not inspectAudit and not inspectPolicyChanges:
-      entries.add((cbor("grants"), targetVal))
-      entries.add((cbor("audit"), targetVal))
+      return err(
+        "an inspect rule says what may be read: --inspect-grants, --inspect-audit or " &
+          "--inspect-policy-changes"
+      )
   else:
     discard
   let ruleVal = canonicalPolicyCbor(cborMap(entries))
@@ -967,75 +1133,29 @@ proc buildGrantScopesCbor*(spec: ScopeBuildSpec): Result[seq[byte], string] =
         @(caContract().schema_root)
       else:
         spec.contract.get.root
-    let contractVal = commitmentCbor(contractRoot)
-    var accessEntries: seq[CborEntry]
-    if spec.methods.len > 0:
-      var ms: seq[CborValue]
-      for m in spec.methods:
-        ms.add(cbor(?resolveMethodRoot(m, spec.contract)))
-      accessEntries.add((cbor("methods"), cborArray(sortDedupCbor(ms))))
-    var pubEvents = spec.publishEvents
-    var subEvents = spec.subscribeEvents
-    if spec.events.len > 0 and pubEvents.len == 0 and subEvents.len == 0:
-      if "publish-event" in spec.actions:
-        pubEvents = spec.events
-      if "subscribe-event" in spec.actions or "publish-event" notin spec.actions:
-        subEvents = spec.events
-    if pubEvents.len > 0:
-      var pe: seq[CborValue]
-      for ev in pubEvents:
-        pe.add(cbor(?resolveEventRoot(ev, spec.contract)))
-      accessEntries.add((cbor("publish_events"), cborArray(sortDedupCbor(pe))))
-    if subEvents.len > 0:
-      var se: seq[CborValue]
-      for ev in subEvents:
-        se.add(cbor(?resolveEventRoot(ev, spec.contract)))
-      accessEntries.add((cbor("subscribe_events"), cborArray(sortDedupCbor(se))))
-
-    var hasDiscover = false
-    var otherActs, allActs: seq[CborValue]
-    for a in spec.actions:
-      allActs.add(cbor(a))
-      if a == "discover":
-        hasDiscover = true
+    var spec = spec
+    if spec.contract.get.named.len > 0:
+      # A grant holds roots, never names.
+      let info =
+        if spec.contract.get.named == "runtime-control":
+          rcContractInfo()
+        else:
+          caContractInfo()
+      for name, root in info.methods:
+        spec.contract.get.methods[name] = @root
+      for name, root in info.events:
+        spec.contract.get.events[name] = @root
+    let providers =
+      if spec.providers.instances.len > 0:
+        var xs: seq[CborValue]
+        for p in spec.providers.instances:
+          xs.add(cbor(p))
+        Opt.some(cborArray(xs))
       else:
-        otherActs.add(cbor(a))
-    allActs = sortDedupCbor(allActs)
-    otherActs = sortDedupCbor(otherActs)
-
-    if spec.providers.instances.len > 0:
-      var provs: seq[CborValue]
-      for p in spec.providers.instances:
-        provs.add(cbor(p))
-      if hasDiscover:
-        # [I148; RDC-P2-N2] Discovery names no provider; emit discover without
-        # `providers` / `access` whether passed alone or alongside other actions.
-        scopes.add(
-          cborMap(
-            (cbor("kind"), cbor("provider-access")),
-            (cbor("contract"), contractVal),
-            (cbor("actions"), cborArray([cbor("discover")])),
-          )
-        )
-      if otherActs.len > 0:
-        var entries: seq[CborEntry] = @[
-          (cbor("kind"), cbor("provider-access")),
-          (cbor("contract"), contractVal),
-          (cbor("actions"), cborArray(otherActs)),
-          (cbor("providers"), cborArray(provs)),
-        ]
-        if accessEntries.len > 0:
-          entries.add((cbor("access"), cborMap(accessEntries)))
-        scopes.add(cborMap(entries))
-    else:
-      var entries: seq[CborEntry] = @[
-        (cbor("kind"), cbor("provider-access")),
-        (cbor("contract"), contractVal),
-        (cbor("actions"), cborArray(allActs)),
-      ]
-      if accessEntries.len > 0:
-        entries.add((cbor("access"), cborMap(accessEntries)))
-      scopes.add(cborMap(entries))
+        Opt.none(CborValue)
+    scopes = providerScopes(
+      spec, commitmentCbor(contractRoot), providers, ?accessOf(spec, byName = false)
+    )
   of "runtime-control":
     let rcInfo = rcContractInfo()
     let rtId =
@@ -1043,22 +1163,33 @@ proc buildGrantScopesCbor*(spec: ScopeBuildSpec): Result[seq[byte], string] =
         spec.runtimes[0]
       else:
         "local"
+    # [G1386] As in a rule: a method list alone covers every event with it.
+    if spec.methods.len == 0 and spec.events.len == 0:
+      return err(
+        "runtime-control grant requires --method or --event: without them it would " &
+          "hold every method and event"
+      )
+    if spec.methods.len > 0 and spec.events.len > 0:
+      return err(
+        "a grant that names methods holds every Runtime Control event with them, so " &
+          "--event beside --method would limit nothing. Give the method alone, or " &
+          "issue a grant for the event alone"
+      )
     var entries: seq[CborEntry] = @[
       (cbor("kind"), cbor("runtime-control")),
       (cbor("runtime"), cbor(rtId)),
       (cbor("contract"), commitmentCbor(rcContract().schema_root)),
     ]
-    if spec.methods.len > 0:
-      var ms: seq[CborValue]
-      for m in spec.methods:
-        let hexTry = hex.fromHex(m)
-        if hexTry.isOk and hexTry.get.len == 32:
-          ms.add(cbor(hexTry.get))
-        elif m in rcInfo.methods:
-          ms.add(cbor(@(rcInfo.methods.getOrDefault(m))))
-        else:
-          return err("unknown runtime-control method " & m)
-      entries.add((cbor("methods"), cborArray(sortDedupCbor(ms))))
+    var ms: seq[CborValue]
+    for m in spec.methods:
+      let hexTry = hex.fromHex(m)
+      if hexTry.isOk and hexTry.get.len == 32:
+        ms.add(cbor(hexTry.get))
+      elif m in rcInfo.methods:
+        ms.add(cbor(@(rcInfo.methods.getOrDefault(m))))
+      else:
+        return err("unknown runtime-control method " & m)
+    entries.add((cbor("methods"), cborArray(sortDedupCbor(ms))))
     if spec.events.len > 0:
       var es: seq[CborValue]
       for e in spec.events:
@@ -1071,15 +1202,9 @@ proc buildGrantScopesCbor*(spec: ScopeBuildSpec): Result[seq[byte], string] =
           return err("unknown runtime-control event " & e)
       entries.add((cbor("events"), cborArray(sortDedupCbor(es))))
     if spec.targets.modules.len > 0:
-      var xs: seq[CborValue]
-      for x in spec.targets.modules:
-        xs.add(cbor(x))
-      entries.add((cbor("modules"), cborArray(sortDedupCbor(xs))))
+      entries.add((cbor("modules"), textArray(spec.targets.modules)))
     if spec.targets.instances.len > 0:
-      var xs: seq[CborValue]
-      for x in spec.targets.instances:
-        xs.add(cbor(x))
-      entries.add((cbor("instances"), cborArray(sortDedupCbor(xs))))
+      entries.add((cbor("instances"), textArray(spec.targets.instances)))
     scopes.add(cborMap(entries))
   of "module-execution":
     if spec.targets.modules.len != 1:
@@ -1120,6 +1245,13 @@ proc buildGrantScopesCbor*(spec: ScopeBuildSpec): Result[seq[byte], string] =
     if spec.targets.packages.len > 0:
       entries.add((cbor("package"), cbor(spec.targets.packages[0])))
     scopes.add(cborMap(entries))
+    # [G207] One grant holds the start and each of its permissions.
+    if spec.permissions.len > 0 and "start" notin spec.actions:
+      return err("permission options need --action start: a stop brings none")
+    for p in spec.permissions:
+      if p.constraints.isNone:
+        return err("a grant holds the exact limits of " & p.permission)
+    scopes.add(permissionScopes(spec))
   of "remote-trust":
     if spec.runtimes.len != 1:
       return err("remote-trust grant requires --remote-runtime UUID")

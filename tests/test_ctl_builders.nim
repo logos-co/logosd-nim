@@ -15,7 +15,7 @@
 ##    `buildPackageTrustCandidate`, `buildRemoteTrustCandidate`)
 ## 6. Planted Negative Control verification targets (`NC-P3-1`, `NC-P3-2`, `NC-P3-3`)
 
-import std/[os, strutils, tables, tempfiles, times]
+import std/[os, strutils, tables, times]
 when defined(posix):
   import std/posix
 import unittest2
@@ -33,62 +33,7 @@ import
     builders, compose, config, ctlhelpers, daemon_config_types, remotetrust, session,
     sessioninit, trustfile,
   ]
-
-const
-  IfaceCddl = """
-_interface = "acme.iface"
-
-acme.iface.ping_request = {}
-acme.iface.ping_response = { ok: bool }
-acme.iface.pinged_event = { seq: uint64 }
-"""
-
-  ConfigCddl = """
-acme_mod.files_cfg = {
-  ? import_roots: [* tstr .size (1..256)],
-  ? export_roots: [* tstr .size (1..256)],
-}
-
-acme_mod.configuration = {
-  log_level: "debug" / "info" / "warn",
-  port: uint16,
-  ? files: acme_mod.files_cfg,
-}
-"""
-
-proc makePrimaryCddl(ifaceRootHex: string): string =
-  """
-_module = "acme_mod"
-_implements = [h'""" & ifaceRootHex & """']
-
-acme_mod.balance_request = { account: tstr .size (1..64) }
-acme_mod.balance_response = { amount: uint64 }
-acme_mod.info_request = {}
-acme_mod.info_response = { height: uint64 }
-acme_mod.transfer_request = { to: tstr .size (1..64), amount: uint64 }
-acme_mod.transfer_response = { tx_id: tstr .size (1..128) }
-acme_mod.block_added_event = { height: uint64 }
-"""
-
-proc makeExtendsCddl(ifaceRootHex: string): string =
-  """
-_module = "acme_mod"
-_implements = [h'""" & ifaceRootHex & """']
-
-acme_mod.balance_request = { account: tstr .size (1..64) }
-acme_mod.balance_response = { amount: uint64 }
-acme_mod.info_request = {}
-acme_mod.info_response = { height: uint64 }
-"""
-
-proc writeTextFile(path, text: string) =
-  writeFile(path, text)
-
-proc writeRawFile(path: string, bytes: openArray[byte]) =
-  var s = newString(bytes.len)
-  if bytes.len > 0:
-    copyMem(addr s[0], unsafeAddr bytes[0], bytes.len)
-  writeFile(path, s)
+import support/ctlfixture
 
 proc makeTestCert(runtime: string): (seq[byte], seq[byte]) =
   let key = newMlDsa65Key().expect("newMlDsa65Key")
@@ -108,48 +53,6 @@ proc makeTestCert(runtime: string): (seq[byte], seq[byte]) =
     .expect("selfSignedCertificate")
   let spki = spkiDer(key).expect("spkiDer")
   (cert, spki)
-
-proc makeTestFixtureDir(): string =
-  let dir = createTempDir("lcn-ctl-builders-", "")
-  let ifacePath = dir / "iface.cddl"
-  writeTextFile(ifacePath, IfaceCddl)
-  let ifaceSet = acceptContractSet(IfaceCddl, [], [], AcceptOptions(byOwnName: true))
-    .expect("iface accept")
-  let ifaceRootHex = toHex(ifaceSet.primary.root).toLowerAscii
-  let primarySrc = makePrimaryCddl(ifaceRootHex)
-  let extendsSrc = makeExtendsCddl(ifaceRootHex)
-  writeTextFile(dir / "primary.cddl", primarySrc)
-  writeTextFile(dir / "extends.cddl", extendsSrc)
-  writeTextFile(dir / "config.cddl", ConfigCddl)
-
-  # Build a real .lcnbd containing primary + implements + extends + configuration!
-  let binding = acceptBinding(
-      "acme_mod",
-      Opt.some(primarySrc),
-      @[IfaceCddl],
-      @[],
-      AcceptOptions(byOwnName: true),
-      @[extendsSrc],
-    )
-    .expect("acceptBinding")
-  let cfgSet = acceptContractSet(ConfigCddl, [], [], AcceptOptions()).expect("cfgSet")
-  let desc = Described(
-    primary: binding.primary,
-    interfaces: binding.interfaces,
-    supporting: binding.supporting,
-    extends: binding.extends,
-    module: Opt.some("acme_mod"),
-    configuration: Opt.some(
-      DescribedConfiguration(set: cfgSet, root: "acme_mod.configuration", live: true)
-    ),
-  )
-  let lcnbdBytes = describe(desc).expect("describe .lcnbd")
-  writeRawFile(dir / "acme_mod.lcnbd", lcnbdBytes)
-
-  # Fake module shared library (valid non-empty file for in-process BLAKE3 hashing)
-  writeTextFile(dir / "libacme_mod.so", "fake-acme-module-library-bytes-v1")
-  writeTextFile(dir / "libstorage_mod.so", "fake-storage-module-library-bytes-v1")
-  dir
 
 suite "ctl_builders.schema: roots, config-decl, encode-config (NC-P3-1)":
   test "inspectSchemaRoots recomputes primary, implements, extends, method & event roots from .cddl and .lcnbd identically":
@@ -454,9 +357,27 @@ suite "ctl_builders.daemon_config: init, set-runtime, add-module, merge, diff, m
     let ovReloaded =
       decodeDaemonConfig(readBytesFile(ovPath).expect("read ov")).expect("dec ov")
 
+    # The operator's own rule for lcn_call, which the merge widens [G1391].
+    let basePath = dir / "base.cbor"
+    writeAtomicFile(basePath, base1Bytes).expect("write base")
+    let issuer = buildPolicyRuleCbor(
+        kind = "issue",
+        subject = SelectorSpec(instances: @["lcn_call"]),
+        scopeSpec = ScopeBuildSpec(
+          scopeKind: "provider-access",
+          contract: Opt.some(ifaceContract),
+          actions: @["call"],
+          providers: SelectorSpec(instances: @["shell"]),
+        ),
+      )
+      .expect("issuer")
+    discard policyFileAddRule(basePath, issuer).expect("add issuer")
+    let withIssuer =
+      decodeDaemonConfig(readBytesFile(basePath).expect("read base")).expect("dec base")
+
     # 4. Merge overlay into base with --modules, --host-program, --exclude-policy-subjects, --widen-issuer!
-    let (merged, mergedBytes) = mergeDaemonConfigs(
-        base1,
+    let (merged, mergedBytes, _) = mergeDaemonConfigs(
+        withIssuer,
         ovReloaded,
         MergeConfigSpec(
           modules: @["storage", "acme"],
@@ -581,7 +502,7 @@ suite "ctl_builders.daemon_config: init, set-runtime, add-module, merge, diff, m
       Opt.some(LcnDcRemote(enabled: true, open_admission_enabled: Opt.some(false)))
     var overlay = initDaemonConfig(policySource = "node").expect("init overlay")[0]
     overlay.remote = Opt.some(LcnDcRemote(enabled: true))
-    let (merged, mergedBytes) = mergeDaemonConfigs(
+    let (merged, mergedBytes, _) = mergeDaemonConfigs(
         base, overlay, MergeConfigSpec(moduleHost: Opt.some(selfExe))
       )
       .expect("mergeDaemonConfigs")
