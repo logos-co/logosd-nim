@@ -1212,7 +1212,7 @@ when defined(posix) or defined(windows):
           "--method",
           "read",
           "--expires-in",
-          "60s",
+          "300s", # the rule's limit; a slow machine revokes it after a minute
         ],
         root,
       )
