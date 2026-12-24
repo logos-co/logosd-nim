@@ -928,7 +928,7 @@ when defined(posix) or defined(windows):
         ),
       )
       # What gives `logosctl` more control authority is there before the start: no
-      # live command adds it [owner, 2026-12-23].
+      # live command adds it [G1373].
       let attackRule1 = buildPolicyRuleCbor(
           kind = "allow",
           subject = SelectorSpec(instances: @[CtlInstance]),
@@ -1239,7 +1239,7 @@ when defined(posix) or defined(windows):
       must grRc == 0
 
       # 5. RDC-F5: Host groups live CRUD, Orchestration live update, Daemon routing/ordering/stop-deadline
-      # [N1] None of it touches a module that runs: `meter-1` stays the process
+      # [G1377] None of it touches a module that runs: `meter-1` stays the process
       # it is.
       proc hostPids(): seq[int] =
         let (rc, o, _) = runCtl(s.dir, ["host-stats"], root)
@@ -1633,7 +1633,7 @@ when defined(posix) or defined(windows):
         check "session-locked" in devCombined or "lock" in devCombined or
           "holds" in devCombined or "held" in devCombined or "running" in devCombined
 
-        # [B1, O2; SPEC PM §4.1 l.407-410] A withdrawal goes file, mark,
+        # [G1374; SPEC PM §4.1 l.407-410] A withdrawal goes file, mark,
         # Runtime, Package Manager, and never back: after a failure at any step
         # package_manager stays stopped, the answer says what is in force, and
         # the same command again goes on from there.
@@ -1747,7 +1747,7 @@ when defined(posix) or defined(windows):
           @[hostedEntry("meter-1", "meter_module", meterLib, meterRoot, "meter-1")]
         )
         # What a live enrollment, and turning Open Admission on again, need
-        # [owner, 2026-12-23].
+        # [G1369, G1372].
         let provisionRule = ctlRule(
           LcnApScope(
             kind: LcnApScopeKind.lcn_Ap_remote_trust,

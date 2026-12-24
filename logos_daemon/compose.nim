@@ -443,7 +443,7 @@ proc systemRules*(
   ## v2's, and under v1 they would not load.
   ## The composed Package Manager's start is S2's: `orchestratorValue` puts it in
   ## the orchestrator's start list, so its needs include it.
-  ## [N1] `keptStarts`: instances a live change took off the orchestrator's
+  ## [G1377] `keptStarts`: instances a live change took off the orchestrator's
   ## start list. Its rule names them until logosd restarts, since a module that
   ## runs under a rule ends when no rule allows its start any more (CA
   ## l.945-955). The orchestrator starts only what its own settings list.
@@ -563,7 +563,7 @@ proc systemRules*(
     ctlExecScopes.add(groupExecScope(cborMap(), ["start", "stop"], hostGroupNames))
   rules.add rule("allow", ctlSubject, ctlExecScopes)
   if remote:
-    # [SPEC CA §3.4; owner, 2026-12-23] A live change of the remote trust file
+    # [SPEC CA §3.4; G1372] A live change of the remote trust file
     # may renew and withdraw what is enrolled. A Runtime, or a key, that is new
     # needs the operator's own `provision` rule, or an offline change.
     rules.add rule(

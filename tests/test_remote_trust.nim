@@ -170,7 +170,7 @@ when defined(posix) or defined(windows):
       ).get
       check Enrollment.decode(encodeCbor(more)).isErr
 
-    test "[SPEC CA §3.4; owner, 2026-12-23] what a live change asks the authority, for every state in force, and nothing when only an anchor changes":
+    test "[SPEC CA §3.4; G1372] what a live change asks the authority, for every state in force, and nothing when only an anchor changes":
       proc held(records: varargs[Enrollment]): seq[KeyState] =
         markKeys(LcnRemoteTrustMark(revision: 1, enrollments: @records)).expect(
           "a mark"

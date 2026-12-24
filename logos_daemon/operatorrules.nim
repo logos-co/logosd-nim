@@ -2,7 +2,8 @@
 ## daemon-config.cbor): the rule that lets `logosctl` open an Open Admission
 ## listener or export, and what a live policy change changed. The Capability
 ## Authority decides every call; nothing here replaces that decision.
-## docs/DAEMON.md, "Open Admission" and "Live policy changes".
+## docs/DAEMON.md §5, "Open Admission" and "Rules for `logosctl` itself"; G1369,
+## G1373.
 ##
 ## Both of them read rules, never requests. Whatever is not of the exact shape,
 ## or not shown to be equal or narrower, counts against the caller.
@@ -93,7 +94,7 @@ proc opens(a: LcnApAllow, p: LcnApScope, name, provider: string): bool =
     t.modules.isNone and t.signers.isNone and t.packages.isNone
 
 proc opensExposure*(rules: openArray[LcnApRule], name: string, provider = ""): bool =
-  ## [owner, 2026-12-23 "Require a rule"] Whether the operator's own rules hold
+  ## [G1369] Whether the operator's own rules hold
   ## the one that lets `logosctl` enable an Open Admission listener (`name` is
   ## `ListenerMethod`) or the export of `provider` (`ExportMethod`): an allow
   ## rule whose subject is exactly the `logosctl` instance, with no commitment
@@ -381,7 +382,7 @@ proc loosening(r: LcnApRule, after: openArray[LcnApRule]): bool =
   false
 
 proc policyChange*(before, after: openArray[LcnApRule]): PolicyChange =
-  ## [owner, 2026-12-23 "Yes, restart needed"] What the change from the
+  ## [G1373] What the change from the
   ## operator's rules `before` to `after` adds and removes, and whether it
   ## gives the `logosctl` instance more control authority: an allow or an issue
   ## rule that can apply to it and holds a runtime-control, remote-trust or

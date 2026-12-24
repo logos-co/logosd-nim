@@ -366,7 +366,7 @@ proc syncConfig*(sink: ExposureSink, nextRemote: LcnDcRemote): Result[void, stri
   ## `remote.exports` in `daemon-config.cbor`: drops any stale entries in
   ## `state/remote-exposure.cbor` whose persisted config digest no longer matches
   ## `nextRemote`, then refreshes `sink.digests`, so subsequent non-`--persist`
-  ## disables record the updated config digest and survive restart. [O5] The
+  ## disables record the updated config digest and survive restart. [G1375] The
   ## digests follow the file: when it is not written they stay as they were.
   if sink == nil:
     return ok()

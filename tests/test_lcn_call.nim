@@ -471,7 +471,7 @@ when defined(posix) or defined(windows):
       check l.run(meterRead(7)).exit == 0 # still serving
 
     when defined(posix): # on Windows a reply after `accepted` is framed otherwise
-      test "[N4] sync-nodes takes a table whose names are distinct, and refuses one that names a node twice":
+      test "[G1376] sync-nodes takes a table whose names are distinct, and refuses one that names a node twice":
         l = share()
         check l.run(meterRead(7)).exit == 0
         func node(name: string, port: uint16): CborValue =

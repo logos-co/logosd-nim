@@ -199,7 +199,7 @@ suite "ctl_extensions.unit: online package trust enforcement (G966 / RDC-F3)":
     check readMark(s).expect("mark after refusal").get.revision == 2'u64
     discard writeTrustFile(s, trustV2).expect("undo the offline edit")
 
-    # 2c. [B1, O2] The file and the mark are written before the Runtime hears of
+    # 2c. [G1374] The file and the mark are written before the Runtime hears of
     #     the change (here there is none, so that step fails), and never go
     #     back: the reload says what is in force, keeps the Package Manager
     #     from starting, and the same reload again is accepted.

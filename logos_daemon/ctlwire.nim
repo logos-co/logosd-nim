@@ -305,8 +305,8 @@ func heldPackagesMessage*(): LcnCtlMessage =
   )
 
 func reloadTrustMessage*(trustCbor: seq[byte]): LcnCtlMessage =
-  ## [IMPL-DECISION G966] `reload-package-trust`: monotonically additive online trust
-  ## reload across `package_manager` stop -> replaceProtected -> start.
+  ## [IMPL-DECISION G966] `reload-package-trust`: online trust reload across
+  ## `package_manager` stop -> replaceProtected -> start.
   LcnCtlMessage(
     command: LcnCtlCommand(
       kind: LcnCtlCommandKind.lcn_Ctl_reload_trust_command,

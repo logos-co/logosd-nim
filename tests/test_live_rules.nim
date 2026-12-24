@@ -1,9 +1,9 @@
 ## What a live change needs, and what it says when it fails: the fixes of phase
-## 2's review (spec-513c8faa, D1 to D6, D9 to D11), on one real logosd with
+## 2's review (G1369 to G1377 without G1370), on one real logosd with
 ## remote transport, driven through its owner-only socket.
 ##
 ## - Opening an Open Admission listener or export, and turning the switch on,
-##   need the operator's rule (docs/DAEMON.md, "Permission settings"); closing
+##   need the operator's rule (docs/DAEMON.md §5, "Open Admission"); closing
 ##   does not. Every way in is tried: the commands, and Runtime Control's own
 ##   method sent as it stands.
 ## - A rule that gives `logosctl` itself more control authority is refused live.
@@ -315,7 +315,7 @@ when defined(posix):
     )
 
   suite "live_rules.e2e: what a live change of exposure, policy and trust needs":
-    test "[RDC-D1; owner, 2026-12-23] without the operator's rule nothing opens Open Admission, live or stored; mutual listeners, and every way of closing, need none":
+    test "[RDC-D1; G1369] without the operator's rule nothing opens Open Admission, live or stored; mutual listeners, and every way of closing, need none":
       var l = newLive("lr1", [])
       defer:
         l.finish()
@@ -419,7 +419,7 @@ when defined(posix):
       check "enabled=true runtime_control=false, persisted" in log
       check "NOT_AUTHORISED" in log
 
-    test "[RDC-D1; condition 1] a rule that is not the exact one opens nothing":
+    test "[RDC-D1; G1369] a rule that is not the exact one opens nothing":
       let near = [
         ctlRule("""{"kind": "runtime-control"}"""),
         ctlRule(
@@ -450,7 +450,7 @@ when defined(posix):
       discard l.refused("NOT_AUTHORISED", "remote", "open-admission", "on")
       check l.listener(l.open)["enabled"].getBool == false
 
-    test "[RDC-D1; condition 3] an operator's deny rule still wins over the rule":
+    test "[RDC-D1; G1369] an operator's deny rule still wins over the rule":
       var l = newLive(
         "lr3", [ListenerRule, ctlRule(rcPattern("\"set_remote_listener\""), "deny")]
       )
@@ -470,7 +470,7 @@ when defined(posix):
       check "needs an operator rule" notin text
       check l.listener(l.open)["enabled"].getBool == false
 
-    test "[RDC-D1, RDC-F2] with the rule one command opens and stores; [N2] the listener keeps its runtime_control_enabled unless a flag says otherwise":
+    test "[RDC-D1, RDC-F2; G1369] with the rule one command opens and stores; the listener keeps its runtime_control_enabled unless a flag says otherwise":
       var l = newLive("lr4", [ListenerRule, ExportRule], listenerControl = true)
       defer:
         l.finish()
@@ -517,7 +517,7 @@ when defined(posix):
       discard l.run("remote", "listener", "enable", "--address", hostPort(fresh))
       check l.listener(fresh)["runtime_control_enabled"].getBool == false
 
-    test "[RUN §9.3.9; B3, G2, N3] the Open Admission switch: on needs the rule, off is stored and survives a restart, and a switch that does not move is an error":
+    test "[RUN §9.3.9; G1371] the Open Admission switch: on needs the rule, off is stored and survives a restart, and a switch that does not move is an error":
       var l = newLive("lr5", [])
       defer:
         l.finish()
@@ -527,10 +527,10 @@ when defined(posix):
       l.arm("open-admission")
       check "still on" in l.refused("MODULE_ERROR", "remote", "open-admission", "off")
       l.disarm()
-      check l.config.remote.get.open_admission.isNone
+      check l.config.remote.get.open_admission_enabled.isNone
       let off = l.run("remote", "open-admission", "off")
       check off["enabled"].getBool == false and off["next_start"].getBool == false
-      check l.config.remote.get.open_admission == Opt.some(false)
+      check l.config.remote.get.open_admission_enabled == Opt.some(false)
       check "needs an operator rule" in
         l.refused("NOT_AUTHORISED", "remote", "open-admission", "on")
       l.stop()
@@ -538,7 +538,7 @@ when defined(posix):
       let after = l.run("remote", "open-admission", "status")
       check after["enabled"].getBool == false and after["next_start"].getBool == false
 
-    test "[RUN §9.3.9; G2] with the rule the switch goes on again, and that is stored too":
+    test "[RUN §9.3.9; G1371] with the rule the switch goes on again, and that is stored too":
       var l = newLive("lr6", [ListenerRule])
       defer:
         l.finish()
@@ -547,14 +547,14 @@ when defined(posix):
       # A configuration that cannot be written: off now, and the answer says it
       # is not stored.
       discard l.run("remote", "open-admission", "on")
-      check l.config.remote.get.open_admission.isNone
+      check l.config.remote.get.open_admission_enabled.isNone
       l.arm("config-write")
       check "off for this run, but that is not stored" in
         l.refused("MODULE_ERROR", "remote", "open-admission", "off")
       let st = l.run("remote", "open-admission", "status")
       check st["enabled"].getBool == false and st["next_start"].getBool
 
-    test "[owner, 2026-12-23: restart needed] no live policy command gives logosctl more control authority; every other change stays live":
+    test "[G1373] no live policy command gives logosctl more control authority; every other change stays live":
       let kept = ctlRule(rcPattern("\"set_provider_export\""))
       var l = newLive("lr7", [kept])
       defer:
@@ -596,7 +596,7 @@ when defined(posix):
       let log = l.log
       check "policy-replace" in log and "+ {" in log and "- {" in log
 
-    test "[SPEC CA §3.4; owner, 2026-12-23] a live trust change: a new Runtime and a new key need the operator's rule, what is enrolled is renewed and withdrawn without one":
+    test "[SPEC CA §3.4; G1372] a live trust change: a new Runtime and a new key need the operator's rule, what is enrolled is renewed and withdrawn without one":
       let
         x = newPeer(IdX)
         x2 = newPeer(IdX)
@@ -680,7 +680,7 @@ when defined(posix):
         check again.code != 0 and "to provision Runtime" in again.text
         check "revoke Runtime " & IdX in l.log
 
-    test "[N5, O1, O5, O6] a change that fails says what could not be taken back":
+    test "[G1375] a change that fails says what could not be taken back":
       var l = newLive("lrf", [])
       defer:
         l.finish()
@@ -735,7 +735,7 @@ when defined(posix):
       l.disarm()
       discard l.run("orchestration", "set-restart", "disabled")
 
-    test "[N4] lcn_call's node table is the newest one: two changes at once, and a restart by the orchestrator":
+    test "[G1376] lcn_call's node table is the newest one: two changes at once, and a restart by the orchestrator":
       var l = newLive("lrn", [], cli = true)
       defer:
         l.finish()

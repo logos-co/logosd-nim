@@ -340,8 +340,9 @@ lcn.dc_test_diagnostics = {
 ; only with enabled. Open Admission (`logos.remote.open.tls-tcp`) uses
 ; `export_reference = { listener, provider }` (`PLAN-C1`) and always uses a
 ; dedicated provider connection (`share_control_connection: false`, `PLAN-C2`).
-; open_admission: the Runtime-wide Open Admission switch (RUNTIME §9.3.9) as a
-; start sets it, before any listener opens; absent is on, only with enabled.
+; open_admission_enabled (G1371): the Runtime-wide Open Admission switch (RUNTIME
+; §9.3.9) as a start sets it, before any listener opens; absent is on, only with
+; enabled.
 ; `logosctl remote open-admission on|off` writes it.
 lcn.dc_remote = {
   enabled: bool,
@@ -353,7 +354,7 @@ lcn.dc_remote = {
   ? facades: [* lcn.app_remote_facade],
   ? facade_freshness_ms: uint32,
   ? max_continuation_hops: uint8,
-  ? open_admission: bool,
+  ? open_admission_enabled: bool,
 }
 
 lcn.dc_export_reference = {

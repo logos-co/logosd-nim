@@ -560,7 +560,7 @@ type
 proc trustQuestions*(
     f: LcnRemoteTrust, held: openArray[KeyState]
 ): Result[seq[TrustQuestion], string] =
-  ## [SPEC CA §3.4; owner, 2026-12-23 "Yes"] What the new input `f` asks for,
+  ## [SPEC CA §3.4; G1372] What the new input `f` asks for,
   ## against the accepted state `held` (the mark's, never the file's): for each
   ## record, by what is in force for its key now. A record that is in force
   ## asks nothing, and neither does a change of the anchors, which changes no

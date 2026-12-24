@@ -1,5 +1,5 @@
 ## Generic shared-failure recovery coordinator for host groups
-## ([AMEND BCP §5.4]; Phase 4 Step D2; G1245, G1246, G1248; D2-C4).
+## ([AMEND BCP §5.4]; Phase 4 Step D2; G1245, G1246, G1248, G1378; D2-C4).
 ##
 ## Architecture:
 ## - Single owner of host-group member recovery (`intent == requested`,
@@ -15,7 +15,7 @@
 ##   pass to recover persisted `intent == requested, state == unloaded` group
 ##   members in `bootstrap_member`-first order (uncounted as a crash retry,
 ##   RUN-1064).
-## - A slow start is not a crash [IMPL]. How long a member may take to start is
+## - A slow start is not a crash [G1378]. How long a member may take to start is
 ##   the Runtime's to say (`runtime.startup_deadline_ms`): the coordinator waits
 ##   for as long as the instance is `loaded`, and counts nothing until the
 ##   Runtime reports an `error` or the group's host ends. `startup-timeout` does

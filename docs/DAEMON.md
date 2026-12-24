@@ -472,8 +472,9 @@ lcn.dc_test_diagnostics = {
 ; only with enabled. Open Admission (`logos.remote.open.tls-tcp`) uses
 ; `export_reference = { listener, provider }` (`PLAN-C1`) and always uses a
 ; dedicated provider connection (`share_control_connection: false`, `PLAN-C2`).
-; open_admission: the Runtime-wide Open Admission switch (RUNTIME §9.3.9) as a
-; start sets it, before any listener opens; absent is on, only with enabled.
+; open_admission_enabled (G1371): the Runtime-wide Open Admission switch (RUNTIME
+; §9.3.9) as a start sets it, before any listener opens; absent is on, only with
+; enabled.
 ; `logosctl remote open-admission on|off` writes it.
 lcn.dc_remote = {
   enabled: bool,
@@ -485,7 +486,7 @@ lcn.dc_remote = {
   ? facades: [* lcn.app_remote_facade],
   ? facade_freshness_ms: uint32,
   ? max_continuation_hops: uint8,
-  ? open_admission: bool,
+  ? open_admission_enabled: bool,
 }
 
 lcn.dc_export_reference = {
@@ -876,10 +877,11 @@ pins for it (§7), so a deployment that uses them leaves `targets` out. No modul
 instances' settings, which S4, S5, S8 and S12 deny (`target-denied`, BCP l.369), whatever the operator's
 rules.
 
-**Open Admission.** Whoever holds logosd's socket may open and close remote listeners and exports. A
-listener or export under a `logos.remote.open.*` profile lets Runtimes in that nobody enrolled, so
-opening one takes the operator's own word: an operator rule of exactly this shape, for a listener and
-for turning the Runtime-wide switch on (`logosctl remote open-admission on`), and for an export:
+**Open Admission** (DECISIONS G1369). Whoever holds logosd's socket may open and close remote
+listeners and exports. A listener or export under a `logos.remote.open.*` profile lets Runtimes in
+that nobody enrolled, so opening one takes the operator's own word: an operator rule of exactly this
+shape, for a listener and for turning the Runtime-wide switch on (`logosctl remote open-admission
+on`), and for an export:
 
 ```text
 {"kind": "allow", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["set_remote_listener"]}]}
@@ -895,10 +897,11 @@ switch off, and every change of a mutually enrolled listener (`logos.remote.tls-
 Without it the command answers `NOT_AUTHORISED` (exit 4), names the rule, and changes nothing, in the
 Runtime or in the configuration.
 
-**Remote trust.** A live change of the remote trust input (§6a) is asked of the authority record by
-record, as `remote_trust_scope` (CA §3.4), against the accepted state and before anything is written.
-`refresh` and `revoke` are allowed by the system rules. A Runtime that is not enrolled now, and a key
-that the record in force does not hold, need `provision`, which only an operator rule gives:
+**Remote trust** (DECISIONS G1372). A live change of the remote trust input (§6a) is asked of the
+authority record by record, as `remote_trust_scope` (CA §3.4), against the accepted state and before
+anything is written. `refresh` and `revoke` are allowed by the system rules. A Runtime that is not
+enrolled now, and a key that the record in force does not hold, need `provision`, which only an
+operator rule gives:
 
 ```text
 {"kind": "allow", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "remote-trust", "actions": ["provision"]}]}
@@ -907,15 +910,15 @@ that the record in force does not hold, need `provision`, which only an operator
 `remote_runtime` and `profile` in the pattern narrow it to one record. With logosd stopped, the operator
 edits the input directly and no rule is asked for.
 
-**Rules for `logosctl` itself.** The three rules above would be worth nothing if the socket could add
-them. So no live policy command gives `logosctl` more control authority: `policy add-rule`, `policy
-replace` and `policy remove-rule` refuse (`NOT_AUTHORISED`, nothing changed) a change that adds or
-widens an allow or an issue rule that can apply to the `logosctl` instance, by instance, by module or
-with no subject, and holds a `runtime-control`, `remote-trust` or `permission` pattern; and one that
-takes away or narrows a deny rule that covers it. What logosd cannot show to be equal or narrower
-counts as wider. Taking such a rule away, sending again the ones that are there, and every other change
-stay live. To add one: stop logosd, `logosctl daemon config get`, edit `policy.rules`, `logosctl daemon
-config set`, start logosd.
+**Rules for `logosctl` itself** (DECISIONS G1373). The three rules above would be worth nothing if
+the socket could add them. So no live policy command gives `logosctl` more control authority: `policy
+add-rule`, `policy replace` and `policy remove-rule` refuse (`NOT_AUTHORISED`, nothing changed) a
+change that adds or widens an allow or an issue rule that can apply to the `logosctl` instance, by
+instance, by module or with no subject, and holds a `runtime-control`, `remote-trust` or `permission`
+pattern; and one that takes away or narrows a deny rule that covers it. What logosd cannot show to be
+equal or narrower counts as wider. Taking such a rule away, sending again the ones that are there,
+and every other change stay live. To add one: stop logosd, `logosctl daemon config get`, edit
+`policy.rules`, `logosctl daemon config set`, start logosd.
 
 **allow-all** gives every operation to everyone (RUNTIME l.1547). logosd accepts it only with the
 development switch on (§6).
@@ -1257,8 +1260,9 @@ the session lock, are refused while logosd runs, and apply at its next start (B3
 so. While logosd runs, `anchor add|remove`, `enroll add|revoke`, `import` and `reload-remote-trust FILE`
 go through it and apply at once.
 
-**A live change asks the authority first.** logosd compares the new input with the accepted state (the
-mark, never the file) and asks for each record that changes, as the `logosctl` instance:
+**A live change asks the authority first** (DECISIONS G1363, G1372). logosd compares the new input
+with the accepted state (the mark, never the file) and asks for each record that changes, as the
+`logosctl` instance:
 
 | In force for the key | New record | Asked for |
 |---|---|---|
@@ -1276,9 +1280,10 @@ operator rule (§5, "Remote trust").
 `provision` rule, or logosd stopped. Dropping the old key afterwards, another anchor id, or a new
 certificate for the same key are a plain `refresh`.
 
-**What is in force after a failure.** The input and the mark are durable before the Runtime takes them.
-When a later step fails, the answer says which revision the file holds and what the Runtime has of it;
-nothing goes back, and the same input sent again, or the next start, finishes the change.
+**What is in force after a failure** (DECISIONS G1364). The input and the mark are durable before the
+Runtime takes them. When a later step fails, the answer says which revision the file holds and what
+the Runtime has of it; nothing goes back, and the same input sent again, or the next start, finishes
+the change.
 
 | Command | What it does |
 |---|---|
@@ -1889,7 +1894,7 @@ lcn.ctl_policy_remove_rule_command = {
   ? rule_cbor: bstr .size (1..1048576),
 }
 
-; [RDC-D1, RDC-F2] One remote listener or provider export, in one command:
+; [RDC-D1, RDC-F2; DECISIONS G1369] One listener or export, in one command:
 ; logosd decides whether the change needs an operator rule (docs/DAEMON.md,
 ; "Open Admission"), calls Runtime Control as the logosctl instance, and with
 ; persist then writes the record into daemon-config.cbor.
@@ -1912,8 +1917,9 @@ lcn.ctl_set_export_command = {
 }
 
 ; [SPEC RUNTIME §9.3.9 l.2901-2904] The Runtime-wide Open Admission switch, live
-; and stored in daemon-config.cbor (remote.open_admission). Turning it on needs
-; the operator rule that enabling an Open Admission listener needs.
+; and stored in daemon-config.cbor (remote.open_admission_enabled; DECISIONS
+; G1371). Turning it on needs the operator rule that enabling an Open Admission
+; listener needs.
 lcn.ctl_set_open_admission_command = {
   op: "set-open-admission",
   enabled: bool,
@@ -3125,11 +3131,11 @@ lcn.module_install_peer = {
     write `trust.cbor` -> advance `trust-mark.cbor` -> `runtimeInvalidatePackageTrust`
     (clearing/updating running signer trust & revoking dependent authority) ->
     `SideTable.replaceProtected` -> `start_module`, without interrupting sibling modules (G965, G966,
-    `RDC-F3`). Nothing goes back once `trust.cbor` is written: a withdrawn signer is never trusted again
-    because a later step failed. After such a failure `package_manager` is left stopped and does not
-    start, the answer says what each part has, and the same reload again, or a restart of logosd,
-    finishes the change. Refused while `trust.cbor` on disk is not the trust in force (an offline edit
-    waiting for a restart), nor what such a failed reload left there.
+    G1374, `RDC-F3`). Nothing goes back once `trust.cbor` is written: a withdrawn signer is never
+    trusted again because a later step failed. After such a failure `package_manager` is left stopped
+    and does not start, the answer says what each part has, and the same reload again, or a restart
+    of logosd, finishes the change. Refused while `trust.cbor` on disk is not the trust in force (an
+    offline edit waiting for a restart), nor what such a failed reload left there.
     `logosctl trust anchor add|remove|add-names|remove-names` operate auto-online through this path
     when `logosd` is running (falling back to offline under session lock when stopped, or when
     `--offline` is passed).
@@ -3145,7 +3151,7 @@ lcn.module_install_peer = {
     (failing closed with `conflict` without clobbering offline edits), validate via `prepareDaemon`,
     persist atomically (`0600` + fsync + dir fsync), and push live into the running Runtime. A change the
     Runtime refuses is taken back; when a step of that fails too, the answer says so first, with what the
-    file holds and what the next start applies. The log line of a change says what it changed:
+    file holds and what the next start applies (G1375). The log line of a change says what it changed:
     - **`PolicyReloader`:** operates strictly on operator policy rules and always recomposes mandatory
       system rules S1–S22 and deny guards (S4, S5, S7, S8, S12, S16) before calling `runtimeReplacePolicy`.
       A change that gives `logosctl` itself more control authority is refused (§5).
@@ -3163,15 +3169,15 @@ lcn.module_install_peer = {
       `runtimeUpdateRemoteTrust` (closing revoked peers' PQ TLS connections and invalidating CA
       forwarded-consumer evaluation immediately), once the authority allowed every change (§6a).
       `logosctl remote open-admission on|off|status` turns the Runtime-wide switch and stores it
-      (`remote.open_admission`), so that `off` holds across a restart: a start sets it before any
-      listener opens, and fails when it cannot. `on` needs the operator rule (§5); `off` never does,
-      and takes effect even when it cannot be stored, which the answer then says.
+      (`remote.open_admission_enabled`; G1371), so that `off` holds across a restart: a start sets it
+      before any listener opens, and fails when it cannot. `on` needs the operator rule (§5); `off`
+      never does, and takes effect even when it cannot be stored, which the answer then says.
     - **Facades & Remote Nodes (`RDC-F5`):** `facade-add|remove` calls `runtimeAddFacade`/`runtimeRemoveFacade`;
       `remote-node-add|remove` persists `remote.nodes` and pushes live to `lcn_call` (`live_reconfiguration = true`,
       `G569`) over `lcn_call.sock` (`sync-nodes`) without disturbing S8's denial of raw RC reconfiguration.
-      One push runs at a time and carries the newest table, so two changes at once end in the last one.
-      The Runtime gets the same settings for `lcn_call`'s next start, so a start the orchestrator makes
-      after a failure has them too.
+      One push runs at a time and carries the newest table, so two changes at once end in the last one
+      (G1376). The Runtime gets the same settings for `lcn_call`'s next start, so a start the
+      orchestrator makes after a failure has them too.
     - **Host Groups & Orchestration (`RDC-F5`):** `group-create|delete|set-controls|set-recovery` calls
       `runtimeUpdateHostGroup`/`runtimeRemoveHostGroup` and recomposes S2/S3 `host_groups` live;
       `orchestration-update` keeps S5's raw RC denial intact while updating operator orchestration
@@ -3179,7 +3185,7 @@ lcn.module_install_peer = {
       pushing via `runtimeUpdateOrchestration`. None of them touches a module that runs: an added start
       starts nothing the operator stopped, and a removed one stops nothing. S2 therefore names an
       instance taken off the start list until logosd restarts (a module ends when no rule allows its
-      start any more, CA l.945-955); the orchestrator starts only what its settings list.
+      start any more, CA l.945-955; G1367, G1377); the orchestrator starts only what its settings list.
   - **Startup-Only / Offline-Only Settings (require `logosd` restart):**
     `storage_dir`, `runtime_id`, `process_host` / `sandbox_host` / `module_host` / `remote_program`
     binaries, `remote.enabled`, `remote.tls_key` / `remote.tls_cert` (`remote credential rotate`),
@@ -3573,13 +3579,13 @@ and `recovery` policy (`G1245`).
     bootstrap settles.
   - `disabled`: no automatic recovery; operator restarts explicitly.
 
-  A slow start is not a crash. The coordinator waits for as long as the Runtime says that the member
-  is starting (`loaded`), and counts a failure only when the Runtime reports `error` or the group's
-  host ends. A start past `runtime.startup_deadline_ms` is such a failure (`startup-timeout`): the
-  Runtime then ends the group's host, and every member with it. Each failure counts once, and a start
-  that was refused counts nothing. One worker recovers all groups in turn, so another group's
-  recovery may wait for a slow start, at most until that deadline. Stopping the group or logosd ends
-  the wait.
+  A slow start is not a crash (`G1378`). The coordinator waits for as long as the Runtime says that
+  the member is starting (`loaded`), and counts a failure only when the Runtime reports `error` or
+  the group's host ends. A start past `runtime.startup_deadline_ms` is such a failure
+  (`startup-timeout`): the Runtime then ends the group's host, and every member with it. Each failure
+  counts once, and a start that was refused counts nothing. One worker recovers all groups in turn,
+  so another group's recovery may wait for a slow start, at most until that deadline. Stopping the
+  group or logosd ends the wait.
 
 ## 8. Administration
 

@@ -1,15 +1,14 @@
 ## Online `package_manager` protected-input reloader ([IMPL-DECISION G966], the
 ## owner's O-BC1 of 2026-12-06, on core's replaceProtected, G965).
 ##
-## Supports owner-only `reload-package-trust` (monotonically additive trust
-## updates only; withdrawals require a full `logosd` restart per [I179]) and
+## Supports owner-only `reload-package-trust` (additions and withdrawals) and
 ## `reload-package-catalog` (updating the pinned `{ storage, object, digest }`).
 ## Both validate all inputs and `decodePmInput` before persisting or stopping
 ## `package_manager`, then run:
 ##   stop_module("package_manager") -> runtimeReplaceProtectedInput -> start_module("package_manager")
 ## leaving all other running modules untouched.
 ##
-## [SPEC PM §4.1] A trust reload goes one way: trust.cbor and its mark, then the
+## [SPEC PM §4.1; G1374] A trust reload goes one way: trust.cbor and its mark, then the
 ## Runtime, then the Package Manager's input (`applyTrustPlan`). Nothing after
 ## the write goes back to the earlier trust, which may be the one the operator
 ## withdraws. A step that fails leaves the Package Manager stopped, and the
@@ -197,8 +196,8 @@ proc prepareTrustReload*(
 ): Result[TrustReloadPlan, (ErrorCode, string)] =
   ## Must be called with `rel.lock` held.
   ## Pure validation and staging (writes nothing to disk): validates
-  ## `newTrustBytes`, enforces strictly monotonically additive updates
-  ## (`checkAdditiveTrust`), verifies trust-mark continuity, and rebuilds and
+  ## `newTrustBytes`, refuses what only a restart may change
+  ## (`checkOnlineTrust`), verifies trust-mark continuity, and rebuilds and
   ## validates `pm_input`.
   if rel == nil:
     return err((ecNotReady, "package_manager is not configured in this session"))

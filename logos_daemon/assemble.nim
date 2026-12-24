@@ -770,16 +770,17 @@ proc release*(d: var Daemon) =
     stop(d.store)
 
 proc setStoredOpenAdmission(d: Daemon): string =
-  ## [B3] `remote.open_admission` off, before any listener opens: a start that
-  ## cannot set it fails, and opens none. The reason, or nothing.
+  ## [G1371] `remote.open_admission_enabled` off, before any listener opens: a
+  ## start that cannot set it fails, and opens none. The reason, or nothing.
   let c = d.prepared.config.remote
   if not c.enabled or c.openAdmission:
     return ""
   let r = runtimeSetOpenAdmissionEnabled(d.rt, false)
   if r.isErr:
-    "start: remote.open_admission is off and could not be set: " & r.error.message
+    "start: remote.open_admission_enabled is off and could not be set: " &
+      r.error.message
   elif runtimeOpenAdmissionEnabled(d.rt):
-    "start: remote.open_admission is off, but the Runtime has it on"
+    "start: remote.open_admission_enabled is off, but the Runtime has it on"
   else:
     ""
 

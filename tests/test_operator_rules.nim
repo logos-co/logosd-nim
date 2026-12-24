@@ -1,6 +1,6 @@
 ## What logosd reads in the operator's own policy rules
 ## (`logos_daemon/operatorrules.nim`; docs/DAEMON.md, "Open Admission" and
-## "Live policy changes"; owner, 2026-12-23): the rule an Open Admission
+## "Rules for `logosctl` itself"; G1369, G1373): the rule an Open Admission
 ## listener or export needs, each near miss refused, and the live policy
 ## changes that would give `logosctl` more control authority.
 

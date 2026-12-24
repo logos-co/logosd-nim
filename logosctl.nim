@@ -2435,7 +2435,7 @@ startup-only / offline-only settings (require logosd restart):
               enOpt.get == "true"
             else:
               true
-        # [N2] Without a flag logosd keeps the listener's own value.
+        # [G1369] Without a flag logosd keeps the listener's own value.
         let rcEnabled =
           if "rc-enabled" in c.flags:
             Opt.some(true)

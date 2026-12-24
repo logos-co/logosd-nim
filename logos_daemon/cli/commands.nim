@@ -3033,7 +3033,7 @@ proc runSyncNodes(c: Ctx, cmd: LcnCliSyncNodesCommand): Result[void, Stop] =
   for item in v.items:
     let n = LcnCallNode.fromCbor(item).valueOr:
       return err(refused("invalid lcn_call.node: " & error))
-    # [N4] As logosd's own check of remote.nodes: a name finds one node.
+    # [G1376] As logosd's own check of remote.nodes: a name finds one node.
     for p in parsed:
       if p.name == n.name:
         return err(refused("nodes_cbor names the node " & n.name & " twice"))

@@ -3529,7 +3529,7 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
   ## prepared first when the deployment configured preparations.
   delay(s)
   var what, outcome: string
-  var changed = "" ## [N6] what a live change of exposure, policy or trust changed
+  var changed = "" ## [IMPL] what a live change of exposure, policy or trust changed
   case m.command.kind
   of LcnCtlCommandKind.lcn_Ctl_info_command:
     what = "daemon-info"
@@ -4771,7 +4771,7 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
         planPairing(pinMgr, rc.params)
       else:
         Result[PairPlan, string].ok(PairPlan())
-    # [RDC-D1; owner, 2026-12-23] A listener or export sent as it stands needs
+    # [RDC-D1; G1369] A listener or export sent as it stands needs
     # the operator's rule as `set-listener` and `set-export` do. The lock keeps
     # the rules it was decided by until the call has returned.
     let exposing =

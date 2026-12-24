@@ -60,7 +60,7 @@ type
   LiveConfigManagerObj = object
     lock: Lock
     pushLock: Lock
-      ## [N4] One push to lcn_call at a time, each of the newest node table.
+      ## [G1376] One push to lcn_call at a time, each of the newest node table.
       ## Taken before `lock`, never while holding it.
     rt: ptr LogosRuntimeHandle
     sessionDir: cstring
@@ -73,7 +73,7 @@ type
       ## because taking it back failed
     liveNodesDiverged: bool
     keptStarts: cstring
-      ## [N1] instances that a live change took off the orchestrator's start
+      ## [G1377] instances that a live change took off the orchestrator's start
       ## list, one a line: its rule names them until logosd restarts
     exposureSink: ExposureSink
     groupMgr: HostGroupManager
@@ -229,7 +229,7 @@ proc keptStartList(mgr: LiveConfigManager): seq[string] =
         result.add(name)
 
 proc keepStarts(mgr: LiveConfigManager, orch: OrchestratorSettings) =
-  ## [N1] Keeps what `orch` starts in the orchestrator's rule: a module that it
+  ## [G1377] Keeps what `orch` starts in the orchestrator's rule: a module that it
   ## started runs on when a live change takes the module off its list. Caller
   ## holds `mgr.lock`.
   var kept = mgr.keptStartList
@@ -299,7 +299,7 @@ proc persistConfigAtomic(
   ok()
 
 type Undo = object
-  ## [N5, O1, O5, O6] What could not be taken back after a failed change: none
+  ## [G1375] What could not be taken back after a failed change: none
   ## of it is silent.
   left: seq[string]
 
@@ -465,9 +465,9 @@ proc applyOperatorPolicy(
     prevDc, nextDc: LcnDaemonConfig,
     ruleCount: uint32,
 ): Result[PolicyMutateInfo, (ErrorCode, string)] =
-  ## The one path of every live change of the operator's rules. [owner,
-  ## 2026-12-23] One that gives `logosctl` itself more control authority is
-  ## refused before anything is written: it takes an offline edit and a start.
+  ## The one path of every live change of the operator's rules. [G1373] One that
+  ## gives `logosctl` itself more control authority is refused before anything is
+  ## written: it takes an offline edit and a start.
   let prevRev = runtimePolicyRevision(mgr.rt).valueOr:
     return err((error.code, error.message))
   let (_, nextBytes, _, hc) = ?mgr.validateCandidate(nextDc)
@@ -623,7 +623,7 @@ proc decideExposure(
     enabled: bool,
     provider = "",
 ): Result[void, (ErrorCode, string)] =
-  ## [owner, 2026-12-23 "Require a rule"] A record that is enabled under an
+  ## [G1369] A record that is enabled under an
   ## Open Admission profile needs the operator's rule, whatever the record was
   ## before; one that is disabled never does. The rules are those of the
   ## configuration logosd last loaded or wrote. This decides nothing for the
@@ -678,7 +678,7 @@ proc checkExposureCallUnlocked*(
 proc keptRuntimeControl(
     mgr: LiveConfigManager, address: LcnRtRemoteListenerAddress, invoke: RcInvoke
 ): bool =
-  ## [N2] The listener's `runtime_control_enabled` as it is now: the Runtime's
+  ## [G1369] The listener's `runtime_control_enabled` as it is now: the Runtime's
   ## record, or the configuration's when the Runtime does not answer; off for a
   ## listener neither has.
   let key = listenerKey(address).valueOr:
@@ -853,13 +853,13 @@ proc setRemoteExport*(
 # Open Admission switch -------------------------------------------------------
 
 func startsOpen*(dc: LcnDaemonConfig): bool =
-  ## [B3] The Open Admission switch as a start sets it: on unless stored off.
-  dc.remote.isNone or dc.remote.get.open_admission.get(true)
+  ## [G1371] The Open Admission switch as a start sets it: on unless stored off.
+  dc.remote.isNone or dc.remote.get.open_admission_enabled.get(true)
 
 proc switchOpenAdmission(
     mgr: LiveConfigManager, enabled: bool
 ): Result[void, (ErrorCode, string)] =
-  ## The switch in the Runtime. [N3] A switch that reads back otherwise did
+  ## The switch in the Runtime. [G1371] A switch that reads back otherwise did
   ## not take the change, whatever the call answered.
   if not fails(lfOpenAdmission):
     runtimeSetOpenAdmissionEnabled(mgr.rt, enabled).isOkOr:
@@ -878,9 +878,9 @@ proc switchOpenAdmission(
 proc setOpenAdmission*(
     mgr: LiveConfigManager, enabled: bool
 ): Result[OpenAdmissionInfo, (ErrorCode, string)] =
-  ## [B3, G2, N3] The Runtime-wide switch, live and stored in
-  ## `remote.open_admission`. `on` needs the operator's rule for enabling an
-  ## Open Admission listener; `off` needs none and comes first, whatever the
+  ## [G1371] The Runtime-wide switch, live and stored in
+  ## `remote.open_admission_enabled`. `on` needs the operator's rule for enabling
+  ## an Open Admission listener; `off` needs none and comes first, whatever the
   ## configuration file holds.
   if mgr == nil or mgr.rt == nil:
     return err((ecNotReady, "daemon live configuration manager is not available"))
@@ -898,7 +898,7 @@ proc setOpenAdmission*(
     if dc.startsOpen == enabled:
       return ok()
     var rem = dc.remote.get
-    rem.open_admission =
+    rem.open_admission_enabled =
       if enabled:
         Opt.none(bool)
       else:
@@ -914,7 +914,7 @@ proc setOpenAdmission*(
         error[0],
         "Open Admission is " & word & " for this run, but that is not stored: " &
           error[1] &
-          ". The next start follows daemon-config.cbor (remote.open_admission)",
+          ". The next start follows daemon-config.cbor (remote.open_admission_enabled)",
       )
     )
   ok(OpenAdmissionInfo(enabled: enabled, nextStart: enabled))
@@ -1124,7 +1124,7 @@ proc currentCallNodes(mgr: LiveConfigManager): Opt[seq[LcnCallNode]] =
     return Opt.some(callNodesFromConfig(checked))
 
 proc pushCurrentNodes(mgr: LiveConfigManager): bool =
-  ## [N4] Pushes the node table to `lcn_call`: one push at a time, and each
+  ## [G1376] Pushes the node table to `lcn_call`: one push at a time, and each
   ## reads the table when its turn comes. So the last push carries the last
   ## change, whichever command's thread is the last one. The push itself runs
   ## without `mgr.lock`, since `lcn_call` may be slow to answer.
@@ -1138,7 +1138,7 @@ proc pushCurrentNodes(mgr: LiveConfigManager): bool =
 proc storeCallNodes(
     mgr: LiveConfigManager, prepared: Prepared
 ): Result[void, (ErrorCode, string)] =
-  ## [N4] Gives the Runtime `lcn_call`'s new settings, for every later start of
+  ## [G1376] Gives the Runtime `lcn_call`'s new settings, for every later start of
   ## it. The orchestrator starts it again after a failure without logosd, from
   ## the value the Runtime holds, so that value changes with the configuration,
   ## under the same lock. The running `lcn_call` gets the table by the push.
@@ -1424,7 +1424,7 @@ proc groupDelete*(
     return err(undo.after(error))
   mgr.groupMgr.updateGroupConfigs(prepared.config.hostGroups, nextDoc)
   if hc.authorityPolicy.len > 0:
-    # [N5] The group is gone from the files and the Runtime, and stays gone:
+    # [G1375] The group is gone from the files and the Runtime, and stays gone:
     # only the authority is behind, and the answer says so.
     discard mgr.replacePolicy(hc.authorityPolicy).valueOr:
       return err(
@@ -1555,7 +1555,7 @@ proc orchestrationUpdate*(
   ## recomposes S2 via `runtimeReplacePolicy`, preserves composed
   ## `package_manager` and `auto_start` `basecamp_shell` entries in
   ## `orchestratorValue`, refreshes `preparing.setPrepInput`, and pushes live
-  ## via `runtimeUpdateOrchestration` (keeping S5 raw RC denial intact). [N1]
+  ## via `runtimeUpdateOrchestration` (keeping S5 raw RC denial intact). [G1377]
   ## It starts and stops nothing: the instances the orchestrator started stay in
   ## S2 until logosd restarts (`keepStarts`).
   if mgr == nil or mgr.rt == nil:

@@ -255,7 +255,7 @@ lcn.ctl_policy_remove_rule_command = {
   ? rule_cbor: bstr .size (1..1048576),
 }
 
-; [RDC-D1, RDC-F2] One remote listener or provider export, in one command:
+; [RDC-D1, RDC-F2; DECISIONS G1369] One listener or export, in one command:
 ; logosd decides whether the change needs an operator rule (docs/DAEMON.md,
 ; "Open Admission"), calls Runtime Control as the logosctl instance, and with
 ; persist then writes the record into daemon-config.cbor.
@@ -278,8 +278,9 @@ lcn.ctl_set_export_command = {
 }
 
 ; [SPEC RUNTIME §9.3.9 l.2901-2904] The Runtime-wide Open Admission switch, live
-; and stored in daemon-config.cbor (remote.open_admission). Turning it on needs
-; the operator rule that enabling an Open Admission listener needs.
+; and stored in daemon-config.cbor (remote.open_admission_enabled; DECISIONS
+; G1371). Turning it on needs the operator rule that enabling an Open Admission
+; listener needs.
 lcn.ctl_set_open_admission_command = {
   op: "set-open-admission",
   enabled: bool,

@@ -1,4 +1,4 @@
-## Steps of a live change that a test can make fail (`lcnTestHooks` builds
+## Steps of a live change that a test can make fail (G1375; `lcnTestHooks` builds
 ## only; in any other build none does): the ways back from a failed change are
 ## reached in no other way. The file that `LCN_LIVE_TEST_FAULTS` names holds one
 ## step a line, and is read at every step, so a test arms and disarms them while

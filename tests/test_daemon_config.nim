@@ -661,13 +661,13 @@ suite "dc.remote: allow-all, listeners and exports [IMPL-DECISION G412] [IMPL-DE
       refusal(remoteText(withRecords(@[], @[export1(a)], enabled = false)))
     check checked(remoteText(withRecords(@[listener(a)], @[export1(a)]))).isOk
 
-  test "[SPEC RUNTIME §9.3.9] remote.open_admission needs remote.enabled, and is on unless stored off":
-    check "remote.open_admission needs remote.enabled" in
-      refusal(remoteText("{\"enabled\": false, \"open_admission\": false}"))
+  test "[SPEC RUNTIME §9.3.9] remote.open_admission_enabled needs remote.enabled, and is on unless stored off":
+    check "remote.open_admission_enabled needs remote.enabled" in
+      refusal(remoteText("{\"enabled\": false, \"open_admission_enabled\": false}"))
     for (section, on) in [
       ("{\"enabled\": true}", true),
-      ("{\"enabled\": true, \"open_admission\": true}", true),
-      ("{\"enabled\": true, \"open_admission\": false}", false),
+      ("{\"enabled\": true, \"open_admission_enabled\": true}", true),
+      ("{\"enabled\": true, \"open_admission_enabled\": false}", false),
     ]:
       checkpoint section
       let c = checked(remoteText(section))
@@ -1366,7 +1366,7 @@ suite "dc.policy: the system rules S1 to S5, decided by the Capability Authority
     check not e.allows(execReq(OrchestratorInstance, "a", stop = true))
     e.close()
 
-  test "[N1] an instance taken off the start list live stays in the orchestrator's rule":
+  test "[G1377] an instance taken off the start list live stays in the orchestrator's rule":
     let orch = orchestratorValue(dcOf(policyText())).get
     proc starts(kept: openArray[string]): seq[string] =
       ## What S2's start rule names.
