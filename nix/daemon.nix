@@ -985,6 +985,21 @@ let
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
           logosd-install-names = logosdInstallNames;
         }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          tutorial = import ./tutorial.nix {
+            inherit
+              pkgs
+              nixpkgs
+              common
+              sdk
+              core
+              logosd
+              logosctl
+              ;
+            guide = tree.root + "/docs/TUTORIAL.md";
+            guideTool = tree.root + "/${tree.tools}/guide.py";
+          };
+        }
         // lib.optionalAttrs (system == "x86_64-linux") {
           daemon-windows-ucrt = daemonWindowsUcrtCheck;
         };
