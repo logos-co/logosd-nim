@@ -635,6 +635,29 @@ when defined(posix):
       discard l.run(open)
       check l.listener(l.open)["enabled"].getBool
 
+    test "[G1384, G1395] a stored allow of control over another Runtime starts, and the log says that it allows nothing and what to write":
+      # No option of logosctl writes such a rule any more, but a session from
+      # before may hold one, and a rule given whole may be one.
+      var l = newLive(
+        "lr15",
+        [
+          ctlRule(
+            """{"kind": "runtime-control", "runtimes": [""" & "\"" & IdX & "\"]}",
+            subject = """{"instances": ["wallet"]}""",
+          )
+        ],
+      )
+      defer:
+        l.finish()
+      must l.start()
+      let lines =
+        l.log.splitLines.filterIt("authority-policy-report: " in it and IdX in it)
+      checkpoint l.log
+      check lines.len == 1
+      if lines.len == 1:
+        check "it allows nothing" in lines[0]
+        check "\"remote-use\"" in lines[0] and "\"<host>\"" in lines[0]
+
     test "[G1373] no live policy command gives logosctl more control authority; every other change stays live":
       let kept = ctlRule(rcPattern("\"set_provider_export\""))
       proc started(instance: string): string =
