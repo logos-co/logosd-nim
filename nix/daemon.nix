@@ -720,6 +720,21 @@ let
             done
             grep -q "ready: runtime " "$s/logs/logosd.log"
             if [ -e "$s/logs/logosd.log.1" ]; then echo "a first start rotated a log"; exit 1; fi
+            # [G1396] The package of logosctl only links logosd: without a daemon, a hosted
+            # module's Module Host is found in logosd's package, here again the copy.
+            mkdir -p "$TMPDIR/ctl/bin"
+            cp ${logosctl}/bin/logosctl "$TMPDIR/ctl/bin/logosctl"
+            ln -s "$TMPDIR/pkg/bin/logosd" "$TMPDIR/ctl/bin/logosd"
+            hosted() { "$TMPDIR/ctl/bin/logosctl" --session-dir "$TMPDIR/hosted" "$@"; }
+            hosted init > /dev/null
+            hosted daemon config add-module --instance local_store --module lcn_local_store \
+              --lib ${logosd}/lib/logos-core/liblcn_local_store${sharedLib} \
+              --contract @${logosd}/share/logos-core/lcn_local_store/lcn_local_store.lcnbd \
+              --config-decl @${logosd}/share/logos-core/lcn_local_store/configuration-declaration.cbor \
+              --config-json '{"root": "/objects"}'
+            hosted daemon config get --format diag --out hosted.diag
+            grep -q '"local_store"' hosted.diag
+            if grep -q '"module_host"' hosted.diag; then echo "the place found was written"; exit 1; fi
             if grep -o '/nix/store/[^ ,:]*' "$s/logs/logosd.log" | grep -v "^${logosd}/"; then
               echo "the log names a store path outside logosd"; exit 1
             fi

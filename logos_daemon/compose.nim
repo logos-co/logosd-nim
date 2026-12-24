@@ -56,7 +56,7 @@ from logos_sdk_common/base/hex import fromHex
 from logos_sdk_common/abi/host import AppConfigFormat
 from logos_core/runtime/authscopes import AuthorityModule
 from logos_core/authority/scopes import rcContractInfo
-from logos_core/runtime/host_config import parseHostConfig
+from logos_core/runtime/host_config import checkProgramFile, parseHostConfig
 from logos_core/runtime/plumbing import isValidHostChannelName
 from logos_core/permissions import
   EnforcementPoint, HostAmbient, ProfileV1, ProfileV2, ProfileV3, profileV2, profileV3
@@ -1370,6 +1370,24 @@ proc defaultRemoteProgram*(exe: string): Opt[string] =
     if fileExists(p):
       return Opt.some(realPath(p))
   Opt.none(string)
+
+proc programsExe*(own: string): string =
+  ## [IMPL-DECISION G1396] The program beside which `logosctl`, `own`, looks
+  ## offline for what logosd finds beside itself (`defaultModuleHost`,
+  ## `defaultRemoteProgram`, `companionLibrary`): the `logosd` beside it, links
+  ## resolved, which `daemon start` runs (G560), else itself. The Nix package of
+  ## logosctl holds only a link to logosd, and the programs lie in logosd's.
+  ##
+  ## Each place counts only with a Module Host that a start would take
+  ## (`checkProgramFile`): a build sandbox shows every file of the Nix store as
+  ## another user's, and there `init` goes on as long as nothing needs one.
+  if own.len == 0:
+    return own
+  for exe in [realPath(realPath(own).parentDir / LogosdName), own]:
+    let host = defaultModuleHost(exe)
+    if host.isSome and checkProgramFile("module_host", host.get).isOk:
+      return exe
+  own
 
 proc companionLibrary*(exe: string, library = CliLibrary): Opt[string] =
   ## [G343] `<d>/../lib/logos-core/liblcn_call.{so,dylib}`, `<d>` as for the

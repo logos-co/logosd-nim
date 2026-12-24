@@ -57,8 +57,6 @@ elif defined(windows):
 export results
 
 const
-  LogosdName* = when defined(windows): "logosd.exe" else: "logosd"
-    ## [G560] its file beside logosctl's
   TailLines* = 20 ## [IMPL] the lines of the log a failed start prints
   TailBytes = 16 * 1024 ## [IMPL] read from the log's end for them
   TailLineBytes = 400 ## [IMPL] each shown line's bound

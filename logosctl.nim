@@ -4392,7 +4392,7 @@ startup-only / offline-only settings (require logosd restart):
       bytes,
       t,
       hooksBuild = true,
-      exe = getAppFilename(),
+      exe = programsExe(getAppFilename()),
       pmCompanion = true,
       installs = installDoc.entries,
       groupAdmissions = groupDoc.admissions,
@@ -4462,7 +4462,9 @@ startup-only / offline-only settings (require logosd restart):
           text: configTemplate(),
         )
       )
-    var o = InitOptions(development: c.flag("development"), exe: getAppFilename())
+    var o = InitOptions(
+      development: c.flag("development"), exe: programsExe(getAppFilename())
+    )
     let cfg = c.opt("config")
     if cfg.isSome:
       let bytes = ?readValue(cfg.get)
@@ -6798,7 +6800,7 @@ startup-only / offline-only settings (require logosd restart):
             nextBytes,
             t,
             hooksBuild = true,
-            exe = getAppFilename(),
+            exe = programsExe(getAppFilename()),
             pmCompanion = true,
             installs = installDoc.entries,
             groupAdmissions = groupDoc.admissions,

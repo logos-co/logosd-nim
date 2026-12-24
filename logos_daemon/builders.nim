@@ -372,7 +372,7 @@ proc validateDaemonConfigStandalone*(
     if exe.len > 0:
       exe
     else:
-      getAppFilename()
+      programsExe(getAppFilename())
   let missing = standIns(dc, effExe)
   if missing.moduleHost:
     dc.runtime.module_host = Opt.some(effExe)
@@ -403,16 +403,16 @@ proc notCheckedStandalone*(dc: LcnDaemonConfig): seq[string] =
       "test_hooks start only with a logosd built with them, in a session with the " &
         "development switch"
     )
-  let missing = standIns(dc, getAppFilename())
+  let missing = standIns(dc, programsExe(getAppFilename()))
   if missing.moduleHost:
     result.add(
       "a module needs a Module Host: runtime.module_host names none, and none lies " &
-        "beside this logosctl"
+        "beside this logosctl or its logosd"
     )
   if missing.remoteProgram:
     result.add(
       "remote needs its program: runtime.remote_program names none, and none lies " &
-        "beside this logosctl"
+        "beside this logosctl or its logosd"
     )
   if dc.call_audit.isSome and dc.call_audit.get.evidence.isSome:
     result.add("the evidence key in the session's keys directory")

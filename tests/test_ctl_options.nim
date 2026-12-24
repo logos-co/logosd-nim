@@ -8,7 +8,8 @@
 ##    Runtime Control, starts with their permissions, merges.
 ## 3. Permission limits: "no limit" is the word `any`.
 ## 4. Files: a session's lock, existing files, links and temporary files.
-## 5. `daemon config`: numbers, merges, what a check leaves open.
+## 5. `daemon config`: numbers, merges, what a check leaves open, and where it
+##    looks for the Module Host (G1396).
 
 import std/[json, os, sequtils, sets, strutils, tables]
 when defined(posix):
@@ -1325,3 +1326,70 @@ suite "ctl_options.daemon_config: a merge says what it leaves out, a check what 
     )
     check "development switch" in w.open(dc)
     check "module_host" in w.open(dc)
+
+  when defined(posix): # Windows gets an archive, which has every program in one place
+    test "[G1396] without a daemon, the Module Host is the one of the logosd that would start":
+      # As the Nix packages lie: beside logosctl only a link to logosd, whose own
+      # package has the programs that logosd starts.
+      let ctl = w / "ctl" / "bin" / "logosctl"
+      let pkg = w / "pkg"
+      let host = pkg / "libexec" / "logos-core" / "logos-module-host"
+      let remote = pkg / "libexec" / "logos-core" / "logos_remote"
+      for d in [ctl.parentDir, pkg / "bin", host.parentDir]:
+        createDir(d)
+      copyFileWithPermissions(logosctlProgram(), ctl)
+      for program in [pkg / "bin" / "logosd", host, remote]:
+        writeFile(program, "")
+        check chmod(cstring(program), 0o755) == 0
+      createSymlink(pkg / "bin" / "logosd", ctl.parentDir / "logosd")
+      proc packaged(args: varargs[string]): Ran =
+        runOnce(ctl, @["--json"] & @args, w.dir, timeoutMs = 120_000)
+
+      let dc = w.config("dc.cbor", "acme")
+      dc.edit(
+        proc(dc: var LcnDaemonConfig) =
+          dc.runtime.runtime_instance_id = "00000000-0000-4000-8000-0000000000a1"
+          dc.runtime.module_host = Opt.none(string)
+          dc.remote = Opt.some(LcnDcRemote(enabled: true))
+      )
+      let own = @["--session-dir", w / "s1"]
+      let given = @["--session-dir", w / "s2"]
+      let add =
+        @["daemon", "config", "add-module", "--instance", "acme"] &
+        @["--module", "acme_mod", "--lib", w / "libacme_mod.so"] &
+        @["--contract", "@" & w / "acme_mod.lcnbd"]
+      for args in [
+        own & @["init"],
+        own & add,
+        own & @["daemon", "config", "check"],
+        given & @["init", "--config", "@" & dc],
+      ]:
+        let r = packaged(args)
+        checkpoint(args.join(" ") & ": " & r.said)
+        check r.code == 0
+      # The place that was found is the check's alone: a start looks again.
+      for s in ["s1", "s2"]:
+        let c = decodeDaemonConfig(bytesOf(w / s / "daemon-config.cbor")).expect(s)
+        check c.modules.get.len == 1
+        check c.runtime.module_host.isNone and c.runtime.remote_program.isNone
+      # Without a session, a check leaves neither open.
+      let nowhere = @["--session-dir", w / "none"]
+      proc open(): string =
+        let r = packaged(nowhere & @["daemon", "config", "check", "@" & dc])
+        doAssert r.code == 0, r.said
+        $parseJson(r.stdout)["result"]["not_checked"]
+
+      check "runtime.module_host" notin open()
+      check "runtime.remote_program" notin open()
+
+      # A program that a start would refuse is as good as none, and nothing that
+      # needs none is refused for it: a build sandbox shows all of the Nix store
+      # as another user's.
+      check chmod(cstring(host), 0o777) == 0
+      check packaged(@["--session-dir", w / "s3", "init"]).code == 0
+      let refused = packaged(@["--session-dir", w / "s3"] & add)
+      check refused.code == 1 and "hosted_dynamic needs module_host" in refused.said
+      check "runtime.module_host" in open()
+      # The place beside logosctl itself counts as before.
+      copyFileWithPermissions(remote, ctl.parentDir / "logos-module-host")
+      check packaged(@["--session-dir", w / "s3"] & add).code == 0

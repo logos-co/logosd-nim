@@ -62,6 +62,8 @@ const
   ViewPairsName* = "view-pairs.cbor" ## [G967 on] the per-app view pairs
   LogsName* = "logs" ## [G560] `logosctl daemon start`'s logs
   LogName* = "logosd.log" ## [G560] under `logs/`, the current start's
+  LogosdName* = when defined(windows): "logosd.exe" else: "logosd"
+    ## [G560] logosd's file beside logosctl's
   OldLogs* = 3 ## [G560] earlier starts' logs kept: logosd.log.1 (the last) to .3
   MaxHolderBytes = 32 ## [G560] the lock file's holder record, bounded
   HolderPrograms =
