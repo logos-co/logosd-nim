@@ -51,12 +51,23 @@ type
     kept*: seq[LcnRemoteExposureEntry] ## applied: the record starts with them off
     dropped*: seq[LcnRemoteExposureEntry] ## no matching configuration entry
 
+  DigestSlot = object ## one configuration entry, by its key
+    listener: ptr UncheckedArray[byte]
+    listenerLen: int
+    provider: ptr UncheckedArray[byte]
+    providerLen: int
+    digest: array[32, byte]
+
   ExposureSinkObj = object
     lock: Lock
       ## [RDC-F2] Guards `digests` and `state/remote-exposure.cbor` updates between
       ## engine `persistHook` calls and live `--persist` config updates.
-    stateDir: string
-    digests: Table[ExposureKey, seq[byte]]
+    stateDir: cstring
+    digests: ptr UncheckedArray[DigestSlot]
+      ## In shared memory, as everything here: the thread of a `logosctl`
+      ## command replaces it, and the one of another Runtime Control call reads
+      ## it. No thread may free another's heap under refc.
+    digestCount: int
 
   ExposureSink* = ptr ExposureSinkObj
     ## The engine's write: what `persistHook` reads and `--persist` refreshes.
@@ -244,9 +255,9 @@ proc nowMs(): uint64 =
   let t = getTime()
   uint64(t.toUnix) * 1000 + uint64(t.nanosecond div 1_000_000)
 
-proc record*(
+proc record(
     stateDir: string,
-    digests: Table[ExposureKey, seq[byte]],
+    config: Opt[seq[byte]], ## the digest of the key's configuration entry
     listener: seq[byte],
     provider: string,
     off: set[ExposureField],
@@ -270,11 +281,53 @@ proc record*(
     )
     for f in off:
       e.off.add(fieldChoice(f))
-    let d = digests.getOrDefault(key, @[])
-    if d.len > 0:
-      e.config = Opt.some(d)
+    e.config = config
     kept.add(e)
   writeExposure(stateDir, kept)
+
+proc shareBytes(xs: openArray[byte]): ptr UncheckedArray[byte] =
+  result = cast[ptr UncheckedArray[byte]](allocShared0(xs.len + 1))
+  if xs.len > 0:
+    copyMem(result, unsafeAddr xs[0], xs.len)
+
+proc freeDigests(sink: ExposureSink) =
+  for i in 0 ..< sink.digestCount:
+    deallocShared(sink.digests[i].listener)
+    deallocShared(sink.digests[i].provider)
+  if sink.digests != nil:
+    deallocShared(sink.digests)
+  sink.digests = nil
+  sink.digestCount = 0
+
+proc setDigests(sink: ExposureSink, digests: Table[ExposureKey, seq[byte]]) =
+  ## Under `sink.lock`, or before the sink is shared.
+  freeDigests(sink)
+  sink.digests = cast[ptr UncheckedArray[DigestSlot]](allocShared0(
+    sizeof(DigestSlot) * (digests.len + 1)
+  ))
+  for key, d in digests:
+    let slot = addr sink.digests[sink.digestCount]
+    slot.listener = shareBytes(key.listener)
+    slot.listenerLen = key.listener.len
+    slot.provider = shareBytes(key.provider.toOpenArrayByte(0, key.provider.high))
+    slot.providerLen = key.provider.len
+    for i in 0 ..< min(d.len, slot.digest.len):
+      slot.digest[i] = d[i]
+    inc sink.digestCount
+
+proc digestOf(
+    sink: ExposureSink, listener: seq[byte], provider: string
+): Opt[seq[byte]] =
+  ## Under `sink.lock`.
+  template same(p: ptr UncheckedArray[byte], n: int, xs: untyped): bool =
+    n == xs.len and (n == 0 or equalMem(p, unsafeAddr xs[0], n))
+
+  for i in 0 ..< sink.digestCount:
+    let slot = addr sink.digests[i]
+    if same(slot.listener, slot.listenerLen, listener) and
+        same(slot.provider, slot.providerLen, provider):
+      return Opt.some(@(slot.digest))
+  Opt.none(seq[byte])
 
 proc persistHook(
     data: pointer,
@@ -288,30 +341,38 @@ proc persistHook(
     return ok()
   {.cast(gcsafe).}:
     withLock sink.lock:
-      result = record(sink.stateDir, sink.digests, listener, provider, off, consumer)
+      result = record(
+        $sink.stateDir,
+        sink.digestOf(listener, provider),
+        listener,
+        provider,
+        off,
+        consumer,
+      )
 
 proc newExposureSink*(s: Session, x: LcnDcRemote): Result[ExposureSink, string] =
   ## The engine's write for this run: the digests of the configuration as it
   ## started.
   let digests = ?configDigests(x)
-  let sink = createShared(ExposureSinkObj)
+  let sink = cast[ExposureSink](allocShared0(sizeof(ExposureSinkObj)))
   initLock(sink.lock)
-  sink.stateDir = s.stateDir
-  sink.digests = digests
+  let dir = s.stateDir
+  sink.stateDir = cast[cstring](shareBytes(dir.toOpenArrayByte(0, dir.high)))
+  sink.setDigests(digests)
   ok(sink)
 
 proc syncConfig*(sink: ExposureSink, nextRemote: LcnDcRemote): Result[void, string] =
-  ## [RDC-F2] Refreshes `sink.digests` after a `--persist` update to
-  ## `remote.listeners` or `remote.exports` in `daemon-config.cbor`, and drops
-  ## any stale entries in `state/remote-exposure.cbor` whose persisted config
-  ## digest no longer matches `nextRemote` so subsequent non-`--persist`
-  ## disables record the updated config digest and survive restart.
+  ## [RDC-F2] After a `--persist` update to `remote.listeners` or
+  ## `remote.exports` in `daemon-config.cbor`: drops any stale entries in
+  ## `state/remote-exposure.cbor` whose persisted config digest no longer matches
+  ## `nextRemote`, then refreshes `sink.digests`, so subsequent non-`--persist`
+  ## disables record the updated config digest and survive restart. [O5] The
+  ## digests follow the file: when it is not written they stay as they were.
   if sink == nil:
     return ok()
   let nextDigests = ?configDigests(nextRemote)
   withLock sink.lock:
-    sink.digests = nextDigests
-    let entries = ?readExposure(sink.stateDir)
+    let entries = ?readExposure($sink.stateDir)
     if entries.len > 0:
       var kept: seq[LcnRemoteExposureEntry]
       var changed = false
@@ -322,7 +383,8 @@ proc syncConfig*(sink: ExposureSink, nextRemote: LcnDcRemote): Result[void, stri
         else:
           changed = true
       if changed:
-        ?writeExposure(sink.stateDir, kept)
+        ?writeExposure($sink.stateDir, kept)
+    sink.setDigests(nextDigests)
   ok()
 
 func persist*(sink: ExposureSink): RemotePersist =
@@ -332,8 +394,9 @@ proc closeExposureSink*(sink: ExposureSink) =
   ## Once the Runtime is destroyed.
   if sink != nil:
     deinitLock(sink.lock)
-    reset(sink[])
-    freeShared(sink)
+    freeDigests(sink)
+    deallocShared(sink.stateDir)
+    deallocShared(sink)
 
 # Offline ------------------------------------------------------------------------------------
 
