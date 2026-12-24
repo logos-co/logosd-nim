@@ -466,6 +466,40 @@ suite "ctl_options.rules: the rule holds what was typed":
             {"kind": "runtime-control", "methods": ["stop_module"], "targets": {"instances": ["b"]}}]}"""
       )
 
+  test "[G1384] control of another Runtime is refused by a rule, never given":
+    const Far = "11111111-1111-4111-8111-111111111111"
+    let p = w.newPolicy()
+    let scope = @["--scope", "runtime-control", "--remote-runtime", Far]
+    let add = @["policy", "add-rule", "--file", p, "--subject-instance", "a"]
+    const Instead = "--scope remote-use --remote-runtime"
+    check w.refuses(Instead, add & scope)
+    check w.refuses(Instead, add & scope & @["--method", "list_modules"])
+    check w.refuses(
+      Instead, add & scope & @["--kind", "issue", "--recipient-any", "--ttl", "any"]
+    )
+    check w.refuses(
+      "at every address", add & scope & @["--kind", "deny", "--method", "list_modules"]
+    )
+    const Old = """{"kind": "allow", "subject": {"instances": ["a"]}, "scopes": [
+            {"kind": "runtime-control", "runtimes": ["11111111-1111-4111-8111-111111111111"]}]}"""
+    check w.ruleOf(@["--subject-instance", "a", "--kind", "deny"] & scope) ==
+      diag(Old.replace("allow", "deny"))
+    # The way out that the message names is there.
+    discard w.ok(
+      add &
+        @[
+          "--scope", "remote-use", "--remote-runtime", Far, "--address", "10.0.0.2:4000"
+        ]
+    )
+    # A rule from before goes as it came: nothing is written then.
+    let old = w.newPolicy("old.cbor")
+    writeAtomicFile(w / "rule.cbor", encodeCbor(parseDiag(Old).get)).expect("the rule")
+    discard w.ok("policy", "add-rule", "--file", old, "@rule.cbor")
+    check rules(old).len == 1
+    let gone =
+      w.ok(@["policy", "remove-rule", "--file", old, "--subject-instance", "a"] & scope)
+    check gone["rules"].getInt == 0
+
   test "[G1386] a start and its permissions are one rule, and no rule is merged with one":
     let start = @[
       "--subject-instance", "orch", "--scope", "module-execution", "--action", "start"
@@ -574,12 +608,6 @@ suite "ctl_options.rules: the rule holds what was typed":
       @["not limited (runtime-control): every Runtime Control event"]
     let watch = @["--scope", "runtime-control", "--event", "module_state_changed"]
     check notesOf(watch & @["--target-instance", "a"]).len == 0
-    check notesOf(
-      @["--scope", "runtime-control", "--remote-runtime"] &
-        @["00000000-0000-4000-8000-0000000000a2"]
-    ) == @[
-      "not limited (runtime-control): every method and event of the remote Runtime"
-    ]
     # A deny rule that names less refuses more.
     check notesOf(@["--kind", "deny"] & start & @["start"]).len == 0
 
@@ -653,15 +681,19 @@ suite "ctl_options.rules: the rule holds what was typed":
       issue & @["--scope", "permission", "--permission", "host-ambient"],
     )
     # A grant is for one Runtime: of two, the first alone was written.
-    let two =
-      "11111111-1111-4111-8111-111111111111,22222222-2222-4222-8222-222222222222"
-    for scope in [
-      @["runtime-control", "--method", "stop_module"],
-      @["module-execution", "--action", "stop", "--target-module", "acme_mod"],
-    ]:
+    let far = "11111111-1111-4111-8111-111111111111"
+    let two = far & ",22222222-2222-4222-8222-222222222222"
+    check w.refuses(
+      "names one --remote-runtime",
+      issue & @["--scope", "module-execution", "--action", "stop"] &
+        @["--target-module", "acme_mod", "--remote-runtime", two],
+    )
+    # [G1384] Control of another Runtime is asked for as remote use.
+    for remote in [far, two]:
       check w.refuses(
-        "names one --remote-runtime",
-        issue & @["--scope"] & scope & @["--remote-runtime", two],
+        "--scope remote-use --remote-runtime",
+        issue & @["--scope", "runtime-control", "--method", "stop_module"] &
+          @["--remote-runtime", remote],
       )
 
 # 3. Permissions --------------------------------------------------------------------

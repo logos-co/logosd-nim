@@ -667,6 +667,12 @@ proc encodeInlineModuleConfig*(
 
 # Policy Rule & Grant Scope Builders ------------------------------------------
 
+const FarControl =
+  "a runtime-control scope for another Runtime allows nothing: before a module " &
+  "reaches that Runtime, this one asks for remote use, with the address. Write " &
+  "--scope remote-use --remote-runtime R --address HOST:PORT"
+  ## [G1384] The way out for who has the form from before 513c8faa.
+
 type
   SelectorSpec* = object
     instances*: seq[string]
@@ -876,10 +882,11 @@ func permissionScopes(spec: ScopeBuildSpec): seq[CborValue] =
     result.add(cborMap(entries))
 
 proc buildPolicyScopesCbor*(
-    spec: ScopeBuildSpec, deny = false
+    spec: ScopeBuildSpec, deny = false, toRemove = false
 ): Result[seq[CborValue], string] =
   ## Builds canonical `lcn.ap_scope` patterns for ALL 7 CA policy scope kinds.
   ## Automatically splits `discover` without `providers` per `[I148]`.
+  ## `toRemove`: the rule is there, and only looked for.
   if spec.includeExtends and spec.scopeKind != "provider-access":
     return err("--include-extends belongs to --scope provider-access")
   if spec.permissions.len > 0 and spec.scopeKind != "module-execution":
@@ -919,12 +926,15 @@ proc buildPolicyScopesCbor*(
     # allow, every event; `methods: []` with `events` covers these events alone.
     let (m, e) = (spec.methods.len > 0, spec.events.len > 0)
     if spec.runtimes.len > 0:
-      # [G574] A remote Runtime is asked for whole.
+      # [G1384] For a deny, or to take away a rule from before.
+      if not deny and not toRemove:
+        return err(FarControl)
+      # [G574] Such a deny is whole.
       if m or e or selectorNonEmpty(spec.targets):
         return err(
-          "--remote-runtime in a runtime-control scope stands alone: control of a " &
-            "remote Runtime is given or refused whole, without --method, --event or " &
-            "a target"
+          "--remote-runtime in a runtime-control scope stands alone: such a deny " &
+            "refuses each remote use of that Runtime, at every address, and no " &
+            "--method, --event or target can make it narrower"
         )
       return ok(
         @[
@@ -936,8 +946,9 @@ proc buildPolicyScopesCbor*(
       )
     if not m and not e:
       return err(
-        "runtime-control scope requires --method or --event (or --remote-runtime): " &
-          "without them it would hold every event"
+        "runtime-control scope requires --method or --event" &
+          (if deny: " (or --remote-runtime alone)" else: "") &
+          ": without them it would hold every event"
       )
     if m and e and not deny:
       return err(
@@ -1070,9 +1081,11 @@ proc buildPolicyRuleCbor*(
     inspectGrants = false,
     inspectAudit = false,
     inspectPolicyChanges = false,
+    toRemove = false,
 ): Result[seq[byte], string] =
   ## Builds one deterministic-CBOR `lcn.ap_rule`, validating `admission` finite
   ## TTL (`[SPEC CA §3.6]`) and canonical set sorting (`[SPEC CA §3]`).
+  ## `toRemove`: the rule is there, and only looked for.
   if kind notin ["allow", "deny", "issue", "revoke", "inspect"]:
     return err("rule kind must be allow, deny, issue, revoke, or inspect")
   var entries: seq[CborEntry] =
@@ -1094,7 +1107,7 @@ proc buildPolicyRuleCbor*(
     var sp = scopeSpec
     if sp.scopeKind == "admission" and sp.validityMs.isNone and ttlMs.isSome:
       sp.validityMs = ttlMs
-    let scopes = ?buildPolicyScopesCbor(sp)
+    let scopes = ?buildPolicyScopesCbor(sp, toRemove = toRemove)
     entries.add((cbor("scopes"), cborArray(scopes)))
   of "deny":
     let scopes = ?buildPolicyScopesCbor(scopeSpec, deny = true)
@@ -1104,7 +1117,7 @@ proc buildPolicyRuleCbor*(
   of "issue":
     if scopeSpec.scopeKind == "admission":
       return err("admission scope is prohibited in issue rules (SPEC CA §3.6)")
-    let scopes = ?buildPolicyScopesCbor(scopeSpec)
+    let scopes = ?buildPolicyScopesCbor(scopeSpec, toRemove = toRemove)
     entries.add((cbor("targets"), targetVal))
     entries.add((cbor("scopes"), cborArray(scopes)))
     if ttlMs.isSome:
@@ -1132,6 +1145,9 @@ proc buildPolicyRuleCbor*(
 
 func grantRuntime(spec: ScopeBuildSpec): Result[string, string] =
   ## [G1382] A grant's scope is for one Runtime; without one, for this Runtime.
+  ## [G1384] Control of another one is no longer asked for.
+  if spec.scopeKind == "runtime-control" and spec.runtimes.len > 0:
+    return err(FarControl)
   if spec.runtimes.len > 1:
     return err(
       "a " & spec.scopeKind & " grant names one --remote-runtime: issue one for each"

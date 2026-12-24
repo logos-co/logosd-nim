@@ -747,17 +747,14 @@ when defined(posix):
       # What the earlier rule gives already, and any other method, stay live.
       discard l.run(adds(Methods[1], "--subject-instance", "watch-1"))
       discard l.run(adds("list_modules", "--subject-instance", "lcn_call"))
-      # So does control of another Runtime, whose own policy decides there.
+      # So does a deny for another Runtime, which only takes away [G1384].
       const Elsewhere = "3f2b8c1e-5d47-4a90-8e61-7c0d9ab45f12"
       discard l.run(
-        "policy", "add-rule", "--kind", "allow", "--subject-instance", "lcn_call",
+        "policy", "add-rule", "--kind", "deny", "--subject-instance", "lcn_call",
         "--scope", "runtime-control", "--remote-runtime", Elsewhere,
       )
-      discard l.run(
-        "policy", "add-rule", "--kind", "issue", "--subject-instance", "lcn_call",
-        "--recipient-instance", "watch-1", "--ttl", "60s", "--scope", "runtime-control",
-        "--remote-runtime", Elsewhere,
-      )
+      check l.child.alive and l.starts == 1
+      check Elsewhere in $l.run("policy", "show")
       discard
         l.refused("NOT_AUTHORISED", adds(Methods[0], "--subject-runtime", Elsewhere))
       let rule = adds(Methods[0], "--subject-instance", "lcn_call")

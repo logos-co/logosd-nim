@@ -938,12 +938,30 @@ same way, with the same offline way named, are
 It stays live when an earlier rule of the same kind already gives the same or more to the same subject or
 a wider one, and for an issue rule to the same recipients for as long. The earlier rule must cover the
 whole new subject: a rule for an instance does not cover its module, which may have another instance. Every
-other live rule for other modules stays live. So does a rule for control of another Runtime (`runtimes`,
-`--remote-runtime`): it lets a module connect there, never opens this Runtime, and what the module may do
-there is decided by that Runtime's policy, where this same paragraph holds for a rule whose subject is the
-connecting module. What the operator's own rules already give can still reach a module without a restart: a
-start of a module that such a rule names, an installation of a package that it selects, a grant issued under
-an issue rule for one of the three, and a Runtime enrolled later that a rule already names in its subject.
+other live rule for other modules stays live. So does a rule whose `runtime-control` pattern names another
+Runtime (`runtimes`, `--remote-runtime`), since it never opens this one (below). What a module may do at
+another Runtime is decided by that Runtime's policy, where this same paragraph holds for a rule whose subject
+is the connecting module. What the operator's own rules already give can still reach a module without a
+restart: a start of a module that such a rule names, an installation of a package that it selects, a grant
+issued under an issue rule for one of the three, and a Runtime enrolled later that a rule already names in
+its subject.
+
+**Another Runtime is reached under `remote-use`, not `runtime-control`.** Before a module reaches another
+Runtime, this one asks its authority for remote use of that Runtime at one address.
+
+- **To allow it,** write `--scope remote-use --remote-runtime R --address HOST:PORT`, one rule for each
+  address: that of the Runtime's control listener, and that of the provider's listener where it is another.
+  Addresses are compared as written. The forms of an Open Admission use are in the usage text.
+- **A `runtime-control` pattern with `runtimes`** in an allow or an issue rule allows nothing: it is the form
+  from before the `513c8faa` specifications. `logosctl` no longer writes it, nor such a grant, and names
+  `remote-use` in the refusal. A rule that is there already does no harm; `policy remove-rule` takes it away
+  by the same options as before.
+- **The same pattern in a deny rule** refuses each remote use of that Runtime by the subject, at every
+  address, and it stands alone, without methods, events or targets. It does not refuse changes to that
+  Runtime's trust records (`remote-trust`). A live deny is taken without a restart.
+
+The authority's report on rules that load and allow nothing (`authority-policy-report:`) is in logosd's log
+at the start only. The answer to a live policy change does not have it.
 
 **A stored rule that the authority refuses** stops the start. The Capability Authority's loader refuses
 rules that would not do what they say, for example a deny pattern that lists a Runtime Control method and an
@@ -3663,11 +3681,10 @@ A command writes exactly what was typed, or refuses (DECISIONS G1382 to G1392):
   any` say it. A permission without limits needs the word `any` (`net-listen`, `net-outbound`,
   `process-spawn`, `resources`), and another's permission is given by its full name (§7). What needs no
   word is said by the answer, in `notes`: a `provider-access` scope without a provider, a method or an
-  event option is for every one; a `runtime-control` scope without a target is for every module, with
-  methods it holds every Runtime Control event, and for a remote Runtime it is whole; a start without
-  `--mode` or `--placement` is for every mode and placement, `direct` and `process` included; a grant
-  without `--expires-in` never expires (G1384); and what empty `constraints` of a permission allow
-  (G1383, §7).
+  event option is for every one; a `runtime-control` scope without a target is for every module, and with
+  methods it holds every Runtime Control event; a start without `--mode` or `--placement` is for every
+  mode and placement, `direct` and `process` included; a grant without `--expires-in` never expires
+  (G1384); and what empty `constraints` of a permission allow (G1383, §7).
 - **One, not the first of several.** A grant names one `--remote-runtime`, and a merge puts the
   overlay's modules into one `--host-program`; two are refused.
 - **The session's lock.** A target file inside a session directory, `daemon-config.cbor` above all, is
@@ -3692,7 +3709,7 @@ A command writes exactly what was typed, or refuses (DECISIONS G1382 to G1392):
   - **A start and its permissions** are one call: `--scope module-execution --action start --target-instance I --permission NAME…`. There is no `--scope permission`.
   - **`discover`** names no provider and no method (`[I148]`): beside them the command writes it as a scope of its own, for every provider, and says so. In a deny rule it is refused beside them.
   - **`--include-extends`** writes the same scope for each contract that the module extends, with each method and event looked up in that contract; it refuses when one of them lacks a name (G1385).
-  - **`runtime-control`**: `--method` in an allow or an issue rule also allows every Runtime Control event, so `--event` beside it is refused there; a deny with both writes a pattern for each (G1386).
+  - **`runtime-control`**: `--method` in an allow or an issue rule also allows every Runtime Control event, so `--event` beside it is refused there; a deny with both writes a pattern for each (G1386). `--remote-runtime` is for a deny rule alone; an allow, an issue rule or a grant for another Runtime is `--scope remote-use` (§5).
   - `--contract @FILE.lcnbd --method <name>` / `--event <name>` resolves subtree roots directly in both `policy add-rule` and `grant issue`.
 - **Permissions constraint builder (`logosctl permissions encode …`):**
   - `permissions encode NAME [--paths … | --protocols … --scope … --tcp-ports … | --max-processes N | --max-memory N … | --features … | --spec SPEC | --spec any] [--out FILE.cbor] [--diag]` — encodes and validates all v1/v2/v3 permission constraint schemas (`host-ambient`, `fs-read`, `fs-write`, `net-listen`, `net-outbound`, `process-spawn`, `resources`, `display`) against `logos_core/permissions` (`profileV3`).
@@ -3873,7 +3890,7 @@ only that it is held: the holder opens the file for itself alone, so the pid can
   <host:port>: <n> TLS handshake(s) failed (<cause>[, step <s>])`, folded per cause and step); and the
   enrollment-start events (§6a). No ticket, channel binding or key material is in any of them.
 - **Source side — outbound Runtime Control and remote routes** (G416, G418, G572–G575, step 5-7a-4):
-  a module authorized by a `runtime-control` policy rule naming `runtimes` (G574) may call
+  a module authorized by a `remote-use` policy rule for the target Runtime and its address may call
   `connect_remote` toward an actively enrolled target Runtime. logosd spawns one `logos_remote target`
   process per target Runtime (supervised with restart lock `work/remote/target-<hash>.lock`, stopped after
   an idle grace once its bindings and sessions end, G572). Remote Runtime Control calls travel over the

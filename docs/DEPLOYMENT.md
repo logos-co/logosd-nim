@@ -398,7 +398,7 @@ Items 4a, 4b and 4c.
   `route_continuation` for an exported remote-module facade (`TXT-0188`). logosd's diagnostics record each
   admission, refusal and end, and each failed handshake at a listener (G417, G570, G571; [DAEMON.md](DAEMON.md) §10).
 - **The source side** (item 4c; steps 5-7a-4, 5-7b): with `remote.enabled` and `runtime.remote_program`,
-  consumers authorized by a `runtime-control` rule naming `runtimes` (G574) acquire bindings to actively
+  consumers authorized by a `remote-use` rule for the Runtime and its address acquire bindings to actively
   enrolled Runtimes with `connect_remote` through one supervised `logos_remote target` process per target
   Runtime (G416, G572, G575). `remote.facades` configures local `remote-transport` facade provider records
   (routing state only, never local instances or execution intent; `RUN-0286`) with consumer-attributed

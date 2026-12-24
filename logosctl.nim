@@ -162,8 +162,10 @@ online (through logosd's socket):
               [--provider-instance I] [--provider-module M] [--provider-package P] [--provider-signer HEX]
               [--method NAME|HEX] [--event NAME|HEX] [--publish-event NAME|HEX] [--subscribe-event NAME|HEX]
               [--include-extends [--extends FILE.cddl]...]
-        --scope runtime-control (--method NAME | --event NAME | --remote-runtime R)
+        --scope runtime-control (--method NAME | --event NAME)
               [--target-instance I] [--target-module M] [--target-package P] [--target-signer HEX]
+        --scope runtime-control --remote-runtime R
+              (for a deny rule alone: it refuses each remote use of R, at every address)
         --scope module-execution TARGET --action start,stop [--mode MODE]
               [--placement P] [--host-group G] [PERMISSION]...
         --scope remote-trust --remote-runtime R --profile P --action provision,refresh,revoke
@@ -2345,6 +2347,7 @@ startup-only / offline-only settings (require logosd restart):
       inspectGrants = kind == "inspect" and c.flag("inspect-grants"),
       inspectAudit = kind == "inspect" and c.flag("inspect-audit"),
       inspectPolicyChanges = kind == "inspect" and c.flag("inspect-policy-changes"),
+      toRemove = c.args[1] == "remove-rule",
     ).valueOr:
       return err(fail(ExitUsage, error))
     var notes: seq[string]

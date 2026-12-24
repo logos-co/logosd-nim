@@ -626,12 +626,13 @@ suite "operator rules: a live change that gives any module one of three control 
 
   test "control of another Runtime opens nothing here, and stays live":
     # A pattern with `runtimes` covers those Runtimes and never this one (G574).
-    # What the module may do there is that Runtime's own policy.
+    # An allow of this form gives nothing: the Runtime asks for remote use.
     const Remote = "{\"kind\": \"runtime-control\", \"runtimes\": [\"" & Id & "\"]}"
     for subject in [Named, Meter, Signed]:
       check live(rules(), rules(allow(subject, Remote)))
       check live(rules(), rules(issue(Other, subject, Remote)))
       check live(rules(deny(subject, Remote)), rules())
+      check live(rules(), rules(deny(subject, Remote)))
       # It takes nothing over from a deny rule for this Runtime.
       check not live(rules(deny(subject, All)), rules(deny(subject, Remote)))
     # logosctl's own check asks for it as before (G1373).

@@ -768,6 +768,58 @@ suite "ctl_builders.policy: standalone & daemon-config --file, RDC-F7 --merge-in
       .expect("rem from dc")
     check dcAfterRem.ruleCount == 0
 
+  test "[G1384] a runtime-control scope for another Runtime is for a deny rule alone":
+    # The Runtime asks for remote use, with the address, before it reaches
+    # another one, so an allow of this form allows nothing.
+    const
+      Far = "11111111-1111-4111-8111-111111111111"
+      Farther = "22222222-2222-4222-8222-222222222222"
+    let whom = SelectorSpec(instances: @["wallet"])
+    proc far(
+        runtimes: seq[string], methods: seq[string] = @[], events: seq[string] = @[]
+    ): ScopeBuildSpec =
+      ScopeBuildSpec(
+        scopeKind: "runtime-control",
+        runtimes: runtimes,
+        methods: methods,
+        events: events,
+      )
+
+    for spec in [far(@[Far]), far(@[Far, Farther]), far(@[Far], @["list_modules"])]:
+      var said: seq[string]
+      for kind in ["allow", "issue"]:
+        let rule = buildPolicyRuleCbor(kind = kind, subject = whom, scopeSpec = spec)
+        check rule.isErr
+        said.add(rule.errorOr(""))
+      let grant = buildGrantScopesCbor(spec)
+      check grant.isErr
+      said.add(grant.errorOr(""))
+      for text in said:
+        checkpoint text
+        check "allows nothing" in text
+        check "--scope remote-use --remote-runtime" in text and "--address" in text
+    let denied = buildPolicyRuleCbor(
+        kind = "deny", subject = whom, scopeSpec = far(@[Farther, Far])
+      )
+      .expect("a deny")
+    check toDiag(decodeCbor(denied).expect("the rule").lookup("scopes").get) ==
+      "[{\"kind\": \"runtime-control\", \"runtimes\": [\"" & Far & "\", \"" & Farther &
+      "\"]}]"
+    for spec in [
+      far(@[Far], @["list_modules"]), far(@[Far], events = @["module_state_changed"])
+    ]:
+      let part = buildPolicyRuleCbor(kind = "deny", subject = whom, scopeSpec = spec)
+      check part.isErr and "at every address" in part.errorOr("")
+    # A start is another matter: its grant names one Runtime as before.
+    check buildGrantScopesCbor(
+      ScopeBuildSpec(
+        scopeKind: "module-execution",
+        actions: @["stop"],
+        runtimes: @[Far],
+        targets: SelectorSpec(modules: @["acme_mod"]),
+      )
+    ).isOk
+
 suite "ctl_builders.permissions: v1/v2/v3 constraint encoding":
   test "encodes and validates all 8 permission constraint schemas against profileV3":
     let pAmb = encodePermissionConstraint("host-ambient").expect("host-ambient")

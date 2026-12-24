@@ -70,9 +70,6 @@ func openParts(scope: CborValue, kind: string, actions: seq[string]): seq[string
         ("subscribe-event" in actions and access.lookup("subscribe_events").isNone):
       result.add("every event")
   of "runtime-control":
-    if scope.lookup("runtimes").isSome: # [G574] whole, or not at all
-      result.add("every method and event of the remote Runtime")
-      return
     if scope.lookup("targets").isNone and scope.lookup("modules").isNone and
         scope.lookup("instances").isNone:
       result.add("every module")
