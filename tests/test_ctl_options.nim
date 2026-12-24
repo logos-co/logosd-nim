@@ -741,7 +741,7 @@ suite "ctl_options.permissions: no limit is the word any (G1383)":
     # Those that check a whole file: the loader answers for a name it lacks.
     for (answer, args) in [
       (
-        "the permission " & foreign & " is not defined",
+        "the permission NAME is not defined",
         @["policy", "add-rule", "--file", w.newPolicy()] & start,
       ),
       (
@@ -756,8 +756,10 @@ suite "ctl_options.permissions: no limit is the word any (G1383)":
           @["acme_mod:" & repeat("ab", 48)],
       ),
     ]:
-      for spec in [foreign, foreign & "=@" & w / "limits.cbor"]:
-        check w.refuses(answer, args & @["--permission", spec])
+      # One of ours that is mistyped in full has a full name as well.
+      for name in [foreign, "logos-core-nim.fs-raed"]:
+        for spec in [name, name & "=@" & w / "limits.cbor"]:
+          check w.refuses(answer.replace("NAME", name), args & @["--permission", spec])
       check w.refuses(
         "give them as " & foreign & "=@FILE",
         args & @["--permission", foreign & "=max=3"],

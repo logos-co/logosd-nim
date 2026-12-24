@@ -1329,9 +1329,25 @@ when defined(posix) or defined(windows):
       checkpoint gscOut & gscErr
       must gscRc == 0
       # [G1383] A permission whose name this program does not know goes to logosd
-      # as it was typed, and logosd answers; a mistyped short name goes nowhere.
-      const Foreign = "logos.example.not-known"
+      # as it was typed, and logosd answers; a mistyped short name goes nowhere. One
+      # of ours mistyped in full goes to logosd too, which refuses it and keeps none.
+      proc settings(): JsonNode =
+        let (rc, o, _) = runCtl(s.dir, ["permissions", "get", "meter-1"], root)
+        must rc == 0
+        parseJson(o)["result"]
+
+      proc grants(): JsonNode =
+        let (rc, o, _) = runCtl(s.dir, ["grant", "ls"], root)
+        must rc == 0
+        parseJson(o)["result"]
+
+      proc policyRevision(): JsonNode =
+        let (rc, o, _) = runCtl(s.dir, ["policy", "revision"], root)
+        must rc == 0
+        parseJson(o)["result"]
+
       let start = @["--scope", "module-execution", "--action", "start"]
+      let kept = (settings(), grants(), policyRevision())
       for (family, code, answer, args) in [
         (
           "permission settings",
@@ -1361,20 +1377,23 @@ when defined(posix) or defined(windows):
         (
           "a rule",
           4,
-          "the permission " & Foreign & " is not defined",
+          "the permission NAME is not defined",
           @["policy", "add-rule", "--subject-instance", CliInstance] & start &
             @["--target-instance", "meter-1"],
         ),
       ]:
-        let (fRc, fOut, fErr) = runCtl(s.dir, args & @["--permission", Foreign], root)
-        checkpoint family & ": exit " & $fRc & ", " & fOut & fErr
-        check fRc == code
-        check answer in fOut and "logos-core-nim." & Foreign notin fOut
+        for name in ["logos.example.not-known", "logos-core-nim.fs-raed"]:
+          let (fRc, fOut, fErr) = runCtl(s.dir, args & @["--permission", name], root)
+          checkpoint family & ": exit " & $fRc & ", " & fOut & fErr
+          check fRc == code
+          check answer.replace("NAME", name) in fOut
+          check "logos-core-nim." & name notin fOut
         let (tRc, tOut, tErr) =
           runCtl(s.dir, args & @["--permission", "host-ambeint"], root)
         checkpoint family & ": exit " & $tRc & ", " & tOut & tErr
         check tRc == 1
         check "the short names are host-ambient, fs-read" in tOut
+      check (settings(), grants(), policyRevision()) == kept
       # An installed module's permission without a limit needs the word too.
       let (anyRc, anyOut, anyErr) = runCtl(
         s.dir,
