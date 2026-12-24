@@ -558,6 +558,17 @@ suite "ctl_options.rules: the rule holds what was typed":
       "a grant of a permission alone",
       issue & @["--scope", "permission", "--permission", "host-ambient"],
     )
+    # A grant is for one Runtime: of two, the first alone was written.
+    let two =
+      "11111111-1111-4111-8111-111111111111,22222222-2222-4222-8222-222222222222"
+    for scope in [
+      @["runtime-control", "--method", "stop_module"],
+      @["module-execution", "--action", "stop", "--target-module", "acme_mod"],
+    ]:
+      check w.refuses(
+        "names one --remote-runtime",
+        issue & @["--scope"] & scope & @["--remote-runtime", two],
+      )
 
 # 3. Permissions --------------------------------------------------------------------
 
@@ -875,6 +886,19 @@ suite "ctl_options.daemon_config: a merge says what it leaves out, a check what 
       group & @["--recovery-mode", "disabled", "--settle-ms", "4294977296"],
     )
     check w.refuses("without --recovery-mode", group & @["--settle-ms", "5"])
+
+  test "[G1382] a merge puts its modules into one host program, never into the first of two":
+    let (base, overlay) = (w.config("base.cbor"), w.config("more.cbor", "extra"))
+    let two = @["--module-host", getAppFilename(), "--host-program", "plain"]
+    check w.refuses(
+      "names one host program", w.merge(base, overlay) & two & @["--host-program", "qt"]
+    )
+    check w.refuses(
+      "names one host program",
+      w.merge(base, overlay) & @["--module-host", getAppFilename()] &
+        @["--host-program", "plain,qt"],
+    )
+    discard w.ok(w.merge(base, overlay) & two)
 
   test "[G1382] a number of a JSON value stays a number, or is refused":
     writeFile(w / "wide.cddl", "acme_mod.wide = { name: uint64 / tstr }\n")

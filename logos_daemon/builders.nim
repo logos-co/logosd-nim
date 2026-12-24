@@ -1613,6 +1613,11 @@ proc mergeDaemonConfigs*(
       notes.add(
         "host program " & p.name & ": the base's is kept, the overlay's differs"
       )
+  if spec.hostPrograms.len > 1:
+    return err(
+      "--host-program names one host program, the one that the overlay's modules run " &
+        "in; `daemon config set-runtime --add-host-program` defines others"
+    )
   for hpName in spec.hostPrograms:
     if hpName notin progNames:
       let hostPath =

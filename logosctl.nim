@@ -259,7 +259,7 @@ offline (the session's files; writers hold its lock):
          (--json STR | --json-file FILE | [--patch-json STR] [--set KEY=VAL]... [--base @CUR.cbor]) --out FILE.cbor
   daemon config init --out FILE.cbor [--runtime-id UUID] [--policy-source NAME] [--allow-all]
          [--permissions-profile v1|v2|v3] [--module-host PATH] [--startup-deadline-ms N]
-  daemon config merge --base @A.cbor --overlay @B.cbor [--modules LIST] [--host-program NAME]...
+  daemon config merge --base @A.cbor --overlay @B.cbor [--modules LIST] [--host-program NAME]
          [--module-host PATH] [--startup-deadline-ms N] [--exclude-policy-subjects LIST]
          [--auto-start] [--widen-issuer INST] --out FILE.cbor
          (it prints what it left out of the overlay)

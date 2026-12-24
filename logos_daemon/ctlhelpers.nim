@@ -1111,6 +1111,19 @@ proc buildPolicyRuleCbor*(
     return err("built policy rule does not match lcn.ap_rule: " & error)
   ok(encodeCbor(ruleVal))
 
+func grantRuntime(spec: ScopeBuildSpec): Result[string, string] =
+  ## [G1382] A grant's scope is for one Runtime; without one, for this Runtime.
+  if spec.runtimes.len > 1:
+    return err(
+      "a " & spec.scopeKind & " grant names one --remote-runtime: issue one for each"
+    )
+  ok(
+    if spec.runtimes.len == 1:
+      spec.runtimes[0]
+    else:
+      "local"
+  )
+
 proc buildGrantScopesCbor*(spec: ScopeBuildSpec): Result[seq[byte], string] =
   ## [RDC-F6] Builds deterministic-CBOR `[* logos.capability_authority.scope]`
   ## for ALL 6 non-admission grant scope kinds. Strictly rejects `admission`
@@ -1158,11 +1171,7 @@ proc buildGrantScopesCbor*(spec: ScopeBuildSpec): Result[seq[byte], string] =
     )
   of "runtime-control":
     let rcInfo = rcContractInfo()
-    let rtId =
-      if spec.runtimes.len > 0:
-        spec.runtimes[0]
-      else:
-        "local"
+    let rtId = ?spec.grantRuntime()
     # [G1386] As in a rule: a method list alone covers every event with it.
     if spec.methods.len == 0 and spec.events.len == 0:
       return err(
@@ -1211,11 +1220,7 @@ proc buildGrantScopesCbor*(spec: ScopeBuildSpec): Result[seq[byte], string] =
       return err("module-execution grant requires exactly one --module NAME")
     if spec.actions.len == 0:
       return err("module-execution grant requires --action start|stop")
-    let rtId =
-      if spec.runtimes.len > 0:
-        spec.runtimes[0]
-      else:
-        "local"
+    let rtId = ?spec.grantRuntime()
     var acts: seq[CborValue]
     for a in spec.actions:
       acts.add(cbor(a))
