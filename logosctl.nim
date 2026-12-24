@@ -118,7 +118,7 @@ online (through logosd's socket):
   module configure-install MODULE [--instance I] [--host-program NAME]
          [--resource-subdir REL [--resource-config-field KEY]]
          [--host-channel NAME:TARGET_MOD[:TARGET_INST][+display]]... [--clear-host-channels]
-         [--permission NAME[=@FILE|=CBOR_HEX]]...
+         [--permission NAME[=@FILE|=CBOR_HEX|=SPEC]]...
   module clear-install MODULE [--instance I]
   module install-config [MODULE]
   module grant-provider CONSUMER PROVIDER [--describe-provider] [--action ACT]... [--contract HEX]...
@@ -240,9 +240,10 @@ online, through the lcn_call instance (it writes the result itself):
   package watch [--count N] [--for DURATION]
   catalog list [PACKAGE]
   grant issue --target INSTANCE [--expires-in DURATION] SCOPE
-        SCOPE as in a rule, but exact: --provider ID, one --target-instance and one
-        --target-package for a start, and no --include-extends, --provider-module,
-        --provider-package, --provider-signer, --target-signer or --admission
+        SCOPE as in a rule, but exact: --provider ID, for a start one --target-module
+        and at most one --target-instance and --target-package, and no
+        --include-extends, --provider-module, --provider-package, --provider-signer,
+        --target-signer or --admission
   grant ls|list [--target INSTANCE] [--status STATUS] [--limit N]
   grant get GRANT_ID
   grant revoke GRANT_ID
@@ -590,6 +591,68 @@ startup-only / offline-only settings (require logosd restart):
         return err(fail(ExitUsage, path & " is not deterministic CBOR: " & error.msg))
       return ok(bytes)
     err(usage(path & ": a value file ends in .cbor or .diag"))
+
+  proc permissionSpec(
+      spec: string, pattern = false, hexToo = false
+  ): Result[PermissionBuildSpec, Fail] =
+    ## [IMPL-DECISION G1383] One `--permission NAME[=LIMITS|=@FILE]`. A name alone
+    ## is enough where the empty constraints give the least (`host-ambient`,
+    ## `display`); where they allow everything it needs the word `any`. In a
+    ## policy `pattern`, `NAME=any` admits every constraints of that permission.
+    ## `hexToo`: the constraints may be typed, CBOR in hex; those of the eight are
+    ## maps, so `process-spawn=10` stays a limit.
+    let eq = spec.find('=')
+    let typed =
+      if eq < 0:
+        spec
+      else:
+        spec[0 ..< eq]
+    checkPermissionName(typed).isOkOr:
+      return err(fail(ExitUsage, "--permission " & spec & ": " & error))
+    let name = fullPermissionName(typed)
+    let limits =
+      if eq < 0:
+        ""
+      else:
+        spec[eq + 1 .. ^1]
+    if eq >= 0 and limits.len == 0:
+      return err(usage("--permission " & spec & " has no limits after the ="))
+    if pattern and limits == NoLimit:
+      return ok(PermissionBuildSpec(permission: name))
+    if limits.startsWith("@"):
+      let value = ?readValue(limits)
+      return ok(PermissionBuildSpec(permission: name, constraints: Opt.some(value)))
+    if hexToo:
+      let bytes = hex.fromHex(limits)
+      if bytes.isOk:
+        let value = decodeCbor(bytes.get)
+        if value.isOk and (name notin OwnPermissions or value.get.kind == ckMap):
+          return
+            ok(PermissionBuildSpec(permission: name, constraints: Opt.some(bytes.get)))
+    let ps = encodeInlinePermission(name, limits).valueOr:
+      return err(fail(ExitUsage, "--permission " & spec & ": " & error))
+    ok(
+      PermissionBuildSpec(
+        permission: ps.permission, constraints: Opt.some(ps.constraints)
+      )
+    )
+
+  proc permissionsOf(
+      specs: openArray[string], pattern = false, hexToo = false
+  ): Result[seq[PermissionBuildSpec], Fail] =
+    ## Each once, by name.
+    var perms: seq[PermissionBuildSpec]
+    var seen = initHashSet[string]()
+    for spec in specs:
+      let p = ?permissionSpec(spec, pattern, hexToo)
+      if seen.containsOrIncl(p.permission):
+        return err(usage("duplicate permission " & p.permission))
+      perms.add(p)
+    perms.sort(
+      proc(a, b: PermissionBuildSpec): int =
+        cmp(a.permission, b.permission)
+    )
+    ok(perms)
 
   proc groupFile(c: Cli, i: int): Result[Opt[(string, seq[byte])], Fail] =
     ## `@FILE` or `GROUP @FILE` at the word `i`: the file's value, and the name
@@ -1264,36 +1327,12 @@ startup-only / offline-only settings (require logosd restart):
       let permSpecs = c.optAll("permission")
       if permSpecs.len > 0:
         var perms: seq[LcnCtlPermissionSetting]
-        for spec in permSpecs:
-          let eq = spec.find('=')
-          var name: string
-          var constraints: seq[byte]
-          if eq < 0:
-            name = spec
-            constraints = @AmbientConstraints
-          else:
-            name = spec[0 ..< eq]
-            let rhs = spec[eq + 1 .. ^1]
-            if rhs.startsWith("@"):
-              constraints = ?readValue(rhs)
-            else:
-              constraints = hex.fromHex(rhs).valueOr:
-                return err(
-                  usage(
-                    "--permission expects NAME, NAME=@FILE, or NAME=<cbor_hex>, got " &
-                      spec
-                  )
-                )
-              discard decodeCbor(constraints).valueOr:
-                return err(
-                  usage(
-                    "--permission constraints hex is not deterministic CBOR: " &
-                      error.msg
-                  )
-                )
-          if name.len == 0:
-            return err(usage("--permission requires a non-empty permission name"))
-          perms.add(LcnCtlPermissionSetting(permission: name, constraints: constraints))
+        for p in ?permissionsOf(permSpecs, hexToo = true):
+          perms.add(
+            LcnCtlPermissionSetting(
+              permission: p.permission, constraints: p.constraints.get(@[])
+            )
+          )
         cmd.permissions = Opt.some(perms)
       let r = cl.exchange(configureInstallMessage(cmd)).valueOr:
         return err(error[0])
@@ -1703,40 +1742,6 @@ startup-only / offline-only settings (require logosd restart):
       perms.add(ps)
     ok(perms)
 
-  proc permissionSpec(spec: string, pattern: bool): Result[PermissionBuildSpec, Fail] =
-    ## [IMPL-DECISION G1383] One `--permission NAME[=LIMITS|=@FILE]`. A name alone
-    ## is enough where the empty constraints give the least (`host-ambient`,
-    ## `display`); where they allow everything it needs the word `any`. In a
-    ## policy `pattern`, `NAME=any` admits every constraints of that permission.
-    let eq = spec.find('=')
-    let name = fullPermissionName(
-      if eq < 0:
-        spec
-      else:
-        spec[0 ..< eq]
-    )
-    let limits =
-      if eq < 0:
-        ""
-      else:
-        spec[eq + 1 .. ^1]
-    if name.len == 0:
-      return err(usage("--permission requires a non-empty permission name"))
-    if eq >= 0 and limits.len == 0:
-      return err(usage("--permission " & spec & " has no limits after the ="))
-    if pattern and limits == NoLimit:
-      return ok(PermissionBuildSpec(permission: name))
-    if limits.startsWith("@"):
-      let value = ?readValue(limits)
-      return ok(PermissionBuildSpec(permission: name, constraints: Opt.some(value)))
-    let ps = encodeInlinePermission(name, limits).valueOr:
-      return err(fail(ExitUsage, "--permission " & spec & ": " & error))
-    ok(
-      PermissionBuildSpec(
-        permission: ps.permission, constraints: Opt.some(ps.constraints)
-      )
-    )
-
   proc permissionOptions(
       c: Cli, pattern = false
   ): Result[seq[PermissionBuildSpec], Fail] =
@@ -1753,18 +1758,7 @@ startup-only / offline-only settings (require logosd restart):
       if limits.isSome:
         specs.add(name & "=" & limits.get)
     specs.add(c.optAll("permission"))
-    var perms: seq[PermissionBuildSpec]
-    var seen = initHashSet[string]()
-    for spec in specs:
-      let p = ?permissionSpec(spec, pattern)
-      if seen.containsOrIncl(p.permission):
-        return err(usage("duplicate permission " & p.permission))
-      perms.add(p)
-    perms.sort(
-      proc(a, b: PermissionBuildSpec): int =
-        cmp(a.permission, b.permission)
-    )
-    ok(perms)
+    permissionsOf(specs, pattern)
 
   proc collectInlinePermissions(
       c: Cli

@@ -87,12 +87,17 @@ proc diag(text: string): string =
 
 proc refuses(w: World, part: string, args: varargs[string]): bool =
   ## Whether `args` end with exit code 1, `part` in the message, and every file
-  ## of the case as it was.
+  ## of the case as it was. Of a lock only that it is there: Windows lets nobody
+  ## read what is locked.
   proc files(): Table[string, string] =
     for p in walkDirRec(w.dir):
       let name = p.relativePath(w.dir)
       if not name.startsWith("run"):
-        result[name] = readFile(p)
+        result[name] =
+          if p.extractFilename == LockName:
+            ""
+          else:
+            readFile(p)
 
   let before = files()
   let r = w.run(args)
@@ -720,6 +725,53 @@ suite "ctl_options.permissions: no limit is the word any (G1383)":
         """{"kind": "allow", "subject": {"instances": ["o"]}, "scopes": [
             {"kind": "module-execution", "actions": ["start"], "targets": {"instances": ["a"]}},
             {"kind": "permission", "permission": "logos-core-nim.net-outbound"}]}"""
+      )
+
+  test "[G1383] another's permission is passed on by its full name, a mistyped short name is not":
+    const foreign = "logos.example.thing"
+    let config = w / "dc.cbor"
+    discard w.ok(
+      "daemon", "config", "init", "--out", config, "--module-host", getAppFilename()
+    )
+    let start = @[
+      "--subject-instance", "o", "--scope", "module-execution", "--action", "start",
+      "--target-instance", "a",
+    ]
+    writeFile(w / "limits.cbor", "\xA1\x61x\x01")
+    # Those that check a whole file: the loader answers for a name it lacks.
+    for (answer, args) in [
+      (
+        "the permission " & foreign & " is not defined",
+        @["policy", "add-rule", "--file", w.newPolicy()] & start,
+      ),
+      (
+        "a permission the profile does not define",
+        @["daemon", "config", "add-module", "--file", config, "--instance", "acme"] &
+          @["--module", "acme_mod", "--lib", w / "libacme_mod.so"] &
+          @["--contract", "@acme_mod.lcnbd"],
+      ),
+      (
+        "controls may only specify",
+        @["daemon", "config", "add-group", "--file", config, "g", "--member"] &
+          @["acme_mod:" & repeat("ab", 48)],
+      ),
+    ]:
+      for spec in [foreign, foreign & "=@" & w / "limits.cbor"]:
+        check w.refuses(answer, args & @["--permission", spec])
+      check w.refuses(
+        "give them as " & foreign & "=@FILE",
+        args & @["--permission", foreign & "=max=3"],
+      )
+      check w.refuses(
+        "the short names are host-ambient, fs-read, fs-write, net-listen, " &
+          "net-outbound, process-spawn, resources, display",
+        args & @["--permission", "fs-raed=/x"],
+      )
+      check w.refuses("unknown permission fs-raed", args & @["--permission", "fs-raed"])
+    # `permissions encode` writes limits, so it needs a name whose limits it knows.
+    for spec in [@["--spec", "any"], @["--paths", "/x"], @[]]:
+      check w.refuses(
+        "unknown permission " & foreign, @["permissions", "encode", foreign] & spec
       )
 
 # 4. Files --------------------------------------------------------------------------

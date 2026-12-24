@@ -361,17 +361,36 @@ const
     ## [IMPL-DECISION G1383] The permissions whose empty constraints allow
     ## everything: they need the word.
 
+const
+  OwnPrefix = "logos-core-nim."
+  OwnPermissions* = [
+    HostAmbient, FsRead, FsWrite, NetListen, NetOutbound, ProcessSpawn, Resources,
+    Display,
+  ] ## the permissions whose limits this program can encode
+
 func fullPermissionName*(name: string): string =
   ## The permission's name; the Runtime's own may be given without
   ## `logos-core-nim.`.
-  const own = [
-    HostAmbient, FsRead, FsWrite, NetListen, NetOutbound, ProcessSpawn, Resources,
-    Display,
-  ]
-  if "logos-core-nim." & name in own:
-    "logos-core-nim." & name
+  if OwnPrefix & name in OwnPermissions:
+    OwnPrefix & name
   else:
     name
+
+func checkPermissionName*(name: string): Result[void, string] =
+  ## [IMPL-DECISION G1383] A name without a dot is a short one, so it is one of
+  ## ours or mistyped. A full name need not be known here: whoever defines a
+  ## permission names it (CA l.433-437), and logosd may be newer than this program.
+  if name.len == 0:
+    return err("a permission needs a name")
+  if '.' notin name and OwnPrefix & name notin OwnPermissions:
+    var short: seq[string]
+    for own in OwnPermissions:
+      short.add(own[OwnPrefix.len .. ^1])
+    return err(
+      "unknown permission " & name & ": the short names are " & short.join(", ") &
+        "; any other permission is given by its full name"
+    )
+  ok()
 
 func noLimitText(fullName: string): string =
   fullName & " without a limit allows everything: write its limits, or " & NoLimit &
@@ -384,14 +403,24 @@ proc encodeInlinePermission*(
   ## `net-listen`, `net-outbound`, `process-spawn`, `resources`, `display`)
   ## and validates it directly against `logos_core/permissions` (`profileV3`).
   ## [IMPL-DECISION G1383] What it does not understand it refuses, and a
-  ## permission without a limit needs the word `any`.
-  let fullName =
-    if permName.startsWith("logos-core-nim."):
-      permName
-    else:
-      "logos-core-nim." & permName
+  ## permission without a limit needs the word `any`. A full name that is none of
+  ## these goes as it is with the empty constraints, and logosd decides; its limits
+  ## cannot be encoded here.
+  ?checkPermissionName(permName)
+  let fullName = fullPermissionName(permName)
   var val: CborValue
   let trimmed = spec.strip()
+  if fullName notin OwnPermissions:
+    if trimmed.len > 0:
+      return err(
+        "logosctl does not know the limits of " & fullName & ": give them as " & fullName &
+          "=@FILE, a file with the constraints in CBOR"
+      )
+    return ok(
+      LogosNSRuntimeControlPermissionSetting(
+        permission: fullName, constraints: encodeCbor(cborMap())
+      )
+    )
   if trimmed.startsWith("{"):
     var j: JsonNode
     try:
@@ -517,7 +546,7 @@ proc encodeInlinePermission*(
         else:
           val = cborMap((cbor("features"), cborArray(sortDedupCbor(fs))))
     else:
-      return err("unknown inline permission " & fullName)
+      discard # `OwnPermissions` has no other
   let bytes = encodeCbor(val)
   let prof = profileV3()
   let checkRes = prof.validate(fullName, bytes)

@@ -2369,6 +2369,11 @@ proc encodePermissionConstraint*(
   ## `logos_core/permissions` (`profileV3`), delegating to `encodeInlinePermission`.
   ## [G1383] A limit the permission does not have is refused.
   let fullName = fullPermissionName(permName)
+  if fullName notin OwnPermissions:
+    return err(
+      "unknown permission " & permName &
+        " (expected host-ambient, fs-read, fs-write, net-listen, net-outbound, process-spawn, resources, or display)"
+    )
   var given: seq[string]
   if paths.len > 0:
     given.add("paths")
@@ -2451,10 +2456,7 @@ proc encodePermissionConstraint*(
     else:
       encodeInlinePermission(fullName, "")
   else:
-    err(
-      "unknown permission " & permName &
-        " (expected host-ambient, fs-read, fs-write, net-listen, net-outbound, process-spawn, resources, or display)"
-    )
+    err("no limits are known for " & fullName) # `OwnPermissions` has no other
 
 # Area 5: Standalone Trust & Remote Trust Builders ----------------------------
 

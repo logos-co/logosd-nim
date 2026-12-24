@@ -544,6 +544,12 @@ when defined(posix) or defined(windows):
       check encodeInlinePermission("host-ambient", "").isOk
       check encodeInlinePermission("fs-read", "").isErr
       check encodeInlinePermission("unknown-perm", "foo=bar").isErr
+      # [G1383] Another's permission keeps its name, and has no limits here.
+      let foreign = encodeInlinePermission("logos.example.thing", "").expect("a name")
+      check foreign.permission == "logos.example.thing"
+      check foreign.constraints == encodeCbor(cborMap())
+      check encodeInlinePermission("logos.example.thing", "any").isErr
+      check encodeInlinePermission("unknown-perm", "").isErr
 
       let tunerSchema = readFile(fixtureDir / "tuner_config.cddl")
       let c1 = encodeInlineModuleConfig(
@@ -1322,6 +1328,61 @@ when defined(posix) or defined(windows):
         runCtl(s.dir, ["group", "set-controls", "grp-live", "--host-ambient"], root)
       checkpoint gscOut & gscErr
       must gscRc == 0
+      # [G1383] A permission whose name this program does not know goes to logosd
+      # as it was typed, and logosd answers; a mistyped short name goes nowhere.
+      const Foreign = "logos.example.not-known"
+      let start = @["--scope", "module-execution", "--action", "start"]
+      for (family, code, answer, args) in [
+        (
+          "permission settings",
+          4,
+          "the permission settings are not valid",
+          @["permissions", "set", "meter-1"],
+        ),
+        (
+          "group controls",
+          4,
+          "controls may only specify",
+          @["group", "set-controls", "grp-live"],
+        ),
+        (
+          "an installed module",
+          4,
+          "runtime package pins are disabled",
+          @["module", "configure-install", "meter_module"],
+        ),
+        (
+          "a grant",
+          5,
+          "unknown-permission",
+          @["grant", "issue", "--target", CliInstance] & start &
+            @["--target-module", "meter_module"],
+        ),
+        (
+          "a rule",
+          4,
+          "the permission " & Foreign & " is not defined",
+          @["policy", "add-rule", "--subject-instance", CliInstance] & start &
+            @["--target-instance", "meter-1"],
+        ),
+      ]:
+        let (fRc, fOut, fErr) = runCtl(s.dir, args & @["--permission", Foreign], root)
+        checkpoint family & ": exit " & $fRc & ", " & fOut & fErr
+        check fRc == code
+        check answer in fOut and "logos-core-nim." & Foreign notin fOut
+        let (tRc, tOut, tErr) =
+          runCtl(s.dir, args & @["--permission", "host-ambeint"], root)
+        checkpoint family & ": exit " & $tRc & ", " & tOut & tErr
+        check tRc == 1
+        check "the short names are host-ambient, fs-read" in tOut
+      # An installed module's permission without a limit needs the word too.
+      let (anyRc, anyOut, anyErr) = runCtl(
+        s.dir,
+        ["module", "configure-install", "meter_module", "--permission", "net-outbound"],
+        root,
+      )
+      checkpoint anyOut & anyErr
+      check anyRc == 1 and "write its limits, or any" in anyOut
       let (gsrRc, gsrOut, gsrErr) = runCtl(
         s.dir,
         [

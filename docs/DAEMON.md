@@ -1513,6 +1513,9 @@ omitted, the shell reads the current revision via `get_permission_settings` firs
 `display`, where they are the basic access.
 For `net-listen`, `net-outbound`, `process-spawn` and `resources` empty constraints mean no limit at all, so
 the command wants that said: `--permission net-outbound=any` (DECISIONS G1383); the bare name is refused.
+A full name that is none of these eight goes to logosd as it was typed, with empty `constraints` or with
+those of `=@FILE`, and logosd decides (CA §3.4: whoever defines a permission names it). Its limits have no
+short form, so `=SPEC` is refused; so is a short name, one without a dot, that is none of the eight.
 `--permission` and its short forms (`--net-listen SPEC` and the others) exclude `@FILE` and `--clear`. `--clear`
 sends an empty array (stopping a running instance and refusing subsequent starts until permissions are
 restored). System instances are protected by S4, S5, S8 and S12 (`NOT_AUTHORISED`, exit 4); a stale
@@ -3652,11 +3655,11 @@ A command writes exactly what was typed, or refuses (DECISIONS G1382 to G1392):
 - **Nothing left out means everything.** A subject, a recipient, a target of a start or a longest
   validity that is missing is asked for: `--subject-any`, `--recipient-any`, `--target-any` and `--ttl
   any` say it. A permission without limits needs the word `any` (`net-listen`, `net-outbound`,
-  `process-spawn`, `resources`). What needs no word is said by the answer, in `notes`: a
-  `provider-access` scope without a provider, a method or an event option is for every one; a
-  `runtime-control` scope without a target is for every module; a start without `--mode` or
-  `--placement` is for every mode and placement, `direct` and `process` included; a grant without
-  `--expires-in` never expires (G1384).
+  `process-spawn`, `resources`), and another's permission is given by its full name (§7). What needs no
+  word is said by the answer, in `notes`: a `provider-access` scope without a provider, a method or an
+  event option is for every one; a `runtime-control` scope without a target is for every module; a start
+  without `--mode` or `--placement` is for every mode and placement, `direct` and `process` included; a
+  grant without `--expires-in` never expires (G1384).
 - **One, not the first of several.** A grant names one `--remote-runtime`, and a merge puts the
   overlay's modules into one `--host-program`; two are refused.
 - **The session's lock.** A target file inside a session directory, `daemon-config.cbor` above all, is
