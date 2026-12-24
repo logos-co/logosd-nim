@@ -315,6 +315,48 @@ when defined(posix):
     )
 
   suite "live_rules.e2e: what a live change of exposure, policy and trust needs":
+    test "[owner, 2026-12-23: restart needed] no live policy command gives logosctl more control authority; every other change stays live":
+      let kept = ctlRule(rcPattern("\"set_provider_export\""))
+      var l = newLive("lr7", [kept])
+      defer:
+        l.finish()
+      must l.start()
+      let before = l.configBytes
+      let revision = l.run("policy", "revision")["policy_revision"].getInt
+      proc file(name: string, rules: openArray[string]): string =
+        var items: seq[CborValue]
+        for r in rules:
+          items.add(parseDiag(r).get)
+        result = l.root / (name & ".cbor")
+        writeFile(result, encodeCbor(cborArray(items)))
+
+      discard l.refused(
+        "NOT_AUTHORISED", "policy", "add-rule", "--kind", "allow", "--subject-instance",
+        "logosctl", "--scope", "runtime-control", "--method", "set_remote_listener",
+      )
+      discard l.refused(
+        "NOT_AUTHORISED", "policy", "add-rule", "--kind", "allow", "--subject-module",
+        "logosctl", "--scope", "remote-trust", "--remote-runtime", IdX, "--profile",
+        TlsTcpProfile, "--action", "provision",
+      )
+      for (i, r) in [ListenerRule, ProvisionRule].pairs:
+        let text = l.refused(
+          "NOT_AUTHORISED", "policy", "replace", "@" & file("w" & $i, [kept, r])
+        )
+        check "With logosd stopped" in text
+      check l.configBytes == before
+      check l.run("policy", "revision")["policy_revision"].getInt == revision
+      # The rule that is there, sent again; a rule about another instance; and
+      # one taken away.
+      let other = ctlRule(
+        rcPattern("\"list_modules\""), subject = """{"instances": ["lcn_call"]}"""
+      )
+      discard l.run("policy", "replace", "@" & file("same", [kept, other]))
+      discard l.run("policy", "replace", "@" & file("less", [other]))
+      check l.config.policy.arm_Capability_authority.rules.len == 1
+      let log = l.log
+      check "policy-replace" in log and "+ {" in log and "- {" in log
+
     test "[SPEC CA §3.4; owner, 2026-12-23] a live trust change: a new Runtime and a new key need the operator's rule, what is enrolled is renewed and withdrawn without one":
       let
         x = newPeer(IdX)

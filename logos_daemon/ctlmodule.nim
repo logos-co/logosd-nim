@@ -4157,6 +4157,7 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
     )
     if r.isOk:
       let info = r.get
+      changed = info.changed
       let enc =
         LcnCtlPolicyMutateResult(
           previous_revision: info.previousRevision,
@@ -4183,6 +4184,7 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
     let r = policyAddRule(currentLiveConfigManager(), pc.rule_cbor)
     if r.isOk:
       let info = r.get
+      changed = info.changed
       let enc =
         LcnCtlPolicyMutateResult(
           previous_revision: info.previousRevision,
@@ -4209,6 +4211,7 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
     let r = policyRemoveRule(currentLiveConfigManager(), pc.index, pc.rule_cbor)
     if r.isOk:
       let info = r.get
+      changed = info.changed
       let enc =
         LcnCtlPolicyMutateResult(
           previous_revision: info.previousRevision,

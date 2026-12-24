@@ -927,7 +927,30 @@ when defined(posix) or defined(windows):
           targets: LcnApTarget(kind: LcnApTargetKind.Issued),
         ),
       )
+      # What gives `logosctl` more control authority is there before the start: no
+      # live command adds it [owner, 2026-12-23].
+      let attackRule1 = buildPolicyRuleCbor(
+          kind = "allow",
+          subject = SelectorSpec(instances: @[CtlInstance]),
+          scopeSpec = ScopeBuildSpec(
+            scopeKind: "runtime-control",
+            methods: @["stop_module", "update_configuration"],
+          ),
+        )
+        .expect("attack1")
+      let permissionRule = buildPolicyRuleCbor(
+          kind = "allow",
+          subject = SelectorSpec(instances: @[CtlInstance]),
+          scopeSpec = ScopeBuildSpec(
+            scopeKind: "runtime-control",
+            methods: @["update_permission_settings"],
+            targets: SelectorSpec(modules: @["meter_module"]),
+          ),
+        )
+        .expect("the permission rule")
       var initRules = @[issueRule, revokeRule]
+      for r in [attackRule1, permissionRule]:
+        initRules.add(LcnApRule.decode(r).expect("a rule"))
       sortSet(initRules)
       dc.policy.arm_Capability_authority.rules = initRules
 
@@ -963,7 +986,7 @@ when defined(posix) or defined(windows):
       let (psRc, psOut, psErr) = runCtl(s.dir, ["policy", "show"], root)
       checkpoint psOut & psErr
       must psRc == 0
-      check parseJson(psOut)["result"]["rules"].len == 2
+      check parseJson(psOut)["result"]["rules"].len == 4
 
       let (prRc, prOut, _) = runCtl(s.dir, ["policy", "revision"], root)
       must prRc == 0
@@ -1091,18 +1114,9 @@ when defined(posix) or defined(windows):
       check parseJson(c3Out)["result"]["reading"]["value"].getInt == 70
       check meterProviderId() == meterPidBefore
 
-      # 3. NC-P2-1: policy replace trying to allow logosctl to stop authority
-      #    and reconfigure orchestrator (with NO system rules in input file)
-      #    MUST keep S4 and S5 enforced!
-      let attackRule1 = buildPolicyRuleCbor(
-          kind = "allow",
-          subject = SelectorSpec(instances: @[CtlInstance]),
-          scopeSpec = ScopeBuildSpec(
-            scopeKind: "runtime-control",
-            methods: @["stop_module", "update_configuration"],
-          ),
-        )
-        .expect("attack1")
+      # 3. NC-P2-1: operator rules that allow logosctl to stop authority and
+      #    reconfigure orchestrator, and a policy replace that keeps them (with
+      #    NO system rules in input file), MUST leave S4 and S5 enforced!
       let attackRule2 = buildPolicyRuleCbor(
           kind = "allow",
           subject = SelectorSpec(instances: @[CtlInstance]),
@@ -1110,8 +1124,7 @@ when defined(posix) or defined(windows):
             ScopeBuildSpec(scopeKind: "module-execution", actions: @["start", "stop"]),
         )
         .expect("attack2")
-      var repArr: seq[CborValue] =
-        @[decodeCbor(attackRule1).expect("d1"), decodeCbor(attackRule2).expect("d2")]
+      var repArr: seq[CborValue] = @[decodeCbor(attackRule2).expect("d2")]
       for r in initRules:
         repArr.add(r.toCbor)
       let repFile = root / "replace-policy.cbor"
@@ -1364,16 +1377,7 @@ when defined(posix) or defined(windows):
       checkpoint cs2Out & cs2Err
       must cs2Rc == 0
 
-      # Inline permissions set (--host-ambient) after adding live operator rule for update_permission_settings
-      must runCtl(
-        s.dir,
-        [
-          "policy", "add-rule", "--kind", "allow", "--subject-instance", CtlInstance,
-          "--scope", "runtime-control", "--method", "update_permission_settings",
-          "--target-module", "meter_module",
-        ],
-        root,
-      ).code == 0
+      # Inline permissions set (--host-ambient), which the operator's rule allows
       let (psetRc, psetOut, psetErr) =
         runCtl(s.dir, ["permissions", "set", "meter-1", "--host-ambient"], root)
       checkpoint psetOut & psetErr

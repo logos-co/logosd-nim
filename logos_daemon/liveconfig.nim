@@ -35,8 +35,8 @@ import logos_core/runtime/[host, host_config, plumbing]
 import
   ./[
     compose, config, ctl_types, daemon_config_types, grouprecovery, hostgroups, logging,
-    livefaults, moduleinstall, pmreload, preparing, remoteexposure, remoteside,
-    remotetrust, session, trustfile,
+    livefaults, moduleinstall, operatorrules, pmreload, preparing, remoteexposure,
+    remoteside, remotetrust, session, trustfile,
   ]
 import ./cli/[cli_types, lcn_call_configuration_types, wire as cliwire]
 
@@ -80,6 +80,7 @@ type
     previousRevision*: uint64
     policyRevision*: uint64
     rules*: uint32
+    changed*: string ## the rules added and removed, for the log
 
   GroupMutateInfo* = object
     group*: string
@@ -428,23 +429,39 @@ proc policyRevision*(mgr: LiveConfigManager): Result[uint64, (ErrorCode, string)
     return err((error.code, error.message))
   ok(rev)
 
+func operatorRulesOf(dc: LcnDaemonConfig): seq[LcnApRule] =
+  ## The operator's own rules, never the system ones; none under allow-all.
+  if dc.policy.kind == LcnDcPolicyKind.Capability_authority:
+    dc.policy.arm_Capability_authority.rules
+  else:
+    @[]
+
 proc applyOperatorPolicy(
     mgr: LiveConfigManager,
     prevBytes: openArray[byte],
-    nextDc: LcnDaemonConfig,
+    prevDc, nextDc: LcnDaemonConfig,
     ruleCount: uint32,
 ): Result[PolicyMutateInfo, (ErrorCode, string)] =
+  ## The one path of every live change of the operator's rules. [owner,
+  ## 2026-12-23] One that gives `logosctl` itself more control authority is
+  ## refused before anything is written: it takes an offline edit and a start.
   let prevRev = runtimePolicyRevision(mgr.rt).valueOr:
     return err((error.code, error.message))
   let (_, nextBytes, _, hc) = ?mgr.validateCandidate(nextDc)
   if hc.authorityPolicy.len == 0:
     return err((ecNotReady, "capability authority is not configured"))
+  let change = policyChange(operatorRulesOf(prevDc), operatorRulesOf(nextDc))
+  if change.widens.isSome:
+    return err((ecNotAuthorised, wideningRefusal(change.widens.get)))
   ?mgr.persistConfigAtomic(nextBytes)
   let newRev = mgr.replacePolicy(hc.authorityPolicy).valueOr:
     return err(mgr.refusedChange(prevBytes, error))
   ok(
     PolicyMutateInfo(
-      previousRevision: prevRev, policyRevision: newRev, rules: ruleCount
+      previousRevision: prevRev,
+      policyRevision: newRev,
+      rules: ruleCount,
+      changed: change.summary,
     )
   )
 
@@ -482,7 +499,7 @@ proc policyReplace*(
   elif remoteUseTtlMs.isSome:
     cap.remote_use_decision_ttl_ms = remoteUseTtlMs
   nextDc.policy.arm_Capability_authority = cap
-  mgr.applyOperatorPolicy(prevBytes, nextDc, uint32(cap.rules.len))
+  mgr.applyOperatorPolicy(prevBytes, curDc, nextDc, uint32(cap.rules.len))
 
 proc policyAddRule*(
     mgr: LiveConfigManager, ruleCbor: openArray[byte]
@@ -512,7 +529,7 @@ proc policyAddRule*(
   if not exists:
     cap.rules.add(newRule)
   nextDc.policy.arm_Capability_authority = cap
-  mgr.applyOperatorPolicy(prevBytes, nextDc, uint32(cap.rules.len))
+  mgr.applyOperatorPolicy(prevBytes, curDc, nextDc, uint32(cap.rules.len))
 
 proc policyRemoveRule*(
     mgr: LiveConfigManager, index: Opt[uint32], ruleCbor: Opt[seq[byte]]
@@ -561,7 +578,7 @@ proc policyRemoveRule*(
       return err((ecInvalidParams, "matching operator policy rule not found"))
     cap.rules.delete(foundIdx)
   nextDc.policy.arm_Capability_authority = cap
-  mgr.applyOperatorPolicy(prevBytes, nextDc, uint32(cap.rules.len))
+  mgr.applyOperatorPolicy(prevBytes, curDc, nextDc, uint32(cap.rules.len))
 
 # Remote exposure persistence (RDC-F2) ----------------------------------------
 
