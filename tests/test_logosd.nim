@@ -39,9 +39,10 @@ when defined(posix) or defined(windows):
   from ../logos_daemon/ctl_types import encode
   from logos_sdk_common/iface/accept import acceptContractSet
   from logos_core/durable import
-    acquire, ensurePrivateDir, release, removeIfPresent, writeAtomic
+    LockName, acquire, ensurePrivateDir, release, removeIfPresent, writeAtomic
   import
-    ./support/[clibuild, daemonbuild, daemonproc, evfixture, testbounds, nossl],
+    ./support/
+      [clibuild, daemonbuild, daemonproc, evfixture, procinfo, testbounds, nossl],
     logos_core/testing/[kittree, modulehostbuild, shortdir, signals, slowdown],
     logos_sdk_common/testing/[specdata, testdirs],
     logos_sdk/testing/kitbuild
@@ -517,6 +518,77 @@ when defined(posix) or defined(windows):
     check d.stopped == 0
     check hostsGone()
 
+  type HeldStop = object
+    d: Child
+    hold: string
+
+  proc letGo(h: HeldStop) =
+    try:
+      writeFile(h.hold, "")
+    except IOError:
+      discard
+
+  proc holdStop(c: Case, replyMs = 0): HeldStop =
+    ## A logosd whose shutdown lasts until `letGo`: its `chatter-1`, realized in
+    ## logosd's own process, does not come back from `_MODULE_init`. `replyMs`:
+    ## how long each command waits for its answer.
+    result.hold = c.dir / "chatter-hold"
+    var dc = defaultDaemonConfig("assigned-by-init")
+    dc.modules = Opt.some(
+      @[
+        providerModule(
+          ChatterInstance, "beacon_module", chatterLib, beaconRoot, hosted = false
+        )
+      ]
+    )
+    check c.initWith(dc).code == 0
+    if replyMs > 0:
+      check c.ctl("trust", "development", "on").code == 0
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          dc.test_hooks =
+            Opt.some(LcnDcTestHooks(ctl_command_delay_ms: Opt.some(uint32(replyMs))))
+      )
+    result.d = c.start(env = [(ChatterHoldVar, result.hold)])
+    c.expectReady(result.d)
+    children.add(
+      spawnChild(
+        ctlExe,
+        [
+          "--session-dir", c.s.dir, "--text", "module", "start", "beacon_module",
+          "--instance", ChatterInstance,
+        ],
+        c.dir,
+        "start",
+      )
+    )
+    check result.d.chatterLogged(1) == @[int(result.d.pid)]
+
+  proc endUnreaped(d: Child) =
+    ## Ends `d` at once. On POSIX nobody has asked for its status yet, as with a
+    ## parent that waits for `daemon stop` first.
+    when defined(posix):
+      discard signalPid(d.pid, SIGKILL)
+    else:
+      killChild(d)
+
+  proc spawnStop(c: Case): Child =
+    result = spawnChild(
+      ctlExe,
+      ["--session-dir", c.s.dir, "--text", "daemon", "stop", "--wait"],
+      c.dir,
+      "stop",
+    )
+    children.add(result)
+
+  proc socketGone(c: Case): bool =
+    let until = getMonoTime() + initDuration(milliseconds = StopMs)
+    while entryExists(c.socketOf):
+      if getMonoTime() >= until:
+        return false
+      sleep(20)
+    true
+
   template endCase() =
     ## Each suite's teardown.
     for ch in children:
@@ -721,6 +793,83 @@ when defined(posix) or defined(windows):
       let r = c.ctl("daemon", "stop", "--wait")
       check r.code == 0
       check waitExit(d, StopMs) == 0
+
+    test "[IMPL-DECISION G1398] daemon stop --wait lasts until logosd has given the session back: an offline command works at once after it":
+      let c = newCase()
+      var h = c.holdStop()
+      defer:
+        h.letGo()
+      let stop = c.spawnStop()
+      check c.socketGone()
+      # logosd waits for module code and holds the session: so does the command.
+      check waitExit(stop, 500) < 0
+      let early = c.ctl("state", "list")
+      check early.code == 1
+      check SessionBusy in early.stdout & early.stderr
+      h.letGo()
+      check waitExit(stop, StopMs) == 0
+      check c.ctl("state", "list").code == 0
+
+    test "[IMPL-DECISION G1398] daemon stop --wait whose time runs out: exit 2, the text says who still holds the session, and --timeout bounds the reply and the wait together":
+      let c = newCase()
+      const
+        TimeoutMs = 6_000 * Slow
+        ReplyMs = 4_000 * Slow
+      var h = c.holdStop(replyMs = ReplyMs)
+      defer:
+        h.letGo()
+      let t0 = getMonoTime()
+      let r = c.ctl("--timeout", $TimeoutMs & "ms", "daemon", "stop", "--wait")
+      let took = (getMonoTime() - t0).inMilliseconds
+      checkpoint(r.stdout & r.stderr & " after " & $took & " ms")
+      check r.code == 2
+      check "the daemon did not stop within " & $TimeoutMs & " ms" in r.stdout & r.stderr
+      check "held by logosd, pid " & $h.d.pid in r.stdout & r.stderr
+      check took >= TimeoutMs
+      check took < TimeoutMs + ReplyMs - 500
+
+    test "[IMPL-DECISION G1398] daemon stop --wait ends when logosd ends without a word: its lock file and its socket stay, and nobody holds the session":
+      let c = newCase()
+      var h = c.holdStop()
+      let stop = c.spawnStop()
+      check c.socketGone()
+      check waitExit(stop, 500) < 0
+      h.d.endUnreaped()
+      check waitExit(stop, StopMs) == 0
+      check c.ctl("state", "list").code == 0
+
+    when defined(posix):
+      test "[IMPL-DECISION G1398] daemon stop --wait does not wait for the next logosd: the session's lock names another process":
+        let c = newCase()
+        var h = c.holdStop()
+        defer:
+          h.letGo()
+        let stop = c.spawnStop()
+        check c.socketGone()
+        check waitExit(stop, 500) < 0
+        # What the next logosd writes once it has the lock.
+        writeFile(c.s.dir / LockName, $getCurrentProcessId() & " logosd\n")
+        check waitExit(stop, StopMs) == 0
+        check h.d.alive
+
+      test "[IMPL-DECISION G1398] daemon stop --wait under a manager that starts logosd again at once":
+        let c = newCase()
+        check c.initDefault().code == 0
+        let manager = spawnChild(
+          "/bin/sh",
+          ["-c", "\"$0\" \"$@\"; exec \"$0\" \"$@\"", dExe, "--session-dir", c.s.dir],
+          c.dir,
+          "manager",
+        )
+        children.add(manager)
+        c.expectReady(manager)
+        let first = holderOf(c.s)
+        check first.isSome and first.get.pid != int(manager.pid)
+        check c.ctl("daemon", "stop", "--wait").code == 0
+        check not processLives(first.get.pid)
+        c.expectReady(manager)
+        check holderOf(c.s).get(Holder()).pid == int(manager.pid)
+        check manager.stopped == 0
 
     test "[IMPL] kill -9, then a restart: the stale socket does not block, and module create --request-key returns the same instance":
       let c = newCase()

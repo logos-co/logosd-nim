@@ -301,6 +301,35 @@ proc holderOf*(s: Session): Opt[Holder] =
   else:
     Opt.none(Holder)
 
+when defined(macosx):
+  proc cProcPidPath(
+    pid: cint, buffer: pointer, buffersize: uint32
+  ): cint {.importc: "proc_pidpath", header: "<libproc.h>".}
+
+proc processEnded*(pid: int): bool =
+  ## [G1398] Whether process `pid` has ended, so that no lock is its any more.
+  ## One whose parent has not asked for its status yet (a zombie) has ended,
+  ## though a signal to it still succeeds.
+  when defined(posix):
+    if kill(Pid(pid), 0) != 0:
+      return errno == ESRCH
+    when defined(linux):
+      try:
+        let stat = readFile("/proc/" & $pid & "/stat")
+        let state = stat.rfind(')') + 2 # `<pid> (<name>) <state> ...`
+        state in 2 ..< stat.len and stat[state] in {'Z', 'X'}
+      except IOError:
+        false
+    elif defined(macosx):
+      var path: array[4096, char]
+      cProcPidPath(cint(pid), addr path[0], uint32(path.len)) <= 0 and errno == ESRCH
+    else:
+      false
+  elif defined(windows):
+    not winProcessAlive(pid)
+  else:
+    false
+
 proc holderText*(h: Opt[Holder]): string =
   ## [G560] "held by logosd, pid 123", or that the holder is not recorded.
   if h.isSome:

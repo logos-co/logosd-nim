@@ -38,7 +38,7 @@
 ## |---|---|
 ## | 0 | done |
 ## | 1 | usage, a refused frame or command, an offline command that failed; `daemon start`: the session is held (`session-locked`), no usable logosd, or logosd ended with 1 |
-## | 2 | no daemon, busy, or the outcome unknown; `daemon start`: logosd did not answer in time (it still runs) or ended otherwise |
+## | 2 | no daemon, busy, or the outcome unknown; `daemon stop --wait`: logosd still held the session when the time was up; `daemon start`: logosd did not answer in time (it still runs) or ended otherwise |
 ## | 4 | the Runtime Control call failed: its code and message; `daemon start --wait-ready`: a start list instance failed (logosd still runs) |
 ## | 5 | `call`: the provider's error channel answered (G349) |
 ## | 6 | a stream `lcn_call` ended (N-2c) |
@@ -339,6 +339,8 @@ peer imports; rotate writes the next one, taken up at the next start of logosd
 with remote.enabled (a cutover).
 DURATION is milliseconds, or a number with ms, s, m or h: each socket command's
 bound (default 65 s), and daemon start's whole wait (default 120 s).
+daemon stop --wait: exits 0 once that logosd has ended and the session is free;
+2 when it still holds the session after DURATION (the shutdown goes on).
 daemon start: runs the logosd beside logosctl, detached, its log in
 <session>/logs/logosd.log, and exits 0 once it answers status; 1 when the
 session is held (session-locked, naming its holder's pid), there is no usable
@@ -1680,8 +1682,43 @@ startup-only / offline-only settings (require logosd restart):
       err(usage("unknown config command " & sub))
 
   proc cmdStop(cl: var Client, c: Cli, s: Session): Result[Done, Fail] =
+    ## `--wait` [G1398]: until the logosd that was asked has ended and given the
+    ## session back, or the session's lock names another process (the next
+    ## logosd, which a service manager may start at once). `--timeout` bounds
+    ## the call and the wait together, with what the call may take more (G568).
     let path = socketOf(s)
     cl.extraMs = preparationMs(s, shutdown = true)
+    let until = cl.deadline + initDuration(milliseconds = cl.extraMs)
+    # Who answers here, read while it does.
+    let peer = peerOf(cl.fd)
+    let pid =
+      if peer.isOk:
+        int(peer.get.pid.get(0))
+      else:
+        0
+    let before = holderOf(s)
+    when defined(windows):
+      let process =
+        if pid > 0:
+          winOpenToWait(pid)
+        else:
+          0'u
+      defer:
+        if process != 0:
+          discard winCloseHandle(process)
+    proc stopping(): bool =
+      if pid <= 0: # not known: its socket's file goes when it shuts down
+        return entryExists(path)
+      when defined(windows):
+        if winIsSet(process):
+          return false
+      if processEnded(pid):
+        return false
+      if before.isSome and before.get.pid == pid:
+        let now = holderOf(s)
+        return now.isNone or now.get.pid == pid
+      true
+
     let (_, bytes) = ?cl.callTyped(
       LcnCtlMethodKind.Shutdown_runtime,
       LogosNSRuntimeControlShutdownRuntimeRequest(),
@@ -1689,31 +1726,17 @@ startup-only / offline-only settings (require logosd restart):
     )
     var text = "shutdown accepted"
     if c.flag("wait"):
-      when defined(windows):
-        let process = block:
-          let p = peerOf(cl.fd)
-          if p.isOk and p.get.pid.isSome:
-            winOpenToWait(int(p.get.pid.get))
-          else:
-            0'u
-        defer:
-          if process != 0:
-            discard winCloseHandle(process)
       cl.close()
-      let until = getMonoTime() + initDuration(milliseconds = c.timeoutMs)
-      while entryExists(path) or (
-        when defined(windows):
-          process != 0 and not winIsSet(process)
-        else:
-          false
-      )
-      :
+      while stopping():
         if getMonoTime() >= until:
-          return err(
-            fail(
-              ExitUnreachable, "the daemon did not stop within " & $c.timeoutMs & " ms"
+          var why =
+            "the daemon did not stop within " & $(c.timeoutMs + cl.extraMs) & " ms"
+          if pid > 0:
+            why.add(
+              ": the session " & s.dir & " is still " &
+                holderText(Opt.some(session.Holder(pid: pid, program: "logosd")))
             )
-          )
+          return err(fail(ExitUnreachable, why))
         sleep(50)
       text = "stopped"
     ok(cl.done("daemon stop", jsonOfBytes(bytes), text))

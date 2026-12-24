@@ -4040,7 +4040,7 @@ data puts it in logosd's log.
 |---|---|
 | 0 | done |
 | 1 | usage, a refused value or frame, an offline check or export (§9); `daemon start`: no session, the session held, no usable logosd, or logosd ended with 1 (§13) |
-| 2 | no daemon, busy, or the outcome unknown; `daemon start`: logosd ended otherwise, or did not answer in time and still runs (§13) |
+| 2 | no daemon, busy, or the outcome unknown; `daemon stop --wait`: logosd still held the session when the time was up (§13); `daemon start`: logosd ended otherwise, or did not answer in time and still runs (§13) |
 | 4 | the Runtime Control call failed (code and message on stderr); `daemon start --wait-ready`: an instance of the start list failed, logosd still runs (§13) |
 
 `--json` prints one envelope per command: `deployment`, `command`, `status` (`ok` or `error`), and
@@ -4066,6 +4066,15 @@ are left as they are: a UTF-8 terminal does not act on them.
 Shutdown requests the Runtime's shutdown, waits for it, then destroys the Runtime, retrying while module
 code still runs for at most `shutdown_grace_ms` plus 5 s; then it removes the socket and releases the
 lock.
+
+**`logosctl daemon stop --wait`** (DECISIONS G1398) returns once the logosd it asked has ended, not when the
+socket goes, which is earlier. So the session is free: an offline command, a backup of `state/` or the next
+`daemon start` can follow at once. It also returns when the session's lock names another process, the next
+logosd, which a service manager may start at once. `--timeout` bounds the call and this wait together, plus
+what the preparation phase may add to the call (§14). When the time is up, logosctl exits 2 with "the daemon
+did not stop within N ms: the session S is still held by logosd, pid P"; the shutdown goes on in logosd. Exit
+0 says that logosd has ended, not that nothing was left open: its log says that, and its own exit status (3,
+§12).
 
 **The preparation phase** (DECISIONS G563, G568; §7). With preparation entries, the first SIGTERM or
 SIGINT starts a thread that runs the shutdown's preparation phase (`prepareForShutdown`, every entry,
@@ -4220,7 +4229,7 @@ back.
 | A socket connection without a complete message | `ctl.idle_timeout_ms` |
 | `logosctl daemon start`: logosd answering, then (`--wait-ready`) the start list | `--timeout`, 120 s by default, over both (§13) |
 | One Runtime Control call through the socket | at most 60 s |
-| `logosctl`'s wait for a reply | `--timeout`, 65 s by default. With preparations in the session's daemon configuration, plus: for `daemon stop`, twice `prepare_grace_ms` + 1 s (the phase, then its end after a refusal); for `module stop`, the longest entry's `deadline_ms` + 1 s and its undo's `deadline_ms` + 1 s. The configuration is read as it is when the command runs (§7) |
+| `logosctl`'s wait for a reply | `--timeout`, 65 s by default. With preparations in the session's daemon configuration, plus: for `daemon stop`, twice `prepare_grace_ms` + 1 s (the phase, then its end after a refusal); for `module stop`, the longest entry's `deadline_ms` + 1 s and its undo's `deadline_ms` + 1 s. The configuration is read as it is when the command runs (§7). For `daemon stop --wait` the same time, counted once, also covers the wait for logosd's end (§13) |
 | A service manager's stop | `TimeoutStopSec`, `ExitTimeOut`: 90 s |
 
 ## 15. Loader loss
