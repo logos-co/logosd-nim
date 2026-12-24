@@ -350,6 +350,8 @@ proc rollbackCatalogPlan*(
   ## Puts back `daemon-config.cbor` if `applyProtectedInput` fails.
   if rel == nil:
     return ok()
+  if fails(lfConfigRestore):
+    return err("test fault")
   let s = Session(dir: $rel.sessionDir)
   writeAtomic(s.dir, DaemonConfigName, plan.prevConfigBytes)
 
@@ -357,6 +359,8 @@ proc applyProtectedInput*(
     rel: PmReloader, newPmInput: openArray[byte]
 ): Result[void, (ErrorCode, string)] =
   ## Must be called with `rel.lock` held while `package_manager` is `unloaded`.
+  if fails(lfCatalogSwap):
+    return err((ecModule, "test fault"))
   let r = runtimeReplaceProtectedInput(rel.rt, PmInstance, newPmInput)
   if r.isErr:
     return err((r.error.code, r.error.message))

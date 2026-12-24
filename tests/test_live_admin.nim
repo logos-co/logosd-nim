@@ -1701,16 +1701,47 @@ when defined(posix) or defined(windows):
 
         # 3) `logosctl catalog reload --file PATH` sugar works live!
         let catV2Path = fetchObjDir / "catalog-v2"
-        let (catRc, catOut, catErr) = runCtl(
-          s.dir,
-          [
-            "catalog", "reload", "--file", catV2Path, "--storage", "main", "--object",
-            "fetch-fake/state/catalog-v2",
-          ],
-          root,
-        )
-        checkpoint catOut & catErr
-        must catRc == 0
+        proc reloadCatalog(): (int, string) =
+          let (rc, o, e) = runCtl(
+            s.dir,
+            [
+              "catalog", "reload", "--file", catV2Path, "--storage", "main", "--object",
+              "fetch-fake/state/catalog-v2",
+            ],
+            root,
+          )
+          checkpoint o & e
+          (rc, o & e)
+
+        proc otherChange(): (int, string) =
+          let (rc, o, e) =
+            runCtl(s.dir, ["orchestration", "set-restart", "disabled"], root)
+          checkpoint o & e
+          (rc, o & e)
+
+        # [G1375] The new pin is refused and daemon-config.cbor cannot be put
+        # back either: no later live change builds on the file, until it holds the
+        # earlier configuration again.
+        let configPath = s.dir / DaemonConfigName
+        let before = readFile(configPath)
+        writeFile(faults, "catalog-swap\nconfig-restore\n")
+        let (badRc, bad) = reloadCatalog()
+        removeFile(faults)
+        check badRc != 0 and "daemon-config.cbor could not be put back" in bad
+        let refusedBytes = readFile(configPath)
+        proc holds(bytes: string): bool =
+          readFile(configPath) == bytes
+
+        check not holds(before)
+        for (rc, said) in [otherChange(), reloadCatalog()]:
+          check rc != 0 and "conflict" in said
+        check holds(refusedBytes)
+        writeFile(configPath, before)
+
+        # The same pin once more is taken, and nothing is in conflict after it.
+        must reloadCatalog()[0] == 0
+        check holds(refusedBytes)
+        check otherChange()[0] == 0
 
   # ---------------------------------------------------------------------------
   # Suite 4: Two-daemon live remote admin (RDC-D1, RDC-F2, RDC-F5, NC-P2-5, NC-P2-6)

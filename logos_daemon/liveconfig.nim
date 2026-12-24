@@ -180,6 +180,17 @@ proc recordExternalConfigWriteUnlocked*(
   if mgr == nil:
     return
   mgr.lastConfigDigest = blake3(bytes)
+  mgr.refusedDigest = Opt.none(array[32, byte])
+
+proc recordRefusedConfigUnlocked*(mgr: LiveConfigManager, prevBytes: openArray[byte]) =
+  ## [G1375] Caller MUST already hold `lockLiveConfig(mgr)`. The change last
+  ## recorded was refused and `prevBytes` could not be written back, so
+  ## `daemon-config.cbor` holds the refused change: later live changes answer
+  ## `conflict` rather than build on it, until the file is put back.
+  if mgr == nil:
+    return
+  mgr.refusedDigest = Opt.some(mgr.lastConfigDigest)
+  mgr.lastConfigDigest = blake3(prevBytes)
 
 proc recordExternalConfigWrite*(mgr: LiveConfigManager, bytes: openArray[byte]) =
   if mgr == nil:
@@ -308,15 +319,15 @@ proc restoreConfig(undo: var Undo, mgr: LiveConfigManager, prevBytes: openArray[
   ## change, later live changes answer `conflict` rather than build on it, and
   ## the next start applies it.
   let s = Session(dir: $mgr.sessionDir)
-  let refused = mgr.lastConfigDigest
   let r =
     if fails(lfConfigRestore):
       Result[void, string].err("test fault")
     else:
       writeAtomic(s.dir, DaemonConfigName, prevBytes)
-  mgr.lastConfigDigest = blake3(prevBytes)
-  if r.isErr:
-    mgr.refusedDigest = Opt.some(refused)
+  if r.isOk:
+    mgr.lastConfigDigest = blake3(prevBytes)
+  else:
+    mgr.recordRefusedConfigUnlocked(prevBytes)
     undo.left.add(
       "daemon-config.cbor could not be put back (" & r.error &
         "): it holds the refused change, and the next start of logosd applies it"

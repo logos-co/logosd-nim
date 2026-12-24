@@ -19,6 +19,7 @@ type LiveFault* = enum
   lfTrustMark = "trust-mark"
   lfTrustRuntime = "trust-runtime"
   lfTrustSwap = "trust-swap"
+  lfCatalogSwap = "catalog-swap" ## the Runtime refuses package_manager's input
   lfNodesStore = "nodes-store"
   lfPushHold = "push-hold" ## one push to lcn_call waits after it read the table
 

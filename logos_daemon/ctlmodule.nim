@@ -3845,6 +3845,7 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
               if rollbackCatalogPlan(rel, p).isOk:
                 recordExternalConfigWriteUnlocked(liveMgr, p.prevConfigBytes)
               else:
+                recordRefusedConfigUnlocked(liveMgr, p.prevConfigBytes)
                 note =
                   "; daemon-config.cbor could not be put back: it names the new catalog pin, which the next start applies"
               let (code, msg) = applied.error
