@@ -23,7 +23,7 @@ import logos_sdk_common/iface/[accept, surface]
 from logos_sdk_common/pins import CommitmentModelId, HashProfileId, HashSuiteId
 import logos_core/authority/scopes
 import logos_core/permissions
-import ./[config, daemon_config_types]
+import ./[config, daemon_config_types, scopenotes]
 
 export results
 
@@ -357,16 +357,7 @@ proc splitListTokens(s: string): seq[string] =
 
 const
   NoLimit* = "any" ## the word for a permission without a limit
-  Limitable* = [NetListen, NetOutbound, ProcessSpawn, Resources]
-    ## [IMPL-DECISION G1383] The permissions whose empty constraints allow
-    ## everything: they need the word.
-
-const
   OwnPrefix = "logos-core-nim."
-  OwnPermissions* = [
-    HostAmbient, FsRead, FsWrite, NetListen, NetOutbound, ProcessSpawn, Resources,
-    Display,
-  ] ## the permissions whose limits this program can encode
 
 func fullPermissionName*(name: string): string =
   ## The permission's name; the Runtime's own may be given without
@@ -393,8 +384,7 @@ func checkPermissionName*(name: string): Result[void, string] =
   ok()
 
 func noLimitText(fullName: string): string =
-  fullName & " without a limit allows everything: write its limits, or " & NoLimit &
-    " if it is to have none"
+  fullName.noLimit & ": write its limits, or " & NoLimit & " if it is to have none"
 
 proc encodeInlinePermission*(
     permName, spec: string

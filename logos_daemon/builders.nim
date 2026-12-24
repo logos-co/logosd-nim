@@ -31,8 +31,8 @@ from logos_core/runtime/host_config import parseHostConfig
 from logos_core/transport/tls/mldsa65 import certificateSpki
 import
   ./[
-    compose, config, ctlhelpers, daemon_config_types, remotetrust, session, sessioninit,
-    trustfile,
+    compose, config, ctlhelpers, daemon_config_types, remotetrust, scopenotes, session,
+    sessioninit, trustfile,
   ]
 
 when defined(posix):

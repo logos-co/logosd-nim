@@ -1,13 +1,41 @@
 ## [IMPL-DECISION G1384] What a policy scope or a grant's scope leaves open, in
 ## words. A part that is left out means every one of its kind, and only an option
 ## that was not typed says so; the answer to the command names it, so that nobody
-## has to know. `logosctl` says it of a rule, `lcn_call` of a grant.
+## has to know. `logosctl` says it of a rule, `lcn_call` of a grant. Also what the
+## empty constraints of a permission mean (G1383).
 
 {.push raises: [], gcsafe.}
 
 import std/strutils
 import results
 import logos_sdk_common/cbor
+import logos_core/permissions
+
+const
+  Limitable* = [NetListen, NetOutbound, ProcessSpawn, Resources]
+    ## [IMPL-DECISION G1383] The permissions whose empty constraints allow
+    ## everything: they need the word.
+  OwnPermissions* = [
+    HostAmbient, FsRead, FsWrite, NetListen, NetOutbound, ProcessSpawn, Resources,
+    Display,
+  ] ## the permissions whose limits this program can encode
+
+func noLimit*(permission: string): string =
+  permission & " without a limit allows everything"
+
+func permissionNote*(permission: string, constraints: openArray[byte]): Opt[string] =
+  ## [G1383] What the answer says of empty constraints that nobody wrote as `any`.
+  if @constraints != encodeCbor(cborMap()):
+    Opt.none(string)
+  elif permission in Limitable:
+    Opt.some(permission.noLimit)
+  elif permission notin OwnPermissions:
+    Opt.some(
+      permission & " was given empty constraints: whoever defines this permission says " &
+        "what they allow"
+    )
+  else:
+    Opt.none(string)
 
 func texts(v: CborValue): seq[string] =
   if v.kind == ckArray:
@@ -42,9 +70,16 @@ func openParts(scope: CborValue, kind: string, actions: seq[string]): seq[string
         ("subscribe-event" in actions and access.lookup("subscribe_events").isNone):
       result.add("every event")
   of "runtime-control":
-    if scope.lookup("runtimes").isNone and scope.lookup("targets").isNone and
-        scope.lookup("modules").isNone and scope.lookup("instances").isNone:
+    if scope.lookup("runtimes").isSome: # [G574] whole, or not at all
+      result.add("every method and event of the remote Runtime")
+      return
+    if scope.lookup("targets").isNone and scope.lookup("modules").isNone and
+        scope.lookup("instances").isNone:
       result.add("every module")
+    # [G1386] A method list alone holds every event with it.
+    if scope.lookup("methods").get(cborArray(@[])).items.len > 0 and
+        scope.lookup("events").isNone:
+      result.add("every Runtime Control event")
   of "module-execution":
     let module = scope.lookup("module")
     if module.isSome and scope.lookup("instance").isNone: # a grant's
@@ -71,6 +106,10 @@ func leftOpen*(scopes: CborValue, what: string): seq[string] =
         # [I148]
         "discover names no provider, method or event: " & what &
           " allows the discovery of the contract at every provider"
+      elif kind == "permission":
+        let constraints = scope.lookup("constraints").get(cbor(newSeq[byte]())).bytes
+        permissionNote(scope.lookup("permission").get(cbor("")).text, constraints).valueOr:
+          continue
       else:
         let parts = scope.openParts(kind, actions)
         if parts.len == 0:

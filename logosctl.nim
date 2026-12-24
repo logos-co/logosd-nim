@@ -375,6 +375,8 @@ startup-only / offline-only settings (require logosd restart):
       opts: Table[string, seq[string]]
       flags: HashSet[string]
       read: ref HashSet[string] ## the options the command has read
+      notes: ref seq[string]
+        ## [G1383] what the answer says of the permissions that were given
 
     Fail = object
       exit: int
@@ -638,15 +640,20 @@ startup-only / offline-only settings (require logosd restart):
     )
 
   proc permissionsOf(
-      specs: openArray[string], pattern = false, hexToo = false
+      c: Cli, specs: openArray[string], pattern = false, hexToo = false
   ): Result[seq[PermissionBuildSpec], Fail] =
-    ## Each once, by name.
+    ## Each once, by name. [G1383] What empty constraints mean is in the answer,
+    ## unless the word `any` said it.
     var perms: seq[PermissionBuildSpec]
     var seen = initHashSet[string]()
     for spec in specs:
       let p = ?permissionSpec(spec, pattern, hexToo)
       if seen.containsOrIncl(p.permission):
         return err(usage("duplicate permission " & p.permission))
+      if p.constraints.isSome and spec.split('=', maxsplit = 1)[^1].strip() != NoLimit:
+        let note = permissionNote(p.permission, p.constraints.get)
+        if note.isSome:
+          c.notes[].add(note.get)
       perms.add(p)
     perms.sort(
       proc(a, b: PermissionBuildSpec): int =
@@ -1327,7 +1334,7 @@ startup-only / offline-only settings (require logosd restart):
       let permSpecs = c.optAll("permission")
       if permSpecs.len > 0:
         var perms: seq[LcnCtlPermissionSetting]
-        for p in ?permissionsOf(permSpecs, hexToo = true):
+        for p in ?c.permissionsOf(permSpecs, hexToo = true):
           perms.add(
             LcnCtlPermissionSetting(
               permission: p.permission, constraints: p.constraints.get(@[])
@@ -1758,7 +1765,7 @@ startup-only / offline-only settings (require logosd restart):
       if limits.isSome:
         specs.add(name & "=" & limits.get)
     specs.add(c.optAll("permission"))
-    permissionsOf(specs, pattern)
+    c.permissionsOf(specs, pattern)
 
   proc collectInlinePermissions(
       c: Cli
@@ -2345,6 +2352,8 @@ startup-only / offline-only settings (require logosd restart):
       let rule = decodeCbor(bytes).valueOr:
         return err(fail(ExitUsage, error.msg))
       notes = leftOpen(rule.lookup("scopes").get(cborArray(@[])), "the rule")
+    if notes.len == 0 or c.args[1] == "remove-rule":
+      c.notes[].setLen(0) # nothing new is allowed
     ok(RuleTyped(bytes: bytes, notes: notes))
 
   proc indexAlone(c: Cli): Result[void, Fail] =
@@ -7322,6 +7331,7 @@ startup-only / offline-only settings (require logosd restart):
     c.opts = line.opts
     c.flags = line.flags
     new(c.read)
+    new(c.notes)
     c.json = "json" in c.flags or ("text" notin c.flags and not isTerminal(1))
     for dir in c.opts.getOrDefault("session-dir"):
       c.sessionFlag = dir
@@ -7331,6 +7341,29 @@ startup-only / offline-only settings (require logosd restart):
       c.timeoutGiven = true
     ok(c)
 
+  proc withNotes(c: Cli, r: JsonNode): (JsonNode, string) =
+    ## [G1383] The result with the notes on the permissions that were given, and
+    ## those it did not have as text.
+    if c.notes[].len == 0:
+      return (r, "")
+    var j =
+      if r == nil:
+        newJObject()
+      else:
+        r.copy()
+    if j.kind != JObject:
+      return (r, "")
+    var notes = j{"notes"}
+    if notes == nil or notes.kind != JArray:
+      notes = newJArray()
+    var text = ""
+    for n in c.notes[]:
+      if %n notin notes.elems:
+        notes.add(%n)
+        text.add("\nnote: " & n)
+    j["notes"] = notes
+    (j, text)
+
   # [IMPL] Every result and failure line through `terminalSafe`, as lcn_call's
   # (`cli/present.nim`): JSON and diagnostic notation leave DEL and C1 raw. A
   # text line also through `textSafe`, for the C0 controls (ESC) a renderer or a
@@ -7339,32 +7372,40 @@ startup-only / offline-only settings (require logosd restart):
   proc emit(c: Cli, d: Done) =
     if d.raw:
       return
+    let (value, notes) = c.withNotes(d.result)
     if c.json:
       show(
         terminalSafe(
           $envelope(d.deployment, d.command, true, requestKey = d.requestKey).withResult(
-            d.result
+            value
           )
         )
       )
     else:
       if d.deployment == "non-production":
         show("NON-PRODUCTION deployment: the development switch is on")
-      if d.text.len > 0:
-        show(textSafe(d.text))
+      let text = d.text & notes
+      if text.len > 0:
+        show(textSafe(text))
 
   proc emitFail(c: Cli, command, deployment: string, f: Fail) =
+    # A refusal by logosd is an answer too; what did not reach it has none.
+    let (value, notes) =
+      if f.exit == ExitRc:
+        c.withNotes(f.result)
+      else:
+        (f.result, "")
     if c.json:
       show(
         terminalSafe(
           $envelope(deployment, command, false, f.code, f.message, f.requestKey)
-            .withResult(f.result)
+            .withResult(value)
         )
       )
     else:
       if deployment == "non-production":
         say("NON-PRODUCTION deployment: the development switch is on")
-      say(ctlFailureLine(f.code, f.message, f.external))
+      say(ctlFailureLine(f.code, f.message, f.external) & textSafe(notes))
 
   proc guardHeld(c: Cli, s: Session): Result[void, Fail] =
     ## [G1034; Fable, basecamp-app-upgrade.md, "The logosctl refusal"]

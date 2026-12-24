@@ -568,8 +568,18 @@ suite "ctl_options.rules: the rule holds what was typed":
       0
 
     let control = @["--scope", "runtime-control", "--method", "stop_module"]
-    check notesOf(control) == @["not limited (runtime-control): every module"]
-    check notesOf(control & @["--target-instance", "a"]).len == 0
+    check notesOf(control) ==
+      @["not limited (runtime-control): every module, every Runtime Control event"]
+    check notesOf(control & @["--target-instance", "a"]) ==
+      @["not limited (runtime-control): every Runtime Control event"]
+    let watch = @["--scope", "runtime-control", "--event", "module_state_changed"]
+    check notesOf(watch & @["--target-instance", "a"]).len == 0
+    check notesOf(
+      @["--scope", "runtime-control", "--remote-runtime"] &
+        @["00000000-0000-4000-8000-0000000000a2"]
+    ) == @[
+      "not limited (runtime-control): every method and event of the remote Runtime"
+    ]
     # A deny rule that names less refuses more.
     check notesOf(@["--kind", "deny"] & start & @["start"]).len == 0
 
@@ -589,6 +599,26 @@ suite "ctl_options.rules: the rule holds what was typed":
         "not limited (module-execution: start): every instance of acme_mod, every " &
           "mode and placement, direct and process included"
       ]
+    # A grant holds what its command left out, so its methods hold every event.
+    proc control(entries: varargs[CborEntry]): CborValue =
+      cborArray(
+        @[
+          cborMap(
+            @[
+              (cbor("kind"), cbor("runtime-control")),
+              (cbor("runtime"), cbor("local")),
+              (cbor("modules"), cborArray(@[cbor("acme_mod")])),
+            ] & @entries
+          )
+        ]
+      )
+
+    let one = cborArray(@[cbor(newSeq[byte](32))])
+    check leftOpen(control((cbor("methods"), one)), "the grant") ==
+      @["not limited (runtime-control): every Runtime Control event"]
+    check leftOpen(
+      control((cbor("methods"), cborArray(@[])), (cbor("events"), one)), "the grant"
+    ).len == 0
 
   test "[G1388] a contract's roots are computed from the file, never read from it":
     # A `.lcnbd` whose stored root is another's.
@@ -726,6 +756,55 @@ suite "ctl_options.permissions: no limit is the word any (G1383)":
             {"kind": "module-execution", "actions": ["start"], "targets": {"instances": ["a"]}},
             {"kind": "permission", "permission": "logos-core-nim.net-outbound"}]}"""
       )
+
+  test "[G1383] the answer says what empty constraints allow, or that it cannot know":
+    writeFile(w / "empty.cbor", "\xA0")
+    writeFile(w / "limits.cbor", "\xA1\x65scope\x68loopback")
+    let rule =
+      @["policy", "add-rule", "--file", w.newPolicy(), "--subject-instance", "o"] &
+      @["--scope", "module-execution", "--action", "start", "--target-instance", "a"] &
+      @["--mode", "local-transport", "--placement", "sandbox", "--permission"]
+    proc notesOf(spec: string): seq[string] =
+      for x in w.ok(rule & @[spec]){"notes"}.getElems:
+        result.add(x.getStr)
+
+    for name in ["net-listen", "net-outbound", "process-spawn", "resources"]:
+      # Written on purpose, so it goes on; the word `any` says it already.
+      check notesOf(name & "=@" & w / "empty.cbor") ==
+        @["logos-core-nim." & name & " without a limit allows everything"]
+      check notesOf(name & "=any").len == 0
+    check notesOf("net-outbound=@" & w / "limits.cbor").len == 0
+    check notesOf("host-ambient").len == 0
+    check notesOf("display").len == 0
+    # A deny rule refuses, and a rule that goes allows nothing.
+    check "notes" notin
+      w.ok(rule & @["net-outbound=@" & w / "empty.cbor", "--kind", "deny"])
+    check "notes" notin
+      w.ok(@["policy", "remove-rule"] & rule[2 ..^ 1] & @["resources=any"])
+
+    # logosd refuses each name that this one lacks, so a rule and a grant that
+    # hold one are read here as they are.
+    proc permission(name: string, constraints: CborValue): CborValue =
+      cborArray(
+        @[
+          cborMap(
+            (cbor("kind"), cbor("permission")),
+            (cbor("permission"), cbor(name)),
+            (cbor("constraints"), cbor(encodeCbor(constraints))),
+          )
+        ]
+      )
+
+    check leftOpen(permission("logos.example.thing", cborMap()), "the grant") ==
+      @[
+        "logos.example.thing was given empty constraints: whoever defines this " &
+          "permission says what they allow"
+      ]
+    check leftOpen(
+      permission("logos.example.thing", cborMap((cbor("x"), cbor(1'u64)))), "the grant"
+    ).len == 0
+    check leftOpen(permission("logos-core-nim.resources", cborMap()), "the grant") ==
+      @["logos-core-nim.resources without a limit allows everything"]
 
   test "[G1383] another's permission is passed on by its full name, a mistyped short name is not":
     const foreign = "logos.example.thing"

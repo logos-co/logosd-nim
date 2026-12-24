@@ -1346,6 +1346,11 @@ when defined(posix) or defined(windows):
         must rc == 0
         parseJson(o)["result"]
 
+      const EmptyNote =
+        " was given empty constraints: whoever defines this permission says what they " &
+        "allow"
+      writeFile(root / "limits.cbor", "\xA1\x61x\x01")
+      writeFile(root / "empty.cbor", "\xA0")
       let start = @["--scope", "module-execution", "--action", "start"]
       let kept = (settings(), grants(), policyRevision())
       for (family, code, answer, args) in [
@@ -1388,6 +1393,16 @@ when defined(posix) or defined(windows):
           check fRc == code
           check answer.replace("NAME", name) in fOut
           check "logos-core-nim." & name notin fOut
+          # What logosctl cannot know it says, in a refusal by logosd too. A
+          # grant's answer is `lcn_call`'s, which has it when there is a grant.
+          if family != "a grant":
+            let notes = parseJson(fOut){"result", "notes"}.getElems
+            check notes == @[%(name & EmptyNote)]
+            let (lRc, lOut, lErr) = runCtl(
+              s.dir, args & @["--permission", name & "=@" & root / "limits.cbor"], root
+            )
+            checkpoint family & ": exit " & $lRc & ", " & lOut & lErr
+            check lRc == code and "notes" notin lOut
         let (tRc, tOut, tErr) =
           runCtl(s.dir, args & @["--permission", "host-ambeint"], root)
         checkpoint family & ": exit " & $tRc & ", " & tOut & tErr
@@ -1402,6 +1417,28 @@ when defined(posix) or defined(windows):
       )
       checkpoint anyOut & anyErr
       check anyRc == 1 and "write its limits, or any" in anyOut
+      # From a file or in hex the empty map is meant, so it goes on, with the note.
+      for (args, spec, noted) in [
+        (@["permissions", "set", "meter-1"], "=@" & root / "empty.cbor", true),
+        (@["permissions", "set", "meter-1"], "=any", false),
+        (@["module", "configure-install", "meter_module"], "=a0", true),
+        (@["module", "configure-install", "meter_module"], "=any", false),
+      ]:
+        let (eRc, eOut, eErr) =
+          runCtl(s.dir, args & @["--permission", "net-outbound" & spec], root)
+        checkpoint eOut & eErr
+        check eRc == 4
+        const Everything =
+          "logos-core-nim.net-outbound without a limit allows everything"
+        check parseJson(eOut){"result", "notes"}.getElems ==
+          (if noted: @[%Everything] else: @[])
+      let (ntRc, ntOut, ntErr) = runCtl(
+        s.dir,
+        ["--text", "permissions", "set", "meter-1", "--permission", "logos.example.x"],
+        root,
+        jsonOut = false,
+      )
+      check ntRc == 4 and "\nnote: logos.example.x" & EmptyNote in ntOut & ntErr
       let (gsrRc, gsrOut, gsrErr) = runCtl(
         s.dir,
         [
