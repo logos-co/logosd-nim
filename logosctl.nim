@@ -595,9 +595,11 @@ startup-only / offline-only settings (require logosd restart):
     ## `@FILE` or `GROUP @FILE` at the word `i`: the file's value, and the name
     ## typed before it.
     if i < c.args.len and c.args[i].startsWith("@"):
-      return ok(Opt.some(("", ?readValue(c.args[i]))))
+      let value = ?readValue(c.args[i])
+      return ok(Opt.some(("", value)))
     if i + 1 < c.args.len:
-      return ok(Opt.some((c.args[i], ?readValue(c.args[i + 1]))))
+      let value = ?readValue(c.args[i + 1])
+      return ok(Opt.some((c.args[i], value)))
     ok(Opt.none((string, seq[byte])))
 
   proc sameGroup(typed, inFile: string): Result[void, Fail] =
@@ -1725,9 +1727,8 @@ startup-only / offline-only settings (require logosd restart):
     if pattern and limits == NoLimit:
       return ok(PermissionBuildSpec(permission: name))
     if limits.startsWith("@"):
-      return ok(
-        PermissionBuildSpec(permission: name, constraints: Opt.some(?readValue(limits)))
-      )
+      let value = ?readValue(limits)
+      return ok(PermissionBuildSpec(permission: name, constraints: Opt.some(value)))
     let ps = encodeInlinePermission(name, limits).valueOr:
       return err(fail(ExitUsage, "--permission " & spec & ": " & error))
     ok(
@@ -2255,14 +2256,13 @@ startup-only / offline-only settings (require logosd restart):
     c.line.holdsRule(kind, scope, ["file", "index", "merge-into-existing"]).isOkOr:
       return err(usage(error))
 
-    let subject = SelectorSpec(
-      instances: ?c.listOpt("subject-instance"),
-      modules: ?c.listOpt("subject-module"),
-      packages: ?c.listOpt("subject-package"),
-      signers: ?c.parseSignerList("subject-signer"),
-      runtimes: ?c.listOpt("subject-runtime"),
-      admission: kind in ["allow", "deny"] and c.flag("subject-admission"),
-    )
+    var subject: SelectorSpec
+    subject.instances = ?c.listOpt("subject-instance")
+    subject.modules = ?c.listOpt("subject-module")
+    subject.packages = ?c.listOpt("subject-package")
+    subject.signers = ?c.parseSignerList("subject-signer")
+    subject.runtimes = ?c.listOpt("subject-runtime")
+    subject.admission = kind in ["allow", "deny"] and c.flag("subject-admission")
     ?c.whose(
       subject,
       "subject-any",
@@ -2287,13 +2287,11 @@ startup-only / offline-only settings (require logosd restart):
       denyCode = ?c.firstOpt("deny-code", "code")
     of "issue":
       # [G1384] Whom the grant is for; `--target-*` say what the scope covers.
-      target = SelectorSpec(
-        instances: ?c.listOpt("recipient-instance"),
-        modules: ?c.listOpt("recipient-module"),
-        packages: ?c.listOpt("recipient-package"),
-        signers: ?c.parseSignerList("recipient-signer"),
-        runtimes: ?c.listOpt("recipient-runtime"),
-      )
+      target.instances = ?c.listOpt("recipient-instance")
+      target.modules = ?c.listOpt("recipient-module")
+      target.packages = ?c.listOpt("recipient-package")
+      target.signers = ?c.parseSignerList("recipient-signer")
+      target.runtimes = ?c.listOpt("recipient-runtime")
       if c.flag("recipient-self"):
         if selectorNonEmpty(target) or c.flag("recipient-any"):
           return err(usage("--recipient-self stands alone"))
@@ -2315,13 +2313,11 @@ startup-only / offline-only settings (require logosd restart):
       if longest != NoLimit:
         ttl = Opt.some(?durationMs("ttl", longest, 365'u64 * 86_400_000'u64))
     of "revoke", "inspect":
-      target = SelectorSpec(
-        instances: ?c.listOpt("target-instance"),
-        modules: ?c.listOpt("target-module") & ?c.listOpt("module"),
-        packages: ?c.listOpt("target-package") & ?c.listOpt("package"),
-        signers: ?c.parseSignerList("target-signer"),
-        runtimes: ?c.listOpt("target-runtime"),
-      )
+      target.instances = ?c.listOpt("target-instance")
+      target.modules = ?c.listOpt("target-module") & ?c.listOpt("module")
+      target.packages = ?c.listOpt("target-package") & ?c.listOpt("package")
+      target.signers = ?c.parseSignerList("target-signer")
+      target.runtimes = ?c.listOpt("target-runtime")
       literal = c.opt("target-literal")
       let reads =
         kind == "revoke" or c.flag("inspect-grants") or c.flag("inspect-audit")
@@ -4650,9 +4646,11 @@ startup-only / offline-only settings (require logosd restart):
   proc cmdPermissionsEncode(c: Cli): Result[Done, Fail] =
     let permName = ?c.arg(2, "PERMISSION_NAME")
     let maxProcs = ?c.uintOpt("max-processes")
-    let maxMem = (?c.uintOpt("max-memory"), ?c.uintOpt("max-memory-bytes"))
+    let maxMem = ?c.uintOpt("max-memory")
+    let maxMemBytes = ?c.uintOpt("max-memory-bytes")
     let maxFds = ?c.uintOpt("max-open-files")
-    let maxFsize = (?c.uintOpt("max-file-size"), ?c.uintOpt("max-file-size-bytes"))
+    let maxFsize = ?c.uintOpt("max-file-size")
+    let maxFsizeBytes = ?c.uintOpt("max-file-size-bytes")
     discard ?c.firstOpt("max-memory", "max-memory-bytes")
     discard ?c.firstOpt("max-file-size", "max-file-size-bytes")
     let maxCpu = ?c.uintOpt("max-cpu-seconds")
@@ -4665,10 +4663,9 @@ startup-only / offline-only settings (require logosd restart):
       features = ?c.listOpt("features"),
       scope = c.opt("scope"),
       maxProcesses = maxProcs,
-      maxMemory = (if maxMem[0].isSome: maxMem[0] else: maxMem[1]),
+      maxMemory = (if maxMem.isSome: maxMem else: maxMemBytes),
       maxOpenFiles = maxFds,
-      maxFileSize = (if maxFsize[0].isSome: maxFsize[0]
-      else: maxFsize[1]),
+      maxFileSize = (if maxFsize.isSome: maxFsize else: maxFsizeBytes),
       maxCpuSeconds = maxCpu,
       rawSpec = rawSpec,
     ).valueOr:
@@ -5068,15 +5065,18 @@ startup-only / offline-only settings (require logosd restart):
         return err(fail(ExitUsage, error))
       let baseDc = decodeDaemonConfig(baseBytes).valueOr:
         return err(fail(ExitUsage, "base config: " & error))
+      let modules = ?c.listOpt("modules")
+      let hostPrograms = ?c.listOpt("host-program")
+      let exclude = ?c.listOpt("exclude-policy-subjects")
       let overlayDc = decodeDaemonConfig(overlayBytes).valueOr:
         return err(fail(ExitUsage, "overlay config: " & error))
       let startMs = ?c.uint32Opt("startup-deadline-ms")
       let mSpec = MergeConfigSpec(
-        modules: ?c.listOpt("modules"),
-        hostPrograms: ?c.listOpt("host-program"),
+        modules: modules,
+        hostPrograms: hostPrograms,
         moduleHost: c.opt("module-host"),
         startupDeadlineMs: startMs,
-        excludePolicySubjects: ?c.listOpt("exclude-policy-subjects"),
+        excludePolicySubjects: exclude,
         autoStart: c.flag("auto-start"),
         widenIssuer: c.opt("widen-issuer"),
       )
@@ -5153,6 +5153,7 @@ startup-only / offline-only settings (require logosd restart):
         addProgs.add(hp)
       let allowCoreDumpsOpt = ?c.boolOpt("allow-core-dumps")
       let reqHostAssignOpt = ?c.boolOpt("require-host-assignment")
+      let removeProgs = ?c.listOpt("remove-host-program")
       let rSpec = RuntimeEditSpec(
         runtimeId: c.opt("runtime-id"),
         startupDeadlineMs: startMs,
@@ -5165,7 +5166,7 @@ startup-only / offline-only settings (require logosd restart):
         allowCoreDumps: allowCoreDumpsOpt,
         requireHostAssignment: reqHostAssignOpt,
         addHostPrograms: addProgs,
-        removeHostPrograms: ?c.listOpt("remove-host-program"),
+        removeHostPrograms: removeProgs,
       )
       c.editConfig(
         s,
@@ -5194,6 +5195,7 @@ startup-only / offline-only settings (require logosd restart):
               permission: ps.permission, constraints: ps.constraints
             )
           )
+      let after = ?c.listOpt("after")
       let mSpec = ModuleAddSpec(
         instance: inst,
         module: modName,
@@ -5211,7 +5213,7 @@ startup-only / offline-only settings (require logosd restart):
         placement: c.opt("placement").get("process"),
         hostProgram: c.opt("host-program"),
         autoStart: c.flag("auto-start"),
-        afterInstances: ?c.listOpt("after"),
+        afterInstances: after,
         permissions: appPerms,
       )
       c.editConfig(

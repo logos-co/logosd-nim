@@ -2258,22 +2258,22 @@ proc editRules(path: string, edit: RuleEdit): Result[PolicyFileInfo, string] =
   let kind = ?detectPolicyFileKind(v, path)
   var pol: LcnAuthorityPolicy
   var dc: LcnDaemonConfig
-  var rules: seq[LcnApRule]
+  var before: seq[LcnApRule]
   case kind
   of pfkStandalone:
     pol = LcnAuthorityPolicy.fromCbor(v).valueOr:
       return err(path & " is not a valid authority-policy.v1: " & error)
-    rules = pol.rules
+    before = pol.rules
   of pfkDaemonConfig:
     dc = ?decodeDaemonConfig(raw)
     if dc.policy.kind != LcnDcPolicyKind.Capability_authority:
       return err(path & " uses policy kind allow-all, not capability-authority")
-    rules = dc.policy.arm_Capability_authority.rules
+    before = dc.policy.arm_Capability_authority.rules
   var current: seq[CborValue]
-  for r in rules:
+  for r in before:
     current.add(canonicalPolicyCbor(toCbor(r)))
   let edited = ?edit(current)
-  rules = @[]
+  var rules: seq[LcnApRule]
   for rv in edited.rules:
     rules.add(
       LcnApRule.fromCbor(rv).valueOr do:
