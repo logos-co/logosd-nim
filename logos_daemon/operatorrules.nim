@@ -83,7 +83,9 @@ proc opens(a: LcnApAllow, p: LcnApScope, name, provider: string): bool =
     return false
   let rc = p.arm_lcn_Ap_runtime_control
   let want = methodRoot(name)
-  if rc.runtimes.isSome or rc.methods.isNone or want.len == 0 or
+  # A pattern that lists events, none too, covers no request that names a method
+  # (core's `listCovers`).
+  if rc.runtimes.isSome or rc.events.isSome or rc.methods.isNone or want.len == 0 or
       want notin rootsOf(rc.methods).get:
     return false
   if rc.targets.isNone:

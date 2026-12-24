@@ -890,8 +890,8 @@ on`), and for an export:
 
 logosd reads the rules of the configuration it last loaded or wrote, before it calls Runtime Control,
 and the Capability Authority still decides the call, so an operator deny rule wins. Nothing else counts
-as the rule: not one without a `methods` list, not a subject by module nor an empty one, not one with
-further subject fields. An export's rule may name the providers it is for with `"targets": {"instances":
+as the rule: not one without a `methods` list, nor one that lists `events` beside it, not a subject by
+module nor an empty one, not one with further subject fields. An export's rule may name the providers it is for with `"targets": {"instances":
 […]}`; a listener's has nothing to select on (CA l.343-349). Closing a listener or an export, turning the
 switch off, and every change of a mutually enrolled listener (`logos.remote.tls-tcp`) need no rule.
 Without it the command answers `NOT_AUTHORISED` (exit 4), names the rule, and changes nothing, in the

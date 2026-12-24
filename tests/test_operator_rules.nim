@@ -77,6 +77,17 @@ suite "operator rules: the rule for an Open Admission listener or export":
     check not rules(allow(Ctl, rc("\"get_self\""))).opensExposure(ListenerMethod)
     check not rules(allow(Ctl, rc(""))).opensExposure(ListenerMethod)
 
+  test "near miss: a pattern that lists events too, which allows no method":
+    for events in ["", "\"route_state_changed\""]:
+      check not rules(
+        allow(
+          Ctl,
+          """{"kind": "runtime-control", "methods": ["set_remote_listener"], "events": [""" &
+            events & "]}",
+        )
+      )
+        .opensExposure(ListenerMethod)
+
   test "near miss: a subject by module, and an instance beside a module":
     check not rules(allow("""{"modules": ["logosctl"]}""", Listener)).opensExposure(
       ListenerMethod
