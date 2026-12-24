@@ -398,3 +398,58 @@ when defined(posix):
         let again = send(rev + 1, @[x.anchor], @[x.active(4, @[x.spki])])
         check again.code != 0 and "to provision Runtime" in again.text
         check "revoke Runtime " & IdX in l.log
+
+    test "[N5, O1, O5, O6] a change that fails says what could not be taken back":
+      var l = newLive("lrf", [])
+      defer:
+        l.finish()
+      must l.start()
+      let other = @[
+        "policy", "add-rule", "--kind", "allow", "--subject-instance", "lcn_call",
+        "--scope", "runtime-control", "--method", "list_modules",
+      ]
+      let before = l.configBytes
+      # Refused and taken back: nothing is left, and the next change works.
+      l.arm("policy-replace")
+      check "could not be put back" notin l.refused("MODULE_ERROR", other)
+      check l.configBytes == before
+      # Refused, and the file cannot be put back.
+      l.arm("policy-replace", "config-restore")
+      let stuck = l.refused("MODULE_ERROR", other)
+      check "daemon-config.cbor could not be put back" in stuck
+      check "the next start of logosd applies it" in stuck
+      check l.configBytes != before
+      l.disarm()
+      check "still holds a change the Runtime refused" in l.refused("NOT_READY", other)
+      writeFile(l.s.dir / DaemonConfigName, before)
+      discard l.run(other)
+
+      # A host group: the Runtime's group stays, and a refresh that fails after
+      # the delete is an error.
+      let create = @[
+        "group",
+        "create",
+        "grp-1",
+        "--member",
+        "meter_module:" & repeat("ab", 48),
+        "--recovery-mode",
+        "disabled",
+      ]
+      l.arm("policy-replace", "group-remove")
+      check "could not be removed from the Runtime again" in
+        l.refused("MODULE_ERROR", create)
+      l.disarm()
+      check l.config.host_groups.isNone
+      discard l.run(create)
+      l.arm("policy-replace")
+      let gone = l.refused("MODULE_ERROR", "group", "delete", "grp-1")
+      check "is deleted" in gone and "the policy was not refreshed" in gone
+      check l.config.host_groups.isNone
+      l.disarm()
+
+      # The orchestration: the policy that could not go back.
+      l.arm("orchestration", "policy-restore")
+      check "the policy could not be put back" in
+        l.refused("MODULE_ERROR", "orchestration", "set-restart", "disabled")
+      l.disarm()
+      discard l.run("orchestration", "set-restart", "disabled")

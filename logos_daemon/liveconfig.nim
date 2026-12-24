@@ -23,7 +23,7 @@
 
 {.push raises: [], gcsafe.}
 
-import std/locks
+import std/[locks, strutils]
 import results
 from logos_sdk_common/abi/host import AppConfigFormat
 import logos_sdk_common/cbor
@@ -34,8 +34,8 @@ import logos_core/runtime/[host, host_config, plumbing]
 import
   ./[
     compose, config, ctl_types, daemon_config_types, grouprecovery, hostgroups, logging,
-    moduleinstall, pmreload, preparing, remoteexposure, remoteside, remotetrust,
-    session, trustfile,
+    livefaults, moduleinstall, pmreload, preparing, remoteexposure, remoteside,
+    remotetrust, session, trustfile,
   ]
 import ./cli/[cli_types, lcn_call_configuration_types, wire as cliwire]
 
@@ -50,6 +50,9 @@ type
     cliSocket: cstring
     hooksBuild: bool
     lastConfigDigest: array[32, byte]
+    refusedDigest: Opt[array[32, byte]]
+      ## the configuration file, when a change the Runtime refused stands in it
+      ## because taking it back failed
     liveNodesDiverged: bool
     exposureSink: ExposureSink
     groupMgr: HostGroupManager
@@ -166,6 +169,15 @@ proc readCheckedConfig(
   let s = Session(dir: $mgr.sessionDir)
   let (dc, raw) = readDaemonConfig(s).valueOr:
     return err((ecModule, "failed to read daemon-config.cbor: " & error))
+  if mgr.refusedDigest.isSome and blake3(raw) == mgr.refusedDigest.get:
+    return err(
+      (
+        ecNotReady,
+        "conflict: daemon-config.cbor still holds a change the Runtime refused, " &
+          "since putting the file back failed; the next start of logosd applies it. " &
+          "Put the earlier configuration back, or restart logosd",
+      )
+    )
   if blake3(raw) != mgr.lastConfigDigest:
     return err(
       (
@@ -221,15 +233,110 @@ proc persistConfigAtomic(
     mgr: LiveConfigManager, nextBytes: openArray[byte]
 ): Result[void, (ErrorCode, string)] =
   let s = Session(dir: $mgr.sessionDir)
+  if fails(lfConfigWrite):
+    return err((ecModule, "failed to persist daemon-config.cbor: test fault"))
   writeAtomic(s.dir, DaemonConfigName, nextBytes).isOkOr:
     return err((ecModule, "failed to persist daemon-config.cbor: " & error))
   mgr.lastConfigDigest = blake3(nextBytes)
+  mgr.refusedDigest = Opt.none(array[32, byte])
   ok()
 
-proc rollbackConfigAtomic(mgr: LiveConfigManager, prevBytes: openArray[byte]) =
+type Undo = object
+  ## [N5, O1, O5, O6] What could not be taken back after a failed change: none
+  ## of it is silent.
+  left: seq[string]
+
+proc restoreConfig(undo: var Undo, mgr: LiveConfigManager, prevBytes: openArray[byte]) =
+  ## Puts `daemon-config.cbor` back. When that fails the file holds the refused
+  ## change, later live changes answer `conflict` rather than build on it, and
+  ## the next start applies it.
   let s = Session(dir: $mgr.sessionDir)
-  if writeAtomic(s.dir, DaemonConfigName, prevBytes).isOk:
-    mgr.lastConfigDigest = blake3(prevBytes)
+  let refused = mgr.lastConfigDigest
+  let r =
+    if fails(lfConfigRestore):
+      Result[void, string].err("test fault")
+    else:
+      writeAtomic(s.dir, DaemonConfigName, prevBytes)
+  mgr.lastConfigDigest = blake3(prevBytes)
+  if r.isErr:
+    mgr.refusedDigest = Opt.some(refused)
+    undo.left.add(
+      "daemon-config.cbor could not be put back (" & r.error &
+        "): it holds the refused change, and the next start of logosd applies it"
+    )
+
+proc restoreGroups(undo: var Undo, s: Session, prevDoc: LcnHostGroupsStore) =
+  let r =
+    if fails(lfGroupsRestore):
+      Result[void, string].err("test fault")
+    else:
+      writeHostGroupsStore(s, prevDoc)
+  r.isOkOr:
+    undo.left.add(
+      "the host-groups store could not be put back (" & error &
+        "): it no longer holds the group's admissions, and the next start of logosd " &
+        "goes without them"
+    )
+
+proc restorePolicy(undo: var Undo, mgr: LiveConfigManager, prev: openArray[byte]) =
+  if prev.len == 0:
+    return
+  let failed =
+    if fails(lfPolicyRestore):
+      Opt.some("test fault")
+    else:
+      let r = runtimeReplacePolicy(mgr.rt, prev)
+      if r.isErr:
+        Opt.some(r.error.message)
+      else:
+        Opt.none(string)
+  if failed.isSome:
+    undo.left.add(
+      "the policy could not be put back (" & failed.get &
+        "): the authority holds the new one until the next policy change or start of " &
+        "logosd"
+    )
+
+proc removeGroup(undo: var Undo, mgr: LiveConfigManager, group: string) =
+  let failed =
+    if fails(lfGroupRemove):
+      Opt.some("test fault")
+    else:
+      let r = runtimeRemoveHostGroup(mgr.rt, group)
+      if r.isErr:
+        Opt.some(r.error.message)
+      else:
+        Opt.none(string)
+  if failed.isSome:
+    undo.left.add(
+      "host group " & group & " could not be removed from the Runtime again (" &
+        failed.get & "): it stays until the next start of logosd"
+    )
+
+func after(undo: Undo, cause: (ErrorCode, string)): (ErrorCode, string) =
+  ## The answer to a failed change: what could not be taken back comes first,
+  ## since a long answer is cut at its end.
+  if undo.left.len == 0:
+    cause
+  else:
+    (cause[0], undo.left.join("; ") & ". The change failed: " & cause[1])
+
+proc refusedChange(
+    mgr: LiveConfigManager, prevBytes: openArray[byte], cause: (ErrorCode, string)
+): (ErrorCode, string) =
+  ## The answer to a change the Runtime refused after the file was written.
+  var undo: Undo
+  undo.restoreConfig(mgr, prevBytes)
+  undo.after(cause)
+
+proc replacePolicy(
+    mgr: LiveConfigManager, policy: openArray[byte]
+): Result[uint64, (ErrorCode, string)] =
+  if fails(lfPolicy):
+    return err((ecModule, "test fault"))
+  let rev = runtimeReplacePolicy(mgr.rt, policy).valueOr:
+    return err((error.code, error.message))
+  ok(rev)
 
 proc encodeRulesArray(rules: openArray[LcnApRule]): Result[seq[byte], string] =
   var items: seq[CborValue]
@@ -300,9 +407,8 @@ proc applyOperatorPolicy(
   if hc.authorityPolicy.len == 0:
     return err((ecNotReady, "capability authority is not configured"))
   ?mgr.persistConfigAtomic(nextBytes)
-  let newRev = runtimeReplacePolicy(mgr.rt, hc.authorityPolicy).valueOr:
-    mgr.rollbackConfigAtomic(prevBytes)
-    return err((error.code, error.message))
+  let newRev = mgr.replacePolicy(hc.authorityPolicy).valueOr:
+    return err(mgr.refusedChange(prevBytes, error))
   ok(
     PolicyMutateInfo(
       previousRevision: prevRev, policyRevision: newRev, rules: ruleCount
@@ -462,8 +568,11 @@ proc persistRemoteListener*(
   ?mgr.persistConfigAtomic(nextBytes)
   if mgr.exposureSink != nil:
     mgr.exposureSink.syncConfig(nextDc.remote.get).isOkOr:
-      mgr.rollbackConfigAtomic(prevBytes)
-      return err((ecModule, "failed to sync remote exposure state: " & error))
+      return err(
+        mgr.refusedChange(
+          prevBytes, (ecModule, "failed to sync remote exposure state: " & error)
+        )
+      )
   ok(uint32(ls.len))
 
 proc persistRemoteExport*(
@@ -502,8 +611,11 @@ proc persistRemoteExport*(
   ?mgr.persistConfigAtomic(nextBytes)
   if mgr.exposureSink != nil:
     mgr.exposureSink.syncConfig(nextDc.remote.get).isOkOr:
-      mgr.rollbackConfigAtomic(prevBytes)
-      return err((ecModule, "failed to sync remote exposure state: " & error))
+      return err(
+        mgr.refusedChange(
+          prevBytes, (ecModule, "failed to sync remote exposure state: " & error)
+        )
+      )
   ok(uint32(xs.len))
 
 # Open Admission switch -------------------------------------------------------
@@ -576,8 +688,7 @@ proc facadeAdd*(
     return err((ecModule, "validated facade missing from derived host configuration"))
   ?mgr.persistConfigAtomic(nextBytes)
   runtimeAddFacade(mgr.rt, found.get).isOkOr:
-    mgr.rollbackConfigAtomic(prevBytes)
-    return err((error.code, error.message))
+    return err(mgr.refusedChange(prevBytes, (error.code, error.message)))
   if mgr.groupMgr != nil:
     mgr.groupMgr.updateConfiguredModules(configuredModuleNames(nextDc))
   ok((fac.provider, uint32(fs.len)))
@@ -612,8 +723,7 @@ proc facadeRemove*(
   let (_, nextBytes, _, _) = ?mgr.validateCandidate(nextDc)
   ?mgr.persistConfigAtomic(nextBytes)
   runtimeRemoveFacade(mgr.rt, provider).isOkOr:
-    mgr.rollbackConfigAtomic(prevBytes)
-    return err((error.code, error.message))
+    return err(mgr.refusedChange(prevBytes, (error.code, error.message)))
   if mgr.groupMgr != nil:
     mgr.groupMgr.updateConfiguredModules(configuredModuleNames(nextDc))
   ok((provider, uint32(fs.len)))
@@ -868,13 +978,13 @@ proc groupCreate*(
   let def = buildMergedHostGroupDef(cfg.get, groupDoc)
   ?mgr.persistConfigAtomic(nextBytes)
   let rev = runtimeUpdateHostGroup(mgr.rt, def).valueOr:
-    mgr.rollbackConfigAtomic(prevBytes)
-    return err((error.code, error.message))
+    return err(mgr.refusedChange(prevBytes, (error.code, error.message)))
   if hc.authorityPolicy.len > 0:
-    discard runtimeReplacePolicy(mgr.rt, hc.authorityPolicy).valueOr:
-      discard runtimeRemoveHostGroup(mgr.rt, g.name)
-      mgr.rollbackConfigAtomic(prevBytes)
-      return err((error.code, error.message))
+    discard mgr.replacePolicy(hc.authorityPolicy).valueOr:
+      var undo: Undo
+      undo.removeGroup(mgr, g.name)
+      undo.restoreConfig(mgr, prevBytes)
+      return err(undo.after(error))
   mgr.groupMgr.updateGroupConfigs(prepared.config.hostGroups, groupDoc)
   ok(GroupMutateInfo(group: g.name, runtimeGroupRevision: rev, restartRequired: false))
 
@@ -949,24 +1059,44 @@ proc groupDelete*(
       Opt.none(seq[LcnDcHostGroup])
   let valRes = mgr.validateCandidate(nextDc)
   if valRes.isErr:
+    var undo: Undo
     if docChanged:
-      discard writeHostGroupsStore(s, prevDoc)
-    return err(valRes.error)
+      undo.restoreGroups(s, prevDoc)
+    return err(undo.after(valRes.error))
   let (prepared, nextBytes, _, hc) = valRes.get
-  if mgr.persistConfigAtomic(nextBytes).isErr:
+  mgr.persistConfigAtomic(nextBytes).isOkOr:
+    var undo: Undo
     if docChanged:
-      discard writeHostGroupsStore(s, prevDoc)
-    return err((ecModule, "failed to persist daemon-config.cbor"))
-  let rev = runtimeRemoveHostGroup(mgr.rt, groupName).valueOr:
-    mgr.rollbackConfigAtomic(prevBytes)
+      undo.restoreGroups(s, prevDoc)
+    return err(undo.after(error))
+  let removed =
+    if fails(lfGroupRemove):
+      Result[uint64, (ErrorCode, string)].err((ecModule, "test fault"))
+    else:
+      runtimeRemoveHostGroup(mgr.rt, groupName).mapErr(
+        func (e: EngineError): (ErrorCode, string) =
+          (e.code, e.message)
+      )
+  let rev = removed.valueOr:
+    var undo: Undo
+    undo.restoreConfig(mgr, prevBytes)
     if docChanged:
-      discard writeHostGroupsStore(s, prevDoc)
-    return err((error.code, error.message))
-  if hc.authorityPolicy.len > 0:
-    let pRes = runtimeReplacePolicy(mgr.rt, hc.authorityPolicy)
-    if pRes.isErr:
-      logWarn("group-delete: policy refresh failed: " & pRes.error.message)
+      undo.restoreGroups(s, prevDoc)
+    return err(undo.after(error))
   mgr.groupMgr.updateGroupConfigs(prepared.config.hostGroups, nextDoc)
+  if hc.authorityPolicy.len > 0:
+    # [N5] The group is gone from the files and the Runtime, and stays gone:
+    # only the authority is behind, and the answer says so.
+    discard mgr.replacePolicy(hc.authorityPolicy).valueOr:
+      return err(
+        (
+          error[0],
+          "host group " & groupName & " is deleted, in the files and in the Runtime, " &
+            "but the policy was not refreshed: " & error[1] &
+            ". The authority keeps the rules that name the group until the next policy " &
+            "change or start of logosd",
+        )
+      )
   ok(
     GroupMutateInfo(group: groupName, runtimeGroupRevision: rev, restartRequired: false)
   )
@@ -1016,8 +1146,7 @@ proc groupSetControls*(
   let hostAlive = stBefore.isOk and stBefore.get.hostAlive
   ?mgr.persistConfigAtomic(nextBytes)
   let rev = runtimeUpdateHostGroup(mgr.rt, def).valueOr:
-    mgr.rollbackConfigAtomic(prevBytes)
-    return err((error.code, error.message))
+    return err(mgr.refusedChange(prevBytes, (error.code, error.message)))
   mgr.groupMgr.updateGroupConfigs(prepared.config.hostGroups, groupDoc)
   ok(
     GroupMutateInfo(
@@ -1106,14 +1235,18 @@ proc orchestrationUpdate*(
   let (prepared, nextBytes, _, hc) = ?mgr.validateCandidate(nextDc)
   ?mgr.persistConfigAtomic(nextBytes)
   if hc.authorityPolicy.len > 0:
-    discard runtimeReplacePolicy(mgr.rt, hc.authorityPolicy).valueOr:
-      mgr.rollbackConfigAtomic(prevBytes)
-      return err((error.code, error.message))
-  runtimeUpdateOrchestration(mgr.rt, prepared.composition.orchestrator).isOkOr:
-    if prevHc.authorityPolicy.len > 0:
-      discard runtimeReplacePolicy(mgr.rt, prevHc.authorityPolicy)
-    mgr.rollbackConfigAtomic(prevBytes)
-    return err((error.code, error.message))
+    discard mgr.replacePolicy(hc.authorityPolicy).valueOr:
+      return err(mgr.refusedChange(prevBytes, error))
+  let pushed =
+    if fails(lfOrchestration):
+      Result[void, EngineError].err(engineError(ecModule, "test fault"))
+    else:
+      runtimeUpdateOrchestration(mgr.rt, prepared.composition.orchestrator)
+  pushed.isOkOr:
+    var undo: Undo
+    undo.restorePolicy(mgr, prevHc.authorityPolicy)
+    undo.restoreConfig(mgr, prevBytes)
+    return err(undo.after((error.code, error.message)))
   var prepId = prepared.config.value.runtime.runtime_instance_id
   when defined(lcnTestHooks):
     if prepared.config.hooks.prepareUnavailable:
@@ -1159,8 +1292,7 @@ proc routingSet*(
   let (_, nextBytes, _, hc) = ?mgr.validateCandidate(nextDc)
   ?mgr.persistConfigAtomic(nextBytes)
   runtimeSetRouting(mgr.rt, hc.routing).isOkOr:
-    mgr.rollbackConfigAtomic(prevBytes)
-    return err((error.code, error.message))
+    return err(mgr.refusedChange(prevBytes, (error.code, error.message)))
   ok(uint32(rules.len))
 
 proc orderingSet*(
@@ -1191,8 +1323,7 @@ proc orderingSet*(
   let (_, nextBytes, _, hc) = ?mgr.validateCandidate(nextDc)
   ?mgr.persistConfigAtomic(nextBytes)
   runtimeSetOrdering(mgr.rt, hc.ordering).isOkOr:
-    mgr.rollbackConfigAtomic(prevBytes)
-    return err((error.code, error.message))
+    return err(mgr.refusedChange(prevBytes, (error.code, error.message)))
   ok(uint32(pairs.len))
 
 proc stopDeadlineSet*(
@@ -1245,8 +1376,7 @@ proc stopDeadlineSet*(
   runtimeSetStopDeadline(
     mgr.rt, module = modStr, instance = instStr, deadlineMs = deadlineMs
   ).isOkOr:
-    mgr.rollbackConfigAtomic(prevBytes)
-    return err((error.code, error.message))
+    return err(mgr.refusedChange(prevBytes, (error.code, error.message)))
   ok(uint32(nextDc.stop_deadlines.get(@[]).len))
 
 proc registerDeclaration*(
@@ -1290,8 +1420,7 @@ proc registerDeclaration*(
       err((ecModule, "validated declaration missing from derived host configuration"))
   ?mgr.persistConfigAtomic(nextBytes)
   runtimeRegisterDeclaration(mgr.rt, found.get).isOkOr:
-    mgr.rollbackConfigAtomic(prevBytes)
-    return err((error.code, error.message))
+    return err(mgr.refusedChange(prevBytes, (error.code, error.message)))
   if mgr.groupMgr != nil:
     mgr.groupMgr.updateConfiguredModules(configuredModuleNames(nextDc))
   ok(uint32(ds.len))
