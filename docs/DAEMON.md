@@ -3454,20 +3454,37 @@ and `recovery` policy (`G1245`).
 
 ## 8. Administration
 
-No client command changes the policy. Two changes to the trust input may be applied while logosd runs,
-by the session owner over the owner-only `logosctl` socket, and each replaces only the Package Manager's
-protected input (§7b): an addition to the package-signing trust (`reload-package-trust`: a higher
-revision, with nothing withdrawn or changed) and a new catalog pin (`reload-package-catalog`). Everything
-else, and every withdrawal, changes offline through the owner-only files: `logosctl init`, `logosctl
-daemon config set`, `logosctl trust …`, or the owner's own edits, each applying at the next start (BCP
-l.385-387). The `ui_views` sockets administer nothing (§7c; [DEPLOYMENT.md](DEPLOYMENT.md) §17).
+The session owner administers `logosd` either **online** over the owner-only `logosctl.sock` (`policy`, `remote`, `trust`, `group`, `orchestration`, `daemon`, `permissions`, `config`, `reload-package-trust`, `reload-package-catalog`, `reload-remote-trust`; see §7b) or **offline / standalone** using `logosctl`'s first-class configuration builders (`logos_daemon/builders.nim`), without hand-crafting CBOR or external scripts. Every builder encodes deterministic RFC 8949 CBOR, recomputes all contract, subtree, and value roots directly from CDDL/`.lcnbd` via `logos_sdk_common`, sorts and deduplicates canonical CA sets (`[SPEC CA §3]`), validates through `checkDaemonConfig` / `prepareDaemon` / `loadPolicy` / CDDL schemas before writing, and persists atomically (`0600` + fsync). The `ui_views` sockets administer nothing (§7c; [DEPLOYMENT.md](DEPLOYMENT.md) §17).
 
-- **Authentication** of that path is the operating system's: the files are the session owner's, mode
+### Standalone & Offline Configuration Builders (`Track B`)
+
+- **Schema & root introspection (`logosctl schema …`):**
+  - `schema roots <FILE.cddl|FILE.lcnbd> [--interface FILE.cddl]... [--supporting FILE.cddl]... [--extends FILE.cddl]... [--method NAME]... [--event NAME]... [--json]` — recomputes and prints primary, `implements`, and `extends` contract roots plus method/event declaration subtree roots (and embedded configuration roots from `.lcnbd`).
+  - `schema config-decl --cddl FILE.cddl --root RULE [--default-json JSON|@FILE] [--live] --out FILE.cbor` — builds a canonical `logos.module_configuration.configuration_declaration` CBOR file.
+  - `schema encode-config (--decl @DECL.cbor | --cddl FILE.cddl --root RULE) (--json STR | --json-file FILE | --patch-json STR | --set KEY=VAL...) [--base @CUR.cbor] --out FILE.cbor` — validates typed JSON/KV/deep-merge patches directly against the CDDL schema and computes `value_root` before atomic write.
+- **Daemon config builders (`logosctl daemon config …`):**
+  - `daemon config init --out FILE.cbor [--runtime-id UUID] [--policy-source NAME] [--allow-all] [--permissions-profile v1|v2|v3] [--module-host PATH] [--startup-deadline-ms N]`
+  - `daemon config merge --base @A.cbor --overlay @B.cbor [--modules LIST] [--host-program NAME]... [--module-host PATH] [--startup-deadline-ms N] [--exclude-policy-subjects LIST] [--auto-start] [--widen-issuer INST] --out FILE.cbor` — merges modules, declarations, ordering, `permissions.initial`, `orchestration.{start,overrides}`, `runtime.host_programs`, `host_program_assignments`, `host_channels`, `resource_folders`, and `policy.rules` (canonically sorted, deduplicated, and validated via `checkDaemonConfig` + `prepareDaemon` before atomic write).
+  - `daemon config diff @A.cbor @B.cbor` — structural diff (text or `--json`).
+  - `daemon config set-runtime [--file F] [--startup-deadline-ms N] [--module-host PATH] [--add-host-program NAME=PATH[:ENV,...]]... [--remove-host-program NAME]...`
+  - `daemon config add-module / remove-module [--file F] --instance ID --module NAME --lib PATH --contract @FILE|HEX [--implements @FILE|HEX]... [--extends @FILE|HEX]... [--config-decl @FILE] [--config-json STR | --config-file PATH] [--state-assignment ID] [--placement direct|process|sandbox] [--host-program NAME] [--auto-start] [--after ID]... [--permission NAME[=@FILE]]...` — computes artifact BLAKE3 in-process, extracts contract roots from `.lcnbd`/`.cddl`, and validates config against `--config-decl` before writing.
+  - `daemon config add-group / remove-group [--file F] GROUP …`
+  - `daemon config module-config [--file F] INSTANCE (@FILE | --json STR | --json-file FILE | --patch-json STR | --set KEY=VAL... | --remove)` — validates against the module's embedded `configuration` declaration before atomic write.
+- **Offline / standalone policy builder (`logosctl policy … --file PATH`):**
+  - `policy init --out FILE.cbor`, `policy show --file PATH`, `policy diff --file PATH @OTHER`, `policy add-rule --file PATH [--merge-into-existing] [--include-extends] …`, and `policy remove-rule --file PATH (--index N | @RULE | …)`.
+  - Operates on both standalone `logos-core-nim.authority-policy.v1` files (validated via `loadPolicy`) and `daemon-config.cbor`'s `policy.rules` (validated via `prepareDaemon`). `--merge-into-existing` unions new scopes into an existing matching `issue` or `allow` rule with canonical set sorting and `[I148]` `discover` splitting; `--contract @FILE.lcnbd --method <name>` / `--event <name>` resolves subtree roots directly in both `policy add-rule` and `grant issue`.
+- **Permissions constraint builder (`logosctl permissions encode …`):**
+  - `permissions encode NAME [--paths … | --protocols … --scope … --tcp-ports … | --max-processes N | --max-memory N … | --features …] [--out FILE.cbor | --diag]` — encodes and validates all v1/v2/v3 permission constraint schemas (`host-ambient`, `fs-read`, `fs-write`, `net-listen`, `net-outbound`, `process-spawn`, `resources`, `display`) against `logos_core/permissions` (`profileV3`).
+- **Standalone trust & remote trust builders:**
+  - `remote trust build-record --runtime UUID --profile logos.remote.tls-tcp|logos.remote.open.tls-tcp --revision N [--anchor HEX|@CERT] [--spki @CERT|HEX]... [--revoked] --out FILE.cbor` (supports 1–2 SPKIs for key-rotation overlap and both remote profiles).
+  - `--build-only --out FILE.cbor [--from FILE.cbor] [--revision N]` on `logosctl trust …` and `logosctl remote trust …` builds validated candidate `package-trust.v2` / `remote-trust.v2` files (e.g. for `reload-package-trust` / `reload-remote-trust`) without mutating any session.
+
+- **Authentication** of the offline path is the operating system's: the files are the session owner's, mode
   0600 in 0700 directories, and logosd refuses a session others can access.
 - **What it authorizes**: everything logosd does. Whoever can write the session can change the policy,
   the trust file with its anchors and switch, and the evidence key.
 - An `issue` rule in the policy is protected input too. Under it a module may issue grants while the
-  daemon runs (CA l.744), within what the rule allows; that is the only change of authority at run time.
+  daemon runs (CA l.744), within what the rule allows.
 - **State transfers** are the same kind of input (decision 9): an entry in `state_transfers`, set with
   `daemon config set` while logosd is stopped, authorizes one replacement instance to take another's
   state at the next start (§11). No socket command and no Runtime Control method moves state.

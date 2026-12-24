@@ -112,7 +112,7 @@ proc resolveFromLcnbd(path: string): Result[ResolvedContract, string] =
     if res.root.len == 0 and (placeStr == "primary" or placeStr == "interface") and
         rootOpt.isSome and rootOpt.get.kind == ckBytes and rootOpt.get.bytes.len == 32:
       res.root = rootOpt.get.bytes
-    if placeStr in ["primary", "interface"]:
+    if placeStr in ["primary", "interface", "extends"]:
       let decls = doc.lookup("declarations")
       if decls.isSome and decls.get.kind == ckArray:
         for d in decls.get.items:
@@ -129,11 +129,24 @@ proc resolveFromLcnbd(path: string): Result[ResolvedContract, string] =
           let nm = nOpt.get.text
           let bare = bareOf(nm, ns)
           if kOpt.get.text == "method":
-            res.methods[nm] = sOpt.get.bytes
-            res.methods[bare] = sOpt.get.bytes
+            if placeStr != "extends" or nm notin res.methods:
+              res.methods[nm] = sOpt.get.bytes
+            if placeStr != "extends" or bare notin res.methods:
+              res.methods[bare] = sOpt.get.bytes
           elif kOpt.get.text == "event":
-            res.events[nm] = sOpt.get.bytes
-            res.events[bare] = sOpt.get.bytes
+            let shortNm =
+              if nm.endsWith("_event"):
+                nm[0 ..< nm.len - 6]
+              else:
+                nm
+            let shortBare =
+              if bare.endsWith("_event"):
+                bare[0 ..< bare.len - 6]
+              else:
+                bare
+            for k in [nm, bare, shortNm, shortBare]:
+              if placeStr != "extends" or k notin res.events:
+                res.events[k] = sOpt.get.bytes
   if res.root.len != 32:
     return err(path & " does not contain a primary or interface contract root")
   ok(res)
@@ -168,8 +181,20 @@ proc resolveFromCddl(
         res.methods[d.name] = sub
         res.methods[bare] = sub
       elif d.kind == dkEvent:
+        let shortNm =
+          if d.name.endsWith("_event"):
+            d.name[0 ..< d.name.len - 6]
+          else:
+            d.name
+        let shortBare =
+          if bare.endsWith("_event"):
+            bare[0 ..< bare.len - 6]
+          else:
+            bare
         res.events[d.name] = sub
         res.events[bare] = sub
+        res.events[shortNm] = sub
+        res.events[shortBare] = sub
 
   addDoc(set.primary)
   for ic in set.interfaces:
@@ -675,17 +700,24 @@ proc buildPolicyScopesCbor*(spec: ScopeBuildSpec): Result[seq[CborValue], string
         else:
           ms.add(cbor(?resolveMethodRoot(m, spec.contract)))
       accessEntries.add((cbor("methods"), cborArray(sortDedupCbor(ms))))
-    if spec.publishEvents.len > 0:
+    var pubEvents = spec.publishEvents
+    var subEvents = spec.subscribeEvents
+    if spec.events.len > 0 and pubEvents.len == 0 and subEvents.len == 0:
+      if "publish-event" in spec.actions:
+        pubEvents = spec.events
+      if "subscribe-event" in spec.actions or "publish-event" notin spec.actions:
+        subEvents = spec.events
+    if pubEvents.len > 0:
       var pe: seq[CborValue]
-      for ev in spec.publishEvents:
+      for ev in pubEvents:
         if spec.contract.get.named.len > 0:
           pe.add(cbor(ev))
         else:
           pe.add(cbor(?resolveEventRoot(ev, spec.contract)))
       accessEntries.add((cbor("publish_events"), cborArray(sortDedupCbor(pe))))
-    if spec.subscribeEvents.len > 0:
+    if subEvents.len > 0:
       var se: seq[CborValue]
-      for ev in spec.subscribeEvents:
+      for ev in subEvents:
         if spec.contract.get.named.len > 0:
           se.add(cbor(ev))
         else:
@@ -942,14 +974,21 @@ proc buildGrantScopesCbor*(spec: ScopeBuildSpec): Result[seq[byte], string] =
       for m in spec.methods:
         ms.add(cbor(?resolveMethodRoot(m, spec.contract)))
       accessEntries.add((cbor("methods"), cborArray(sortDedupCbor(ms))))
-    if spec.publishEvents.len > 0:
+    var pubEvents = spec.publishEvents
+    var subEvents = spec.subscribeEvents
+    if spec.events.len > 0 and pubEvents.len == 0 and subEvents.len == 0:
+      if "publish-event" in spec.actions:
+        pubEvents = spec.events
+      if "subscribe-event" in spec.actions or "publish-event" notin spec.actions:
+        subEvents = spec.events
+    if pubEvents.len > 0:
       var pe: seq[CborValue]
-      for ev in spec.publishEvents:
+      for ev in pubEvents:
         pe.add(cbor(?resolveEventRoot(ev, spec.contract)))
       accessEntries.add((cbor("publish_events"), cborArray(sortDedupCbor(pe))))
-    if spec.subscribeEvents.len > 0:
+    if subEvents.len > 0:
       var se: seq[CborValue]
-      for ev in spec.subscribeEvents:
+      for ev in subEvents:
         se.add(cbor(?resolveEventRoot(ev, spec.contract)))
       accessEntries.add((cbor("subscribe_events"), cborArray(sortDedupCbor(se))))
 

@@ -83,9 +83,9 @@ when defined(posix) or defined(windows):
     logos_core/runtime/stateadmin
   import
     ./logos_daemon/[
-      compose, credential, ctlhelpers, ctlwire, evexport, evkey, evstore, hostgroups,
-      moduleinstall, packagepins, remoteexposure, remotetrust, render, session,
-      sessioninit, signsvc, trustfile,
+      builders, compose, credential, ctlhelpers, ctlwire, evexport, evkey, evstore,
+      hostgroups, moduleinstall, packagepins, remoteexposure, remotetrust, render,
+      session, sessioninit, signsvc, trustfile,
     ]
   import ./logos_daemon/cli/[cli_types, daemonstart, launcher, startwait]
   from logos_core/orchestration/prepare import DefaultPrepareGraceMs, HandoffMs
@@ -137,16 +137,18 @@ online (through logosd's socket):
   group remove GROUP MODULE [--signer HEX] [--stop-removed] [--offline]
   group stop GROUP [--force] [--deadline-ms N]
   group clear-quarantine GROUP [INSTANCE]
-  policy show
+  policy show [--file PATH]
   policy revision
+  policy init --out FILE.cbor [--source NAME] [--decision-validity-ms N] [--remote-use-ttl-ms N]
   policy replace @FILE
-  policy add-rule [--kind allow|deny|inspect] [--deny-code consumer-denied|target-denied]
+  policy add-rule [--file PATH] [--merge-into-existing] [--include-extends]
+         [--kind allow|deny|issue|revoke|inspect] [--deny-code consumer-denied|target-denied]
          [--subject-instance I]... [--subject-module M]... [--subject-package P]...
          [--subject-signer HEX]... [--subject-runtime R]... [--subject-admission]
          [--scope provider-access|runtime-control|module-execution|remote-trust|remote-use|admission|permission]
          ...
-  policy remove-rule INDEX
-  policy diff @FILE
+  policy remove-rule [--file PATH] (--index N | @RULE | ...)
+  policy diff [--file PATH] @FILE
   orchestration show
   orchestration set-restart (disabled | backoff [--initial-delay-ms N] [--max-delay-ms N]
         [--multiplier N] [--max-attempts N] [--stable-ms N]) [--instance I]
@@ -166,6 +168,10 @@ online (through logosd's socket):
   permissions set INSTANCE (@FILE | --permission NAME[=@FILE]... | --fs-read PATH... | --fs-write PATH...
         | --net-listen SPEC | --net-outbound SPEC | --process-spawn SPEC | --resources SPEC
         | --display FEATURES | --host-ambient | --clear) [--revision N]
+  permissions encode NAME [--paths P,...] [--protocols P,...] [--scope loopback|any]
+        [--tcp-ports N,...] [--max-processes N] [--max-memory N] [--max-open-files N]
+        [--max-file-size N] [--max-cpu-seconds N] [--features F,...] [--spec SPEC]
+        [--out FILE.cbor | --diag]
   config schema|summary|get INSTANCE
   config stage INSTANCE (@VALUE | --json JSON | --patch-json JSON | --set KEY=VAL...) [--revision N --schema HEX]
   config discard INSTANCE [--revision N --schema HEX]
@@ -208,26 +214,54 @@ online, through the lcn_call instance (it writes the result itself):
 offline (the session's files; writers hold its lock):
   init [--config @FILE] [--policy @FILE] [--module-config INSTANCE=@FILE]... [--development]
   init --print-template
+  schema roots <FILE.cddl|FILE.lcnbd> [--interface FILE.cddl]... [--supporting FILE.cddl]...
+         [--extends FILE.cddl]... [--method NAME]... [--event NAME]... [--json]
+  schema config-decl --cddl FILE.cddl --root RULE [--default-json JSON|@FILE] [--live] --out FILE.cbor
+  schema encode-config (--decl @DECL.cbor | --cddl FILE.cddl --root RULE)
+         (--json STR | --json-file FILE | --patch-json STR | --set KEY=VAL...) [--base @CUR.cbor] --out FILE.cbor
+  daemon config init --out FILE.cbor [--runtime-id UUID] [--policy-source NAME] [--allow-all]
+         [--permissions-profile v1|v2|v3] [--module-host PATH] [--startup-deadline-ms N]
+  daemon config merge --base @A.cbor --overlay @B.cbor [--modules LIST] [--host-program NAME]...
+         [--module-host PATH] [--startup-deadline-ms N] [--exclude-policy-subjects LIST]
+         [--auto-start] [--widen-issuer INST] --out FILE.cbor
+  daemon config diff @A.cbor @B.cbor
+  daemon config set-runtime [--file F] [--runtime-id UUID] [--startup-deadline-ms N]
+         [--stop-deadline-ms N] [--shutdown-grace-ms N] [--apply-deadline-ms N]
+         [--max-payload-depth N] [--module-host PATH] [--remote-program PATH]
+         [--allow-core-dumps true|false] [--require-host-assignment true|false]
+         [--add-host-program NAME=PATH[:ENV,...]]... [--remove-host-program NAME]...
+  daemon config add-module [--file F] --instance ID --module NAME --lib PATH
+         --contract @FILE|HEX [--implements @FILE|HEX]... [--extends @FILE|HEX]...
+         [--config-decl @FILE] [--config-json STR | --config-file PATH] [--state-assignment ID]
+         [--placement direct|process|sandbox] [--host-program NAME] [--auto-start]
+         [--after ID]... [--permission NAME[=@FILE]]...
+  daemon config remove-module [--file F] INSTANCE
+  daemon config add-group [--file F] GROUP (@FILE | --member MODULE[:SIGNER_HEX]...
+         [--program P] [--bootstrap-member INST] [--allow-solo-fallback]
+         [--allow-runtime-admission] [--recovery-mode MODE] [--host-ambient])
+  daemon config remove-group [--file F] GROUP
   daemon config get [--format diag|cbor] [--out FILE]
   daemon config check [@FILE]
   daemon config set @FILE
-  daemon config module-config INSTANCE (@FILE | --remove)
+  daemon config module-config [--file F] INSTANCE (@FILE | --json STR | --json-file FILE | --patch-json STR | --set KEY=VAL... | --remove)
   trust show [--offline]
-  trust anchor add --kid KID --key HEX|@FILE [--development] [--offline] NAME...
-  trust anchor remove --kid KID [--offline]
-  trust anchor add-names|remove-names --kid KID [--offline] NAME...
-  trust development on|off
+  trust anchor add --kid KID --key HEX|@FILE [--development] [--offline] [--build-only --out FILE [--from FILE] [--revision N]] NAME...
+  trust anchor remove --kid KID [--offline] [--build-only --out FILE [--from FILE] [--revision N]]
+  trust anchor add-names|remove-names --kid KID [--offline] [--build-only --out FILE [--from FILE] [--revision N]] NAME...
+  trust development on|off [--build-only --out FILE [--from FILE] [--revision N]]
   trust reestablish --revision N
   trust evidence-keys ls|rotate
   remote trust init
   remote trust show [--offline]
   remote trust reestablish --revision N
-  remote trust anchor add CERT [--id HEX] [--offline]
-  remote trust anchor remove --id HEX [--offline]
-  remote trust enroll add @RECORD [--offline]
-  remote trust enroll revoke RUNTIME [--profile tls-tcp|open-tls-tcp|quic|open-quic] [--offline]
+  remote trust build-record --runtime UUID --profile logos.remote.tls-tcp|logos.remote.open.tls-tcp
+         --revision N [--anchor HEX|@CERT] [--spki @CERT|HEX]... [--revoked] --out FILE.cbor
+  remote trust anchor add CERT [--id HEX] [--offline] [--build-only --out FILE [--from FILE] [--revision N]]
+  remote trust anchor remove --id HEX [--offline] [--build-only --out FILE [--from FILE] [--revision N]]
+  remote trust enroll add @RECORD [--offline] [--build-only --out FILE [--from FILE] [--revision N]]
+  remote trust enroll revoke RUNTIME [--profile tls-tcp|open-tls-tcp|quic|open-quic] [--offline] [--build-only --out FILE [--from FILE] [--revision N]]
   remote trust import @PEER [--node NAME --address ADDR
-         [--admission-listener ADDR --admission-provider ID]] [--offline]
+         [--admission-listener ADDR --admission-provider ID]] [--offline] [--build-only --out FILE [--from FILE] [--revision N]]
   remote credential new [--days N] [--profile tls-tcp|open-tls-tcp]
   remote credential show
   remote credential rotate [--days N] [--profile tls-tcp|open-tls-tcp]
@@ -286,7 +320,8 @@ startup-only / offline-only settings (require logosd restart):
       "persist", "rc-enabled", "no-rc-enabled", "admission", "subject-admission",
       "host-ambient", "allow-solo-fallback", "allow-runtime-admission", "started",
       "clear-decision-validity", "clear-remote-use-ttl", "inspect-grants",
-      "inspect-audit", "inspect-policy-changes", "live",
+      "inspect-audit", "inspect-policy-changes", "live", "auto-start", "allow-all",
+      "merge-into-existing", "include-extends", "diag", "revoked", "build-only",
     ]
 
   type
@@ -1532,10 +1567,25 @@ startup-only / offline-only settings (require logosd restart):
       var name: string
       var constraints: seq[byte]
       if eq < 0:
-        name = spec
+        name =
+          if spec in [
+            "host-ambient", "fs-read", "fs-write", "net-listen", "net-outbound",
+            "process-spawn", "resources", "display",
+          ]:
+            "logos-core-nim." & spec
+          else:
+            spec
         constraints = @AmbientConstraints
       else:
-        name = spec[0 ..< eq]
+        let rawName = spec[0 ..< eq]
+        name =
+          if rawName in [
+            "host-ambient", "fs-read", "fs-write", "net-listen", "net-outbound",
+            "process-spawn", "resources", "display",
+          ]:
+            "logos-core-nim." & rawName
+          else:
+            rawName
         let fileSpec = spec[eq + 1 .. ^1]
         if not fileSpec.startsWith("@"):
           return err(
@@ -2059,6 +2109,58 @@ startup-only / offline-only settings (require logosd restart):
       signers: tgtSigners,
       runtimes: c.parseCsvOpt("target-runtime"),
     )
+    if "include-extends" in c.flags and scopeSpec.scopeKind == "provider-access" and
+        c.opt("contract").isSome and c.opt("contract").get.startsWith("@"):
+      let cPath = c.opt("contract").get[1 .. ^1]
+      let rep = inspectSchemaRoots(
+        cPath, c.optAll("interface"), c.optAll("supporting"), c.optAll("extends")
+      ).valueOr:
+        return err(fail(ExitUsage, error))
+      var combinedScopes: seq[CborValue]
+      let baseScopes = buildPolicyScopesCbor(scopeSpec).valueOr:
+        return err(fail(ExitUsage, error))
+      combinedScopes.add(baseScopes)
+      for extDoc in rep.extends:
+        var extSpec = scopeSpec
+        extSpec.contract = Opt.some(
+          ResolvedContract(
+            root: extDoc.root,
+            methods: initTable[string, seq[byte]](),
+            events: initTable[string, seq[byte]](),
+          )
+        )
+        extSpec.methods = @[]
+        extSpec.publishEvents = @[]
+        extSpec.subscribeEvents = @[]
+        extSpec.events = @[]
+        let extScopes = buildPolicyScopesCbor(extSpec).valueOr:
+          return err(fail(ExitUsage, error))
+        combinedScopes.add(extScopes)
+      let baseRuleBytes = buildPolicyRuleCbor(
+        kind = kind,
+        subject = subj,
+        scopeSpec = scopeSpec,
+        denyCode = c.firstOpt("deny-code", "code"),
+        ttlMs = scopeSpec.validityMs,
+        target = Opt.some(tgt),
+        targetLiteral = c.opt("target-literal"),
+        inspectGrants = "inspect-grants" in c.flags,
+        inspectAudit = "inspect-audit" in c.flags,
+        inspectPolicyChanges = "inspect-policy-changes" in c.flags,
+      ).valueOr:
+        return err(fail(ExitUsage, error))
+      let rv = decodeCbor(baseRuleBytes).valueOr:
+        return err(fail(ExitUsage, error.msg))
+      var entries: seq[CborEntry]
+      for (k, v) in rv.entries:
+        if k.kind == ckText and k.text == "scopes":
+          entries.add((k, cborArray(sortDedupCbor(combinedScopes))))
+        else:
+          entries.add((k, v))
+      let finalV = canonicalPolicyCbor(cborMap(entries))
+      discard LcnApRule.fromCbor(finalV).valueOr:
+        return err(fail(ExitUsage, "invalid policy rule: " & error))
+      return ok(encodeCbor(finalV))
     let ruleBytes = buildPolicyRuleCbor(
       kind = kind,
       subject = subj,
@@ -2175,6 +2277,37 @@ startup-only / offline-only settings (require logosd restart):
       ok(cl.done("policy replace", jsonOf(res.toCbor), text))
     of "add-rule":
       let ruleBytes = ?c.parsePolicyRuleFromCli(2)
+      if "merge-into-existing" in c.flags:
+        let showR = cl.exchange(policyShowMessage()).valueOr:
+          return err(error[0])
+        let showBytes = ?outcomeOf(showR)
+        let showRes = LcnCtlPolicyShowResult.decode(showBytes).valueOr:
+          return err(fail(ExitRc, "policy-show does not decode: " & error, $ecModule))
+        let curArr = decodeCbor(showRes.rules_cbor).valueOr:
+          return
+            err(fail(ExitRc, "current rules do not decode: " & error.msg, $ecModule))
+        let newV = decodeCbor(ruleBytes).valueOr:
+          return err(fail(ExitUsage, error.msg))
+        let merged = mergeRuleIntoExisting(curArr.items, newV).valueOr:
+          return err(fail(ExitUsage, error))
+        let r = cl.exchange(
+          policyReplaceMessage(
+            encodeCbor(cborArray(merged)),
+            showRes.decision_validity_ms,
+            showRes.remote_use_decision_ttl_ms,
+            false,
+            false,
+          )
+        ).valueOr:
+          return err(error[0])
+        let bytes = ?outcomeOf(r)
+        let res = LcnCtlPolicyMutateResult.decode(bytes).valueOr:
+          return
+            err(fail(ExitRc, "policy-replace does not decode: " & error, $ecModule))
+        let text =
+          "policy rule merged: revision " & $res.previous_revision & " -> " &
+          $res.policy_revision & " (" & $res.rules & " operator rule(s))"
+        return ok(cl.done("policy add-rule", jsonOf(res.toCbor), text))
       let r = cl.exchange(policyAddRuleMessage(ruleBytes)).valueOr:
         return err(error[0])
       let bytes = ?outcomeOf(r)
@@ -4152,9 +4285,891 @@ startup-only / offline-only settings (require logosd restart):
       )
     )
 
+  # Track B: Standalone/Offline Builders (schema, permissions encode, policy --file) --
+
+  proc standaloneDone(command: string, r: JsonNode, text: string): Done =
+    Done(deployment: "standalone", command: command, result: r, text: text)
+
+  proc docRootsJson(d: ContractDocRoots): JsonNode =
+    var ms = newJObject()
+    for m in d.methods:
+      ms[m.name] = %toHex(m.subtree).toLowerAscii
+    var es = newJObject()
+    for e in d.events:
+      es[e.name] = %toHex(e.subtree).toLowerAscii
+    result = %*{
+      "place": d.place,
+      "namespace": d.namespace,
+      "root": toHex(d.root).toLowerAscii,
+      "methods": ms,
+      "events": es,
+    }
+    if d.module.isSome:
+      result["module"] = %d.module.get
+
+  proc cmdSchema(c: Cli): Result[Done, Fail] =
+    let sub = ?c.arg(1, "roots, config-decl, or encode-config")
+    case sub
+    of "roots":
+      let path = ?c.arg(2, "FILE.cddl or FILE.lcnbd")
+      let rep = inspectSchemaRoots(
+        path,
+        c.optAll("interface"),
+        c.optAll("supporting"),
+        c.optAll("extends"),
+        c.parseCsvOpt("method"),
+        c.parseCsvOpt("event"),
+      ).valueOr:
+        return err(fail(ExitUsage, error))
+      var j = newJObject()
+      var lines: seq[string]
+      if rep.primary.isSome:
+        let p = rep.primary.get
+        j["primary"] = docRootsJson(p)
+        j["root"] = %toHex(p.root).toLowerAscii
+        lines.add("primary " & p.namespace & ": " & toHex(p.root).toLowerAscii)
+      var implArr = newJArray()
+      for ic in rep.implements:
+        implArr.add(docRootsJson(ic))
+        lines.add("implements " & ic.namespace & ": " & toHex(ic.root).toLowerAscii)
+      j["implements"] = implArr
+      var extArr = newJArray()
+      for ec in rep.extends:
+        extArr.add(docRootsJson(ec))
+        lines.add("extends " & ec.namespace & ": " & toHex(ec.root).toLowerAscii)
+      j["extends"] = extArr
+      var mObj = newJObject()
+      for m in rep.methods:
+        mObj[m.name] = %toHex(m.subtree).toLowerAscii
+        lines.add("  method " & m.name & ": " & toHex(m.subtree).toLowerAscii)
+      j["methods"] = mObj
+      var eObj = newJObject()
+      for e in rep.events:
+        eObj[e.name] = %toHex(e.subtree).toLowerAscii
+        lines.add("  event " & e.name & ": " & toHex(e.subtree).toLowerAscii)
+      j["events"] = eObj
+      if rep.configuration.isSome:
+        let cfg = rep.configuration.get
+        j["configuration"] = %*{
+          "root": cfg.root,
+          "schema_root": toHex(cfg.schemaRoot).toLowerAscii,
+          "schema_subtree_root": toHex(cfg.subtreeRoot).toLowerAscii,
+          "live_reconfiguration": cfg.liveReconfiguration,
+        }
+        lines.add(
+          "configuration " & cfg.root & ": schema_root=" &
+            toHex(cfg.schemaRoot).toLowerAscii & " subtree_root=" &
+            toHex(cfg.subtreeRoot).toLowerAscii
+        )
+      ok(standaloneDone("schema roots", j, lines.join("\n")))
+    of "config-decl":
+      let cddlPath = c.opt("cddl").valueOr:
+        return err(usage("schema config-decl requires --cddl FILE.cddl"))
+      let rootRule = c.opt("root").valueOr:
+        return err(usage("schema config-decl requires --root RULE"))
+      let outPath = c.opt("out").valueOr:
+        return err(usage("schema config-decl requires --out FILE.cbor"))
+      let built = buildConfigDecl(
+        cddlPath, rootRule, c.opt("default-json"), "live" in c.flags
+      ).valueOr:
+        return err(fail(ExitUsage, error))
+      writeAtomicFile(outPath, built.bytes).isOkOr:
+        return err(fail(ExitUsage, error))
+      var j = %*{
+        "out": outPath,
+        "root": built.root,
+        "schema_root": toHex(built.schemaRoot).toLowerAscii,
+        "schema_subtree_root": toHex(built.subtreeRoot).toLowerAscii,
+        "live_reconfiguration": built.liveReconfiguration,
+        "bytes": built.bytes.len,
+      }
+      if built.defaultValueRoot.isSome:
+        j["default_value_root"] = %toHex(built.defaultValueRoot.get).toLowerAscii
+      let text =
+        "written " & outPath & " (root=" & built.root & ", schema_root=" &
+        toHex(built.schemaRoot).toLowerAscii & ", subtree_root=" &
+        toHex(built.subtreeRoot).toLowerAscii & ")"
+      ok(standaloneDone("schema config-decl", j, text))
+    of "encode-config":
+      let outPath = c.opt("out").valueOr:
+        return err(usage("schema encode-config requires --out FILE.cbor"))
+      let encoded = encodeConfigValue(
+        declPath = c.opt("decl"),
+        cddlPath = c.opt("cddl"),
+        rootRule = c.opt("root"),
+        basePath = c.opt("base"),
+        jsonStr = c.opt("value-json"),
+        jsonFile = c.opt("json-file"),
+        patchJsonStr = c.opt("patch-json"),
+        setArgs = c.optAll("set"),
+      ).valueOr:
+        return err(fail(ExitUsage, error))
+      writeAtomicFile(outPath, encoded.bytes).isOkOr:
+        return err(fail(ExitUsage, error))
+      let j = %*{
+        "out": outPath,
+        "root": encoded.root,
+        "schema_root": toHex(encoded.schemaRoot).toLowerAscii,
+        "schema_subtree_root": toHex(encoded.subtreeRoot).toLowerAscii,
+        "value_root": toHex(encoded.valueRoot).toLowerAscii,
+        "bytes": encoded.bytes.len,
+      }
+      let text =
+        "written " & outPath & " (" & $encoded.bytes.len & " bytes, value_root=" &
+        toHex(encoded.valueRoot).toLowerAscii & ")"
+      ok(standaloneDone("schema encode-config", j, text))
+    else:
+      err(usage("unknown schema command " & sub))
+
+  proc cmdPermissionsEncode(c: Cli): Result[Done, Fail] =
+    let permName = ?c.arg(2, "PERMISSION_NAME")
+    let maxProcs = ?c.uintOpt("max-processes")
+    let maxMem =
+      if c.opt("max-memory").isSome:
+        ?c.uintOpt("max-memory")
+      else:
+        ?c.uintOpt("max-memory-bytes")
+    let maxFds = ?c.uintOpt("max-open-files")
+    let maxFsize =
+      if c.opt("max-file-size").isSome:
+        ?c.uintOpt("max-file-size")
+      else:
+        ?c.uintOpt("max-file-size-bytes")
+    let maxCpu = ?c.uintOpt("max-cpu-seconds")
+    let rawSpec =
+      if c.opt("value-json").isSome:
+        c.opt("value-json")
+      else:
+        c.opt("spec")
+    let ps = encodePermissionConstraint(
+      permName = permName,
+      paths = c.parseCsvOpt("paths"),
+      protocols = c.parseCsvOpt("protocols"),
+      tcpPorts = c.parseCsvOpt("tcp-ports"),
+      features = c.parseCsvOpt("features"),
+      scope = c.opt("scope"),
+      maxProcesses = maxProcs,
+      maxMemory = maxMem,
+      maxOpenFiles = maxFds,
+      maxFileSize = maxFsize,
+      maxCpuSeconds = maxCpu,
+      rawSpec = rawSpec,
+    ).valueOr:
+      return err(fail(ExitUsage, error))
+    let outPath = c.opt("out")
+    if outPath.isSome:
+      writeAtomicFile(outPath.get, ps.constraints).isOkOr:
+        return err(fail(ExitUsage, error))
+    let diag = diagOf(ps.constraints)
+    let hexStr = toHex(ps.constraints).toLowerAscii
+    var j = %*{
+      "permission": ps.permission,
+      "constraints_hex": hexStr,
+      "diag": diag,
+      "bytes": ps.constraints.len,
+    }
+    if outPath.isSome:
+      j["out"] = %outPath.get
+    let text =
+      if "diag" in c.flags:
+        diag
+      elif outPath.isSome:
+        "written " & outPath.get & " (" & ps.permission & ": " & diag & ")"
+      else:
+        ps.permission & " " & diag & " (" & hexStr & ")"
+    ok(standaloneDone("permissions encode", j, text))
+
+  proc cmdPolicyOffline(c: Cli): Result[Done, Fail] =
+    let sub = ?c.arg(1, "init, show, add-rule, remove-rule, or diff")
+    case sub
+    of "init":
+      let outPath = c.firstOpt("out", "file").valueOr:
+        return err(usage("policy init requires --out FILE.cbor"))
+      let source = c.opt("source").get(DefaultPolicySource)
+      let dv = ?c.uintOpt("decision-validity-ms")
+      let ru = ?c.uintOpt("remote-use-ttl-ms")
+      let info = policyFileInit(outPath, source, dv, ru).valueOr:
+        return err(fail(ExitUsage, error))
+      ok(
+        standaloneDone(
+          "policy init",
+          %*{"out": outPath, "source": info.source, "rules": info.ruleCount},
+          "written " & outPath & " (source=" & info.source & ", 0 rules)",
+        )
+      )
+    of "show":
+      let filePath = c.opt("file").valueOr:
+        return err(usage("offline policy show requires --file PATH"))
+      let info = policyFileShow(filePath).valueOr:
+        return err(fail(ExitUsage, error))
+      let rulesJson = jsonOfBytes(info.rulesCbor)
+      var j = %*{
+        "file": filePath,
+        "format": $info.fileKind,
+        "source": info.source,
+        "rules": rulesJson,
+      }
+      if info.decisionValidityMs.isSome:
+        j["decision_validity_ms"] = %info.decisionValidityMs.get
+      if info.remoteUseDecisionTtlMs.isSome:
+        j["remote_use_decision_ttl_ms"] = %info.remoteUseDecisionTtlMs.get
+      let text =
+        "policy (" & $info.fileKind & ", source=" & info.source & ", " & $info.ruleCount &
+        " rule(s)):\n" & diagOf(info.rulesCbor)
+      ok(standaloneDone("policy show", j, text))
+    of "add-rule":
+      let filePath = c.opt("file").valueOr:
+        return err(usage("offline policy add-rule requires --file PATH"))
+      let ruleBytes = ?c.parsePolicyRuleFromCli(2)
+      let mergeFlag = "merge-into-existing" in c.flags
+      let info = policyFileAddRule(filePath, ruleBytes, mergeFlag).valueOr:
+        return err(fail(ExitUsage, error))
+      let verb = if mergeFlag: "merged into" else: "added to"
+      ok(
+        standaloneDone(
+          "policy add-rule",
+          %*{
+            "file": filePath,
+            "format": $info.fileKind,
+            "rules": info.ruleCount,
+            "merged": mergeFlag,
+          },
+          "policy rule " & verb & " " & filePath & " (" & $info.ruleCount & " rule(s))",
+        )
+      )
+    of "remove-rule":
+      let filePath = c.opt("file").valueOr:
+        return err(usage("offline policy remove-rule requires --file PATH"))
+      let idxOpt = ?c.uintOpt("index")
+      var idx32 = Opt.none(uint32)
+      var ruleOpt = Opt.none(seq[byte])
+      if idxOpt.isSome:
+        if idxOpt.get > uint64(high(uint32)):
+          return err(usage("--index out of range"))
+        idx32 = Opt.some(uint32(idxOpt.get))
+      else:
+        ruleOpt = Opt.some(?c.parsePolicyRuleFromCli(2))
+      let info = policyFileRemoveRule(filePath, idx32, ruleOpt).valueOr:
+        return err(fail(ExitUsage, error))
+      ok(
+        standaloneDone(
+          "policy remove-rule",
+          %*{"file": filePath, "format": $info.fileKind, "rules": info.ruleCount},
+          "policy rule removed from " & filePath & " (" & $info.ruleCount & " rule(s))",
+        )
+      )
+    of "diff":
+      let filePath = c.opt("file").valueOr:
+        return err(usage("offline policy diff requires --file PATH"))
+      let otherSpec = ?c.arg(2, "@POLICY_FILE")
+      let curInfo = policyFileShow(filePath).valueOr:
+        return err(fail(ExitUsage, error))
+      let otherPath =
+        if otherSpec.startsWith("@"):
+          otherSpec[1 .. ^1]
+        else:
+          otherSpec
+      let otherInfoRes = policyFileShow(otherPath)
+      let wantBytes =
+        if otherInfoRes.isOk:
+          otherInfoRes.get.rulesCbor
+        else:
+          (?parsePolicyFileForReplace(otherSpec))[0]
+      let curArr = decodeCbor(curInfo.rulesCbor).valueOr:
+        return err(fail(ExitUsage, "current rules do not decode: " & error.msg))
+      let wantArr = decodeCbor(wantBytes).valueOr:
+        return err(fail(ExitUsage, "target rules do not decode: " & error.msg))
+      var curSet, wantSet = initHashSet[seq[byte]]()
+      var added, removed: seq[CborValue]
+      for x in curArr.items:
+        curSet.incl(encodeCbor(canonicalPolicyCbor(x)))
+      for x in wantArr.items:
+        wantSet.incl(encodeCbor(canonicalPolicyCbor(x)))
+      for x in wantArr.items:
+        if encodeCbor(canonicalPolicyCbor(x)) notin curSet:
+          added.add(x)
+      for x in curArr.items:
+        if encodeCbor(canonicalPolicyCbor(x)) notin wantSet:
+          removed.add(x)
+      var addJ = newJArray()
+      var remJ = newJArray()
+      var lines: seq[string]
+      for x in removed:
+        remJ.add(jsonOf(x))
+        lines.add("- " & toDiag(x))
+      for x in added:
+        addJ.add(jsonOf(x))
+        lines.add("+ " & toDiag(x))
+      let text =
+        if lines.len == 0:
+          "no policy differences"
+        else:
+          lines.join("\n")
+      ok(standaloneDone("policy diff", %*{"added": addJ, "removed": remJ}, text))
+    else:
+      err(usage("unknown offline policy command " & sub))
+
+  proc parseBoolOptVal(c: Cli, name: string): Result[Opt[bool], Fail] =
+    let v = c.opt(name)
+    if v.isNone:
+      return ok(Opt.none(bool))
+    case v.get.toLowerAscii
+    of "true", "1", "yes", "on":
+      ok(Opt.some(true))
+    of "false", "0", "no", "off":
+      ok(Opt.some(false))
+    else:
+      err(usage("--" & name & " takes true or false"))
+
+  proc parseHostGroupFromCli(c: Cli, nameIdx: int): Result[LcnDcHostGroup, Fail] =
+    if c.args.len > nameIdx and c.args[nameIdx].startsWith("@"):
+      let raw = ?readValue(c.args[nameIdx])
+      let g = LcnDcHostGroup.decode(raw).valueOr:
+        return err(fail(ExitUsage, "invalid host group file: " & error))
+      return ok(g)
+    let name = ?c.arg(nameIdx, "GROUP_NAME")
+    var members: seq[LcnAppHostGroupMember]
+    for ms in c.optAll("member"):
+      let parts = ms.split(':')
+      if parts.len == 1:
+        members.add(LcnAppHostGroupMember(module: parts[0]))
+      elif parts.len == 2:
+        let mName = parts[0]
+        if parts[1].startsWith("digest="):
+          let dBytes = hex.fromHex(parts[1][7 .. ^1]).valueOr:
+            return err(usage("--member digest hex: " & error))
+          if dBytes.len != BootstrapDigestLen:
+            return err(usage("--member digest must be 32 bytes (64 hex chars)"))
+          members.add(
+            LcnAppHostGroupMember(module: mName, bootstrap_digest: Opt.some(dBytes))
+          )
+        else:
+          let sBytes = hex.fromHex(parts[1]).valueOr:
+            return err(usage("--member signer hex: " & error))
+          if sBytes.len != PackageSignerKeyLen:
+            return err(usage("--member signer must be 48 bytes (96 hex chars)"))
+          members.add(LcnAppHostGroupMember(module: mName, signer: Opt.some(sBytes)))
+      elif parts.len == 3:
+        let mName = parts[0]
+        let sBytes = hex.fromHex(parts[1]).valueOr:
+          return err(usage("--member signer hex: " & error))
+        if sBytes.len != PackageSignerKeyLen:
+          return err(usage("--member signer must be 48 bytes (96 hex chars)"))
+        let dBytes = hex.fromHex(parts[2]).valueOr:
+          return err(usage("--member digest hex: " & error))
+        if dBytes.len != BootstrapDigestLen:
+          return err(usage("--member digest must be 32 bytes (64 hex chars)"))
+        members.add(
+          LcnAppHostGroupMember(
+            module: mName, signer: Opt.some(sBytes), bootstrap_digest: Opt.some(dBytes)
+          )
+        )
+      else:
+        return err(usage("--member expects MODULE[:SIGNER_HEX[:DIGEST_HEX]]"))
+    var controlsOpt = Opt.none(seq[LcnAppPermissionSetting])
+    if c.hasInlinePermFlags():
+      var ctrls: seq[LcnAppPermissionSetting]
+      for ps in ?c.collectInlinePermissions():
+        ctrls.add(
+          LcnAppPermissionSetting(
+            permission: ps.permission, constraints: ps.constraints
+          )
+        )
+      controlsOpt = Opt.some(ctrls)
+    var recOpt = Opt.none(LcnDcGroupRecovery)
+    let recMode = c.firstOpt("recovery-mode", "restart-policy")
+    if recMode.isSome:
+      let modeChoice =
+        case recMode.get
+        of "bootstrap-only":
+          LcnDcGroupRecoveryModeChoice(
+            kind: LcnDcGroupRecoveryModeChoiceKind.Bootstrap_only
+          )
+        of "bootstrap-then-serial":
+          LcnDcGroupRecoveryModeChoice(
+            kind: LcnDcGroupRecoveryModeChoiceKind.Bootstrap_then_serial
+          )
+        of "bootstrap-then-all":
+          LcnDcGroupRecoveryModeChoice(
+            kind: LcnDcGroupRecoveryModeChoiceKind.Bootstrap_then_all
+          )
+        of "disabled":
+          LcnDcGroupRecoveryModeChoice(kind: LcnDcGroupRecoveryModeChoiceKind.Disabled)
+        else:
+          return err(usage("unknown --recovery-mode " & recMode.get))
+      let settle = ?c.uintOpt("settle-ms")
+      let crashWin = ?c.uintOpt("crash-window-ms")
+      let maxR = ?c.uintOpt("max-group-restarts")
+      let quar = ?c.uintOpt("quarantine-after")
+      let bInit = ?c.uintOpt("backoff-initial-ms")
+      let bMax = ?c.uintOpt("backoff-max-ms")
+      recOpt = Opt.some(
+        LcnDcGroupRecovery(
+          mode: modeChoice,
+          settle_ms: settle.map(
+            proc(x: uint64): uint32 =
+              uint32(x)
+          ),
+          crash_window_ms: crashWin.map(
+            proc(x: uint64): uint32 =
+              uint32(x)
+          ),
+          max_group_restarts: maxR.map(
+            proc(x: uint64): uint32 =
+              uint32(x)
+          ),
+          quarantine_after: quar.map(
+            proc(x: uint64): uint32 =
+              uint32(x)
+          ),
+          backoff_initial_ms: bInit.map(
+            proc(x: uint64): uint32 =
+              uint32(x)
+          ),
+          backoff_max_ms: bMax.map(
+            proc(x: uint64): uint32 =
+              uint32(x)
+          ),
+        )
+      )
+    ok(
+      LcnDcHostGroup(
+        name: name,
+        program: c.opt("program"),
+        controls: controlsOpt,
+        bootstrap_member: c.opt("bootstrap-member"),
+        members: members,
+        allow_solo_fallback:
+          (if "allow-solo-fallback" in c.flags: Opt.some(true)
+          else: Opt.none(bool)),
+        allow_runtime_admission:
+          (if "allow-runtime-admission" in c.flags: Opt.some(true)
+          else: Opt.none(bool)),
+        recovery: recOpt,
+      )
+    )
+
   proc cmdDaemonConfig(c: Cli, s: Session): Result[Done, Fail] =
     let sub = ?c.arg(2, "a daemon config command")
     case sub
+    of "init":
+      let outPath = c.opt("out").valueOr:
+        return err(usage("daemon config init requires --out FILE.cbor"))
+      let startMs = ?c.uintOpt("startup-deadline-ms")
+      let stopMs = ?c.uintOpt("stop-deadline-ms")
+      let graceMs = ?c.uintOpt("shutdown-grace-ms")
+      let (dc, bytes) = initDaemonConfig(
+        runtimeId = c.opt("runtime-id"),
+        policySource = c.opt("policy-source").get(DefaultPolicySource),
+        allowAll = "allow-all" in c.flags,
+        permissionsProfile = c.opt("permissions-profile"),
+        moduleHost = c.opt("module-host"),
+        startupDeadlineMs = startMs.map(
+          proc(x: uint64): uint32 =
+            uint32(x)
+        ),
+        stopDeadlineMs = stopMs.map(
+          proc(x: uint64): uint32 =
+            uint32(x)
+        ),
+        shutdownGraceMs = graceMs.map(
+          proc(x: uint64): uint32 =
+            uint32(x)
+        ),
+      ).valueOr:
+        return err(fail(ExitUsage, error))
+      writeAtomicFile(outPath, bytes).isOkOr:
+        return err(fail(ExitUsage, error))
+      ok(
+        standaloneDone(
+          "daemon config init",
+          %*{
+            "out": outPath,
+            "runtime_instance_id": dc.runtime.runtime_instance_id,
+            "bytes": bytes.len,
+          },
+          "written " & outPath & " (runtime=" & dc.runtime.runtime_instance_id & ")",
+        )
+      )
+    of "merge":
+      let baseSpec = c.opt("base").valueOr:
+        return err(usage("daemon config merge requires --base @A.cbor"))
+      let overlaySpec = c.opt("overlay").valueOr:
+        return err(usage("daemon config merge requires --overlay @B.cbor"))
+      let outPath = c.opt("out").valueOr:
+        return err(usage("daemon config merge requires --out FILE.cbor"))
+      let baseBytes = readCborOrDiagFile(baseSpec).valueOr:
+        return err(fail(ExitUsage, error))
+      let overlayBytes = readCborOrDiagFile(overlaySpec).valueOr:
+        return err(fail(ExitUsage, error))
+      let baseDc = decodeDaemonConfig(baseBytes).valueOr:
+        return err(fail(ExitUsage, "base config: " & error))
+      let overlayDc = decodeDaemonConfig(overlayBytes).valueOr:
+        return err(fail(ExitUsage, "overlay config: " & error))
+      let startMs = ?c.uintOpt("startup-deadline-ms")
+      let mSpec = MergeConfigSpec(
+        modules: c.parseCsvOpt("modules"),
+        hostPrograms: c.parseCsvOpt("host-program"),
+        moduleHost: c.opt("module-host"),
+        startupDeadlineMs: startMs.map(
+          proc(x: uint64): uint32 =
+            uint32(x)
+        ),
+        excludePolicySubjects: c.parseCsvOpt("exclude-policy-subjects"),
+        autoStart: "auto-start" in c.flags,
+        widenIssuer: c.opt("widen-issuer"),
+      )
+      let (merged, bytes) = mergeDaemonConfigs(baseDc, overlayDc, mSpec).valueOr:
+        return err(fail(ExitUsage, error))
+      writeAtomicFile(outPath, bytes).isOkOr:
+        return err(fail(ExitUsage, error))
+      let modCount = merged.modules.get(@[]).len
+      let ruleCount =
+        if merged.policy.kind == LcnDcPolicyKind.Capability_authority:
+          merged.policy.arm_Capability_authority.rules.len
+        else:
+          0
+      ok(
+        standaloneDone(
+          "daemon config merge",
+          %*{
+            "out": outPath, "modules": modCount, "rules": ruleCount, "bytes": bytes.len
+          },
+          "written " & outPath & " (" & $modCount & " module(s), " & $ruleCount &
+            " policy rule(s))",
+        )
+      )
+    of "diff":
+      let aSpec = ?c.arg(3, "@A.cbor")
+      let bSpec = ?c.arg(4, "@B.cbor")
+      let aBytes = readCborOrDiagFile(aSpec).valueOr:
+        return err(fail(ExitUsage, error))
+      let bBytes = readCborOrDiagFile(bSpec).valueOr:
+        return err(fail(ExitUsage, error))
+      let d = diffDaemonConfigs(aBytes, bBytes).valueOr:
+        return err(fail(ExitUsage, error))
+      var changesJ = newJArray()
+      var lines: seq[string]
+      for e in d.entries:
+        var obj = %*{"path": e.path, "kind": e.kind}
+        if e.before.isSome:
+          obj["before"] = jsonOf(e.before.get)
+        if e.after.isSome:
+          obj["after"] = jsonOf(e.after.get)
+        changesJ.add(obj)
+        case e.kind
+        of "added":
+          lines.add("+ " & e.path & ": " & toDiag(e.after.get))
+        of "removed":
+          lines.add("- " & e.path & ": " & toDiag(e.before.get))
+        else:
+          lines.add(
+            "~ " & e.path & ": " & toDiag(e.before.get) & " -> " & toDiag(e.after.get)
+          )
+      let text =
+        if d.equal:
+          "no differences"
+        else:
+          lines.join("\n")
+      ok(
+        standaloneDone(
+          "daemon config diff", %*{"equal": d.equal, "changes": changesJ}, text
+        )
+      )
+    of "set-runtime":
+      let fileOpt = c.opt("file")
+      let startMs = ?c.uintOpt("startup-deadline-ms")
+      let stopMs = ?c.uintOpt("stop-deadline-ms")
+      let graceMs = ?c.uintOpt("shutdown-grace-ms")
+      let applyMs = ?c.uintOpt("apply-deadline-ms")
+      let depthOpt = ?c.uintOpt("max-payload-depth")
+      var addProgs: seq[LcnAppHostProgram]
+      for ps in c.optAll("add-host-program"):
+        let hp = parseHostProgramSpec(ps).valueOr:
+          return err(fail(ExitUsage, error))
+        addProgs.add(hp)
+      let allowCoreDumpsOpt = ?c.parseBoolOptVal("allow-core-dumps")
+      let reqHostAssignOpt = ?c.parseBoolOptVal("require-host-assignment")
+      let rSpec = RuntimeEditSpec(
+        runtimeId: c.opt("runtime-id"),
+        startupDeadlineMs: startMs.map(
+          proc(x: uint64): uint32 =
+            uint32(x)
+        ),
+        stopDeadlineMs: stopMs.map(
+          proc(x: uint64): uint32 =
+            uint32(x)
+        ),
+        shutdownGraceMs: graceMs.map(
+          proc(x: uint64): uint32 =
+            uint32(x)
+        ),
+        applyDeadlineMs: applyMs.map(
+          proc(x: uint64): uint32 =
+            uint32(x)
+        ),
+        maxPayloadDepth: depthOpt.map(
+          proc(x: uint64): uint16 =
+            uint16(x)
+        ),
+        moduleHost: c.opt("module-host"),
+        remoteProgram: c.opt("remote-program"),
+        allowCoreDumps: allowCoreDumpsOpt,
+        requireHostAssignment: reqHostAssignOpt,
+        addHostPrograms: addProgs,
+        removeHostPrograms: c.parseCsvOpt("remove-host-program"),
+      )
+      if fileOpt.isSome:
+        let targetPath =
+          if fileOpt.get.startsWith("@"):
+            fileOpt.get[1 .. ^1]
+          else:
+            fileOpt.get
+        let raw = readCborOrDiagFile(targetPath).valueOr:
+          return err(fail(ExitUsage, error))
+        let dc = decodeDaemonConfig(raw).valueOr:
+          return err(fail(ExitUsage, error))
+        let (_, bytes) = editRuntimeConfig(dc, rSpec, allowRuntimeIdChange = true).valueOr:
+          return err(fail(ExitUsage, error))
+        discard validateDaemonConfigStandalone(bytes).valueOr:
+          return err(fail(ExitUsage, error))
+        writeAtomicFile(targetPath, bytes).isOkOr:
+          return err(fail(ExitUsage, error))
+        return ok(
+          standaloneDone(
+            "daemon config set-runtime",
+            %*{"file": targetPath, "written": true},
+            "updated runtime settings in " & targetPath,
+          )
+        )
+      var lock = ?locked(s)
+      defer:
+        lock.release()
+      let (dc, _) = readDaemonConfig(s).valueOr:
+        return err(fail(ExitUsage, error))
+      let (_, bytes) = editRuntimeConfig(dc, rSpec, allowRuntimeIdChange = false).valueOr:
+        return err(fail(ExitUsage, error))
+      discard ?check(s, bytes)
+      writeAtomic(s.dir, DaemonConfigName, bytes).isOkOr:
+        return err(fail(ExitUsage, error))
+      ok(
+        s.offline(
+          "daemon config set-runtime",
+          %*{"written": true},
+          "written; it applies at the next start",
+        )
+      )
+    of "add-module":
+      let fileOpt = c.opt("file")
+      let inst = c.opt("instance").valueOr:
+        return err(usage("daemon config add-module requires --instance ID"))
+      let modName = c.opt("module").valueOr:
+        return err(usage("daemon config add-module requires --module NAME"))
+      let libPath = c.opt("lib").valueOr:
+        return err(usage("daemon config add-module requires --lib PATH"))
+      let contractSpec = c.opt("contract").valueOr:
+        return err(usage("daemon config add-module requires --contract @FILE|HEX"))
+      var appPerms: seq[LcnAppPermissionSetting]
+      if c.hasInlinePermFlags():
+        for ps in ?c.collectInlinePermissions():
+          appPerms.add(
+            LcnAppPermissionSetting(
+              permission: ps.permission, constraints: ps.constraints
+            )
+          )
+      let mSpec = ModuleAddSpec(
+        instance: inst,
+        module: modName,
+        libPath: libPath,
+        artifactId: c.opt("artifact-id"),
+        contractSpec: contractSpec,
+        interfacePaths: c.optAll("interface"),
+        supportingPaths: c.optAll("supporting"),
+        implementsSpecs: c.optAll("implements"),
+        extendsSpecs: c.optAll("extends"),
+        configDeclPath: c.opt("config-decl"),
+        configJson: c.opt("config-json"),
+        configFile: c.opt("config-file"),
+        stateAssignment: c.opt("state-assignment"),
+        placement: c.opt("placement").get("process"),
+        hostProgram: c.opt("host-program"),
+        autoStart: "auto-start" in c.flags,
+        afterInstances: c.parseCsvOpt("after"),
+        permissions: appPerms,
+      )
+      if fileOpt.isSome:
+        let targetPath =
+          if fileOpt.get.startsWith("@"):
+            fileOpt.get[1 .. ^1]
+          else:
+            fileOpt.get
+        let raw = readCborOrDiagFile(targetPath).valueOr:
+          return err(fail(ExitUsage, error))
+        let dc = decodeDaemonConfig(raw).valueOr:
+          return err(fail(ExitUsage, error))
+        let (_, bytes) = addModuleToConfig(dc, mSpec).valueOr:
+          return err(fail(ExitUsage, error))
+        discard validateDaemonConfigStandalone(bytes).valueOr:
+          return err(fail(ExitUsage, error))
+        writeAtomicFile(targetPath, bytes).isOkOr:
+          return err(fail(ExitUsage, error))
+        return ok(
+          standaloneDone(
+            "daemon config add-module",
+            %*{"file": targetPath, "instance": inst, "module": modName},
+            "added module instance " & inst & " (" & modName & ") to " & targetPath,
+          )
+        )
+      var lock = ?locked(s)
+      defer:
+        lock.release()
+      let (dc, _) = readDaemonConfig(s).valueOr:
+        return err(fail(ExitUsage, error))
+      let (_, bytes) = addModuleToConfig(dc, mSpec).valueOr:
+        return err(fail(ExitUsage, error))
+      discard ?check(s, bytes)
+      writeAtomic(s.dir, DaemonConfigName, bytes).isOkOr:
+        return err(fail(ExitUsage, error))
+      ok(
+        s.offline(
+          "daemon config add-module",
+          %*{"instance": inst, "module": modName},
+          "added module instance " & inst & "; it applies at the next start",
+        )
+      )
+    of "remove-module":
+      let fileOpt = c.opt("file")
+      let inst =
+        if c.opt("instance").isSome:
+          c.opt("instance").get
+        else:
+          ?c.arg(3, "INSTANCE")
+      if fileOpt.isSome:
+        let targetPath =
+          if fileOpt.get.startsWith("@"):
+            fileOpt.get[1 .. ^1]
+          else:
+            fileOpt.get
+        let raw = readCborOrDiagFile(targetPath).valueOr:
+          return err(fail(ExitUsage, error))
+        let dc = decodeDaemonConfig(raw).valueOr:
+          return err(fail(ExitUsage, error))
+        let (_, bytes) = removeModuleFromConfig(dc, inst).valueOr:
+          return err(fail(ExitUsage, error))
+        discard validateDaemonConfigStandalone(bytes).valueOr:
+          return err(fail(ExitUsage, error))
+        writeAtomicFile(targetPath, bytes).isOkOr:
+          return err(fail(ExitUsage, error))
+        return ok(
+          standaloneDone(
+            "daemon config remove-module",
+            %*{"file": targetPath, "instance": inst},
+            "removed module instance " & inst & " from " & targetPath,
+          )
+        )
+      var lock = ?locked(s)
+      defer:
+        lock.release()
+      let (dc, _) = readDaemonConfig(s).valueOr:
+        return err(fail(ExitUsage, error))
+      let (_, bytes) = removeModuleFromConfig(dc, inst).valueOr:
+        return err(fail(ExitUsage, error))
+      discard ?check(s, bytes)
+      writeAtomic(s.dir, DaemonConfigName, bytes).isOkOr:
+        return err(fail(ExitUsage, error))
+      ok(
+        s.offline(
+          "daemon config remove-module",
+          %*{"instance": inst},
+          "removed module instance " & inst & "; it applies at the next start",
+        )
+      )
+    of "add-group":
+      let fileOpt = c.opt("file")
+      let grp = ?c.parseHostGroupFromCli(3)
+      if fileOpt.isSome:
+        let targetPath =
+          if fileOpt.get.startsWith("@"):
+            fileOpt.get[1 .. ^1]
+          else:
+            fileOpt.get
+        let raw = readCborOrDiagFile(targetPath).valueOr:
+          return err(fail(ExitUsage, error))
+        let dc = decodeDaemonConfig(raw).valueOr:
+          return err(fail(ExitUsage, error))
+        let (_, bytes) = addGroupToConfig(dc, grp).valueOr:
+          return err(fail(ExitUsage, error))
+        discard validateDaemonConfigStandalone(bytes).valueOr:
+          return err(fail(ExitUsage, error))
+        writeAtomicFile(targetPath, bytes).isOkOr:
+          return err(fail(ExitUsage, error))
+        return ok(
+          standaloneDone(
+            "daemon config add-group",
+            %*{"file": targetPath, "group": grp.name},
+            "added host group " & grp.name & " to " & targetPath,
+          )
+        )
+      var lock = ?locked(s)
+      defer:
+        lock.release()
+      let (dc, _) = readDaemonConfig(s).valueOr:
+        return err(fail(ExitUsage, error))
+      let (_, bytes) = addGroupToConfig(dc, grp).valueOr:
+        return err(fail(ExitUsage, error))
+      discard ?check(s, bytes)
+      writeAtomic(s.dir, DaemonConfigName, bytes).isOkOr:
+        return err(fail(ExitUsage, error))
+      ok(
+        s.offline(
+          "daemon config add-group",
+          %*{"group": grp.name},
+          "added host group " & grp.name & "; it applies at the next start",
+        )
+      )
+    of "remove-group":
+      let fileOpt = c.opt("file")
+      let grpName = ?c.arg(3, "GROUP")
+      if fileOpt.isSome:
+        let targetPath =
+          if fileOpt.get.startsWith("@"):
+            fileOpt.get[1 .. ^1]
+          else:
+            fileOpt.get
+        let raw = readCborOrDiagFile(targetPath).valueOr:
+          return err(fail(ExitUsage, error))
+        let dc = decodeDaemonConfig(raw).valueOr:
+          return err(fail(ExitUsage, error))
+        let (_, bytes) = removeGroupFromConfig(dc, grpName).valueOr:
+          return err(fail(ExitUsage, error))
+        discard validateDaemonConfigStandalone(bytes).valueOr:
+          return err(fail(ExitUsage, error))
+        writeAtomicFile(targetPath, bytes).isOkOr:
+          return err(fail(ExitUsage, error))
+        return ok(
+          standaloneDone(
+            "daemon config remove-group",
+            %*{"file": targetPath, "group": grpName},
+            "removed host group " & grpName & " from " & targetPath,
+          )
+        )
+      var lock = ?locked(s)
+      defer:
+        lock.release()
+      let (dc, _) = readDaemonConfig(s).valueOr:
+        return err(fail(ExitUsage, error))
+      let (_, bytes) = removeGroupFromConfig(dc, grpName).valueOr:
+        return err(fail(ExitUsage, error))
+      discard ?check(s, bytes)
+      writeAtomic(s.dir, DaemonConfigName, bytes).isOkOr:
+        return err(fail(ExitUsage, error))
+      ok(
+        s.offline(
+          "daemon config remove-group",
+          %*{"group": grpName},
+          "removed host group " & grpName & "; it applies at the next start",
+        )
+      )
     of "get":
       let (_, bytes) = readDaemonConfig(s).valueOr:
         return err(fail(ExitUsage, error))
@@ -4187,6 +5202,16 @@ startup-only / offline-only settings (require logosd restart):
                 fail(ExitUsage, e)
             )
           )[1]
+      if s.dir.len == 0 or not dirExists(s.dir):
+        discard validateDaemonConfigStandalone(bytes).valueOr:
+          return err(fail(ExitUsage, error))
+        return ok(
+          standaloneDone(
+            "daemon config check",
+            %*{"valid": true},
+            "the daemon-config passes logosd's checks",
+          )
+        )
       discard ?check(s, bytes)
       ok(
         s.offline(
@@ -4224,23 +5249,68 @@ startup-only / offline-only settings (require logosd restart):
       )
     of "module-config":
       let instance = ?c.arg(3, "INSTANCE")
-      var value = Opt.none(seq[byte])
-      if "remove" notin c.flags:
-        value = Opt.some(?readValue(?c.arg(4, "@FILE or --remove")))
+      let fileOpt = c.opt("file")
+      let removeFlag = "remove" in c.flags
+      let hasJson = c.opt("value-json").isSome or c.opt("json-file").isSome
+      let hasPatch = c.opt("patch-json").isSome or c.optAll("set").len > 0
+      let fileArg =
+        if c.args.len > 4:
+          Opt.some(c.args[4])
+        else:
+          Opt.none(string)
+      if not removeFlag and fileArg.isNone and not hasJson and not hasPatch:
+        return err(
+          usage(
+            "daemon config module-config requires @FILE, --json, --json-file, --patch-json, --set KEY=VAL, or --remove"
+          )
+        )
+      if fileOpt.isSome:
+        let targetPath =
+          if fileOpt.get.startsWith("@"):
+            fileOpt.get[1 .. ^1]
+          else:
+            fileOpt.get
+        let raw = readCborOrDiagFile(targetPath).valueOr:
+          return err(fail(ExitUsage, error))
+        let dc = decodeDaemonConfig(raw).valueOr:
+          return err(fail(ExitUsage, error))
+        let (_, bytes) = editModuleConfig(
+          dc,
+          instance,
+          removeFlag,
+          fileArg,
+          c.opt("value-json"),
+          c.opt("json-file"),
+          c.opt("patch-json"),
+          c.optAll("set"),
+        ).valueOr:
+          return err(fail(ExitUsage, error))
+        discard validateDaemonConfigStandalone(bytes).valueOr:
+          return err(fail(ExitUsage, error))
+        writeAtomicFile(targetPath, bytes).isOkOr:
+          return err(fail(ExitUsage, error))
+        return ok(
+          standaloneDone(
+            "daemon config module-config",
+            %*{"file": targetPath, "instance": instance},
+            "updated module-config for " & instance & " in " & targetPath,
+          )
+        )
       var lock = ?locked(s)
       defer:
         lock.release()
       var (dc, _) = readDaemonConfig(s).valueOr:
         return err(fail(ExitUsage, error))
-      var found = false
-      if dc.modules.isSome:
-        for m in dc.modules.get.mitems:
-          if m.instance == instance:
-            m.provisioned_configuration = value
-            found = true
-      if not found:
-        return err(fail(ExitUsage, "no operator instance " & instance))
-      let bytes = dc.encode.valueOr:
+      let (_, bytes) = editModuleConfig(
+        dc,
+        instance,
+        removeFlag,
+        fileArg,
+        c.opt("value-json"),
+        c.opt("json-file"),
+        c.opt("patch-json"),
+        c.optAll("set"),
+      ).valueOr:
         return err(fail(ExitUsage, error))
       discard ?check(s, bytes)
       writeAtomic(s.dir, DaemonConfigName, bytes).isOkOr:
@@ -4384,6 +5454,19 @@ startup-only / offline-only settings (require logosd restart):
         "unchanged at trust revision " & rev & ": nothing was written"
     s.offline(command, j, text)
 
+  proc loadBasePackageTrust(c: Cli, s: Session): Result[LcnPackageTrust, Fail] =
+    if c.opt("from").isSome:
+      let raw = readCborOrDiagFile(c.opt("from").get).valueOr:
+        return err(fail(ExitUsage, error))
+      let f = decodeTrust(raw).valueOr:
+        return err(fail(ExitUsage, "--from is not a trust file: " & error))
+      return ok(f)
+    if s.dir.len > 0 and fileExists(s.trustPath):
+      let t = readTrust(s).valueOr:
+        return err(fail(ExitUsage, error))
+      return ok(t.file)
+    ok(floorTrust())
+
   proc cmdTrust(c: Cli, s: Session): Result[Done, Fail] =
     let sub = ?c.arg(1, "a trust command")
     case sub
@@ -4458,6 +5541,48 @@ startup-only / offline-only settings (require logosd restart):
           err(usage("trust anchor remove takes no NAME; remove-names removes names"))
       if op != "remove" and names.len == 0:
         return err(usage("trust anchor " & op & " needs at least one NAME"))
+      if "build-only" in c.flags:
+        let outPath = c.opt("out").valueOr:
+          return err(usage("--build-only requires --out FILE.cbor"))
+        let baseFile = ?loadBasePackageTrust(c, s)
+        let next =
+          case op
+          of "add":
+            baseFile.withAnchor(
+              LcnTrustAnchor(
+                kid: kid,
+                public_key: key,
+                packages: names,
+                development: "development" in c.flags,
+              )
+            )
+          of "remove":
+            baseFile.withoutAnchor(kid)
+          of "add-names":
+            baseFile.withNames(kid, names)
+          else:
+            baseFile.withoutNames(kid, names)
+        let f = next.valueOr:
+          return err(fail(ExitUsage, error))
+        let explicitRev = ?c.uintOpt("revision")
+        let (st, bytes) = buildPackageTrustCandidate(baseFile, f, explicitRev).valueOr:
+          return err(fail(ExitUsage, error))
+        writeAtomicFile(outPath, bytes).isOkOr:
+          return err(fail(ExitUsage, error))
+        return ok(
+          standaloneDone(
+            "trust anchor " & op,
+            %*{
+              "out": outPath,
+              "revision": st.file.revision,
+              "anchors": st.file.signing.anchors.len,
+              "kid": toHex(kid),
+              "build_only": true,
+            },
+            "written " & outPath & " (trust revision " & $st.file.revision & ", kid " &
+              toHex(kid) & ")",
+          )
+        )
       # [RDC-F3] Auto-online when logosd is running (unless --offline is set).
       if "offline" notin c.flags:
         let conn = connect(s, c)
@@ -4581,6 +5706,30 @@ startup-only / offline-only settings (require logosd restart):
       let v = ?c.arg(2, "on or off")
       if v notin ["on", "off"]:
         return err(usage("trust development takes on or off"))
+      if "build-only" in c.flags:
+        let outPath = c.opt("out").valueOr:
+          return err(usage("--build-only requires --out FILE.cbor"))
+        let baseFile = ?loadBasePackageTrust(c, s)
+        let explicitRev = ?c.uintOpt("revision")
+        let (st, bytes) = buildPackageTrustCandidate(
+          baseFile, baseFile.withDevelopment(v == "on"), explicitRev
+        ).valueOr:
+          return err(fail(ExitUsage, error))
+        writeAtomicFile(outPath, bytes).isOkOr:
+          return err(fail(ExitUsage, error))
+        return ok(
+          standaloneDone(
+            "trust development",
+            %*{
+              "out": outPath,
+              "revision": st.file.revision,
+              "development": st.file.development,
+              "build_only": true,
+            },
+            "written " & outPath & " (trust revision " & $st.file.revision &
+              ", development=" & $st.file.development & ")",
+          )
+        )
       var lock = ?locked(s)
       defer:
         lock.release()
@@ -4802,6 +5951,27 @@ startup-only / offline-only settings (require logosd restart):
     let eb = b.encode
     ea.isOk and eb.isOk and ea.get == eb.get
 
+  proc loadBaseRemoteTrust(
+      c: Cli, s: Session, requireExisting = false
+  ): Result[LcnRemoteTrust, Fail] =
+    if c.opt("from").isSome:
+      let raw = readCborOrDiagFile(c.opt("from").get).valueOr:
+        return err(fail(ExitUsage, error))
+      let st = decodeRemoteTrust(raw).valueOr:
+        return err(fail(ExitUsage, error))
+      return ok(st.file)
+    if s.dir.len > 0 and fileExists(s.remoteTrustPath):
+      let cur = ?remoteCurrent(s)
+      return ok(cur.file)
+    if requireExisting:
+      return err(
+        fail(
+          ExitUsage,
+          "--build-only requires --from FILE or an existing session remote/trust.cbor",
+        )
+      )
+    ok(LcnRemoteTrust(revision: 0))
+
   proc cmdRemoteTrust(c: Cli, s: Session): Result[Done, Fail] =
     let sub = ?c.arg(2, "a remote trust command")
     case sub
@@ -4915,6 +6085,37 @@ startup-only / offline-only settings (require logosd restart):
             AppliesAtNextStart & reportText(st.report, []),
         )
       )
+    of "build-record":
+      let runtime = c.opt("runtime").valueOr:
+        return err(usage("remote trust build-record requires --runtime UUID"))
+      let profile = profileArg(c.opt("profile").get(TlsTcpProfile))
+      let revOpt = ?c.uintOpt("revision")
+      if revOpt.isNone:
+        return err(usage("remote trust build-record requires --revision N"))
+      let outPath = c.opt("out").valueOr:
+        return err(usage("remote trust build-record requires --out FILE.cbor"))
+      let built = buildRemoteTrustRecord(
+        runtime = runtime,
+        profile = profile,
+        revision = revOpt.get,
+        anchorSpec = c.opt("anchor"),
+        spkiSpecs = c.optAll("spki"),
+        revoked = "revoked" in c.flags,
+      ).valueOr:
+        return err(fail(ExitUsage, error))
+      writeAtomicFile(outPath, built.bytes).isOkOr:
+        return err(fail(ExitUsage, error))
+      let j =
+        %*{"out": outPath, "record": recordJson(built.record), "bytes": built.bytes.len}
+      let kindWord = if built.record.active: "active" else: "revoked"
+      ok(
+        standaloneDone(
+          "remote trust build-record",
+          j,
+          "written " & outPath & " (" & kindWord & " record for " & $keyOf(built.record) &
+            " revision " & $revisionOf(built.record) & ")",
+        )
+      )
     of "anchor":
       let op = ?c.arg(3, "add or remove")
       case op
@@ -4922,6 +6123,33 @@ startup-only / offline-only settings (require logosd restart):
         let path = ?c.arg(4, "the anchor's DER certificate file")
         let der = ?readDer(path)
         let id = (?c.idOpt).get(anchorIdOf(der))
+        if "build-only" in c.flags:
+          let outPath = c.opt("out").valueOr:
+            return err(usage("--build-only requires --out FILE.cbor"))
+          let baseFile = ?loadBaseRemoteTrust(c, s, requireExisting = false)
+          let nextFile = baseFile.withRemoteAnchor(
+            LcnRemoteAnchor(id: id, certificate: der)
+          ).valueOr:
+            return err(fail(ExitUsage, error))
+          let explicitRev = ?c.uintOpt("revision")
+          let (st, bytes) = buildRemoteTrustCandidate(baseFile, nextFile, explicitRev).valueOr:
+            return err(fail(ExitUsage, error))
+          writeAtomicFile(outPath, bytes).isOkOr:
+            return err(fail(ExitUsage, error))
+          return ok(
+            standaloneDone(
+              "remote trust anchor add",
+              %*{
+                "out": outPath,
+                "revision": st.state.file.revision,
+                "id": lowerHex(id),
+                "report": linesJson(st.report),
+                "build_only": true,
+              },
+              "written " & outPath & " (remote trust revision " & $st.state.file.revision &
+                ", anchor " & lowerHex(id) & ")",
+            )
+          )
         if "offline" notin c.flags:
           let conn = connect(s, c)
           if conn.isOk:
@@ -4998,6 +6226,31 @@ startup-only / offline-only settings (require logosd restart):
       of "remove":
         let id = (?c.idOpt).valueOr:
           return err(usage("remote trust anchor remove needs --id HEX"))
+        if "build-only" in c.flags:
+          let outPath = c.opt("out").valueOr:
+            return err(usage("--build-only requires --out FILE.cbor"))
+          let baseFile = ?loadBaseRemoteTrust(c, s, requireExisting = true)
+          let nextFile = baseFile.withoutRemoteAnchor(id).valueOr:
+            return err(fail(ExitUsage, error))
+          let explicitRev = ?c.uintOpt("revision")
+          let (st, bytes) = buildRemoteTrustCandidate(baseFile, nextFile, explicitRev).valueOr:
+            return err(fail(ExitUsage, error))
+          writeAtomicFile(outPath, bytes).isOkOr:
+            return err(fail(ExitUsage, error))
+          return ok(
+            standaloneDone(
+              "remote trust anchor remove",
+              %*{
+                "out": outPath,
+                "revision": st.state.file.revision,
+                "id": lowerHex(id),
+                "report": linesJson(st.report),
+                "build_only": true,
+              },
+              "written " & outPath & " (remote trust revision " & $st.state.file.revision &
+                ", removed anchor " & lowerHex(id) & ")",
+            )
+          )
         if "offline" notin c.flags:
           let conn = connect(s, c)
           if conn.isOk:
@@ -5078,6 +6331,33 @@ startup-only / offline-only settings (require logosd restart):
         let rec = Enrollment.decode(bytes).valueOr:
           return
             err(fail(ExitUsage, spec[1 .. ^1] & " is not a trust_record: " & error))
+        if "build-only" in c.flags:
+          let outPath = c.opt("out").valueOr:
+            return err(usage("--build-only requires --out FILE.cbor"))
+          let baseFile = ?loadBaseRemoteTrust(c, s, requireExisting = false)
+          let nextFile = baseFile.withEnrollment(rec).valueOr:
+            return err(fail(ExitUsage, error))
+          let explicitRev = ?c.uintOpt("revision")
+          let (st, outBytes) = buildRemoteTrustCandidate(
+            baseFile, nextFile, explicitRev
+          ).valueOr:
+            return err(fail(ExitUsage, error))
+          writeAtomicFile(outPath, outBytes).isOkOr:
+            return err(fail(ExitUsage, error))
+          return ok(
+            standaloneDone(
+              "remote trust enroll add",
+              %*{
+                "out": outPath,
+                "revision": st.state.file.revision,
+                "record": recordJson(rec),
+                "report": linesJson(st.report),
+                "build_only": true,
+              },
+              "written " & outPath & " (remote trust revision " & $st.state.file.revision &
+                ", " & $keyOf(rec) & ")",
+            )
+          )
         if "offline" notin c.flags:
           let conn = connect(s, c)
           if conn.isOk:
@@ -5149,6 +6429,34 @@ startup-only / offline-only settings (require logosd restart):
       of "revoke":
         let runtime = ?c.arg(4, "the Runtime id")
         let profile = profileArg(c.opt("profile").get(TlsTcpProfile))
+        if "build-only" in c.flags:
+          let outPath = c.opt("out").valueOr:
+            return err(usage("--build-only requires --out FILE.cbor"))
+          let baseFile = ?loadBaseRemoteTrust(c, s, requireExisting = true)
+          let nextFile = baseFile.withRevocation(runtime, profile).valueOr:
+            return err(fail(ExitUsage, error))
+          let explicitRev = ?c.uintOpt("revision")
+          let (st, outBytes) = buildRemoteTrustCandidate(
+            baseFile, nextFile, explicitRev
+          ).valueOr:
+            return err(fail(ExitUsage, error))
+          writeAtomicFile(outPath, outBytes).isOkOr:
+            return err(fail(ExitUsage, error))
+          return ok(
+            standaloneDone(
+              "remote trust enroll revoke",
+              %*{
+                "out": outPath,
+                "revision": st.state.file.revision,
+                "runtime": runtime,
+                "profile": profile,
+                "report": linesJson(st.report),
+                "build_only": true,
+              },
+              "written " & outPath & " (remote trust revision " & $st.state.file.revision &
+                ", revoked " & runtime & ")",
+            )
+          )
         if "offline" notin c.flags:
           let conn = connect(s, c)
           if conn.isOk:
@@ -5307,6 +6615,32 @@ startup-only / offline-only settings (require logosd restart):
                 TlsOpenTcpProfile & " peers",
             )
           )
+      if "build-only" in c.flags:
+        let outPath = c.opt("out").valueOr:
+          return err(usage("--build-only requires --out FILE.cbor"))
+        let baseFile = ?loadBaseRemoteTrust(c, s, requireExisting = false)
+        let nextFile = baseFile.withPeer(peer).valueOr:
+          return err(fail(ExitUsage, error))
+        let explicitRev = ?c.uintOpt("revision")
+        let (st, outBytes) = buildRemoteTrustCandidate(baseFile, nextFile, explicitRev).valueOr:
+          return err(fail(ExitUsage, error))
+        writeAtomicFile(outPath, outBytes).isOkOr:
+          return err(fail(ExitUsage, error))
+        return ok(
+          standaloneDone(
+            "remote trust import",
+            %*{
+              "out": outPath,
+              "revision": st.state.file.revision,
+              "id": lowerHex(peer.anchor.id),
+              "record": recordJson(peer.enrollment),
+              "report": linesJson(st.report),
+              "build_only": true,
+            },
+            "written " & outPath & " (remote trust revision " & $st.state.file.revision &
+              ", imported " & $keyOf(peer.enrollment) & ")",
+          )
+        )
       if "offline" notin c.flags:
         let conn = connect(s, c)
         if conn.isOk:
@@ -5941,22 +7275,21 @@ startup-only / offline-only settings (require logosd restart):
     var c = Cli(timeoutMs: DefaultTimeoutMs)
     let rawParams = commandLineParams()
     var normParams = newSeqOfCap[string](rawParams.len)
-    var seenConfig = false
-    var seenStage = false
+    var seenValueJsonCmd = false
     var i = 0
     while i < rawParams.len:
       let tok = rawParams[i]
-      if tok == "config" and not seenConfig:
-        seenConfig = true
-      elif tok == "stage" and seenConfig and not seenStage:
-        seenStage = true
-      if seenStage and tok == "--json" and i + 1 < rawParams.len and
-          (rawParams[i + 1].startsWith("{") or rawParams[i + 1].startsWith("[")):
+      if tok in ["stage", "encode-config", "module-config", "encode"]:
+        seenValueJsonCmd = true
+      if seenValueJsonCmd and tok == "--json" and i + 1 < rawParams.len and (
+        rawParams[i + 1].startsWith("{") or rawParams[i + 1].startsWith("[") or
+        rawParams[i + 1].startsWith("\"")
+      ):
         normParams.add("--value-json")
         normParams.add(rawParams[i + 1])
         inc(i, 2)
         continue
-      elif seenStage and tok.startsWith("--json="):
+      elif seenValueJsonCmd and tok.startsWith("--json="):
         normParams.add("--value-json=" & tok[7 .. ^1])
         inc(i)
         continue
@@ -6076,10 +7409,33 @@ startup-only / offline-only settings (require logosd restart):
     if "help" in c.flags or c.args.len == 0:
       show(Usage)
       return (if c.args.len == 0 and "help" notin c.flags: ExitUsage else: ExitOk)
-    let s = resolveSession(c.sessionFlag).valueOr:
-      c.emitFail(c.args[0], "unknown", fail(ExitUsage, error))
-      return ExitUsage
     let command = c.args.join(" ")
+    # Truly standalone builder commands do not require an initialized session or $HOME.
+    let isStandalone =
+      c.args[0] == "schema" or
+      (c.args[0] == "permissions" and c.args.len > 1 and c.args[1] == "encode") or (
+        c.args[0] == "policy" and
+        (c.opt("file").isSome or (c.args.len > 1 and c.args[1] == "init"))
+      ) or (
+        c.args[0] == "daemon" and c.args.len > 2 and c.args[1] == "config" and (
+          c.args[2] in ["init", "merge", "diff"] or c.opt("file").isSome or
+          (c.args[2] == "check" and c.args.len > 3)
+        )
+      ) or (
+        c.args[0] == "remote" and c.args.len > 2 and c.args[1] == "trust" and
+        c.args[2] == "build-record"
+      ) or ("build-only" in c.flags and c.args[0] in ["trust", "remote"])
+    let s =
+      if isStandalone:
+        let sr = resolveSession(c.sessionFlag)
+        if sr.isOk:
+          sr.get
+        else:
+          Session(dir: "")
+      else:
+        resolveSession(c.sessionFlag).valueOr:
+          c.emitFail(c.args[0], "unknown", fail(ExitUsage, error))
+          return ExitUsage
     if c.args[0] in ["call", "describe", "subscribe", "events", "package", "grant"] or
         (c.args[0] == "catalog" and (c.args.len < 2 or c.args[1] != "reload")) or
         (c.args[0] == "audit" and c.args.len > 1 and c.args[1] == "query"):
@@ -6098,6 +7454,13 @@ startup-only / offline-only settings (require logosd restart):
       return r.get
     let r =
       case c.args[0]
+      of "schema":
+        cmdSchema(c)
+      of "permissions":
+        if c.args.len > 1 and c.args[1] == "encode":
+          cmdPermissionsEncode(c)
+        else:
+          online(c, s)
       of "init":
         cmdInit(c, s)
       of "trust":
@@ -6110,7 +7473,12 @@ startup-only / offline-only settings (require logosd restart):
           cmdRemote(c, s)
       of "catalog":
         online(c, s)
-      of "policy", "orchestration":
+      of "policy":
+        if c.opt("file").isSome or (c.args.len > 1 and c.args[1] == "init"):
+          cmdPolicyOffline(c)
+        else:
+          online(c, s)
+      of "orchestration":
         online(c, s)
       of "audit":
         cmdAudit(c, s)
