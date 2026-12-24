@@ -1380,13 +1380,15 @@ proc programsExe*(own: string): string =
   ##
   ## Each place counts only with a Module Host that a start would take
   ## (`checkProgramFile`): a build sandbox shows every file of the Nix store as
-  ## another user's, and there `init` goes on as long as nothing needs one.
+  ## another user's, and there `init` goes on as long as nothing needs one. A
+  ## logosd that is not there is no place, whatever lies in its directory.
   if own.len == 0:
     return own
-  for exe in [realPath(realPath(own).parentDir / LogosdName), own]:
-    let host = defaultModuleHost(exe)
+  let logosd = realPath(own).parentDir / LogosdName
+  if fileExists(logosd):
+    let host = defaultModuleHost(logosd)
     if host.isSome and checkProgramFile("module_host", host.get).isOk:
-      return exe
+      return realPath(logosd)
   own
 
 proc companionLibrary*(exe: string, library = CliLibrary): Opt[string] =

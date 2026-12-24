@@ -1393,3 +1393,20 @@ suite "ctl_options.daemon_config: a merge says what it leaves out, a check what 
       # The place beside logosctl itself counts as before.
       copyFileWithPermissions(remote, ctl.parentDir / "logos-module-host")
       check packaged(@["--session-dir", w / "s3"] & add).code == 0
+
+      # With no logosd beside it, logosctl is itself the place, and a program
+      # that is missing is only named, not refused as a file that is not there.
+      let alone = w / "alone" / "logosctl"
+      createDir(alone.parentDir)
+      for name in ["logosctl", "logos-module-host"]:
+        copyFileWithPermissions(ctl.parentDir / name, alone.parentDir / name)
+      let r = runOnce(
+        alone,
+        @["--json"] & nowhere & @["daemon", "config", "check", "@" & dc],
+        w.dir,
+        timeoutMs = 120_000,
+      )
+      checkpoint(r.said)
+      check r.code == 0
+      check "runtime.remote_program" in r.stdout
+      check "runtime.module_host" notin r.stdout
