@@ -876,3 +876,15 @@ when defined(posix):
       checkpoint r.text
       check r.code != 0 and "lcn_call's next start" in r.text
       check knows("n1") and not knows("n2")
+
+      # A table edited by hand meanwhile waits for logosd's next start: starting
+      # lcn_call again does not bring it in.
+      var edited = l.config
+      var hand = edited.remote.get.nodes.get[0]
+      hand.name = "hand"
+      edited.remote.get.nodes.get.add(hand)
+      writeFile(l.s.dir / DaemonConfigName, edited.encode.get)
+      discard l.run(@["module", "stop"] & cliModule)
+      discard l.run(@["module", "start"] & cliModule)
+      discard l.run(@["module", "wait"] & cliModule)
+      check knows("n1") and not knows("hand")

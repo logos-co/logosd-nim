@@ -1141,10 +1141,12 @@ proc pushNodesToCliSocket(cliSocket: string, nodes: openArray[LcnCallNode]): boo
       r2.outcome.arm_lcn_Cli_done.exit == 0'u8
 
 proc currentCallNodes(mgr: LiveConfigManager): Opt[seq[LcnCallNode]] =
-  ## The node table of `daemon-config.cbor` as it is now.
+  ## The node table of `daemon-config.cbor` as logosd last wrote it; none when the
+  ## file holds something else (an edit by hand, a refused change), which waits
+  ## for logosd's next start.
   withLock mgr.lock:
     let s = Session(dir: $mgr.sessionDir)
-    let (dc, _) = readDaemonConfig(s).valueOr:
+    let (dc, _) = mgr.readCheckedConfig().valueOr:
       return Opt.none(seq[LcnCallNode])
     let trust = checkedTrust(s).valueOr:
       return Opt.none(seq[LcnCallNode])
@@ -1205,7 +1207,10 @@ proc syncLiveNodesOnCliStart*(mgr: LiveConfigManager) =
     if not mgr.liveNodesDiverged:
       return
   if not mgr.pushCurrentNodes():
-    logWarn("lcn_call: failed to push live remote.nodes after start/recover")
+    logWarn(
+      "lcn_call: remote.nodes was not pushed after its start: it has the node table " &
+        "the Runtime holds for it"
+    )
 
 proc remoteNodeList*(mgr: LiveConfigManager): Result[seq[byte], (ErrorCode, string)] =
   if mgr == nil or mgr.rt == nil:
