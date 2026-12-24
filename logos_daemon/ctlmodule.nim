@@ -577,6 +577,52 @@ func oneLine(text: string): string =
   for c in text:
     result.add(if c < ' ' or c == '\x7f': '?' else: c)
 
+proc rcInvoke(s: ptr Server): RcInvoke =
+  ## Runtime Control as this instance, for a change logosd makes in one command.
+  result = proc(
+      name: string, params: seq[byte]
+  ): Result[seq[byte], LiveError] {.gcsafe, raises: [].} =
+    let o = rcCall(s, name, params, MaxDeadlineMs)
+    if o.code == ecOk:
+      ok(o.response)
+    else:
+      err((o.code, name & ": " & o.message.get($o.code)))
+
+proc liveReply(s: ptr Server, r: Result[seq[byte], LiveError]): (LcnCtlReply, string) =
+  if r.isOk:
+    return (okReply(s.production, Opt.some(r.get)), "ok")
+  let (code, msg) = r.error
+  (
+    rcErrorReply(
+      s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
+    ),
+    $code,
+  )
+
+func encoded(r: Result[seq[byte], string]): Result[seq[byte], LiveError] =
+  if r.isOk:
+    Result[seq[byte], LiveError].ok(r.get)
+  else:
+    Result[seq[byte], LiveError].err((ecModule, r.error))
+
+proc exposureReply(
+    s: ptr Server, r: Result[ExposureInfo, LiveError]
+): (LcnCtlReply, string) =
+  if r.isErr:
+    return liveReply(s, Result[seq[byte], LiveError].err(r.error))
+  let x =
+    LcnCtlSetExposureResult(response_cbor: r.get.response, persisted: r.get.persisted)
+  liveReply(s, encoded(x.encode))
+
+proc openAdmissionReply(
+    s: ptr Server, r: Result[OpenAdmissionInfo, LiveError]
+): (LcnCtlReply, string) =
+  if r.isErr:
+    return liveReply(s, Result[seq[byte], LiveError].err(r.error))
+  let x =
+    LcnCtlOpenAdmissionStatusResult(enabled: r.get.enabled, next_start: r.get.nextStart)
+  liveReply(s, encoded(x.encode))
+
 proc daemonInfo(s: ptr Server): (LcnCtlReply, string) =
   let params = LogosNSRuntimeControlGetSelfRequest().encode.valueOr:
     return (
@@ -4232,85 +4278,39 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
         s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
       )
       outcome = $code
-  of LcnCtlCommandKind.lcn_Ctl_persist_remote_listener_command:
-    let lc = m.command.arm_lcn_Ctl_persist_remote_listener_command
-    what = "persist-remote-listener"
-    let r = persistRemoteListener(currentLiveConfigManager(), lc.record_cbor)
+  of LcnCtlCommandKind.lcn_Ctl_set_listener_command:
+    let lc = m.command.arm_lcn_Ctl_set_listener_command
+    what = "set-listener"
+    let r = setRemoteListener(
+      currentLiveConfigManager(),
+      lc.address_cbor,
+      lc.enabled,
+      lc.runtime_control_enabled,
+      lc.persist,
+      rcInvoke(s),
+    )
     if r.isOk:
-      let enc = LcnCtlCountResult(count: r.get).encode
-      if enc.isOk:
-        result = okReply(s.production, Opt.some(enc.get))
-        outcome = "ok"
-      else:
-        result = rcErrorReply(
-          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
-        )
-        outcome = $ecModule
-    else:
-      let (code, msg) = r.error
-      result = rcErrorReply(
-        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
-      )
-      outcome = $code
-  of LcnCtlCommandKind.lcn_Ctl_persist_remote_export_command:
-    let ec = m.command.arm_lcn_Ctl_persist_remote_export_command
-    what = "persist-remote-export"
-    let r = persistRemoteExport(currentLiveConfigManager(), ec.record_cbor)
+      changed = r.get.changed & (if r.get.persisted: ", persisted" else: "")
+    (result, outcome) = exposureReply(s, r)
+  of LcnCtlCommandKind.lcn_Ctl_set_export_command:
+    let ec = m.command.arm_lcn_Ctl_set_export_command
+    what = "set-export"
+    let r = setRemoteExport(
+      currentLiveConfigManager(), ec.record_cbor, ec.persist, rcInvoke(s)
+    )
     if r.isOk:
-      let enc = LcnCtlCountResult(count: r.get).encode
-      if enc.isOk:
-        result = okReply(s.production, Opt.some(enc.get))
-        outcome = "ok"
-      else:
-        result = rcErrorReply(
-          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
-        )
-        outcome = $ecModule
-    else:
-      let (code, msg) = r.error
-      result = rcErrorReply(
-        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
-      )
-      outcome = $code
+      changed = r.get.changed & (if r.get.persisted: ", persisted" else: "")
+    (result, outcome) = exposureReply(s, r)
   of LcnCtlCommandKind.lcn_Ctl_set_open_admission_command:
     let oa = m.command.arm_lcn_Ctl_set_open_admission_command
     what = "set-open-admission"
-    let r = setOpenAdmission(currentLiveConfigManager(), oa.enabled)
-    if r.isOk:
-      let enc = LcnCtlOpenAdmissionStatusResult(enabled: r.get).encode
-      if enc.isOk:
-        result = okReply(s.production, Opt.some(enc.get))
-        outcome = "ok"
-      else:
-        result = rcErrorReply(
-          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
-        )
-        outcome = $ecModule
-    else:
-      let (code, msg) = r.error
-      result = rcErrorReply(
-        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
-      )
-      outcome = $code
+    changed = if oa.enabled: "on" else: "off"
+    (result, outcome) =
+      openAdmissionReply(s, setOpenAdmission(currentLiveConfigManager(), oa.enabled))
   of LcnCtlCommandKind.lcn_Ctl_open_admission_status_command:
     what = "open-admission-status"
-    let r = openAdmissionStatus(currentLiveConfigManager())
-    if r.isOk:
-      let enc = LcnCtlOpenAdmissionStatusResult(enabled: r.get).encode
-      if enc.isOk:
-        result = okReply(s.production, Opt.some(enc.get))
-        outcome = "ok"
-      else:
-        result = rcErrorReply(
-          s.production, uint8(ord(ecModule)), Opt.some(enc.error), Opt.none(seq[byte])
-        )
-        outcome = $ecModule
-    else:
-      let (code, msg) = r.error
-      result = rcErrorReply(
-        s.production, uint8(ord(code)), Opt.some(clipped(msg)), Opt.none(seq[byte])
-      )
-      outcome = $code
+    (result, outcome) =
+      openAdmissionReply(s, openAdmissionStatus(currentLiveConfigManager()))
   of LcnCtlCommandKind.lcn_Ctl_remote_trust_show_command:
     what = "remote-trust-show"
     let r = currentRemoteTrustCbor(currentRemoteTrustReloader())
@@ -4771,7 +4771,29 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
         planPairing(pinMgr, rc.params)
       else:
         Result[PairPlan, string].ok(PairPlan())
-    if permChecked.isErr:
+    # [RDC-D1; owner, 2026-12-23] A listener or export sent as it stands needs
+    # the operator's rule as `set-listener` and `set-export` do. The lock keeps
+    # the rules it was decided by until the call has returned.
+    let exposing =
+      kind in
+      {LcnCtlMethodKind.Set_remote_listener, LcnCtlMethodKind.Set_provider_export}
+    let liveMgr = currentLiveConfigManager()
+    if exposing:
+      lockLiveConfig(liveMgr)
+    defer:
+      if exposing:
+        unlockLiveConfig(liveMgr)
+    let exposed =
+      if exposing:
+        checkExposureCallUnlocked(liveMgr, what, rc.params)
+      else:
+        Result[string, LiveError].ok("")
+    if exposed.isOk:
+      changed = exposed.get
+    if exposed.isErr:
+      logWarn("logosctl: " & what & " refused: " & oneLine(exposed.error[1]))
+      (result, outcome) = liveReply(s, Result[seq[byte], LiveError].err(exposed.error))
+    elif permChecked.isErr:
       let msg = clipped("update_permission_settings refused: " & permChecked.error)
       logWarn("logosctl: " & msg)
       result = rcErrorReply(

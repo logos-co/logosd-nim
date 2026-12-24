@@ -769,6 +769,20 @@ proc release*(d: var Daemon) =
   else:
     stop(d.store)
 
+proc setStoredOpenAdmission(d: Daemon): string =
+  ## [B3] `remote.open_admission` off, before any listener opens: a start that
+  ## cannot set it fails, and opens none. The reason, or nothing.
+  let c = d.prepared.config.remote
+  if not c.enabled or c.openAdmission:
+    return ""
+  let r = runtimeSetOpenAdmissionEnabled(d.rt, false)
+  if r.isErr:
+    "start: remote.open_admission is off and could not be set: " & r.error.message
+  elif runtimeOpenAdmissionEnabled(d.rt):
+    "start: remote.open_admission is off, but the Runtime has it on"
+  else:
+    ""
+
 proc startDaemon*(
     d: var Daemon, startFailed: proc() {.nimcall, gcsafe, raises: [].} = nil
 ): Result[void, StartError] =
@@ -778,8 +792,12 @@ proc startDaemon*(
   ## `startFailed` runs first: logosd's signal paths stop calling the Host API
   ## there, since this sequence ends the Runtime (a first signal's preparation
   ## may still be waiting, W3-S.3).
-  let r = runtimeStart(d.rt)
-  if r.ok:
+  var message = d.setStoredOpenAdmission()
+  if message.len == 0:
+    let r = runtimeStart(d.rt)
+    if not r.ok:
+      message = "start: " & r.text
+  if message.len == 0:
     ensureReplayed(d.pinManager)
     # [G1245; D2-C4 #3] Start GroupRecoveryCoordinator immediately after
     # `runtimeStart` so its initial resync recovers persisted group members.
@@ -794,7 +812,6 @@ proc startDaemon*(
     # line among it.
     d.diagnostics.drainNow(d.rt)
     return ok()
-  let message = "start: " & r.text
   if startFailed != nil:
     startFailed()
   # [IMPL-DECISION G563] Direct, with no preparation: the deployment never

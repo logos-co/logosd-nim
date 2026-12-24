@@ -315,6 +315,245 @@ when defined(posix):
     )
 
   suite "live_rules.e2e: what a live change of exposure, policy and trust needs":
+    test "[RDC-D1; owner, 2026-12-23] without the operator's rule nothing opens Open Admission, live or stored; mutual listeners, and every way of closing, need none":
+      var l = newLive("lr1", [])
+      defer:
+        l.finish()
+      must l.start()
+      let before = l.configBytes
+
+      # Each way in, for a listener and for an export.
+      for args in [
+        @["remote", "listener", "enable", "--address", hostPort(l.open)],
+        @[
+          "remote",
+          "listener",
+          "set",
+          "--address",
+          hostPort(l.open),
+          "--enabled",
+          "true",
+        ],
+        @["remote", "listener", "enable", "--address", hostPort(l.open), "--persist"],
+        @[
+          "remote",
+          "export",
+          "enable",
+          "--listener",
+          hostPort(l.open),
+          "--provider",
+          Provider,
+        ],
+        @[
+          "remote",
+          "export",
+          "enable",
+          "--listener",
+          hostPort(l.open),
+          "--provider",
+          Provider,
+          "--persist",
+        ],
+      ]:
+        let text = l.refused("NOT_AUTHORISED", args & @["--profile", OpenProfile])
+        check "needs an operator rule" in text
+        check "With logosd stopped" in text
+      check "\\\"methods\\\": [\\\"set_remote_listener\\\"]" in
+        l.refused(
+          "NOT_AUTHORISED",
+          "remote",
+          "listener",
+          "enable",
+          "--address",
+          hostPort(l.open),
+          "--profile",
+          OpenProfile,
+        )
+      for (m, params) in [
+        (
+          LcnCtlMethodKind.Set_remote_listener,
+          listenerParams(l.open, OpenProfile, true),
+        ),
+        (
+          LcnCtlMethodKind.Set_provider_export,
+          cborMap((cbor("export"), toCbor(exportRecord(l.open, OpenProfile, true)))),
+        ),
+      ]:
+        let e = rcError(l.raw(m, params))
+        checkpoint e
+        check "needs an operator rule" in e
+      # A request whose record cannot be read is not passed on.
+      check "NOT_AUTHORISED" notin
+        rcError(l.raw(LcnCtlMethodKind.Set_remote_listener, cborMap()))
+      check l.raw(LcnCtlMethodKind.Set_remote_listener, cborMap()).kind ==
+        LcnCtlOutcomeKind.lcn_Ctl_rc_error
+      check l.listener(l.open)["enabled"].getBool == false
+      check l.configBytes == before
+
+      # Closing needs no rule, and a mutual listener none at all.
+      discard l.run(
+        "remote",
+        "listener",
+        "disable",
+        "--address",
+        hostPort(l.open),
+        "--profile",
+        OpenProfile,
+      )
+      check l.raw(
+        LcnCtlMethodKind.Set_remote_listener, listenerParams(l.open, OpenProfile, false)
+      ).kind == LcnCtlOutcomeKind.lcn_Ctl_ok
+      discard l.run(
+        "remote", "listener", "enable", "--address", hostPort(l.mutual), "--persist"
+      )
+      check l.listener(l.mutual)["enabled"].getBool
+      check l.config.remote.get.listeners.get[0].enabled or
+        l.config.remote.get.listeners.get[1].enabled
+      check l.raw(
+        LcnCtlMethodKind.Set_remote_listener,
+        listenerParams(l.mutual, TlsTcpProfile, false),
+      ).kind == LcnCtlOutcomeKind.lcn_Ctl_ok
+
+      # The log says what changed, and that something was refused.
+      let log = l.log
+      check "enabled=true runtime_control=false, persisted" in log
+      check "NOT_AUTHORISED" in log
+
+    test "[RDC-D1; condition 1] a rule that is not the exact one opens nothing":
+      let near = [
+        ctlRule("""{"kind": "runtime-control"}"""),
+        ctlRule(
+          rcPattern("\"set_remote_listener\""),
+          subject = """{"modules": ["logosctl"]}""",
+        ),
+        ctlRule(rcPattern("\"set_remote_listener\""), subject = "{}"),
+        ctlRule(
+          rcPattern("\"set_remote_listener\""),
+          subject = """{"instances": ["lcn_call"]}""",
+        ),
+        ExportRule,
+      ]
+      var l = newLive("lr2", near)
+      defer:
+        l.finish()
+      must l.start()
+      discard l.refused(
+        "NOT_AUTHORISED",
+        "remote",
+        "listener",
+        "enable",
+        "--address",
+        hostPort(l.open),
+        "--profile",
+        OpenProfile,
+      )
+      discard l.refused("NOT_AUTHORISED", "remote", "open-admission", "on")
+      check l.listener(l.open)["enabled"].getBool == false
+
+    test "[RDC-D1; condition 3] an operator's deny rule still wins over the rule":
+      var l = newLive(
+        "lr3", [ListenerRule, ctlRule(rcPattern("\"set_remote_listener\""), "deny")]
+      )
+      defer:
+        l.finish()
+      must l.start()
+      let text = l.refused(
+        "NOT_AUTHORISED",
+        "remote",
+        "listener",
+        "enable",
+        "--address",
+        hostPort(l.open),
+        "--profile",
+        OpenProfile,
+      )
+      check "needs an operator rule" notin text
+      check l.listener(l.open)["enabled"].getBool == false
+
+    test "[RDC-D1, RDC-F2] with the rule one command opens and stores; [N2] the listener keeps its runtime_control_enabled unless a flag says otherwise":
+      var l = newLive("lr4", [ListenerRule, ExportRule], listenerControl = true)
+      defer:
+        l.finish()
+      must l.start()
+      discard l.run(
+        "remote",
+        "listener",
+        "enable",
+        "--address",
+        hostPort(l.open),
+        "--profile",
+        OpenProfile,
+        "--persist",
+      )
+      check l.listener(l.open)["enabled"].getBool
+      # Off in the configuration, and no flag: it stays off.
+      check l.listener(l.open)["runtime_control_enabled"].getBool == false
+      discard l.run(
+        "remote",
+        "export",
+        "enable",
+        "--listener",
+        hostPort(l.open),
+        "--profile",
+        OpenProfile,
+        "--provider",
+        l.someProvider,
+        "--persist",
+      )
+      let r = l.config.remote.get
+      check r.exports.get.len == 1 and r.exports.get[0].enabled
+      # On in the configuration, and no flag: it stays on, through a disable too.
+      discard l.run("remote", "listener", "enable", "--address", hostPort(l.mutual))
+      check l.listener(l.mutual)["runtime_control_enabled"].getBool
+      discard l.run("remote", "listener", "disable", "--address", hostPort(l.mutual))
+      discard l.run("remote", "listener", "enable", "--address", hostPort(l.mutual))
+      check l.listener(l.mutual)["runtime_control_enabled"].getBool
+      discard l.run(
+        "remote", "listener", "set", "--address", hostPort(l.mutual), "--no-rc-enabled"
+      )
+      check l.listener(l.mutual)["runtime_control_enabled"].getBool == false
+      # A listener nobody configured starts without it.
+      let fresh = freePort()
+      discard l.run("remote", "listener", "enable", "--address", hostPort(fresh))
+      check l.listener(fresh)["runtime_control_enabled"].getBool == false
+
+    test "[RUN §9.3.9; B3, G2, N3] the Open Admission switch: on needs the rule, off is stored and survives a restart, and a switch that does not move is an error":
+      var l = newLive("lr5", [])
+      defer:
+        l.finish()
+      must l.start()
+      check l.run("remote", "open-admission", "status")["enabled"].getBool
+      # N3: the Runtime answers and the switch did not move.
+      l.arm("open-admission")
+      check "still on" in l.refused("MODULE_ERROR", "remote", "open-admission", "off")
+      l.disarm()
+      check l.config.remote.get.open_admission.isNone
+      let off = l.run("remote", "open-admission", "off")
+      check off["enabled"].getBool == false and off["next_start"].getBool == false
+      check l.config.remote.get.open_admission == Opt.some(false)
+      check "needs an operator rule" in
+        l.refused("NOT_AUTHORISED", "remote", "open-admission", "on")
+      l.stop()
+      must l.start()
+      let after = l.run("remote", "open-admission", "status")
+      check after["enabled"].getBool == false and after["next_start"].getBool == false
+
+    test "[RUN §9.3.9; G2] with the rule the switch goes on again, and that is stored too":
+      var l = newLive("lr6", [ListenerRule])
+      defer:
+        l.finish()
+      must l.start()
+      discard l.run("remote", "open-admission", "off")
+      # A configuration that cannot be written: off now, and the answer says it
+      # is not stored.
+      discard l.run("remote", "open-admission", "on")
+      check l.config.remote.get.open_admission.isNone
+      l.arm("config-write")
+      check "off for this run, but that is not stored" in
+        l.refused("MODULE_ERROR", "remote", "open-admission", "off")
+      let st = l.run("remote", "open-admission", "status")
+      check st["enabled"].getBool == false and st["next_start"].getBool
+
     test "[owner, 2026-12-23: restart needed] no live policy command gives logosctl more control authority; every other change stays live":
       let kept = ctlRule(rcPattern("\"set_provider_export\""))
       var l = newLive("lr7", [kept])

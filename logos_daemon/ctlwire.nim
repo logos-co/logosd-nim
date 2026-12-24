@@ -394,21 +394,30 @@ func policyRemoveRuleMessage*(
     )
   )
 
-func persistRemoteListenerMessage*(recordCbor: seq[byte]): LcnCtlMessage =
+func setListenerMessage*(
+    addressCbor: seq[byte],
+    enabled: bool,
+    runtimeControl = Opt.none(bool),
+    persist = false,
+): LcnCtlMessage =
   LcnCtlMessage(
     command: LcnCtlCommand(
-      kind: LcnCtlCommandKind.lcn_Ctl_persist_remote_listener_command,
-      arm_lcn_Ctl_persist_remote_listener_command:
-        LcnCtlPersistRemoteListenerCommand(record_cbor: recordCbor),
+      kind: LcnCtlCommandKind.lcn_Ctl_set_listener_command,
+      arm_lcn_Ctl_set_listener_command: LcnCtlSetListenerCommand(
+        address_cbor: addressCbor,
+        enabled: enabled,
+        runtime_control_enabled: runtimeControl,
+        persist: persist,
+      ),
     )
   )
 
-func persistRemoteExportMessage*(recordCbor: seq[byte]): LcnCtlMessage =
+func setExportMessage*(recordCbor: seq[byte], persist = false): LcnCtlMessage =
   LcnCtlMessage(
     command: LcnCtlCommand(
-      kind: LcnCtlCommandKind.lcn_Ctl_persist_remote_export_command,
-      arm_lcn_Ctl_persist_remote_export_command:
-        LcnCtlPersistRemoteExportCommand(record_cbor: recordCbor),
+      kind: LcnCtlCommandKind.lcn_Ctl_set_export_command,
+      arm_lcn_Ctl_set_export_command:
+        LcnCtlSetExportCommand(record_cbor: recordCbor, persist: persist),
     )
   )
 

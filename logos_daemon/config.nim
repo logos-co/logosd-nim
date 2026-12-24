@@ -213,6 +213,7 @@ type
     facades*: seq[LcnAppRemoteFacade]
     facadeFreshnessMs*: uint32
     maxContinuationHops*: uint8
+    openAdmission*: bool ## [B3] the Open Admission switch as a start sets it
 
   HookSelection* = object ## [G300] what `test_hooks` selects, in a hook build
     ctlCommandDelayMs*: Opt[uint32]
@@ -1385,6 +1386,7 @@ proc checkRemote*(
     signing: rsLogosd,
     facadeFreshnessMs: DefaultFacadeFreshnessMs,
     maxContinuationHops: DefaultMaxContinuationHops,
+    openAdmission: true,
   )
   if dc.remote.isNone:
     return ok(r)
@@ -1427,6 +1429,9 @@ proc checkRemote*(
     return err(
       "remote.facades, remote.facade_freshness_ms and remote.max_continuation_hops need remote.enabled"
     )
+  if not r.enabled and x.open_admission.isSome:
+    return err("remote.open_admission needs remote.enabled")
+  r.openAdmission = x.open_admission.get(true)
   if x.facade_freshness_ms.isSome:
     let ms = x.facade_freshness_ms.get
     if ms < MinFacadeFreshnessMs or ms > MaxFacadeFreshnessMs:

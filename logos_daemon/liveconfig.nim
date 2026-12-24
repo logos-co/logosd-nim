@@ -17,6 +17,12 @@
 ##   mandatory system rules S1-S22 + deny guards (S4, S5, S7, S8, S12, S16, S18,
 ##   S21) via `prepareDaemon(...)` before persisting atomically (`0600` + fsync)
 ##   and calling `runtimeReplacePolicy`.
+## - A change that opens an Open Admission listener or export needs the
+##   operator's rule, and one that gives `logosctl` itself more control
+##   authority is refused (`operatorrules.nim`); both read the rules in the
+##   configuration logosd last loaded or wrote.
+## - A change the Runtime refuses is taken back. What could not be taken back is
+##   said in the answer, with what the next start applies (`Undo`).
 ## - All state in `LiveConfigManagerObj` lives in `allocShared0` manual memory
 ##   with zero GC-managed fields shared across threads (`--mm:orc` & `--mm:refc`
 ##   safe).
@@ -43,6 +49,14 @@ import ./cli/[cli_types, lcn_call_configuration_types, wire as cliwire]
 export results
 
 type
+  LiveError* = (ErrorCode, string)
+
+  RcInvoke* = proc(name: string, params: seq[byte]): Result[seq[byte], LiveError] {.
+    gcsafe, raises: []
+  .}
+    ## One Runtime Control call as the `logosctl` instance; the Capability
+    ## Authority decides it.
+
   LiveConfigManagerObj = object
     lock: Lock
     pushLock: Lock
@@ -81,6 +95,15 @@ type
     policyRevision*: uint64
     rules*: uint32
     changed*: string ## the rules added and removed, for the log
+
+  ExposureInfo* = object ## What `setRemoteListener` and `setRemoteExport` did.
+    response*: seq[byte] ## Runtime Control's answer
+    persisted*: bool
+    changed*: string ## for the log
+
+  OpenAdmissionInfo* = object
+    enabled*: bool ## now
+    nextStart*: bool ## what the next start sets
 
   GroupMutateInfo* = object
     group*: string
@@ -580,109 +603,337 @@ proc policyRemoveRule*(
   nextDc.policy.arm_Capability_authority = cap
   mgr.applyOperatorPolicy(prevBytes, curDc, nextDc, uint32(cap.rules.len))
 
-# Remote exposure persistence (RDC-F2) ----------------------------------------
+# Remote listeners and exports (RDC-D1, RDC-F2) --------------------------------
 
-proc persistRemoteListener*(
-    mgr: LiveConfigManager, recordCbor: openArray[byte]
-): Result[uint32, (ErrorCode, string)] =
-  ## [RDC-F2] Persists a remote listener record into `daemon-config.cbor` and
-  ## refreshes `ExposureSink.digests` + reconciles `state/remote-exposure.cbor`.
-  if mgr == nil or mgr.rt == nil:
+func profileOf(a: LcnRtRemoteListenerAddress): string =
+  case a.kind
+  of LcnRtRemoteListenerAddressKind.lcn_Rt_tls_tcp_runtime_address:
+    a.arm_lcn_Rt_tls_tcp_runtime_address.profile
+  of LcnRtRemoteListenerAddressKind.lcn_Rt_quic_runtime_address:
+    a.arm_lcn_Rt_quic_runtime_address.profile
+
+proc isAt(a: LcnRtRemoteListenerAddress, key: seq[byte]): bool =
+  let k = listenerKey(a)
+  k.isOk and k.get == key
+
+proc decideExposure(
+    mgr: LiveConfigManager,
+    name: string,
+    address: LcnRtRemoteListenerAddress,
+    enabled: bool,
+    provider = "",
+): Result[void, (ErrorCode, string)] =
+  ## [owner, 2026-12-23 "Require a rule"] A record that is enabled under an
+  ## Open Admission profile needs the operator's rule, whatever the record was
+  ## before; one that is disabled never does. The rules are those of the
+  ## configuration logosd last loaded or wrote. This decides nothing for the
+  ## Capability Authority, which still decides the call that follows. Caller
+  ## holds `mgr.lock` until that call has returned.
+  let profile = address.profileOf
+  if not enabled or not isOpenProfile(profile):
+    return ok()
+  let (dc, _) = ?mgr.readCheckedConfig()
+  if operatorRulesOf(dc).opensExposure(name, provider):
+    return ok()
+  let what =
+    if name == ExportMethod:
+      "enabling an export under " & profile
+    else:
+      "enabling a listener under " & profile
+  err((ecNotAuthorised, openRefusal(what, name)))
+
+func listenerText(r: LcnRcRemoteListenerRecord): string =
+  addressText(r.address) & " enabled=" & $r.enabled & " runtime_control=" &
+    $r.runtime_control_enabled
+
+func exportText(r: LcnRcProviderExportRecord): string =
+  "of " & r.provider.provider & " on " & addressText(r.listener) & " enabled=" &
+    $r.enabled
+
+proc checkExposureCallUnlocked*(
+    mgr: LiveConfigManager, name: string, params: openArray[byte]
+): Result[string, (ErrorCode, string)] =
+  ## `decideExposure` for a `set_remote_listener` or `set_provider_export`
+  ## request that a client sends as it stands, and the change for the log.
+  ## Caller holds `lockLiveConfig(mgr)` across the call that follows.
+  if mgr == nil:
     return err((ecNotReady, "daemon live configuration manager is not available"))
-  acquire(mgr.lock)
-  defer:
-    release(mgr.lock)
-  let (curDc, prevBytes) = ?mgr.readCheckedConfig()
-  if curDc.remote.isNone or not curDc.remote.get.enabled:
-    return err((ecNotReady, "remote transport is not enabled in this session"))
-  let rec = LcnRcRemoteListenerRecord.decode(recordCbor).valueOr:
-    return err((ecInvalidParams, "invalid remote listener record: " & error))
-  let targetKey = listenerKey(rec.address).valueOr:
-    return err((ecInvalidParams, "invalid listener address: " & error))
-  var nextDc = curDc
-  var rem = nextDc.remote.get
-  var ls = rem.listeners.get(@[])
-  var updated = false
-  for i in 0 ..< ls.len:
-    let k = listenerKey(ls[i].address).valueOr:
-      continue
-    if k == targetKey:
-      ls[i] = rec
-      updated = true
-      break
-  if not updated:
-    ls.add(rec)
-  rem.listeners = Opt.some(ls)
-  nextDc.remote = Opt.some(rem)
-  let (_, nextBytes, _, _) = ?mgr.validateCandidate(nextDc)
-  ?mgr.persistConfigAtomic(nextBytes)
-  if mgr.exposureSink != nil:
-    mgr.exposureSink.syncConfig(nextDc.remote.get).isOkOr:
+  let v = decodeCbor(params).valueOr:
+    return err((ecInvalidParams, "the request is not deterministic CBOR: " & error.msg))
+  let field = if name == ExportMethod: "export" else: "listener"
+  let x = v.lookup(field)
+  if x.isNone:
+    return err((ecInvalidParams, "the request has no " & field))
+  if name == ExportMethod:
+    let r = LcnRcProviderExportRecord.fromCbor(x.get).valueOr:
+      return err((ecInvalidParams, "invalid provider export record: " & error))
+    ?mgr.decideExposure(name, r.listener, r.enabled, r.provider.provider)
+    ok(r.exportText)
+  else:
+    let r = LcnRcRemoteListenerRecord.fromCbor(x.get).valueOr:
+      return err((ecInvalidParams, "invalid remote listener record: " & error))
+    ?mgr.decideExposure(name, r.address, r.enabled)
+    ok(r.listenerText)
+
+proc keptRuntimeControl(
+    mgr: LiveConfigManager, address: LcnRtRemoteListenerAddress, invoke: RcInvoke
+): bool =
+  ## [N2] The listener's `runtime_control_enabled` as it is now: the Runtime's
+  ## record, or the configuration's when the Runtime does not answer; off for a
+  ## listener neither has.
+  let key = listenerKey(address).valueOr:
+    return false
+  let listed = invoke("list_remote_listeners", encodeCbor(cborMap()))
+  if listed.isOk:
+    let v = decodeCbor(listed.get).valueOr:
+      return false
+    let xs = v.lookup("listeners")
+    if xs.isSome and xs.get.kind == ckArray:
+      for x in xs.get.items:
+        let r = LcnRcRemoteListenerRecord.fromCbor(x).valueOr:
+          continue
+        if r.address.isAt(key):
+          return r.runtime_control_enabled
+    return false
+  let (dc, _) = readDaemonConfig(Session(dir: $mgr.sessionDir)).valueOr:
+    return false
+  if dc.remote.isSome:
+    for r in dc.remote.get.listeners.get(@[]):
+      if r.address.isAt(key):
+        return r.runtime_control_enabled
+  false
+
+proc applyExposure(
+    mgr: LiveConfigManager,
+    name: string,
+    params: seq[byte],
+    next: Opt[LcnDaemonConfig],
+    prevBytes: openArray[byte],
+    changed: string,
+    invoke: RcInvoke,
+): Result[ExposureInfo, (ErrorCode, string)] =
+  ## The decided change, through Runtime Control, then with `next` into the
+  ## configuration. `next` is validated first, so that after the live change
+  ## only a file error can still fail.
+  var nextBytes: seq[byte]
+  if next.isSome:
+    nextBytes = (?mgr.validateCandidate(next.get))[1]
+  let response = ?invoke(name, params)
+  if next.isSome:
+    const Live = "the change is in force for this run, but it is not persisted: "
+    let written = mgr.persistConfigAtomic(nextBytes)
+    if written.isErr:
       return err(
-        mgr.refusedChange(
-          prevBytes, (ecModule, "failed to sync remote exposure state: " & error)
+        (
+          written.error[0],
+          Live & written.error[1] &
+            ". daemon-config.cbor holds the earlier record, and the next start applies it",
         )
       )
-  ok(uint32(ls.len))
+    let synced = mgr.exposureSink.syncConfig(next.get.remote.get)
+    if synced.isErr:
+      return err(
+        mgr.refusedChange(
+          prevBytes,
+          (
+            ecModule,
+            Live & "the remote exposure state was not updated: " & synced.error,
+          ),
+        )
+      )
+  ok(ExposureInfo(response: response, persisted: next.isSome, changed: changed))
 
-proc persistRemoteExport*(
-    mgr: LiveConfigManager, recordCbor: openArray[byte]
-): Result[uint32, (ErrorCode, string)] =
-  ## [RDC-F2] Persists a provider export record into `daemon-config.cbor` and
-  ## refreshes `ExposureSink.digests` + reconciles `state/remote-exposure.cbor`.
+proc remoteConfig(
+    mgr: LiveConfigManager
+): Result[(LcnDaemonConfig, seq[byte]), (ErrorCode, string)] =
+  let (dc, raw) = ?mgr.readCheckedConfig()
+  if dc.remote.isNone or not dc.remote.get.enabled:
+    return err((ecNotReady, "remote transport is not enabled in this session"))
+  ok((dc, raw))
+
+proc setRemoteListener*(
+    mgr: LiveConfigManager,
+    addressCbor: openArray[byte],
+    enabled: bool,
+    runtimeControl: Opt[bool],
+    persist: bool,
+    invoke: RcInvoke,
+): Result[ExposureInfo, (ErrorCode, string)] =
+  ## [RDC-D1, RDC-F2] Sets one remote listener live and, with `persist`, in
+  ## `daemon-config.cbor`: decide, apply through Runtime Control, persist.
   if mgr == nil or mgr.rt == nil:
     return err((ecNotReady, "daemon live configuration manager is not available"))
+  let address = addressOf(addressCbor).valueOr:
+    return err((ecInvalidParams, "invalid listener address: " & error))
+  let key = listenerKey(address).valueOr:
+    return err((ecInvalidParams, "invalid listener address: " & error))
   acquire(mgr.lock)
   defer:
     release(mgr.lock)
-  let (curDc, prevBytes) = ?mgr.readCheckedConfig()
-  if curDc.remote.isNone or not curDc.remote.get.enabled:
-    return err((ecNotReady, "remote transport is not enabled in this session"))
+  ?mgr.decideExposure(ListenerMethod, address, enabled)
+  let rec = LcnRcRemoteListenerRecord(
+    address: address,
+    enabled: enabled,
+    runtime_control_enabled:
+      if runtimeControl.isSome:
+        runtimeControl.get
+      else:
+        mgr.keptRuntimeControl(address, invoke),
+  )
+  var next = Opt.none(LcnDaemonConfig)
+  var prevBytes: seq[byte]
+  if persist:
+    var (dc, raw) = ?mgr.remoteConfig()
+    var rem = dc.remote.get
+    var ls = rem.listeners.get(@[])
+    var at = -1
+    for i, l in ls:
+      if l.address.isAt(key):
+        at = i
+        break
+    if at >= 0:
+      ls[at] = rec
+    else:
+      ls.add(rec)
+    rem.listeners = Opt.some(ls)
+    dc.remote = Opt.some(rem)
+    next = Opt.some(dc)
+    prevBytes = raw
+  mgr.applyExposure(
+    ListenerMethod,
+    encodeCbor(cborMap((cbor("listener"), toCbor(rec)))),
+    next,
+    prevBytes,
+    rec.listenerText,
+    invoke,
+  )
+
+proc setRemoteExport*(
+    mgr: LiveConfigManager, recordCbor: openArray[byte], persist: bool, invoke: RcInvoke
+): Result[ExposureInfo, (ErrorCode, string)] =
+  ## [RDC-D1, RDC-F2] As `setRemoteListener`, for one provider export.
+  if mgr == nil or mgr.rt == nil:
+    return err((ecNotReady, "daemon live configuration manager is not available"))
   let rec = LcnRcProviderExportRecord.decode(recordCbor).valueOr:
     return err((ecInvalidParams, "invalid provider export record: " & error))
-  let targetKey = listenerKey(rec.listener).valueOr:
+  let key = listenerKey(rec.listener).valueOr:
     return err((ecInvalidParams, "invalid listener address: " & error))
-  var nextDc = curDc
-  var rem = nextDc.remote.get
-  var xs = rem.exports.get(@[])
-  var updated = false
-  for i in 0 ..< xs.len:
-    let k = listenerKey(xs[i].listener).valueOr:
-      continue
-    if k == targetKey and xs[i].provider.provider == rec.provider.provider:
-      xs[i] = rec
-      updated = true
-      break
-  if not updated:
-    xs.add(rec)
-  rem.exports = Opt.some(xs)
-  nextDc.remote = Opt.some(rem)
-  let (_, nextBytes, _, _) = ?mgr.validateCandidate(nextDc)
-  ?mgr.persistConfigAtomic(nextBytes)
-  if mgr.exposureSink != nil:
-    mgr.exposureSink.syncConfig(nextDc.remote.get).isOkOr:
-      return err(
-        mgr.refusedChange(
-          prevBytes, (ecModule, "failed to sync remote exposure state: " & error)
-        )
-      )
-  ok(uint32(xs.len))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  ?mgr.decideExposure(ExportMethod, rec.listener, rec.enabled, rec.provider.provider)
+  var next = Opt.none(LcnDaemonConfig)
+  var prevBytes: seq[byte]
+  if persist:
+    var (dc, raw) = ?mgr.remoteConfig()
+    var rem = dc.remote.get
+    var xs = rem.exports.get(@[])
+    var at = -1
+    for i, x in xs:
+      if x.provider.provider == rec.provider.provider and x.listener.isAt(key):
+        at = i
+        break
+    if at >= 0:
+      xs[at] = rec
+    else:
+      xs.add(rec)
+    rem.exports = Opt.some(xs)
+    dc.remote = Opt.some(rem)
+    next = Opt.some(dc)
+    prevBytes = raw
+  mgr.applyExposure(
+    ExportMethod,
+    encodeCbor(cborMap((cbor("export"), toCbor(rec)))),
+    next,
+    prevBytes,
+    rec.exportText,
+    invoke,
+  )
 
 # Open Admission switch -------------------------------------------------------
 
+func startsOpen*(dc: LcnDaemonConfig): bool =
+  ## [B3] The Open Admission switch as a start sets it: on unless stored off.
+  dc.remote.isNone or dc.remote.get.open_admission.get(true)
+
+proc switchOpenAdmission(
+    mgr: LiveConfigManager, enabled: bool
+): Result[void, (ErrorCode, string)] =
+  ## The switch in the Runtime. [N3] A switch that reads back otherwise did
+  ## not take the change, whatever the call answered.
+  if not fails(lfOpenAdmission):
+    runtimeSetOpenAdmissionEnabled(mgr.rt, enabled).isOkOr:
+      return err((error.code, error.message))
+  let now = runtimeOpenAdmissionEnabled(mgr.rt)
+  if now != enabled:
+    return err(
+      (
+        ecModule,
+        "Open Admission is still " & (if now: "on" else: "off") &
+          ": the Runtime did not take the change",
+      )
+    )
+  ok()
+
 proc setOpenAdmission*(
     mgr: LiveConfigManager, enabled: bool
-): Result[bool, (ErrorCode, string)] =
+): Result[OpenAdmissionInfo, (ErrorCode, string)] =
+  ## [B3, G2, N3] The Runtime-wide switch, live and stored in
+  ## `remote.open_admission`. `on` needs the operator's rule for enabling an
+  ## Open Admission listener; `off` needs none and comes first, whatever the
+  ## configuration file holds.
   if mgr == nil or mgr.rt == nil:
     return err((ecNotReady, "daemon live configuration manager is not available"))
-  runtimeSetOpenAdmissionEnabled(mgr.rt, enabled).isOkOr:
-    return err((error.code, error.message))
-  ok(runtimeOpenAdmissionEnabled(mgr.rt))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  if enabled:
+    let (dc, _) = ?mgr.remoteConfig()
+    if not operatorRulesOf(dc).opensExposure(ListenerMethod):
+      return
+        err((ecNotAuthorised, openRefusal("turning Open Admission on", ListenerMethod)))
+  ?mgr.switchOpenAdmission(enabled)
+  proc store(): Result[void, (ErrorCode, string)] =
+    var (dc, _) = ?mgr.remoteConfig()
+    if dc.startsOpen == enabled:
+      return ok()
+    var rem = dc.remote.get
+    rem.open_admission =
+      if enabled:
+        Opt.none(bool)
+      else:
+        Opt.some(false)
+    dc.remote = Opt.some(rem)
+    let (_, nextBytes, _, _) = ?mgr.validateCandidate(dc)
+    mgr.persistConfigAtomic(nextBytes)
 
-proc openAdmissionStatus*(mgr: LiveConfigManager): Result[bool, (ErrorCode, string)] =
+  store().isOkOr:
+    let word = if enabled: "on" else: "off"
+    return err(
+      (
+        error[0],
+        "Open Admission is " & word & " for this run, but that is not stored: " &
+          error[1] &
+          ". The next start follows daemon-config.cbor (remote.open_admission)",
+      )
+    )
+  ok(OpenAdmissionInfo(enabled: enabled, nextStart: enabled))
+
+proc openAdmissionStatus*(
+    mgr: LiveConfigManager
+): Result[OpenAdmissionInfo, (ErrorCode, string)] =
   if mgr == nil or mgr.rt == nil:
     return err((ecNotReady, "daemon live configuration manager is not available"))
-  ok(runtimeOpenAdmissionEnabled(mgr.rt))
+  acquire(mgr.lock)
+  defer:
+    release(mgr.lock)
+  let (dc, _) = readDaemonConfig(Session(dir: $mgr.sessionDir)).valueOr:
+    return err((ecModule, "failed to read daemon-config.cbor: " & error))
+  ok(
+    OpenAdmissionInfo(
+      enabled: runtimeOpenAdmissionEnabled(mgr.rt), nextStart: dc.startsOpen
+    )
+  )
 
 # Live remote facades (RDC-F5) ------------------------------------------------
 

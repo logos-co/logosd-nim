@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; logos-core-nim.ctl.v1: the protocol between the logosctl shell and the\x0A; logosctl instance\'s socket (Tier 4b step 4b-6; DECISIONS G296; BOOTSTRAP\x0A; l.389-395). BOOTSTRAP assigns no interoperable encoding, so this one is the\x0A; implementation\'s own; docs/DAEMON.md \xC2\xA77 documents it.\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; value of at most 33554432 bytes. One connection carries any number of\x0A; request and response pairs, in sequence: an lcn.ctl_message from the shell,\x0A; then an lcn.ctl_reply from the module. (Names ending in _request or\x0A; _response are callable rules, INTERFACE \xC2\xA71.3, so these are not.)\x0A\x0Alcn.ctl_message = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  command: lcn.ctl_command,\x0A}\x0A\x0A; daemon-info: the presentation logosd handed to the module, and the Runtime\'s\x0A; id. rc: one Runtime Control call by the logosctl instance, with these\x0A; request bytes; the response bytes come back verbatim. set-package-pin:\x0A; records a durable runtime package pin before a subsequent create_module\x0A; (Step 5-8; RUNTIME l.3483-3490). clear-package-pin / revoke-auto-grants:\x0A; uninstall cleanup for runtime package pins and Option 2 protected grants\x0A; (G979; CAP-0155). host-stats: OS PID, RSS and CPU time of live supervised\x0A; logos-module-host children. reload-package-trust / reload-package-catalog:\x0A; owner-only online refresh of package_manager\'s protected input via\x0A; SideTable.replaceProtected while leaving sibling modules running (G965,\x0A; G966; the owner\'s O-BC1). held-packages: the installed versions a durable\x0A; package pin or an instance\'s retained selection names (G1034).\x0Alcn.ctl_command =\x0A  lcn.ctl_info_command /\x0A  lcn.ctl_rc_command /\x0A  lcn.ctl_pin_command /\x0A  lcn.ctl_clear_pin_command /\x0A  lcn.ctl_revoke_auto_grants_command /\x0A  lcn.ctl_host_stats_command /\x0A  lcn.ctl_view_pairs_command /\x0A  lcn.ctl_held_packages_command /\x0A  lcn.ctl_reload_trust_command /\x0A  lcn.ctl_reload_catalog_command /\x0A  lcn.ctl_reload_remote_trust_command /\x0A  lcn.ctl_configure_install_command /\x0A  lcn.ctl_clear_install_command /\x0A  lcn.ctl_install_config_command /\x0A  lcn.ctl_grant_provider_access_command /\x0A  lcn.ctl_admit_group_member_command /\x0A  lcn.ctl_remove_group_member_command /\x0A  lcn.ctl_stop_group_command /\x0A  lcn.ctl_host_groups_command /\x0A  lcn.ctl_clear_group_quarantine_command /\x0A  lcn.ctl_policy_show_command /\x0A  lcn.ctl_policy_revision_command /\x0A  lcn.ctl_policy_replace_command /\x0A  lcn.ctl_policy_add_rule_command /\x0A  lcn.ctl_policy_remove_rule_command /\x0A  lcn.ctl_persist_remote_listener_command /\x0A  lcn.ctl_persist_remote_export_command /\x0A  lcn.ctl_set_open_admission_command /\x0A  lcn.ctl_open_admission_status_command /\x0A  lcn.ctl_remote_trust_show_command /\x0A  lcn.ctl_package_trust_show_command /\x0A  lcn.ctl_facade_ls_command /\x0A  lcn.ctl_facade_add_command /\x0A  lcn.ctl_facade_remove_command /\x0A  lcn.ctl_remote_node_ls_command /\x0A  lcn.ctl_remote_node_add_command /\x0A  lcn.ctl_remote_node_remove_command /\x0A  lcn.ctl_group_create_command /\x0A  lcn.ctl_group_delete_command /\x0A  lcn.ctl_group_set_controls_command /\x0A  lcn.ctl_group_set_recovery_command /\x0A  lcn.ctl_orchestration_show_command /\x0A  lcn.ctl_orchestration_update_command /\x0A  lcn.ctl_routing_set_command /\x0A  lcn.ctl_ordering_set_command /\x0A  lcn.ctl_stop_deadline_set_command /\x0A  lcn.ctl_register_declaration_command\x0A\x0Alcn.ctl_info_command = { op: \"daemon-info\" }\x0A\x0A; [G967 on; plan \xC2\xA72.6; G1139] expected_manifest_root: the value_root of the\x0A; manifest commitment the owner approved (inspect_package\'s manifest_commitment).\x0A; With it, a create_module of this module whose verified handoff carries another\x0A; commitment is refused: logosd retires the instance it made and issues none of\x0A; its automatic grants. placement: \"process\" (default when absent) or \"sandbox\".\x0Alcn.ctl_pin_command = {\x0A  op: \"set-package-pin\",\x0A  module: tstr .size (1..64),\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A  ? placement: \"process\" / \"sandbox\",\x0A  ? expected_manifest_root: bstr .size 32,\x0A}\x0A\x0Alcn.ctl_clear_pin_command = {\x0A  op: \"clear-package-pin\",\x0A  module: tstr .size (1..64),\x0A}\x0A\x0Alcn.ctl_revoke_auto_grants_command = {\x0A  op: \"revoke-auto-grants\",\x0A  ? instance: tstr .size (1..128),\x0A  ? package: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_host_stats_command = { op: \"host-stats\" }\x0A\x0A; [G975] The UI apps\' view pairs (state/view-pairs.cbor) as this run sees them:\x0A; what the shell needs to open an app\'s view, and nothing a client chooses.\x0Alcn.ctl_view_pairs_command = { op: \"view-pairs\" }\x0A\x0A; [G1034; Fable, basecamp-app-upgrade.md, \"The logosctl refusal\"] What\x0A; `logosctl package remove|update` refuses to take away unless told to.\x0Alcn.ctl_held_packages_command = { op: \"held-packages\" }\x0A\x0Alcn.ctl_reload_trust_command = {\x0A  op: \"reload-package-trust\",\x0A  trust_cbor: bstr .size (1..1048576),\x0A}\x0A\x0Alcn.ctl_reload_catalog_command = {\x0A  op: \"reload-package-catalog\",\x0A  storage: tstr .size (1..128),\x0A  object: bstr .size (1..4096),\x0A  digest: bstr .size 32,\x0A}\x0A\x0A; [SPEC TRANSPORT \xC2\xA78.4; RUNTIME \xC2\xA79.3.7; D33] Owner-only online remote trust\x0A; update: validates `trust_cbor` (`logos-core-nim.remote-trust.v2`) against the\x0A; session\'s continuity mark, commits the new file and mark durably, and pushes\x0A; the updated snapshot to live listeners/targets via `runtimeUpdateRemoteTrust`.\x0Alcn.ctl_reload_remote_trust_command = {\x0A  op: \"reload-remote-trust\",\x0A  trust_cbor: bstr .size (1..16777216),\x0A}\x0A\x0A; Generic per-module install binding operations (D1): ordered host-program,\x0A; server-derived resource folder, host channels, and approved permissions.\x0Alcn.ctl_configure_install_command = {\x0A  op: \"configure-module-install\",\x0A  module: tstr .size (1..64),\x0A  ? instance: tstr .size (1..128),\x0A  ? host_program: tstr .size (1..64),\x0A  ? resource: lcn.ctl_resource_binding,\x0A  ? host_channels: [* lcn.ctl_host_channel_spec],\x0A  ? permissions: [* lcn.ctl_permission_setting],\x0A}\x0A\x0Alcn.ctl_resource_binding = {\x0A  subdir: tstr .size (1..512),\x0A  ? config_field: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_host_channel_spec = {\x0A  name: tstr .size (1..64),\x0A  target_module: tstr .size (1..64),\x0A  ? target_instance: tstr .size (1..128),\x0A  ? require_display: bool,\x0A}\x0A\x0Alcn.ctl_permission_setting = {\x0A  permission: tstr .size (1..128),\x0A  constraints: bstr .size (1..1048576),\x0A}\x0A\x0Alcn.ctl_clear_install_command = {\x0A  op: \"clear-module-install\",\x0A  module: tstr .size (1..64),\x0A  ? instance: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_install_config_command = {\x0A  op: \"module-install-config\",\x0A  ? module: tstr .size (1..64),\x0A}\x0A\x0A; [IMPL; SPEC CA \xC2\xA78.1 l.688] Owner-authenticated protected grant from one\x0A; package-backed instance (`consumer`) to another (`provider`), with contract\x0A; commitments derived strictly from `provider`\'s verified handoff. `actions`\x0A; defaults to all five read/route/call/subscribe actions and never includes\x0A; `publish-event`; when present, `actions` and `contracts` must be non-empty.\x0Alcn.ctl_grant_provider_action =\x0A  \"discover\" / \"establish-route\" / \"renew-route\" / \"call\" / \"subscribe-event\"\x0A\x0Alcn.ctl_grant_provider_access_command = {\x0A  op: \"grant-provider-access\",\x0A  consumer: tstr .size (1..128),\x0A  provider: tstr .size (1..128),\x0A  ? actions: [* lcn.ctl_grant_provider_action],\x0A  ? describe_provider: bool,\x0A  ? contracts: [* bstr .size 32],\x0A}\x0A\x0A; Generic host-group runtime admission, teardown, status, and quarantine commands (D2; G1243, G1244, G1246).\x0Alcn.ctl_admit_group_member_command = {\x0A  op: \"admit-group-member\",\x0A  group: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  signer: bstr .size 48,\x0A  ? instance: tstr .size (1..128),\x0A  ? expected_manifest_root: bstr .size 32,\x0A}\x0A\x0Alcn.ctl_remove_group_member_command = {\x0A  op: \"remove-group-member\",\x0A  group: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  ? signer: bstr .size 48,\x0A  ? stop_removed: bool,\x0A}\x0A\x0Alcn.ctl_stop_group_command = {\x0A  op: \"stop-group\",\x0A  group: tstr .size (1..128),\x0A  ? force: bool,\x0A  ? deadline_ms: uint32,\x0A}\x0A\x0Alcn.ctl_host_groups_command = {\x0A  op: \"host-groups\",\x0A  ? group: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_clear_group_quarantine_command = {\x0A  op: \"clear-group-quarantine\",\x0A  group: tstr .size (1..128),\x0A  ? instance: tstr .size (1..128),\x0A}\x0A\x0A; Live Capability Authority policy management (Phase 2; SPEC CA \xC2\xA78).\x0A; All mutators operate strictly on operator policy rules and always recompose\x0A; mandatory system rules S1-S22 + deny guards before validating, persisting\x0A; atomically under the daemon-config BLAKE3 conflict guard, and calling\x0A; runtimeReplacePolicy.\x0Alcn.ctl_policy_show_command = { op: \"policy-show\" }\x0A\x0Alcn.ctl_policy_revision_command = { op: \"policy-revision\" }\x0A\x0Alcn.ctl_policy_replace_command = {\x0A  op: \"policy-replace\",\x0A  rules_cbor: bstr .size (1..16777216),\x0A  ? decision_validity_ms: uint64,\x0A  ? remote_use_decision_ttl_ms: uint64,\x0A  ? clear_decision_validity: bool,\x0A  ? clear_remote_use_ttl: bool,\x0A}\x0A\x0Alcn.ctl_policy_add_rule_command = {\x0A  op: \"policy-add-rule\",\x0A  rule_cbor: bstr .size (1..1048576),\x0A}\x0A\x0Alcn.ctl_policy_remove_rule_command = {\x0A  op: \"policy-remove-rule\",\x0A  ? index: uint32,\x0A  ? rule_cbor: bstr .size (1..1048576),\x0A}\x0A\x0A; [RDC-F2] Persisting live remote listener / provider export changes into\x0A; daemon-config.cbor while updating ExposureSink digests & reconciling\x0A; state/remote-exposure.cbor.\x0Alcn.ctl_persist_remote_listener_command = {\x0A  op: \"persist-remote-listener\",\x0A  record_cbor: bstr .size (1..65536),\x0A}\x0A\x0Alcn.ctl_persist_remote_export_command = {\x0A  op: \"persist-remote-export\",\x0A  record_cbor: bstr .size (1..65536),\x0A}\x0A\x0A; [SPEC RUNTIME \xC2\xA79.3.9 l.2901-2904] Live Open Admission runtime-wide switch.\x0Alcn.ctl_set_open_admission_command = {\x0A  op: \"set-open-admission\",\x0A  enabled: bool,\x0A}\x0A\x0Alcn.ctl_open_admission_status_command = { op: \"open-admission-status\" }\x0A\x0A; Live trust state reads for auto-online logosctl mutators.\x0Alcn.ctl_remote_trust_show_command = { op: \"remote-trust-show\" }\x0A\x0Alcn.ctl_package_trust_show_command = { op: \"package-trust-show\" }\x0A\x0A; [SPEC RUNTIME \xC2\xA79.3.10; RDC-F5] Live remote-module facades.\x0Alcn.ctl_facade_ls_command = { op: \"facade-ls\" }\x0A\x0Alcn.ctl_facade_add_command = {\x0A  op: \"facade-add\",\x0A  facade_cbor: bstr .size (1..65536),\x0A}\x0A\x0Alcn.ctl_facade_remove_command = {\x0A  op: \"facade-remove\",\x0A  provider: tstr .size (1..128),\x0A}\x0A\x0A; Live lcn_call remote client nodes (persisted to daemon-config.cbor and\x0A; pushed live to lcn_call without weakening S8).\x0Alcn.ctl_remote_node_ls_command = { op: \"remote-node-ls\" }\x0A\x0Alcn.ctl_remote_node_add_command = {\x0A  op: \"remote-node-add\",\x0A  node_cbor: bstr .size (1..65536),\x0A}\x0A\x0Alcn.ctl_remote_node_remove_command = {\x0A  op: \"remote-node-remove\",\x0A  name: tstr .size (1..63),\x0A}\x0A\x0A; [AMEND RUNTIME \xC2\xA75.3; AMEND LOADER \xC2\xA76.1; RDC-F5] Live host group lifecycle.\x0Alcn.ctl_group_create_command = {\x0A  op: \"group-create\",\x0A  group_cbor: bstr .size (1..1048576),\x0A}\x0A\x0Alcn.ctl_group_delete_command = {\x0A  op: \"group-delete\",\x0A  group: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_group_set_controls_command = {\x0A  op: \"group-set-controls\",\x0A  group: tstr .size (1..128),\x0A  controls: [* lcn.ctl_permission_setting],\x0A}\x0A\x0Alcn.ctl_group_set_recovery_command = {\x0A  op: \"group-set-recovery\",\x0A  group: tstr .size (1..128),\x0A  recovery_cbor: bstr .size (1..65536),\x0A}\x0A\x0A; [RDC-F5] Live orchestration settings update (keeps S5 raw RC denial intact).\x0Alcn.ctl_orchestration_show_command = { op: \"orchestration-show\" }\x0A\x0Alcn.ctl_orchestration_update_command = {\x0A  op: \"orchestration-update\",\x0A  orchestration_cbor: bstr .size (1..1048576),\x0A}\x0A\x0A; [RDC-F5] Live routing, ordering, stop deadlines, and declaration registration.\x0Alcn.ctl_routing_set_command = {\x0A  op: \"routing-set\",\x0A  routing_cbor: bstr .size (1..1048576),\x0A}\x0A\x0Alcn.ctl_ordering_set_command = {\x0A  op: \"ordering-set\",\x0A  ordering_cbor: bstr .size (1..1048576),\x0A}\x0A\x0Alcn.ctl_stop_deadline_set_command = {\x0A  op: \"stop-deadline-set\",\x0A  ? module: tstr .size (1..64),\x0A  ? instance: tstr .size (1..128),\x0A  ? deadline_ms: uint64,\x0A}\x0A\x0Alcn.ctl_register_declaration_command = {\x0A  op: \"register-declaration\",\x0A  declaration_cbor: bstr .size (1..4194304),\x0A}\x0A\x0Alcn.ctl_rc_command = {\x0A  op: \"rc\",\x0A  method: lcn.ctl_method,\x0A  params: bstr .size (0..33554432),\x0A  ? deadline_ms: uint32,\x0A}\x0A\x0Alcn.ctl_method = \"get_self\" / \"list_modules\" / \"list_routes\" / \"get_readiness\" /\x0A  \"get_execution_summary\" / \"get_permission_settings\" /\x0A  \"update_permission_settings\" / \"get_configuration_schema\" /\x0A  \"get_configuration_summary\" / \"get_configuration\" / \"update_configuration\" /\x0A  \"apply_configuration\" / \"create_module\" / \"start_module\" / \"stop_module\" /\x0A  \"recover_module\" / \"retire_module\" / \"shutdown_runtime\" /\x0A  \"list_remote_listeners\" / \"list_provider_exports\" / \"set_remote_listener\" /\x0A  \"set_provider_export\"\x0A\x0Alcn.ctl_reply = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  deployment: lcn.ctl_deployment,\x0A  outcome: lcn.ctl_outcome,\x0A}\x0A\x0Alcn.ctl_deployment = \"production\" / \"non-production\"\x0A\x0Alcn.ctl_outcome = lcn.ctl_ok / lcn.ctl_rc_error / lcn.ctl_refused\x0A\x0A; result: the Runtime Control response, or for daemon-info an\x0A; lcn.ctl_daemon_info value.\x0Alcn.ctl_ok = { status: \"ok\", ? result: bstr }\x0A\x0A; The shared error channel\'s values (INTERFACE \xC2\xA75.1, \xC2\xA75.2): the code, and\x0A; the message and detail the Runtime forwarded.\x0Alcn.ctl_rc_error = {\x0A  status: \"rc-error\",\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A  ? detail: bstr .size (0..4096),\x0A}\x0A\x0A; A frame or a command the module refuses; the connection is closed after it.\x0Alcn.ctl_refused = {\x0A  status: \"refused\",\x0A  reason: \"protocol\" / \"command\" / \"too-large\" / \"busy\" / \"closing\",\x0A  ? message: tstr,\x0A}\x0A\x0Alcn.ctl_daemon_info = {\x0A  version: tstr,\x0A  runtime_instance_id: tstr,\x0A  trust_revision: uint64,\x0A  started_at_ms: uint64,\x0A  socket: tstr,\x0A}\x0A\x0A; [G975] revision: view-pairs.cbor\'s. in_process (G972): the apps marked now,\x0A; whose views may open with no confined view host: each built-in app\x0A; ui_views.in_process names, and [G1050] each package of\x0A; ui_views.in_process_packages whose pair is usable, with a backend that runs\x0A; that package under that signer\'s key.\x0A; Each pair: socket, the absolute path its view binds; usable, whether its view\x0A; may start in this run (its input set), and reason when it may not;\x0A; configured, a built-in app\'s pair, stated by ui_views.builtin_apps (G984).\x0A; [G1034] A ready pair whose backend\'s package version is not installed is\x0A; not usable, and its reason says so; [G1050] so is one whose installed\x0A; package is not the one its backend runs (another manifest commitment or\x0A; signer, after a forced removal and a new install).\x0Alcn.ctl_view_pairs_result = {\x0A  revision: uint64,\x0A  in_process: [* tstr .size (1..128)],\x0A  pairs: [* lcn.ctl_view_pair],\x0A}\x0A\x0Alcn.ctl_view_pair = {\x0A  pair: tstr .size (8),\x0A  app: tstr .size (1..128),\x0A  ? backend: tstr .size (1..128),\x0A  ? view: tstr .size (1..128),\x0A  socket: tstr .size (1..1024),\x0A  state: \"creating\" / \"ready\" / \"removing\",\x0A  usable: bool,\x0A  ? reason: tstr .size (1..512),\x0A  ? configured: true,\x0A}\x0A\x0A; [G1034] Each installed version something would start from, by package\x0A; then version: pins, the modules whose durable package pins name it (read\x0A; whether or not this run replays them); instances, the Runtime\'s instances\x0A; whose retained selection it is, in any state (each can start again). Both\x0A; sorted. Never a partial answer: a pin or an instance that cannot be read\x0A; fails the command.\x0Alcn.ctl_held_packages_result = {\x0A  packages: [* lcn.ctl_held_package],\x0A}\x0A\x0Alcn.ctl_held_package = {\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A  pins: [* tstr .size (1..64)],\x0A  instances: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ctl_clear_pin_result = {\x0A  module: tstr .size (1..64),\x0A  cleared: bool,\x0A}\x0A\x0Alcn.ctl_revoke_auto_grants_result = {\x0A  revoked_grants: uint32,\x0A  instances: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ctl_host_stat_entry = {\x0A  pid: uint32,\x0A  ? instance: tstr .size (1..128),\x0A  ? module: tstr .size (1..64),\x0A  rss_bytes: uint64,\x0A  cpu_time_ms: uint64,\x0A}\x0A\x0Alcn.ctl_host_stats_result = {\x0A  daemon_pid: uint32,\x0A  hosts: [* lcn.ctl_host_stat_entry],\x0A}\x0A\x0Alcn.ctl_reload_trust_result = {\x0A  previous_revision: uint64,\x0A  revision: uint64,\x0A  anchors: uint32,\x0A}\x0A\x0Alcn.ctl_reload_catalog_result = {\x0A  storage: tstr .size (1..128),\x0A  object: bstr .size (1..4096),\x0A  digest: bstr .size 32,\x0A}\x0A\x0Alcn.ctl_reload_remote_trust_result = {\x0A  previous_revision: uint64,\x0A  revision: uint64,\x0A  anchors: uint32,\x0A  records: uint32,\x0A}\x0A\x0Alcn.ctl_configure_install_result = {\x0A  module: tstr .size (1..64),\x0A  ? host_program: tstr .size (1..64),\x0A  ? resource_folder: tstr .size (1..4096),\x0A  channels_set: uint32,\x0A  permissions_applied: bool,\x0A}\x0A\x0Alcn.ctl_clear_install_result = {\x0A  module: tstr .size (1..64),\x0A  cleared: bool,\x0A  permissions_revoked: uint32,\x0A}\x0A\x0Alcn.ctl_install_config_entry = {\x0A  module: tstr .size (1..64),\x0A  ? host_program: tstr .size (1..64),\x0A  ? resource_folder: tstr .size (1..4096),\x0A  host_channels: [* lcn.ctl_host_channel_spec],\x0A}\x0A\x0Alcn.ctl_install_config_result = {\x0A  revision: uint64,\x0A  entries: [* lcn.ctl_install_config_entry],\x0A}\x0A\x0Alcn.ctl_grant_provider_access_result = {\x0A  consumer: tstr .size (1..128),\x0A  provider: tstr .size (1..128),\x0A  grants: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ctl_admit_group_member_result = {\x0A  group: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  signer: bstr .size 48,\x0A  already_admitted: bool,\x0A  store_revision: uint64,\x0A  runtime_group_revision: uint64,\x0A  restart_required: bool,\x0A}\x0A\x0Alcn.ctl_remove_group_member_result = {\x0A  group: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  removed: bool,\x0A  store_revision: uint64,\x0A  runtime_group_revision: uint64,\x0A  stopped_instances: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ctl_stop_group_result = {\x0A  group: tstr .size (1..128),\x0A  stopped: [* tstr .size (1..128)],\x0A  forced: bool,\x0A  host_ended: bool,\x0A}\x0A\x0Alcn.ctl_host_groups_result = {\x0A  store_revision: uint64,\x0A  groups: [* lcn.ctl_host_group_info],\x0A}\x0A\x0Alcn.ctl_host_group_info = {\x0A  name: tstr .size (1..128),\x0A  ? program: tstr .size (1..64),\x0A  ? bootstrap_member: tstr .size (1..128),\x0A  allow_solo_fallback: bool,\x0A  allow_runtime_admission: bool,\x0A  recovery_mode: \"bootstrap-only\" / \"bootstrap-then-serial\" / \"bootstrap-then-all\" / \"disabled\",\x0A  definition_revision: uint64,\x0A  host_alive: bool,\x0A  host_generation: uint64,\x0A  ? host_pid: uint32,\x0A  exhausted: bool,\x0A  offline_members: uint32,\x0A  runtime_admissions: [* lcn.ctl_host_group_admission_info],\x0A  live_members: [* lcn.ctl_host_group_live_member],\x0A  quarantined: [* lcn.ctl_host_group_quarantine_info],\x0A}\x0A\x0Alcn.ctl_host_group_admission_info = {\x0A  module: tstr .size (1..64),\x0A  signer: bstr .size 48,\x0A  ? package: tstr .size (1..128),\x0A  ? version: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_host_group_live_member = {\x0A  instance: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  state: tstr .size (1..32),\x0A  realization_live: bool,\x0A  pending_force: bool,\x0A}\x0A\x0Alcn.ctl_host_group_quarantine_info = {\x0A  instance: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  crashes_attributed: uint32,\x0A  quarantined_at_ms: uint64,\x0A  reason: tstr .size (1..512),\x0A}\x0A\x0Alcn.ctl_clear_group_quarantine_result = {\x0A  group: tstr .size (1..128),\x0A  cleared: uint32,\x0A  exhausted_reset: bool,\x0A}\x0A\x0Alcn.ctl_policy_show_result = {\x0A  kind: \"allow-all\" / \"capability-authority\",\x0A  ? source: tstr .size (1..128),\x0A  ? policy_revision: uint64,\x0A  ? decision_validity_ms: uint64,\x0A  ? remote_use_decision_ttl_ms: uint64,\x0A  rules_cbor: bstr,\x0A}\x0A\x0Alcn.ctl_policy_revision_result = {\x0A  policy_revision: uint64,\x0A}\x0A\x0Alcn.ctl_policy_mutate_result = {\x0A  previous_revision: uint64,\x0A  policy_revision: uint64,\x0A  rules: uint32,\x0A}\x0A\x0Alcn.ctl_open_admission_status_result = {\x0A  enabled: bool,\x0A}\x0A\x0Alcn.ctl_trust_show_result = {\x0A  trust_cbor: bstr,\x0A}\x0A\x0Alcn.ctl_facade_ls_result = {\x0A  facades_cbor: bstr,\x0A}\x0A\x0Alcn.ctl_facade_mutate_result = {\x0A  provider: tstr .size (1..128),\x0A  count: uint32,\x0A}\x0A\x0Alcn.ctl_remote_node_ls_result = {\x0A  nodes_cbor: bstr,\x0A}\x0A\x0Alcn.ctl_remote_node_mutate_result = {\x0A  name: tstr .size (1..63),\x0A  count: uint32,\x0A  live_pushed: bool,\x0A}\x0A\x0Alcn.ctl_group_mutate_result = {\x0A  group: tstr .size (1..128),\x0A  runtime_group_revision: uint64,\x0A  restart_required: bool,\x0A}\x0A\x0Alcn.ctl_orchestration_result = {\x0A  orchestration_cbor: bstr,\x0A}\x0A\x0Alcn.ctl_count_result = {\x0A  count: uint32,\x0A}\x0A"
+  primaryDocument = "; logos-core-nim.ctl.v1: the protocol between the logosctl shell and the\x0A; logosctl instance\'s socket (Tier 4b step 4b-6; DECISIONS G296; BOOTSTRAP\x0A; l.389-395). BOOTSTRAP assigns no interoperable encoding, so this one is the\x0A; implementation\'s own; docs/DAEMON.md \xC2\xA77 documents it.\x0A;\x0A; A frame is a 4-byte big-endian length, then one Logos deterministic-CBOR\x0A; value of at most 33554432 bytes. One connection carries any number of\x0A; request and response pairs, in sequence: an lcn.ctl_message from the shell,\x0A; then an lcn.ctl_reply from the module. (Names ending in _request or\x0A; _response are callable rules, INTERFACE \xC2\xA71.3, so these are not.)\x0A\x0Alcn.ctl_message = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  command: lcn.ctl_command,\x0A}\x0A\x0A; daemon-info: the presentation logosd handed to the module, and the Runtime\'s\x0A; id. rc: one Runtime Control call by the logosctl instance, with these\x0A; request bytes; the response bytes come back verbatim. set-package-pin:\x0A; records a durable runtime package pin before a subsequent create_module\x0A; (Step 5-8; RUNTIME l.3483-3490). clear-package-pin / revoke-auto-grants:\x0A; uninstall cleanup for runtime package pins and Option 2 protected grants\x0A; (G979; CAP-0155). host-stats: OS PID, RSS and CPU time of live supervised\x0A; logos-module-host children. reload-package-trust / reload-package-catalog:\x0A; owner-only online refresh of package_manager\'s protected input via\x0A; SideTable.replaceProtected while leaving sibling modules running (G965,\x0A; G966; the owner\'s O-BC1). held-packages: the installed versions a durable\x0A; package pin or an instance\'s retained selection names (G1034).\x0Alcn.ctl_command =\x0A  lcn.ctl_info_command /\x0A  lcn.ctl_rc_command /\x0A  lcn.ctl_pin_command /\x0A  lcn.ctl_clear_pin_command /\x0A  lcn.ctl_revoke_auto_grants_command /\x0A  lcn.ctl_host_stats_command /\x0A  lcn.ctl_view_pairs_command /\x0A  lcn.ctl_held_packages_command /\x0A  lcn.ctl_reload_trust_command /\x0A  lcn.ctl_reload_catalog_command /\x0A  lcn.ctl_reload_remote_trust_command /\x0A  lcn.ctl_configure_install_command /\x0A  lcn.ctl_clear_install_command /\x0A  lcn.ctl_install_config_command /\x0A  lcn.ctl_grant_provider_access_command /\x0A  lcn.ctl_admit_group_member_command /\x0A  lcn.ctl_remove_group_member_command /\x0A  lcn.ctl_stop_group_command /\x0A  lcn.ctl_host_groups_command /\x0A  lcn.ctl_clear_group_quarantine_command /\x0A  lcn.ctl_policy_show_command /\x0A  lcn.ctl_policy_revision_command /\x0A  lcn.ctl_policy_replace_command /\x0A  lcn.ctl_policy_add_rule_command /\x0A  lcn.ctl_policy_remove_rule_command /\x0A  lcn.ctl_set_listener_command /\x0A  lcn.ctl_set_export_command /\x0A  lcn.ctl_set_open_admission_command /\x0A  lcn.ctl_open_admission_status_command /\x0A  lcn.ctl_remote_trust_show_command /\x0A  lcn.ctl_package_trust_show_command /\x0A  lcn.ctl_facade_ls_command /\x0A  lcn.ctl_facade_add_command /\x0A  lcn.ctl_facade_remove_command /\x0A  lcn.ctl_remote_node_ls_command /\x0A  lcn.ctl_remote_node_add_command /\x0A  lcn.ctl_remote_node_remove_command /\x0A  lcn.ctl_group_create_command /\x0A  lcn.ctl_group_delete_command /\x0A  lcn.ctl_group_set_controls_command /\x0A  lcn.ctl_group_set_recovery_command /\x0A  lcn.ctl_orchestration_show_command /\x0A  lcn.ctl_orchestration_update_command /\x0A  lcn.ctl_routing_set_command /\x0A  lcn.ctl_ordering_set_command /\x0A  lcn.ctl_stop_deadline_set_command /\x0A  lcn.ctl_register_declaration_command\x0A\x0Alcn.ctl_info_command = { op: \"daemon-info\" }\x0A\x0A; [G967 on; plan \xC2\xA72.6; G1139] expected_manifest_root: the value_root of the\x0A; manifest commitment the owner approved (inspect_package\'s manifest_commitment).\x0A; With it, a create_module of this module whose verified handoff carries another\x0A; commitment is refused: logosd retires the instance it made and issues none of\x0A; its automatic grants. placement: \"process\" (default when absent) or \"sandbox\".\x0Alcn.ctl_pin_command = {\x0A  op: \"set-package-pin\",\x0A  module: tstr .size (1..64),\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A  ? placement: \"process\" / \"sandbox\",\x0A  ? expected_manifest_root: bstr .size 32,\x0A}\x0A\x0Alcn.ctl_clear_pin_command = {\x0A  op: \"clear-package-pin\",\x0A  module: tstr .size (1..64),\x0A}\x0A\x0Alcn.ctl_revoke_auto_grants_command = {\x0A  op: \"revoke-auto-grants\",\x0A  ? instance: tstr .size (1..128),\x0A  ? package: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_host_stats_command = { op: \"host-stats\" }\x0A\x0A; [G975] The UI apps\' view pairs (state/view-pairs.cbor) as this run sees them:\x0A; what the shell needs to open an app\'s view, and nothing a client chooses.\x0Alcn.ctl_view_pairs_command = { op: \"view-pairs\" }\x0A\x0A; [G1034; Fable, basecamp-app-upgrade.md, \"The logosctl refusal\"] What\x0A; `logosctl package remove|update` refuses to take away unless told to.\x0Alcn.ctl_held_packages_command = { op: \"held-packages\" }\x0A\x0Alcn.ctl_reload_trust_command = {\x0A  op: \"reload-package-trust\",\x0A  trust_cbor: bstr .size (1..1048576),\x0A}\x0A\x0Alcn.ctl_reload_catalog_command = {\x0A  op: \"reload-package-catalog\",\x0A  storage: tstr .size (1..128),\x0A  object: bstr .size (1..4096),\x0A  digest: bstr .size 32,\x0A}\x0A\x0A; [SPEC TRANSPORT \xC2\xA78.4; RUNTIME \xC2\xA79.3.7; D33] Owner-only online remote trust\x0A; update: validates `trust_cbor` (`logos-core-nim.remote-trust.v2`) against the\x0A; session\'s continuity mark, commits the new file and mark durably, and pushes\x0A; the updated snapshot to live listeners/targets via `runtimeUpdateRemoteTrust`.\x0Alcn.ctl_reload_remote_trust_command = {\x0A  op: \"reload-remote-trust\",\x0A  trust_cbor: bstr .size (1..16777216),\x0A}\x0A\x0A; Generic per-module install binding operations (D1): ordered host-program,\x0A; server-derived resource folder, host channels, and approved permissions.\x0Alcn.ctl_configure_install_command = {\x0A  op: \"configure-module-install\",\x0A  module: tstr .size (1..64),\x0A  ? instance: tstr .size (1..128),\x0A  ? host_program: tstr .size (1..64),\x0A  ? resource: lcn.ctl_resource_binding,\x0A  ? host_channels: [* lcn.ctl_host_channel_spec],\x0A  ? permissions: [* lcn.ctl_permission_setting],\x0A}\x0A\x0Alcn.ctl_resource_binding = {\x0A  subdir: tstr .size (1..512),\x0A  ? config_field: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_host_channel_spec = {\x0A  name: tstr .size (1..64),\x0A  target_module: tstr .size (1..64),\x0A  ? target_instance: tstr .size (1..128),\x0A  ? require_display: bool,\x0A}\x0A\x0Alcn.ctl_permission_setting = {\x0A  permission: tstr .size (1..128),\x0A  constraints: bstr .size (1..1048576),\x0A}\x0A\x0Alcn.ctl_clear_install_command = {\x0A  op: \"clear-module-install\",\x0A  module: tstr .size (1..64),\x0A  ? instance: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_install_config_command = {\x0A  op: \"module-install-config\",\x0A  ? module: tstr .size (1..64),\x0A}\x0A\x0A; [IMPL; SPEC CA \xC2\xA78.1 l.688] Owner-authenticated protected grant from one\x0A; package-backed instance (`consumer`) to another (`provider`), with contract\x0A; commitments derived strictly from `provider`\'s verified handoff. `actions`\x0A; defaults to all five read/route/call/subscribe actions and never includes\x0A; `publish-event`; when present, `actions` and `contracts` must be non-empty.\x0Alcn.ctl_grant_provider_action =\x0A  \"discover\" / \"establish-route\" / \"renew-route\" / \"call\" / \"subscribe-event\"\x0A\x0Alcn.ctl_grant_provider_access_command = {\x0A  op: \"grant-provider-access\",\x0A  consumer: tstr .size (1..128),\x0A  provider: tstr .size (1..128),\x0A  ? actions: [* lcn.ctl_grant_provider_action],\x0A  ? describe_provider: bool,\x0A  ? contracts: [* bstr .size 32],\x0A}\x0A\x0A; Generic host-group runtime admission, teardown, status, and quarantine commands (D2; G1243, G1244, G1246).\x0Alcn.ctl_admit_group_member_command = {\x0A  op: \"admit-group-member\",\x0A  group: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  signer: bstr .size 48,\x0A  ? instance: tstr .size (1..128),\x0A  ? expected_manifest_root: bstr .size 32,\x0A}\x0A\x0Alcn.ctl_remove_group_member_command = {\x0A  op: \"remove-group-member\",\x0A  group: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  ? signer: bstr .size 48,\x0A  ? stop_removed: bool,\x0A}\x0A\x0Alcn.ctl_stop_group_command = {\x0A  op: \"stop-group\",\x0A  group: tstr .size (1..128),\x0A  ? force: bool,\x0A  ? deadline_ms: uint32,\x0A}\x0A\x0Alcn.ctl_host_groups_command = {\x0A  op: \"host-groups\",\x0A  ? group: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_clear_group_quarantine_command = {\x0A  op: \"clear-group-quarantine\",\x0A  group: tstr .size (1..128),\x0A  ? instance: tstr .size (1..128),\x0A}\x0A\x0A; Live Capability Authority policy management (Phase 2; SPEC CA \xC2\xA78).\x0A; All mutators operate strictly on operator policy rules and always recompose\x0A; mandatory system rules S1-S22 + deny guards before validating, persisting\x0A; atomically under the daemon-config BLAKE3 conflict guard, and calling\x0A; runtimeReplacePolicy.\x0Alcn.ctl_policy_show_command = { op: \"policy-show\" }\x0A\x0Alcn.ctl_policy_revision_command = { op: \"policy-revision\" }\x0A\x0Alcn.ctl_policy_replace_command = {\x0A  op: \"policy-replace\",\x0A  rules_cbor: bstr .size (1..16777216),\x0A  ? decision_validity_ms: uint64,\x0A  ? remote_use_decision_ttl_ms: uint64,\x0A  ? clear_decision_validity: bool,\x0A  ? clear_remote_use_ttl: bool,\x0A}\x0A\x0Alcn.ctl_policy_add_rule_command = {\x0A  op: \"policy-add-rule\",\x0A  rule_cbor: bstr .size (1..1048576),\x0A}\x0A\x0Alcn.ctl_policy_remove_rule_command = {\x0A  op: \"policy-remove-rule\",\x0A  ? index: uint32,\x0A  ? rule_cbor: bstr .size (1..1048576),\x0A}\x0A\x0A; [RDC-D1, RDC-F2] One remote listener or provider export, in one command:\x0A; logosd decides whether the change needs an operator rule (docs/DAEMON.md,\x0A; \"Open Admission\"), calls Runtime Control as the logosctl instance, and with\x0A; persist then writes the record into daemon-config.cbor.\x0A; address_cbor: one logos.runtime.remote_listener_address.\x0A; runtime_control_enabled absent keeps the value the listener has, and is off\x0A; for a new one. record_cbor: one\x0A; logos.runtime_control.provider_export_record.\x0Alcn.ctl_set_listener_command = {\x0A  op: \"set-listener\",\x0A  address_cbor: bstr .size (1..4096),\x0A  enabled: bool,\x0A  ? runtime_control_enabled: bool,\x0A  persist: bool,\x0A}\x0A\x0Alcn.ctl_set_export_command = {\x0A  op: \"set-export\",\x0A  record_cbor: bstr .size (1..65536),\x0A  persist: bool,\x0A}\x0A\x0A; [SPEC RUNTIME \xC2\xA79.3.9 l.2901-2904] The Runtime-wide Open Admission switch, live\x0A; and stored in daemon-config.cbor (remote.open_admission). Turning it on needs\x0A; the operator rule that enabling an Open Admission listener needs.\x0Alcn.ctl_set_open_admission_command = {\x0A  op: \"set-open-admission\",\x0A  enabled: bool,\x0A}\x0A\x0Alcn.ctl_open_admission_status_command = { op: \"open-admission-status\" }\x0A\x0A; Live trust state reads for auto-online logosctl mutators.\x0Alcn.ctl_remote_trust_show_command = { op: \"remote-trust-show\" }\x0A\x0Alcn.ctl_package_trust_show_command = { op: \"package-trust-show\" }\x0A\x0A; [SPEC RUNTIME \xC2\xA79.3.10; RDC-F5] Live remote-module facades.\x0Alcn.ctl_facade_ls_command = { op: \"facade-ls\" }\x0A\x0Alcn.ctl_facade_add_command = {\x0A  op: \"facade-add\",\x0A  facade_cbor: bstr .size (1..65536),\x0A}\x0A\x0Alcn.ctl_facade_remove_command = {\x0A  op: \"facade-remove\",\x0A  provider: tstr .size (1..128),\x0A}\x0A\x0A; Live lcn_call remote client nodes (persisted to daemon-config.cbor and\x0A; pushed live to lcn_call without weakening S8).\x0Alcn.ctl_remote_node_ls_command = { op: \"remote-node-ls\" }\x0A\x0Alcn.ctl_remote_node_add_command = {\x0A  op: \"remote-node-add\",\x0A  node_cbor: bstr .size (1..65536),\x0A}\x0A\x0Alcn.ctl_remote_node_remove_command = {\x0A  op: \"remote-node-remove\",\x0A  name: tstr .size (1..63),\x0A}\x0A\x0A; [AMEND RUNTIME \xC2\xA75.3; AMEND LOADER \xC2\xA76.1; RDC-F5] Live host group lifecycle.\x0Alcn.ctl_group_create_command = {\x0A  op: \"group-create\",\x0A  group_cbor: bstr .size (1..1048576),\x0A}\x0A\x0Alcn.ctl_group_delete_command = {\x0A  op: \"group-delete\",\x0A  group: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_group_set_controls_command = {\x0A  op: \"group-set-controls\",\x0A  group: tstr .size (1..128),\x0A  controls: [* lcn.ctl_permission_setting],\x0A}\x0A\x0Alcn.ctl_group_set_recovery_command = {\x0A  op: \"group-set-recovery\",\x0A  group: tstr .size (1..128),\x0A  recovery_cbor: bstr .size (1..65536),\x0A}\x0A\x0A; [RDC-F5] Live orchestration settings update (keeps S5 raw RC denial intact).\x0Alcn.ctl_orchestration_show_command = { op: \"orchestration-show\" }\x0A\x0Alcn.ctl_orchestration_update_command = {\x0A  op: \"orchestration-update\",\x0A  orchestration_cbor: bstr .size (1..1048576),\x0A}\x0A\x0A; [RDC-F5] Live routing, ordering, stop deadlines, and declaration registration.\x0Alcn.ctl_routing_set_command = {\x0A  op: \"routing-set\",\x0A  routing_cbor: bstr .size (1..1048576),\x0A}\x0A\x0Alcn.ctl_ordering_set_command = {\x0A  op: \"ordering-set\",\x0A  ordering_cbor: bstr .size (1..1048576),\x0A}\x0A\x0Alcn.ctl_stop_deadline_set_command = {\x0A  op: \"stop-deadline-set\",\x0A  ? module: tstr .size (1..64),\x0A  ? instance: tstr .size (1..128),\x0A  ? deadline_ms: uint64,\x0A}\x0A\x0Alcn.ctl_register_declaration_command = {\x0A  op: \"register-declaration\",\x0A  declaration_cbor: bstr .size (1..4194304),\x0A}\x0A\x0Alcn.ctl_rc_command = {\x0A  op: \"rc\",\x0A  method: lcn.ctl_method,\x0A  params: bstr .size (0..33554432),\x0A  ? deadline_ms: uint32,\x0A}\x0A\x0Alcn.ctl_method = \"get_self\" / \"list_modules\" / \"list_routes\" / \"get_readiness\" /\x0A  \"get_execution_summary\" / \"get_permission_settings\" /\x0A  \"update_permission_settings\" / \"get_configuration_schema\" /\x0A  \"get_configuration_summary\" / \"get_configuration\" / \"update_configuration\" /\x0A  \"apply_configuration\" / \"create_module\" / \"start_module\" / \"stop_module\" /\x0A  \"recover_module\" / \"retire_module\" / \"shutdown_runtime\" /\x0A  \"list_remote_listeners\" / \"list_provider_exports\" / \"set_remote_listener\" /\x0A  \"set_provider_export\"\x0A\x0Alcn.ctl_reply = {\x0A  protocol: \"logos-core-nim.ctl.v1\",\x0A  deployment: lcn.ctl_deployment,\x0A  outcome: lcn.ctl_outcome,\x0A}\x0A\x0Alcn.ctl_deployment = \"production\" / \"non-production\"\x0A\x0Alcn.ctl_outcome = lcn.ctl_ok / lcn.ctl_rc_error / lcn.ctl_refused\x0A\x0A; result: the Runtime Control response, or for daemon-info an\x0A; lcn.ctl_daemon_info value.\x0Alcn.ctl_ok = { status: \"ok\", ? result: bstr }\x0A\x0A; The shared error channel\'s values (INTERFACE \xC2\xA75.1, \xC2\xA75.2): the code, and\x0A; the message and detail the Runtime forwarded.\x0Alcn.ctl_rc_error = {\x0A  status: \"rc-error\",\x0A  code: uint8,\x0A  ? message: tstr .size (0..512),\x0A  ? detail: bstr .size (0..4096),\x0A}\x0A\x0A; A frame or a command the module refuses; the connection is closed after it.\x0Alcn.ctl_refused = {\x0A  status: \"refused\",\x0A  reason: \"protocol\" / \"command\" / \"too-large\" / \"busy\" / \"closing\",\x0A  ? message: tstr,\x0A}\x0A\x0Alcn.ctl_daemon_info = {\x0A  version: tstr,\x0A  runtime_instance_id: tstr,\x0A  trust_revision: uint64,\x0A  started_at_ms: uint64,\x0A  socket: tstr,\x0A}\x0A\x0A; [G975] revision: view-pairs.cbor\'s. in_process (G972): the apps marked now,\x0A; whose views may open with no confined view host: each built-in app\x0A; ui_views.in_process names, and [G1050] each package of\x0A; ui_views.in_process_packages whose pair is usable, with a backend that runs\x0A; that package under that signer\'s key.\x0A; Each pair: socket, the absolute path its view binds; usable, whether its view\x0A; may start in this run (its input set), and reason when it may not;\x0A; configured, a built-in app\'s pair, stated by ui_views.builtin_apps (G984).\x0A; [G1034] A ready pair whose backend\'s package version is not installed is\x0A; not usable, and its reason says so; [G1050] so is one whose installed\x0A; package is not the one its backend runs (another manifest commitment or\x0A; signer, after a forced removal and a new install).\x0Alcn.ctl_view_pairs_result = {\x0A  revision: uint64,\x0A  in_process: [* tstr .size (1..128)],\x0A  pairs: [* lcn.ctl_view_pair],\x0A}\x0A\x0Alcn.ctl_view_pair = {\x0A  pair: tstr .size (8),\x0A  app: tstr .size (1..128),\x0A  ? backend: tstr .size (1..128),\x0A  ? view: tstr .size (1..128),\x0A  socket: tstr .size (1..1024),\x0A  state: \"creating\" / \"ready\" / \"removing\",\x0A  usable: bool,\x0A  ? reason: tstr .size (1..512),\x0A  ? configured: true,\x0A}\x0A\x0A; [G1034] Each installed version something would start from, by package\x0A; then version: pins, the modules whose durable package pins name it (read\x0A; whether or not this run replays them); instances, the Runtime\'s instances\x0A; whose retained selection it is, in any state (each can start again). Both\x0A; sorted. Never a partial answer: a pin or an instance that cannot be read\x0A; fails the command.\x0Alcn.ctl_held_packages_result = {\x0A  packages: [* lcn.ctl_held_package],\x0A}\x0A\x0Alcn.ctl_held_package = {\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A  pins: [* tstr .size (1..64)],\x0A  instances: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ctl_clear_pin_result = {\x0A  module: tstr .size (1..64),\x0A  cleared: bool,\x0A}\x0A\x0Alcn.ctl_revoke_auto_grants_result = {\x0A  revoked_grants: uint32,\x0A  instances: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ctl_host_stat_entry = {\x0A  pid: uint32,\x0A  ? instance: tstr .size (1..128),\x0A  ? module: tstr .size (1..64),\x0A  rss_bytes: uint64,\x0A  cpu_time_ms: uint64,\x0A}\x0A\x0Alcn.ctl_host_stats_result = {\x0A  daemon_pid: uint32,\x0A  hosts: [* lcn.ctl_host_stat_entry],\x0A}\x0A\x0Alcn.ctl_reload_trust_result = {\x0A  previous_revision: uint64,\x0A  revision: uint64,\x0A  anchors: uint32,\x0A}\x0A\x0Alcn.ctl_reload_catalog_result = {\x0A  storage: tstr .size (1..128),\x0A  object: bstr .size (1..4096),\x0A  digest: bstr .size 32,\x0A}\x0A\x0Alcn.ctl_reload_remote_trust_result = {\x0A  previous_revision: uint64,\x0A  revision: uint64,\x0A  anchors: uint32,\x0A  records: uint32,\x0A}\x0A\x0Alcn.ctl_configure_install_result = {\x0A  module: tstr .size (1..64),\x0A  ? host_program: tstr .size (1..64),\x0A  ? resource_folder: tstr .size (1..4096),\x0A  channels_set: uint32,\x0A  permissions_applied: bool,\x0A}\x0A\x0Alcn.ctl_clear_install_result = {\x0A  module: tstr .size (1..64),\x0A  cleared: bool,\x0A  permissions_revoked: uint32,\x0A}\x0A\x0Alcn.ctl_install_config_entry = {\x0A  module: tstr .size (1..64),\x0A  ? host_program: tstr .size (1..64),\x0A  ? resource_folder: tstr .size (1..4096),\x0A  host_channels: [* lcn.ctl_host_channel_spec],\x0A}\x0A\x0Alcn.ctl_install_config_result = {\x0A  revision: uint64,\x0A  entries: [* lcn.ctl_install_config_entry],\x0A}\x0A\x0Alcn.ctl_grant_provider_access_result = {\x0A  consumer: tstr .size (1..128),\x0A  provider: tstr .size (1..128),\x0A  grants: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ctl_admit_group_member_result = {\x0A  group: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  signer: bstr .size 48,\x0A  already_admitted: bool,\x0A  store_revision: uint64,\x0A  runtime_group_revision: uint64,\x0A  restart_required: bool,\x0A}\x0A\x0Alcn.ctl_remove_group_member_result = {\x0A  group: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  removed: bool,\x0A  store_revision: uint64,\x0A  runtime_group_revision: uint64,\x0A  stopped_instances: [* tstr .size (1..128)],\x0A}\x0A\x0Alcn.ctl_stop_group_result = {\x0A  group: tstr .size (1..128),\x0A  stopped: [* tstr .size (1..128)],\x0A  forced: bool,\x0A  host_ended: bool,\x0A}\x0A\x0Alcn.ctl_host_groups_result = {\x0A  store_revision: uint64,\x0A  groups: [* lcn.ctl_host_group_info],\x0A}\x0A\x0Alcn.ctl_host_group_info = {\x0A  name: tstr .size (1..128),\x0A  ? program: tstr .size (1..64),\x0A  ? bootstrap_member: tstr .size (1..128),\x0A  allow_solo_fallback: bool,\x0A  allow_runtime_admission: bool,\x0A  recovery_mode: \"bootstrap-only\" / \"bootstrap-then-serial\" / \"bootstrap-then-all\" / \"disabled\",\x0A  definition_revision: uint64,\x0A  host_alive: bool,\x0A  host_generation: uint64,\x0A  ? host_pid: uint32,\x0A  exhausted: bool,\x0A  offline_members: uint32,\x0A  runtime_admissions: [* lcn.ctl_host_group_admission_info],\x0A  live_members: [* lcn.ctl_host_group_live_member],\x0A  quarantined: [* lcn.ctl_host_group_quarantine_info],\x0A}\x0A\x0Alcn.ctl_host_group_admission_info = {\x0A  module: tstr .size (1..64),\x0A  signer: bstr .size 48,\x0A  ? package: tstr .size (1..128),\x0A  ? version: tstr .size (1..128),\x0A}\x0A\x0Alcn.ctl_host_group_live_member = {\x0A  instance: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  state: tstr .size (1..32),\x0A  realization_live: bool,\x0A  pending_force: bool,\x0A}\x0A\x0Alcn.ctl_host_group_quarantine_info = {\x0A  instance: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  crashes_attributed: uint32,\x0A  quarantined_at_ms: uint64,\x0A  reason: tstr .size (1..512),\x0A}\x0A\x0Alcn.ctl_clear_group_quarantine_result = {\x0A  group: tstr .size (1..128),\x0A  cleared: uint32,\x0A  exhausted_reset: bool,\x0A}\x0A\x0Alcn.ctl_policy_show_result = {\x0A  kind: \"allow-all\" / \"capability-authority\",\x0A  ? source: tstr .size (1..128),\x0A  ? policy_revision: uint64,\x0A  ? decision_validity_ms: uint64,\x0A  ? remote_use_decision_ttl_ms: uint64,\x0A  rules_cbor: bstr,\x0A}\x0A\x0Alcn.ctl_policy_revision_result = {\x0A  policy_revision: uint64,\x0A}\x0A\x0Alcn.ctl_policy_mutate_result = {\x0A  previous_revision: uint64,\x0A  policy_revision: uint64,\x0A  rules: uint32,\x0A}\x0A\x0A; enabled: the switch now. next_start: what the next start sets it to.\x0Alcn.ctl_open_admission_status_result = {\x0A  enabled: bool,\x0A  next_start: bool,\x0A}\x0A\x0A; response_cbor: Runtime Control\'s answer, verbatim. persisted: the record is\x0A; in daemon-config.cbor.\x0Alcn.ctl_set_exposure_result = {\x0A  response_cbor: bstr .size (1..65536),\x0A  persisted: bool,\x0A}\x0A\x0Alcn.ctl_trust_show_result = {\x0A  trust_cbor: bstr,\x0A}\x0A\x0Alcn.ctl_facade_ls_result = {\x0A  facades_cbor: bstr,\x0A}\x0A\x0Alcn.ctl_facade_mutate_result = {\x0A  provider: tstr .size (1..128),\x0A  count: uint32,\x0A}\x0A\x0Alcn.ctl_remote_node_ls_result = {\x0A  nodes_cbor: bstr,\x0A}\x0A\x0Alcn.ctl_remote_node_mutate_result = {\x0A  name: tstr .size (1..63),\x0A  count: uint32,\x0A  live_pushed: bool,\x0A}\x0A\x0Alcn.ctl_group_mutate_result = {\x0A  group: tstr .size (1..128),\x0A  runtime_group_revision: uint64,\x0A  restart_required: bool,\x0A}\x0A\x0Alcn.ctl_orchestration_result = {\x0A  orchestration_cbor: bstr,\x0A}\x0A\x0Alcn.ctl_count_result = {\x0A  count: uint32,\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -100,8 +100,6 @@ type
     lcn_Ctl_orchestration_update_command
     lcn_Ctl_ordering_set_command
     lcn_Ctl_package_trust_show_command
-    lcn_Ctl_persist_remote_export_command
-    lcn_Ctl_persist_remote_listener_command
     lcn_Ctl_pin_command
     lcn_Ctl_policy_add_rule_command
     lcn_Ctl_policy_remove_rule_command
@@ -120,6 +118,8 @@ type
     lcn_Ctl_remove_group_member_command
     lcn_Ctl_revoke_auto_grants_command
     lcn_Ctl_routing_set_command
+    lcn_Ctl_set_export_command
+    lcn_Ctl_set_listener_command
     lcn_Ctl_set_open_admission_command
     lcn_Ctl_stop_deadline_set_command
     lcn_Ctl_stop_group_command
@@ -173,10 +173,6 @@ type
       arm_lcn_Ctl_ordering_set_command*: LcnCtlOrderingSetCommand
     of LcnCtlCommandKind.lcn_Ctl_package_trust_show_command:
       arm_lcn_Ctl_package_trust_show_command*: LcnCtlPackageTrustShowCommand
-    of LcnCtlCommandKind.lcn_Ctl_persist_remote_export_command:
-      arm_lcn_Ctl_persist_remote_export_command*: LcnCtlPersistRemoteExportCommand
-    of LcnCtlCommandKind.lcn_Ctl_persist_remote_listener_command:
-      arm_lcn_Ctl_persist_remote_listener_command*: LcnCtlPersistRemoteListenerCommand
     of LcnCtlCommandKind.lcn_Ctl_pin_command:
       arm_lcn_Ctl_pin_command*: LcnCtlPinCommand
     of LcnCtlCommandKind.lcn_Ctl_policy_add_rule_command:
@@ -213,6 +209,10 @@ type
       arm_lcn_Ctl_revoke_auto_grants_command*: LcnCtlRevokeAutoGrantsCommand
     of LcnCtlCommandKind.lcn_Ctl_routing_set_command:
       arm_lcn_Ctl_routing_set_command*: LcnCtlRoutingSetCommand
+    of LcnCtlCommandKind.lcn_Ctl_set_export_command:
+      arm_lcn_Ctl_set_export_command*: LcnCtlSetExportCommand
+    of LcnCtlCommandKind.lcn_Ctl_set_listener_command:
+      arm_lcn_Ctl_set_listener_command*: LcnCtlSetListenerCommand
     of LcnCtlCommandKind.lcn_Ctl_set_open_admission_command:
       arm_lcn_Ctl_set_open_admission_command*: LcnCtlSetOpenAdmissionCommand
     of LcnCtlCommandKind.lcn_Ctl_stop_deadline_set_command:
@@ -528,6 +528,7 @@ type
 
   LcnCtlOpenAdmissionStatusResult* = object
     enabled*: bool
+    next_start*: bool
 
   LcnCtlOrchestrationResult* = object
     orchestration_cbor*: seq[byte]
@@ -563,14 +564,6 @@ type
   LcnCtlPermissionSetting* = object
     constraints*: seq[byte]
     permission*: string
-
-  LcnCtlPersistRemoteExportCommand* = object
-    op*: string = "persist-remote-export"
-    record_cbor*: seq[byte]
-
-  LcnCtlPersistRemoteListenerCommand* = object
-    op*: string = "persist-remote-listener"
-    record_cbor*: seq[byte]
 
   LcnCtlPinCommandPlacementChoiceKind* {.pure.} = enum
     Process
@@ -770,6 +763,22 @@ type
   LcnCtlRoutingSetCommand* = object
     op*: string = "routing-set"
     routing_cbor*: seq[byte]
+
+  LcnCtlSetExportCommand* = object
+    op*: string = "set-export"
+    persist*: bool
+    record_cbor*: seq[byte]
+
+  LcnCtlSetExposureResult* = object
+    persisted*: bool
+    response_cbor*: seq[byte]
+
+  LcnCtlSetListenerCommand* = object
+    address_cbor*: seq[byte]
+    enabled*: bool
+    op*: string = "set-listener"
+    persist*: bool
+    runtime_control_enabled*: Opt[bool]
 
   LcnCtlSetOpenAdmissionCommand* = object
     enabled*: bool
@@ -1057,14 +1066,6 @@ proc toCbor*(x: LcnCtlPermissionSetting): CborValue
 proc fromChecked*(T: type LcnCtlPermissionSetting, v: CborValue): LcnCtlPermissionSetting
 proc stepEncLcnCtlPermissionSetting*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnCtlPermissionSetting*(w: var DecWork, v: CborValue, dst: pointer)
-proc toCbor*(x: LcnCtlPersistRemoteExportCommand): CborValue
-proc fromChecked*(T: type LcnCtlPersistRemoteExportCommand, v: CborValue): LcnCtlPersistRemoteExportCommand
-proc stepEncLcnCtlPersistRemoteExportCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
-proc stepDecLcnCtlPersistRemoteExportCommand*(w: var DecWork, v: CborValue, dst: pointer)
-proc toCbor*(x: LcnCtlPersistRemoteListenerCommand): CborValue
-proc fromChecked*(T: type LcnCtlPersistRemoteListenerCommand, v: CborValue): LcnCtlPersistRemoteListenerCommand
-proc stepEncLcnCtlPersistRemoteListenerCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
-proc stepDecLcnCtlPersistRemoteListenerCommand*(w: var DecWork, v: CborValue, dst: pointer)
 proc toCbor*(x: LcnCtlPinCommand): CborValue
 proc fromChecked*(T: type LcnCtlPinCommand, v: CborValue): LcnCtlPinCommand
 proc toCbor*(x: LcnCtlPinCommandPlacementChoice): CborValue
@@ -1205,6 +1206,18 @@ proc toCbor*(x: LcnCtlRoutingSetCommand): CborValue
 proc fromChecked*(T: type LcnCtlRoutingSetCommand, v: CborValue): LcnCtlRoutingSetCommand
 proc stepEncLcnCtlRoutingSetCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
 proc stepDecLcnCtlRoutingSetCommand*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnCtlSetExportCommand): CborValue
+proc fromChecked*(T: type LcnCtlSetExportCommand, v: CborValue): LcnCtlSetExportCommand
+proc stepEncLcnCtlSetExportCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCtlSetExportCommand*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnCtlSetExposureResult): CborValue
+proc fromChecked*(T: type LcnCtlSetExposureResult, v: CborValue): LcnCtlSetExposureResult
+proc stepEncLcnCtlSetExposureResult*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCtlSetExposureResult*(w: var DecWork, v: CborValue, dst: pointer)
+proc toCbor*(x: LcnCtlSetListenerCommand): CborValue
+proc fromChecked*(T: type LcnCtlSetListenerCommand, v: CborValue): LcnCtlSetListenerCommand
+proc stepEncLcnCtlSetListenerCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
+proc stepDecLcnCtlSetListenerCommand*(w: var DecWork, v: CborValue, dst: pointer)
 proc toCbor*(x: LcnCtlSetOpenAdmissionCommand): CborValue
 proc fromChecked*(T: type LcnCtlSetOpenAdmissionCommand, v: CborValue): LcnCtlSetOpenAdmissionCommand
 proc stepEncLcnCtlSetOpenAdmissionCommand*(w: var EncWork, src: pointer, dst: ptr CborValue)
@@ -1570,10 +1583,6 @@ proc stepEncLcnCtlCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     w.later(stepEncLcnCtlOrderingSetCommand, addr x.arm_lcn_Ctl_ordering_set_command, addr dst[])
   of LcnCtlCommandKind.lcn_Ctl_package_trust_show_command:
     w.later(stepEncLcnCtlPackageTrustShowCommand, addr x.arm_lcn_Ctl_package_trust_show_command, addr dst[])
-  of LcnCtlCommandKind.lcn_Ctl_persist_remote_export_command:
-    w.later(stepEncLcnCtlPersistRemoteExportCommand, addr x.arm_lcn_Ctl_persist_remote_export_command, addr dst[])
-  of LcnCtlCommandKind.lcn_Ctl_persist_remote_listener_command:
-    w.later(stepEncLcnCtlPersistRemoteListenerCommand, addr x.arm_lcn_Ctl_persist_remote_listener_command, addr dst[])
   of LcnCtlCommandKind.lcn_Ctl_pin_command:
     w.later(stepEncLcnCtlPinCommand, addr x.arm_lcn_Ctl_pin_command, addr dst[])
   of LcnCtlCommandKind.lcn_Ctl_policy_add_rule_command:
@@ -1610,6 +1619,10 @@ proc stepEncLcnCtlCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
     w.later(stepEncLcnCtlRevokeAutoGrantsCommand, addr x.arm_lcn_Ctl_revoke_auto_grants_command, addr dst[])
   of LcnCtlCommandKind.lcn_Ctl_routing_set_command:
     w.later(stepEncLcnCtlRoutingSetCommand, addr x.arm_lcn_Ctl_routing_set_command, addr dst[])
+  of LcnCtlCommandKind.lcn_Ctl_set_export_command:
+    w.later(stepEncLcnCtlSetExportCommand, addr x.arm_lcn_Ctl_set_export_command, addr dst[])
+  of LcnCtlCommandKind.lcn_Ctl_set_listener_command:
+    w.later(stepEncLcnCtlSetListenerCommand, addr x.arm_lcn_Ctl_set_listener_command, addr dst[])
   of LcnCtlCommandKind.lcn_Ctl_set_open_admission_command:
     w.later(stepEncLcnCtlSetOpenAdmissionCommand, addr x.arm_lcn_Ctl_set_open_admission_command, addr dst[])
   of LcnCtlCommandKind.lcn_Ctl_stop_deadline_set_command:
@@ -1644,125 +1657,125 @@ proc stepDecLcnCtlCommand*(w: var DecWork, v: CborValue, dst: pointer) =
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_host_stats_command)
     w.later(stepDecLcnCtlHostStatsCommand, v, addr r.arm_lcn_Ctl_host_stats_command)
   of 7:
+    r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_set_export_command)
+    w.later(stepDecLcnCtlSetExportCommand, v, addr r.arm_lcn_Ctl_set_export_command)
+  of 8:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_stop_group_command)
     w.later(stepDecLcnCtlStopGroupCommand, v, addr r.arm_lcn_Ctl_stop_group_command)
-  of 8:
+  of 9:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_view_pairs_command)
     w.later(stepDecLcnCtlViewPairsCommand, v, addr r.arm_lcn_Ctl_view_pairs_command)
-  of 9:
+  of 10:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_host_groups_command)
     w.later(stepDecLcnCtlHostGroupsCommand, v, addr r.arm_lcn_Ctl_host_groups_command)
-  of 10:
+  of 11:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_policy_show_command)
     w.later(stepDecLcnCtlPolicyShowCommand, v, addr r.arm_lcn_Ctl_policy_show_command)
-  of 11:
+  of 12:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_routing_set_command)
     w.later(stepDecLcnCtlRoutingSetCommand, v, addr r.arm_lcn_Ctl_routing_set_command)
-  of 12:
+  of 13:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_group_create_command)
     w.later(stepDecLcnCtlGroupCreateCommand, v, addr r.arm_lcn_Ctl_group_create_command)
-  of 13:
+  of 14:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_group_delete_command)
     w.later(stepDecLcnCtlGroupDeleteCommand, v, addr r.arm_lcn_Ctl_group_delete_command)
-  of 14:
+  of 15:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_ordering_set_command)
     w.later(stepDecLcnCtlOrderingSetCommand, v, addr r.arm_lcn_Ctl_ordering_set_command)
-  of 15:
+  of 16:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_reload_trust_command)
     w.later(stepDecLcnCtlReloadTrustCommand, v, addr r.arm_lcn_Ctl_reload_trust_command)
-  of 16:
+  of 17:
+    r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_set_listener_command)
+    w.later(stepDecLcnCtlSetListenerCommand, v, addr r.arm_lcn_Ctl_set_listener_command)
+  of 18:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_clear_install_command)
     w.later(stepDecLcnCtlClearInstallCommand, v, addr r.arm_lcn_Ctl_clear_install_command)
-  of 17:
+  of 19:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_facade_remove_command)
     w.later(stepDecLcnCtlFacadeRemoveCommand, v, addr r.arm_lcn_Ctl_facade_remove_command)
-  of 18:
+  of 20:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_held_packages_command)
     w.later(stepDecLcnCtlHeldPackagesCommand, v, addr r.arm_lcn_Ctl_held_packages_command)
-  of 19:
+  of 21:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_install_config_command)
     w.later(stepDecLcnCtlInstallConfigCommand, v, addr r.arm_lcn_Ctl_install_config_command)
-  of 20:
+  of 22:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_policy_replace_command)
     w.later(stepDecLcnCtlPolicyReplaceCommand, v, addr r.arm_lcn_Ctl_policy_replace_command)
-  of 21:
+  of 23:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_reload_catalog_command)
     w.later(stepDecLcnCtlReloadCatalogCommand, v, addr r.arm_lcn_Ctl_reload_catalog_command)
-  of 22:
+  of 24:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_remote_node_ls_command)
     w.later(stepDecLcnCtlRemoteNodeLsCommand, v, addr r.arm_lcn_Ctl_remote_node_ls_command)
-  of 23:
+  of 25:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_policy_add_rule_command)
     w.later(stepDecLcnCtlPolicyAddRuleCommand, v, addr r.arm_lcn_Ctl_policy_add_rule_command)
-  of 24:
+  of 26:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_policy_revision_command)
     w.later(stepDecLcnCtlPolicyRevisionCommand, v, addr r.arm_lcn_Ctl_policy_revision_command)
-  of 25:
+  of 27:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_remote_node_add_command)
     w.later(stepDecLcnCtlRemoteNodeAddCommand, v, addr r.arm_lcn_Ctl_remote_node_add_command)
-  of 26:
+  of 28:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_configure_install_command)
     w.later(stepDecLcnCtlConfigureInstallCommand, v, addr r.arm_lcn_Ctl_configure_install_command)
-  of 27:
+  of 29:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_remote_trust_show_command)
     w.later(stepDecLcnCtlRemoteTrustShowCommand, v, addr r.arm_lcn_Ctl_remote_trust_show_command)
-  of 28:
+  of 30:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_stop_deadline_set_command)
     w.later(stepDecLcnCtlStopDeadlineSetCommand, v, addr r.arm_lcn_Ctl_stop_deadline_set_command)
-  of 29:
+  of 31:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_admit_group_member_command)
     w.later(stepDecLcnCtlAdmitGroupMemberCommand, v, addr r.arm_lcn_Ctl_admit_group_member_command)
-  of 30:
+  of 32:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_group_set_controls_command)
     w.later(stepDecLcnCtlGroupSetControlsCommand, v, addr r.arm_lcn_Ctl_group_set_controls_command)
-  of 31:
+  of 33:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_group_set_recovery_command)
     w.later(stepDecLcnCtlGroupSetRecoveryCommand, v, addr r.arm_lcn_Ctl_group_set_recovery_command)
-  of 32:
+  of 34:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_orchestration_show_command)
     w.later(stepDecLcnCtlOrchestrationShowCommand, v, addr r.arm_lcn_Ctl_orchestration_show_command)
-  of 33:
+  of 35:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_package_trust_show_command)
     w.later(stepDecLcnCtlPackageTrustShowCommand, v, addr r.arm_lcn_Ctl_package_trust_show_command)
-  of 34:
+  of 36:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_policy_remove_rule_command)
     w.later(stepDecLcnCtlPolicyRemoveRuleCommand, v, addr r.arm_lcn_Ctl_policy_remove_rule_command)
-  of 35:
+  of 37:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_remote_node_remove_command)
     w.later(stepDecLcnCtlRemoteNodeRemoveCommand, v, addr r.arm_lcn_Ctl_remote_node_remove_command)
-  of 36:
+  of 38:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_revoke_auto_grants_command)
     w.later(stepDecLcnCtlRevokeAutoGrantsCommand, v, addr r.arm_lcn_Ctl_revoke_auto_grants_command)
-  of 37:
+  of 39:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_set_open_admission_command)
     w.later(stepDecLcnCtlSetOpenAdmissionCommand, v, addr r.arm_lcn_Ctl_set_open_admission_command)
-  of 38:
+  of 40:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_reload_remote_trust_command)
     w.later(stepDecLcnCtlReloadRemoteTrustCommand, v, addr r.arm_lcn_Ctl_reload_remote_trust_command)
-  of 39:
+  of 41:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_remove_group_member_command)
     w.later(stepDecLcnCtlRemoveGroupMemberCommand, v, addr r.arm_lcn_Ctl_remove_group_member_command)
-  of 40:
+  of 42:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_orchestration_update_command)
     w.later(stepDecLcnCtlOrchestrationUpdateCommand, v, addr r.arm_lcn_Ctl_orchestration_update_command)
-  of 41:
+  of 43:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_register_declaration_command)
     w.later(stepDecLcnCtlRegisterDeclarationCommand, v, addr r.arm_lcn_Ctl_register_declaration_command)
-  of 42:
+  of 44:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_grant_provider_access_command)
     w.later(stepDecLcnCtlGrantProviderAccessCommand, v, addr r.arm_lcn_Ctl_grant_provider_access_command)
-  of 43:
+  of 45:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_open_admission_status_command)
     w.later(stepDecLcnCtlOpenAdmissionStatusCommand, v, addr r.arm_lcn_Ctl_open_admission_status_command)
-  of 44:
-    r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_persist_remote_export_command)
-    w.later(stepDecLcnCtlPersistRemoteExportCommand, v, addr r.arm_lcn_Ctl_persist_remote_export_command)
-  of 45:
+  of 46:
     r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_clear_group_quarantine_command)
     w.later(stepDecLcnCtlClearGroupQuarantineCommand, v, addr r.arm_lcn_Ctl_clear_group_quarantine_command)
-  of 46:
-    r[] = LcnCtlCommand(kind: LcnCtlCommandKind.lcn_Ctl_persist_remote_listener_command)
-    w.later(stepDecLcnCtlPersistRemoteListenerCommand, v, addr r.arm_lcn_Ctl_persist_remote_listener_command)
   else:
     raiseAssert "a checked value selects a known arm"
 
@@ -3293,17 +3306,21 @@ proc fromChecked*(T: type LcnCtlOpenAdmissionStatusCommand, v: CborValue): LcnCt
 
 proc stepEncLcnCtlOpenAdmissionStatusResult*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnCtlOpenAdmissionStatusResult](src)
-  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](1))
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](2))
   dst[] = node
   var k = 0
   node.entries[k].key = cbor("enabled")
   node.entries[k].value = cbor(x.enabled)
+  inc k
+  node.entries[k].key = cbor("next_start")
+  node.entries[k].value = cbor(x.next_start)
   inc k
 
 proc stepDecLcnCtlOpenAdmissionStatusResult*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlOpenAdmissionStatusResult](dst)
   r[] = LcnCtlOpenAdmissionStatusResult()
   r.enabled = asBool(v.lookup("enabled").get)
+  r.next_start = asBool(v.lookup("next_start").get)
 
 proc toCbor*(x: LcnCtlOpenAdmissionStatusResult): CborValue =
   runEnc(stepEncLcnCtlOpenAdmissionStatusResult, addr x)
@@ -3484,56 +3501,6 @@ proc toCbor*(x: LcnCtlPermissionSetting): CborValue =
 proc fromChecked*(T: type LcnCtlPermissionSetting, v: CborValue): LcnCtlPermissionSetting =
   var r: LcnCtlPermissionSetting
   runDec(stepDecLcnCtlPermissionSetting, v, addr r)
-  r
-
-proc stepEncLcnCtlPersistRemoteExportCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
-  let x {.used.} = cast[ptr LcnCtlPersistRemoteExportCommand](src)
-  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](2))
-  dst[] = node
-  var k = 0
-  node.entries[k].key = cbor("op")
-  node.entries[k].value = cbor("persist-remote-export")
-  inc k
-  node.entries[k].key = cbor("record_cbor")
-  node.entries[k].value = cbor(x.record_cbor)
-  inc k
-
-proc stepDecLcnCtlPersistRemoteExportCommand*(w: var DecWork, v: CborValue, dst: pointer) =
-  let r = cast[ptr LcnCtlPersistRemoteExportCommand](dst)
-  r[] = LcnCtlPersistRemoteExportCommand()
-  r.record_cbor = v.lookup("record_cbor").get.bytes
-
-proc toCbor*(x: LcnCtlPersistRemoteExportCommand): CborValue =
-  runEnc(stepEncLcnCtlPersistRemoteExportCommand, addr x)
-
-proc fromChecked*(T: type LcnCtlPersistRemoteExportCommand, v: CborValue): LcnCtlPersistRemoteExportCommand =
-  var r: LcnCtlPersistRemoteExportCommand
-  runDec(stepDecLcnCtlPersistRemoteExportCommand, v, addr r)
-  r
-
-proc stepEncLcnCtlPersistRemoteListenerCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
-  let x {.used.} = cast[ptr LcnCtlPersistRemoteListenerCommand](src)
-  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](2))
-  dst[] = node
-  var k = 0
-  node.entries[k].key = cbor("op")
-  node.entries[k].value = cbor("persist-remote-listener")
-  inc k
-  node.entries[k].key = cbor("record_cbor")
-  node.entries[k].value = cbor(x.record_cbor)
-  inc k
-
-proc stepDecLcnCtlPersistRemoteListenerCommand*(w: var DecWork, v: CborValue, dst: pointer) =
-  let r = cast[ptr LcnCtlPersistRemoteListenerCommand](dst)
-  r[] = LcnCtlPersistRemoteListenerCommand()
-  r.record_cbor = v.lookup("record_cbor").get.bytes
-
-proc toCbor*(x: LcnCtlPersistRemoteListenerCommand): CborValue =
-  runEnc(stepEncLcnCtlPersistRemoteListenerCommand, addr x)
-
-proc fromChecked*(T: type LcnCtlPersistRemoteListenerCommand, v: CborValue): LcnCtlPersistRemoteListenerCommand =
-  var r: LcnCtlPersistRemoteListenerCommand
-  runDec(stepDecLcnCtlPersistRemoteListenerCommand, v, addr r)
   r
 
 proc stepEncLcnCtlPinCommandPlacementChoice*(w: var EncWork, src: pointer, dst: ptr CborValue) =
@@ -4686,6 +4653,104 @@ proc fromChecked*(T: type LcnCtlRoutingSetCommand, v: CborValue): LcnCtlRoutingS
   runDec(stepDecLcnCtlRoutingSetCommand, v, addr r)
   r
 
+proc stepEncLcnCtlSetExportCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCtlSetExportCommand](src)
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](3))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("op")
+  node.entries[k].value = cbor("set-export")
+  inc k
+  node.entries[k].key = cbor("persist")
+  node.entries[k].value = cbor(x.persist)
+  inc k
+  node.entries[k].key = cbor("record_cbor")
+  node.entries[k].value = cbor(x.record_cbor)
+  inc k
+
+proc stepDecLcnCtlSetExportCommand*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCtlSetExportCommand](dst)
+  r[] = LcnCtlSetExportCommand()
+  r.persist = asBool(v.lookup("persist").get)
+  r.record_cbor = v.lookup("record_cbor").get.bytes
+
+proc toCbor*(x: LcnCtlSetExportCommand): CborValue =
+  runEnc(stepEncLcnCtlSetExportCommand, addr x)
+
+proc fromChecked*(T: type LcnCtlSetExportCommand, v: CborValue): LcnCtlSetExportCommand =
+  var r: LcnCtlSetExportCommand
+  runDec(stepDecLcnCtlSetExportCommand, v, addr r)
+  r
+
+proc stepEncLcnCtlSetExposureResult*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCtlSetExposureResult](src)
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](2))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("persisted")
+  node.entries[k].value = cbor(x.persisted)
+  inc k
+  node.entries[k].key = cbor("response_cbor")
+  node.entries[k].value = cbor(x.response_cbor)
+  inc k
+
+proc stepDecLcnCtlSetExposureResult*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCtlSetExposureResult](dst)
+  r[] = LcnCtlSetExposureResult()
+  r.persisted = asBool(v.lookup("persisted").get)
+  r.response_cbor = v.lookup("response_cbor").get.bytes
+
+proc toCbor*(x: LcnCtlSetExposureResult): CborValue =
+  runEnc(stepEncLcnCtlSetExposureResult, addr x)
+
+proc fromChecked*(T: type LcnCtlSetExposureResult, v: CborValue): LcnCtlSetExposureResult =
+  var r: LcnCtlSetExposureResult
+  runDec(stepDecLcnCtlSetExposureResult, v, addr r)
+  r
+
+proc stepEncLcnCtlSetListenerCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
+  let x {.used.} = cast[ptr LcnCtlSetListenerCommand](src)
+  var n = 4
+  if x.runtime_control_enabled.isSome:
+    inc n
+  let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
+  dst[] = node
+  var k = 0
+  node.entries[k].key = cbor("address_cbor")
+  node.entries[k].value = cbor(x.address_cbor)
+  inc k
+  node.entries[k].key = cbor("enabled")
+  node.entries[k].value = cbor(x.enabled)
+  inc k
+  node.entries[k].key = cbor("op")
+  node.entries[k].value = cbor("set-listener")
+  inc k
+  node.entries[k].key = cbor("persist")
+  node.entries[k].value = cbor(x.persist)
+  inc k
+  if x.runtime_control_enabled.isSome:
+    node.entries[k].key = cbor("runtime_control_enabled")
+    node.entries[k].value = cbor(x.runtime_control_enabled.get)
+    inc k
+
+proc stepDecLcnCtlSetListenerCommand*(w: var DecWork, v: CborValue, dst: pointer) =
+  let r = cast[ptr LcnCtlSetListenerCommand](dst)
+  r[] = LcnCtlSetListenerCommand()
+  r.address_cbor = v.lookup("address_cbor").get.bytes
+  r.enabled = asBool(v.lookup("enabled").get)
+  r.persist = asBool(v.lookup("persist").get)
+  let f125 = v.lookup("runtime_control_enabled")
+  if f125.isSome:
+    r.runtime_control_enabled = Opt.some(asBool(f125.get))
+
+proc toCbor*(x: LcnCtlSetListenerCommand): CborValue =
+  runEnc(stepEncLcnCtlSetListenerCommand, addr x)
+
+proc fromChecked*(T: type LcnCtlSetListenerCommand, v: CborValue): LcnCtlSetListenerCommand =
+  var r: LcnCtlSetListenerCommand
+  runDec(stepDecLcnCtlSetListenerCommand, v, addr r)
+  r
+
 proc stepEncLcnCtlSetOpenAdmissionCommand*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnCtlSetOpenAdmissionCommand](src)
   let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](2))
@@ -4742,15 +4807,15 @@ proc stepEncLcnCtlStopDeadlineSetCommand*(w: var EncWork, src: pointer, dst: ptr
 proc stepDecLcnCtlStopDeadlineSetCommand*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlStopDeadlineSetCommand](dst)
   r[] = LcnCtlStopDeadlineSetCommand()
-  let f125 = v.lookup("deadline_ms")
-  if f125.isSome:
-    r.deadline_ms = Opt.some(uint64(f125.get.uint))
-  let f126 = v.lookup("instance")
+  let f126 = v.lookup("deadline_ms")
   if f126.isSome:
-    r.instance = Opt.some(f126.get.text)
-  let f127 = v.lookup("module")
+    r.deadline_ms = Opt.some(uint64(f126.get.uint))
+  let f127 = v.lookup("instance")
   if f127.isSome:
-    r.module = Opt.some(f127.get.text)
+    r.instance = Opt.some(f127.get.text)
+  let f128 = v.lookup("module")
+  if f128.isSome:
+    r.module = Opt.some(f128.get.text)
 
 proc toCbor*(x: LcnCtlStopDeadlineSetCommand): CborValue =
   runEnc(stepEncLcnCtlStopDeadlineSetCommand, addr x)
@@ -4788,12 +4853,12 @@ proc stepEncLcnCtlStopGroupCommand*(w: var EncWork, src: pointer, dst: ptr CborV
 proc stepDecLcnCtlStopGroupCommand*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlStopGroupCommand](dst)
   r[] = LcnCtlStopGroupCommand()
-  let f128 = v.lookup("deadline_ms")
-  if f128.isSome:
-    r.deadline_ms = Opt.some(uint32(f128.get.uint))
-  let f129 = v.lookup("force")
+  let f129 = v.lookup("deadline_ms")
   if f129.isSome:
-    r.force = Opt.some(asBool(f129.get))
+    r.deadline_ms = Opt.some(uint32(f129.get.uint))
+  let f130 = v.lookup("force")
+  if f130.isSome:
+    r.force = Opt.some(asBool(f130.get))
   r.group = v.lookup("group").get.text
 
 proc toCbor*(x: LcnCtlStopGroupCommand): CborValue =
@@ -4819,10 +4884,10 @@ proc stepEncLcnCtlStopGroupResult*(w: var EncWork, src: pointer, dst: ptr CborVa
   node.entries[k].value = cbor(x.host_ended)
   inc k
   node.entries[k].key = cbor("stopped")
-  let a130 = newCborArray(x.stopped.len)
-  node.entries[k].value = a130
-  for i131 in 0 ..< x.stopped.len:
-    a130.items[i131] = cbor(x.stopped[i131])
+  let a131 = newCborArray(x.stopped.len)
+  node.entries[k].value = a131
+  for i132 in 0 ..< x.stopped.len:
+    a131.items[i132] = cbor(x.stopped[i132])
   inc k
 
 proc stepDecLcnCtlStopGroupResult*(w: var DecWork, v: CborValue, dst: pointer) =
@@ -4831,10 +4896,10 @@ proc stepDecLcnCtlStopGroupResult*(w: var DecWork, v: CborValue, dst: pointer) =
   r.forced = asBool(v.lookup("forced").get)
   r.group = v.lookup("group").get.text
   r.host_ended = asBool(v.lookup("host_ended").get)
-  let f132 = v.lookup("stopped").get
-  r.stopped.setLen(f132.items.len)
-  for i133 in 0 ..< f132.items.len:
-    r.stopped[i133] = f132.items[i133].text
+  let f133 = v.lookup("stopped").get
+  r.stopped.setLen(f133.items.len)
+  for i134 in 0 ..< f133.items.len:
+    r.stopped[i134] = f133.items[i134].text
 
 proc toCbor*(x: LcnCtlStopGroupResult): CborValue =
   runEnc(stepEncLcnCtlStopGroupResult, addr x)
@@ -4946,23 +5011,23 @@ proc stepDecLcnCtlViewPair*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlViewPair](dst)
   r[] = LcnCtlViewPair()
   r.app = v.lookup("app").get.text
-  let f134 = v.lookup("backend")
-  if f134.isSome:
-    r.backend = Opt.some(f134.get.text)
-  let f135 = v.lookup("configured")
+  let f135 = v.lookup("backend")
   if f135.isSome:
+    r.backend = Opt.some(f135.get.text)
+  let f136 = v.lookup("configured")
+  if f136.isSome:
     r.configured = Opt.some(true)
   r.pair = v.lookup("pair").get.text
-  let f136 = v.lookup("reason")
-  if f136.isSome:
-    r.reason = Opt.some(f136.get.text)
+  let f137 = v.lookup("reason")
+  if f137.isSome:
+    r.reason = Opt.some(f137.get.text)
   r.socket = v.lookup("socket").get.text
-  let f137 = v.lookup("state").get
-  w.later(stepDecLcnCtlViewPairStateChoice, f137, addr r.state)
+  let f138 = v.lookup("state").get
+  w.later(stepDecLcnCtlViewPairStateChoice, f138, addr r.state)
   r.usable = asBool(v.lookup("usable").get)
-  let f138 = v.lookup("view")
-  if f138.isSome:
-    r.view = Opt.some(f138.get.text)
+  let f139 = v.lookup("view")
+  if f139.isSome:
+    r.view = Opt.some(f139.get.text)
 
 proc toCbor*(x: LcnCtlViewPair): CborValue =
   runEnc(stepEncLcnCtlViewPair, addr x)
@@ -4999,16 +5064,16 @@ proc stepEncLcnCtlViewPairsResult*(w: var EncWork, src: pointer, dst: ptr CborVa
   dst[] = node
   var k = 0
   node.entries[k].key = cbor("in_process")
-  let a139 = newCborArray(x.in_process.len)
-  node.entries[k].value = a139
-  for i140 in 0 ..< x.in_process.len:
-    a139.items[i140] = cbor(x.in_process[i140])
+  let a140 = newCborArray(x.in_process.len)
+  node.entries[k].value = a140
+  for i141 in 0 ..< x.in_process.len:
+    a140.items[i141] = cbor(x.in_process[i141])
   inc k
   node.entries[k].key = cbor("pairs")
-  let a143 = newCborArray(x.pairs.len)
-  node.entries[k].value = a143
-  for i144 in 0 ..< x.pairs.len:
-    w.later(stepEncLcnCtlViewPair, addr x.pairs[i144], addr a143.items[i144])
+  let a144 = newCborArray(x.pairs.len)
+  node.entries[k].value = a144
+  for i145 in 0 ..< x.pairs.len:
+    w.later(stepEncLcnCtlViewPair, addr x.pairs[i145], addr a144.items[i145])
   inc k
   node.entries[k].key = cbor("revision")
   node.entries[k].value = cbor(uint64(x.revision))
@@ -5017,14 +5082,14 @@ proc stepEncLcnCtlViewPairsResult*(w: var EncWork, src: pointer, dst: ptr CborVa
 proc stepDecLcnCtlViewPairsResult*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnCtlViewPairsResult](dst)
   r[] = LcnCtlViewPairsResult()
-  let f141 = v.lookup("in_process").get
-  r.in_process.setLen(f141.items.len)
-  for i142 in 0 ..< f141.items.len:
-    r.in_process[i142] = f141.items[i142].text
-  let f145 = v.lookup("pairs").get
-  r.pairs.setLen(f145.items.len)
-  for i146 in 0 ..< f145.items.len:
-    w.later(stepDecLcnCtlViewPair, f145.items[i146], addr r.pairs[i146])
+  let f142 = v.lookup("in_process").get
+  r.in_process.setLen(f142.items.len)
+  for i143 in 0 ..< f142.items.len:
+    r.in_process[i143] = f142.items[i143].text
+  let f146 = v.lookup("pairs").get
+  r.pairs.setLen(f146.items.len)
+  for i147 in 0 ..< f146.items.len:
+    w.later(stepDecLcnCtlViewPair, f146.items[i147], addr r.pairs[i147])
   r.revision = uint64(v.lookup("revision").get.uint)
 
 proc toCbor*(x: LcnCtlViewPairsResult): CborValue =
@@ -5819,34 +5884,6 @@ proc decode*(T: type LcnCtlPermissionSetting, data: openArray[byte]): Result[Lcn
   let v = ?generatedSchema().decodeChecked("lcn.ctl_permission_setting", data)
   ok(fromChecked(T, v))
 
-proc fromCbor*(T: type LcnCtlPersistRemoteExportCommand, v: CborValue): Result[LcnCtlPersistRemoteExportCommand, string] =
-  ## A value checked against `lcn.ctl_persist_remote_export_command`.
-  ?generatedSchema().check("lcn.ctl_persist_remote_export_command", v)
-  ok(fromChecked(T, v))
-
-proc encode*(x: LcnCtlPersistRemoteExportCommand): Result[seq[byte], string] =
-  ## Logos deterministic CBOR, checked against `lcn.ctl_persist_remote_export_command`.
-  generatedSchema().encodeChecked("lcn.ctl_persist_remote_export_command", toCbor(x))
-
-proc decode*(T: type LcnCtlPersistRemoteExportCommand, data: openArray[byte]): Result[LcnCtlPersistRemoteExportCommand, string] =
-  ## One deterministic-CBOR `lcn.ctl_persist_remote_export_command` value.
-  let v = ?generatedSchema().decodeChecked("lcn.ctl_persist_remote_export_command", data)
-  ok(fromChecked(T, v))
-
-proc fromCbor*(T: type LcnCtlPersistRemoteListenerCommand, v: CborValue): Result[LcnCtlPersistRemoteListenerCommand, string] =
-  ## A value checked against `lcn.ctl_persist_remote_listener_command`.
-  ?generatedSchema().check("lcn.ctl_persist_remote_listener_command", v)
-  ok(fromChecked(T, v))
-
-proc encode*(x: LcnCtlPersistRemoteListenerCommand): Result[seq[byte], string] =
-  ## Logos deterministic CBOR, checked against `lcn.ctl_persist_remote_listener_command`.
-  generatedSchema().encodeChecked("lcn.ctl_persist_remote_listener_command", toCbor(x))
-
-proc decode*(T: type LcnCtlPersistRemoteListenerCommand, data: openArray[byte]): Result[LcnCtlPersistRemoteListenerCommand, string] =
-  ## One deterministic-CBOR `lcn.ctl_persist_remote_listener_command` value.
-  let v = ?generatedSchema().decodeChecked("lcn.ctl_persist_remote_listener_command", data)
-  ok(fromChecked(T, v))
-
 proc fromCbor*(T: type LcnCtlPinCommand, v: CborValue): Result[LcnCtlPinCommand, string] =
   ## A value checked against `lcn.ctl_pin_command`.
   ?generatedSchema().check("lcn.ctl_pin_command", v)
@@ -6293,6 +6330,48 @@ proc encode*(x: LcnCtlRoutingSetCommand): Result[seq[byte], string] =
 proc decode*(T: type LcnCtlRoutingSetCommand, data: openArray[byte]): Result[LcnCtlRoutingSetCommand, string] =
   ## One deterministic-CBOR `lcn.ctl_routing_set_command` value.
   let v = ?generatedSchema().decodeChecked("lcn.ctl_routing_set_command", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnCtlSetExportCommand, v: CborValue): Result[LcnCtlSetExportCommand, string] =
+  ## A value checked against `lcn.ctl_set_export_command`.
+  ?generatedSchema().check("lcn.ctl_set_export_command", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnCtlSetExportCommand): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.ctl_set_export_command`.
+  generatedSchema().encodeChecked("lcn.ctl_set_export_command", toCbor(x))
+
+proc decode*(T: type LcnCtlSetExportCommand, data: openArray[byte]): Result[LcnCtlSetExportCommand, string] =
+  ## One deterministic-CBOR `lcn.ctl_set_export_command` value.
+  let v = ?generatedSchema().decodeChecked("lcn.ctl_set_export_command", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnCtlSetExposureResult, v: CborValue): Result[LcnCtlSetExposureResult, string] =
+  ## A value checked against `lcn.ctl_set_exposure_result`.
+  ?generatedSchema().check("lcn.ctl_set_exposure_result", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnCtlSetExposureResult): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.ctl_set_exposure_result`.
+  generatedSchema().encodeChecked("lcn.ctl_set_exposure_result", toCbor(x))
+
+proc decode*(T: type LcnCtlSetExposureResult, data: openArray[byte]): Result[LcnCtlSetExposureResult, string] =
+  ## One deterministic-CBOR `lcn.ctl_set_exposure_result` value.
+  let v = ?generatedSchema().decodeChecked("lcn.ctl_set_exposure_result", data)
+  ok(fromChecked(T, v))
+
+proc fromCbor*(T: type LcnCtlSetListenerCommand, v: CborValue): Result[LcnCtlSetListenerCommand, string] =
+  ## A value checked against `lcn.ctl_set_listener_command`.
+  ?generatedSchema().check("lcn.ctl_set_listener_command", v)
+  ok(fromChecked(T, v))
+
+proc encode*(x: LcnCtlSetListenerCommand): Result[seq[byte], string] =
+  ## Logos deterministic CBOR, checked against `lcn.ctl_set_listener_command`.
+  generatedSchema().encodeChecked("lcn.ctl_set_listener_command", toCbor(x))
+
+proc decode*(T: type LcnCtlSetListenerCommand, data: openArray[byte]): Result[LcnCtlSetListenerCommand, string] =
+  ## One deterministic-CBOR `lcn.ctl_set_listener_command` value.
+  let v = ?generatedSchema().decodeChecked("lcn.ctl_set_listener_command", data)
   ok(fromChecked(T, v))
 
 proc fromCbor*(T: type LcnCtlSetOpenAdmissionCommand, v: CborValue): Result[LcnCtlSetOpenAdmissionCommand, string] =

@@ -661,6 +661,18 @@ suite "dc.remote: allow-all, listeners and exports [IMPL-DECISION G412] [IMPL-DE
       refusal(remoteText(withRecords(@[], @[export1(a)], enabled = false)))
     check checked(remoteText(withRecords(@[listener(a)], @[export1(a)]))).isOk
 
+  test "[SPEC RUNTIME §9.3.9] remote.open_admission needs remote.enabled, and is on unless stored off":
+    check "remote.open_admission needs remote.enabled" in
+      refusal(remoteText("{\"enabled\": false, \"open_admission\": false}"))
+    for (section, on) in [
+      ("{\"enabled\": true}", true),
+      ("{\"enabled\": true, \"open_admission\": true}", true),
+      ("{\"enabled\": true, \"open_admission\": false}", false),
+    ]:
+      checkpoint section
+      let c = checked(remoteText(section))
+      check c.isOk and c.get.remote.openAdmission == on
+
   test "[IMPL-DECISION G408] [IMPL-DECISION G412] compose: the snapshot given, else an empty one, and the records as Runtime Control holds them":
     let a = tlsAddress(7400)
     let p = prepared(remoteText(withRecords(@[listener(a)], @[export1(a)]))).get

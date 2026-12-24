@@ -52,8 +52,8 @@ lcn.ctl_command =
   lcn.ctl_policy_replace_command /
   lcn.ctl_policy_add_rule_command /
   lcn.ctl_policy_remove_rule_command /
-  lcn.ctl_persist_remote_listener_command /
-  lcn.ctl_persist_remote_export_command /
+  lcn.ctl_set_listener_command /
+  lcn.ctl_set_export_command /
   lcn.ctl_set_open_admission_command /
   lcn.ctl_open_admission_status_command /
   lcn.ctl_remote_trust_show_command /
@@ -255,20 +255,31 @@ lcn.ctl_policy_remove_rule_command = {
   ? rule_cbor: bstr .size (1..1048576),
 }
 
-; [RDC-F2] Persisting live remote listener / provider export changes into
-; daemon-config.cbor while updating ExposureSink digests & reconciling
-; state/remote-exposure.cbor.
-lcn.ctl_persist_remote_listener_command = {
-  op: "persist-remote-listener",
-  record_cbor: bstr .size (1..65536),
+; [RDC-D1, RDC-F2] One remote listener or provider export, in one command:
+; logosd decides whether the change needs an operator rule (docs/DAEMON.md,
+; "Open Admission"), calls Runtime Control as the logosctl instance, and with
+; persist then writes the record into daemon-config.cbor.
+; address_cbor: one logos.runtime.remote_listener_address.
+; runtime_control_enabled absent keeps the value the listener has, and is off
+; for a new one. record_cbor: one
+; logos.runtime_control.provider_export_record.
+lcn.ctl_set_listener_command = {
+  op: "set-listener",
+  address_cbor: bstr .size (1..4096),
+  enabled: bool,
+  ? runtime_control_enabled: bool,
+  persist: bool,
 }
 
-lcn.ctl_persist_remote_export_command = {
-  op: "persist-remote-export",
+lcn.ctl_set_export_command = {
+  op: "set-export",
   record_cbor: bstr .size (1..65536),
+  persist: bool,
 }
 
-; [SPEC RUNTIME §9.3.9 l.2901-2904] Live Open Admission runtime-wide switch.
+; [SPEC RUNTIME §9.3.9 l.2901-2904] The Runtime-wide Open Admission switch, live
+; and stored in daemon-config.cbor (remote.open_admission). Turning it on needs
+; the operator rule that enabling an Open Admission listener needs.
 lcn.ctl_set_open_admission_command = {
   op: "set-open-admission",
   enabled: bool,
@@ -634,8 +645,17 @@ lcn.ctl_policy_mutate_result = {
   rules: uint32,
 }
 
+; enabled: the switch now. next_start: what the next start sets it to.
 lcn.ctl_open_admission_status_result = {
   enabled: bool,
+  next_start: bool,
+}
+
+; response_cbor: Runtime Control's answer, verbatim. persisted: the record is
+; in daemon-config.cbor.
+lcn.ctl_set_exposure_result = {
+  response_cbor: bstr .size (1..65536),
+  persisted: bool,
 }
 
 lcn.ctl_trust_show_result = {

@@ -158,7 +158,7 @@ online (through logosd's socket):
   daemon ordering (--pair BEFORE:AFTER... | @ORDERING_FILE | --clear)
   daemon stop-deadline [--instance I | --module M] (--ms N | --clear)
   daemon register-declaration @FILE
-  remote listener ls|set|enable|disable [--persist] ...
+  remote listener ls|set|enable|disable [--rc-enabled|--no-rc-enabled] [--persist] ...
   remote export ls|set|enable|disable [--persist] ...
   remote open-admission on|off|status
   remote facade ls|add|remove ...
@@ -2394,6 +2394,15 @@ startup-only / offline-only settings (require logosd restart):
       )
     )
 
+  proc setExposure(cl: var Client, m: LcnCtlMessage): Result[(seq[byte], bool), Fail] =
+    ## [RDC-D1] One change of a listener or export: Runtime Control's answer,
+    ## and whether it is persisted.
+    let r = cl.exchange(m).valueOr:
+      return err(error[0])
+    let x = LcnCtlSetExposureResult.decode(?outcomeOf(r)).valueOr:
+      return err(fail(ExitRc, "the answer does not decode: " & error, $ecModule))
+    ok((x.response_cbor, x.persisted))
+
   proc cmdRemoteOnline(cl: var Client, c: Cli): Result[Done, Fail] =
     let sub = ?c.arg(1, "listener, export, open-admission, facade, or node")
     case sub
@@ -2426,32 +2435,25 @@ startup-only / offline-only settings (require logosd restart):
               enOpt.get == "true"
             else:
               true
+        # [N2] Without a flag logosd keeps the listener's own value.
         let rcEnabled =
           if "rc-enabled" in c.flags:
-            true
+            Opt.some(true)
           elif "no-rc-enabled" in c.flags:
-            false
-          elif op == "disable":
-            false
+            Opt.some(false)
           else:
-            true
-        let rec = LogosNSRuntimeControlRemoteListenerRecord(
-          address: lAddr, enabled: enabled, runtime_control_enabled: rcEnabled
+            Opt.none(bool)
+        let addrBytes = lAddr.encode.valueOr:
+          return err(fail(ExitUsage, "failed to encode listener address: " & error))
+        let (bytes, persisted) = ?cl.setExposure(
+          setListenerMessage(addrBytes, enabled, rcEnabled, "persist" in c.flags)
         )
-        let (_, bytes) = ?cl.callTyped(
-          LcnCtlMethodKind.Set_remote_listener,
-          LogosNSRuntimeControlSetRemoteListenerRequest(listener: rec),
-          LogosNSRuntimeControlSetRemoteListenerResponse,
-        )
-        if "persist" in c.flags:
-          let recBytes = rec.encode.valueOr:
-            return err(fail(ExitUsage, "failed to encode listener record: " & error))
-          let pr = cl.exchange(persistRemoteListenerMessage(recBytes)).valueOr:
-            return err(error[0])
-          discard ?outcomeOf(pr)
+        let made = LogosNSRuntimeControlSetRemoteListenerResponse.decode(bytes).valueOr:
+          return err(fail(ExitRc, "the response does not decode: " & error, $ecModule))
         let text =
-          "remote listener " & hp & " (" & profile & ") enabled=" & $enabled & " rc=" &
-          $rcEnabled & (if "persist" in c.flags: " (persisted)" else: "")
+          "remote listener " & hp & " (" & profile & ") enabled=" &
+          $made.listener.enabled & " rc=" & $made.listener.runtime_control_enabled &
+          (if persisted: " (persisted)" else: "")
         ok(cl.done("remote listener " & op, jsonOfBytes(bytes), text))
       else:
         err(usage("unknown remote listener command " & op))
@@ -2498,20 +2500,13 @@ startup-only / offline-only settings (require logosd restart):
           provider: LogosNSRuntimeModuleProviderAddress(provider: prov),
           enabled: enabled,
         )
-        let (_, bytes) = ?cl.callTyped(
-          LcnCtlMethodKind.Set_provider_export,
-          LogosNSRuntimeControlSetProviderExportRequest(`export`: rec),
-          LogosNSRuntimeControlSetProviderExportResponse,
-        )
-        if "persist" in c.flags:
-          let recBytes = rec.encode.valueOr:
-            return err(fail(ExitUsage, "failed to encode export record: " & error))
-          let pr = cl.exchange(persistRemoteExportMessage(recBytes)).valueOr:
-            return err(error[0])
-          discard ?outcomeOf(pr)
+        let recBytes = rec.encode.valueOr:
+          return err(fail(ExitUsage, "failed to encode export record: " & error))
+        let (bytes, persisted) =
+          ?cl.setExposure(setExportMessage(recBytes, "persist" in c.flags))
         let text =
           "remote export " & prov & " on " & hp & " (" & profile & ") enabled=" &
-          $enabled & (if "persist" in c.flags: " (persisted)" else: "")
+          $enabled & (if persisted: " (persisted)" else: "")
         ok(cl.done("remote export " & op, jsonOfBytes(bytes), text))
       else:
         err(usage("unknown remote export command " & op))
@@ -2528,8 +2523,8 @@ startup-only / offline-only settings (require logosd restart):
         ok(
           cl.done(
             "remote open-admission " & op,
-            %*{"enabled": res.enabled},
-            "open-admission enabled=" & $res.enabled,
+            %*{"enabled": res.enabled, "next_start": res.next_start},
+            "open-admission enabled=" & $res.enabled & " next-start=" & $res.next_start,
           )
         )
       of "status":
@@ -2543,8 +2538,8 @@ startup-only / offline-only settings (require logosd restart):
         ok(
           cl.done(
             "remote open-admission status",
-            %*{"enabled": res.enabled},
-            "open-admission enabled=" & $res.enabled,
+            %*{"enabled": res.enabled, "next_start": res.next_start},
+            "open-admission enabled=" & $res.enabled & " next-start=" & $res.next_start,
           )
         )
       else:
