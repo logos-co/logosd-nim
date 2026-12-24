@@ -919,10 +919,27 @@ pattern; and one that takes away or narrows a deny rule that covers it. What log
 equal or narrower than one earlier rule counts as wider. A permission is compared together with the
 starts in the same rule, since the authority allows a start with a permission only when one rule holds
 both: the same permission beside another start is a wider rule. Taking such a rule away, sending again
-the ones that are there, and every other change stay live. To add one: stop logosd, then `logosctl
-policy add-rule --file <session>/daemon-config.cbor …` (§8), or `daemon config get`, edit
-`policy.rules` and `daemon config set`; then start logosd. The offline commands ask for no rule: whoever
-can write the session's files is the operator.
+the ones that are there, and every other change but those of the next paragraph stay live. To add one:
+stop logosd, then `logosctl policy add-rule --file <session>/daemon-config.cbor …` (§8), or `daemon config
+get`, edit `policy.rules` and `daemon config set`; then start logosd. The offline commands ask for no rule:
+whoever can write the session's files is the operator.
+
+**Rules for any module** (DECISIONS G1393; the owner's decision of 2026-12-24). A module that the holder
+of the socket installed and started could make the calls that `logosctl` may not. So no live policy
+command gives any module, `lcn_call` and a remote Runtime's module included, one of three Runtime Control
+methods: `set_remote_listener`, `set_provider_export` and `update_permission_settings`. Refused in the
+same way, with the same offline way named, are
+
+- an allow rule whose `runtime-control` pattern covers one of the three, for whatever subject. A pattern
+  without a `methods` list covers all three; one that lists `events` covers none;
+- an issue rule whose pattern does, whoever may get the grant;
+- the loss of a deny rule that refused one of the three to somebody.
+
+It stays live when an earlier rule of the same kind already gives the same or more to the same subject or
+a wider one, and for an issue rule to the same recipients for as long. The earlier rule must cover the
+whole new subject: a rule for an instance does not cover its module, which may have another instance. Every
+other live rule for other modules stays live. Two facts remain: starting a module that such a rule already
+names, and installing a package, are live, and the module then has what the operator's rules give it.
 
 **A stored rule that the authority refuses** stops the start. The Capability Authority's loader refuses
 rules that would not do what they say, for example a deny pattern that lists a Runtime Control method and an

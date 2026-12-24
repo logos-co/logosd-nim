@@ -338,7 +338,8 @@ external offline edits):
 - **Authority policy (`logosctl policy replace|add-rule|remove-rule`):** mutates operator policy rules only,
   always recomposing mandatory system rules S1–S22 and deny guards (S4, S5, S7, S8, S12, S16), persists
   atomically to `daemon-config.cbor`, and applies immediately via `runtimeReplacePolicy`. A change that
-  gives `logosctl` itself more control authority is refused live and made offline (§17).
+  gives `logosctl` itself more control authority, or any module one of three Runtime Control methods, is
+  refused live and made offline (§17).
 - **Remote trust & exposure (`reload-remote-trust`, auto-online `logosctl remote trust ...`, `remote listener|export|open-admission|facade|node`):**
   live remote trust reloads via `runtimeUpdateRemoteTrust` close revoked peers' PQ TLS connections and
   invalidate CA forwarded-consumer evaluation immediately; `--persist` listener/export updates also sync
@@ -1097,7 +1098,8 @@ Items 18a–18c and 19.
   - start, stop, create and retire every module that is not a system one, and change host groups,
     orchestration, routing, ordering and stop deadlines;
   - add, replace and remove operator policy rules, and so give any *other* module any authority the policy
-    can express, except what the system deny rules keep (S4, S5, S7, S8, S12, S16);
+    can express, except the three Runtime Control methods below and what the system deny rules keep (S4,
+    S5, S7, S8, S12, S16);
   - add and withdraw package-signing anchors and package names, and so decide whose packages this Runtime
     runs;
   - open, change and close remote listeners and exports for enrolled Runtimes, close those of Open
@@ -1106,12 +1108,13 @@ Items 18a–18c and 19.
 
   It cannot, unless the operator wrote the rule into the configuration with logosd stopped
   ([DAEMON.md](DAEMON.md) §5): enroll a Runtime or accept a peer's new key; open a listener or an export
-  under Open Admission, or turn Open Admission on; change an instance's permission settings; or give
-  `logosctl` itself any such rule. These limits are on what the socket does itself: a live rule can still
-  allow another module the Runtime Control calls among them (a listener, an export, permission settings),
-  and a module that the holder installed and started then makes them. Nor do the limits hold against the
-  user, who can stop logosd and edit the session's files. A deployment that needs a boundary there runs
-  what it does not trust as another user, or as sandboxed modules.
+  under Open Admission, or turn Open Admission on; change an instance's permission settings; give
+  `logosctl` itself any such rule; or give any module the Runtime Control calls among them
+  (`set_remote_listener`, `set_provider_export`, `update_permission_settings`), by an allow rule, by a rule
+  to issue grants, or by taking away a deny rule. The holder can still start a module that the operator's
+  own rules allow these calls, and install a package under a name such a rule selects. Nor do the limits
+  hold against the user, who can stop logosd and edit the session's files. A deployment that needs a
+  boundary there runs what it does not trust as another user, or as sandboxed modules.
 - **A removed facade's provider id can be used again after a restart.** While logosd runs, the id of a
   facade that `logosctl remote facade remove` took away is not given to another target. That is kept in
   memory only: after a restart of logosd, as after an offline edit, a new facade may have the same id and

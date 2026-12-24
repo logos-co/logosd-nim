@@ -703,6 +703,55 @@ when defined(posix):
       let log = l.log
       check "policy-replace" in log and "+ {" in log and "- {" in log
 
+    test "[G1393] no live policy command gives any module one of three control methods, and the offline way works":
+      const Methods =
+        ["set_remote_listener", "set_provider_export", "update_permission_settings"]
+      let kept = ctlRule(
+        rcPattern("\"set_provider_export\""), subject = """{"instances": ["watch-1"]}"""
+      )
+      var l = newLive("lr12", [kept])
+      defer:
+        l.finish()
+      must l.start()
+      proc adds(name: string, subject: varargs[string]): seq[string] =
+        @["policy", "add-rule", "--kind", "allow"] & @subject &
+          @["--scope", "runtime-control", "--method", name]
+
+      let before = l.configBytes
+      for name in Methods:
+        for subject in [
+          @["--subject-instance", "lcn_call"],
+          @["--subject-module", "meter_module"],
+          @["--subject-any"],
+        ]:
+          let text = l.refused("NOT_AUTHORISED", adds(name, subject))
+          check "With logosd stopped" in text
+      # An issue rule grants it just as well.
+      discard l.refused(
+        "NOT_AUTHORISED",
+        "policy",
+        "add-rule",
+        "--kind",
+        "issue",
+        "--subject-instance",
+        "lcn_call",
+        "--recipient-any",
+        "--ttl",
+        "any",
+        "--scope",
+        "runtime-control",
+        "--method",
+        Methods[0],
+      )
+      check l.configBytes == before
+      # What the earlier rule gives already, and any other method, stay live.
+      discard l.run(adds(Methods[1], "--subject-instance", "watch-1"))
+      discard l.run(adds("list_modules", "--subject-instance", "lcn_call"))
+      let rule = adds(Methods[0], "--subject-instance", "lcn_call")
+      l.stop()
+      discard l.run(rule & @["--file", l.s.dir / DaemonConfigName])
+      must l.start()
+
     test "[SPEC CA §3.4; G1372] a live trust change: a new Runtime and a new key need the operator's rule, what is enrolled is renewed and withdrawn without one":
       let
         x = newPeer(IdX)

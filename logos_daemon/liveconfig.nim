@@ -479,16 +479,18 @@ proc applyOperatorPolicy(
     ruleCount: uint32,
 ): Result[PolicyMutateInfo, (ErrorCode, string)] =
   ## The one path of every live change of the operator's rules. [G1373] One that
-  ## gives `logosctl` itself more control authority is refused before anything is
-  ## written: it takes an offline edit and a start.
+  ## gives `logosctl` itself more control authority, [G1393] or any module one of
+  ## `OfflineMethods`, is refused before anything is written: it takes an offline
+  ## edit and a start.
   let prevRev = runtimePolicyRevision(mgr.rt).valueOr:
     return err((error.code, error.message))
   let (_, nextBytes, _, hc) = ?mgr.validateCandidate(nextDc)
   if hc.authorityPolicy.len == 0:
     return err((ecNotReady, "capability authority is not configured"))
   let change = policyChange(operatorRulesOf(prevDc), operatorRulesOf(nextDc))
-  if change.widens.isSome:
-    return err((ecNotAuthorised, wideningRefusal(change.widens.get)))
+  let refused = change.refusal
+  if refused.isSome:
+    return err((ecNotAuthorised, refused.get))
   ?mgr.persistConfigAtomic(nextBytes)
   let newRev = mgr.replacePolicy(hc.authorityPolicy).valueOr:
     return err(mgr.refusedChange(prevBytes, error))

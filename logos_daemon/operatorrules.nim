@@ -2,8 +2,8 @@
 ## daemon-config.cbor): the rule that lets `logosctl` open an Open Admission
 ## listener or export, and what a live policy change changed. The Capability
 ## Authority decides every call; nothing here replaces that decision.
-## docs/DAEMON.md §5, "Open Admission" and "Rules for `logosctl` itself"; G1369,
-## G1373.
+## docs/DAEMON.md §5, "Open Admission", "Rules for `logosctl` itself" and "Rules
+## for any module"; G1369, G1373, G1393.
 ##
 ## Both of them read rules, never requests. Whatever is not of the exact shape,
 ## or not shown to be equal or narrower, counts against the caller.
@@ -23,6 +23,10 @@ const
     ## Every Open Admission profile's name starts with it (RUNTIME §9.3.9).
   ListenerMethod* = "set_remote_listener"
   ExportMethod* = "set_provider_export"
+  SettingsMethod* = "update_permission_settings"
+  OfflineMethods* = [ListenerMethod, ExportMethod, SettingsMethod]
+    ## [IMPL-DECISION G1393] The Runtime Control methods no live rule gives a
+    ## module: they open this Runtime to others or change a module's permissions.
   OfflineWay* =
     "With logosd stopped, edit policy.rules in the session's daemon-config.cbor " &
     "(logosctl policy add-rule|remove-rule --file, or daemon config get, set), then " &
@@ -33,6 +37,8 @@ type PolicyChange* = object ## What a change of the operator's rules changed.
   added*, removed*: seq[string] ## the rules, as diagnostic text
   widens*: Opt[string]
     ## the first change that gives `logosctl` itself more power, if one does
+  opens*: Opt[string]
+    ## the first change that gives any module one of `OfflineMethods`, if one does
 
 func isOpenProfile*(profile: string): bool =
   profile.startsWith(OpenProfilePrefix)
@@ -440,13 +446,91 @@ proc loosening(r: LcnApRule, after: openArray[LcnApRule]): bool =
         return true
   false
 
+# The methods no live rule gives any module -------------------------------------------------
+
+proc offlineOnly(p: LcnApScope): seq[LcnApScope] =
+  ## [G1393] What the pattern `p` covers of `OfflineMethods`, one pattern for each.
+  ## A pattern without a `methods` list covers all three. One that lists events,
+  ## none too, covers no request that names a method (core's `listCovers`).
+  if p.kind != LcnApScopeKind.lcn_Ap_runtime_control:
+    return
+  let rc = p.arm_lcn_Ap_runtime_control
+  if rc.events.isSome:
+    return
+  for name in OfflineMethods:
+    if rc.methods.isNone or methodRoot(name) in rootsOf(rc.methods).get:
+      var one = rc
+      one.methods = Opt.some(@[LcnApDecl(kind: LcnApDeclKind.Tstr, arm_Tstr: name)])
+      result.add(
+        LcnApScope(
+          kind: LcnApScopeKind.lcn_Ap_runtime_control, arm_lcn_Ap_runtime_control: one
+        )
+      )
+
+func gaveTo(q, r: LcnApAllow): bool =
+  ## Whether the earlier rule `q` holds for every subject of `r`, not for some.
+  subjectWithin(r.subject, q.subject) and
+    (q.commitment.isNone or q.commitment == r.commitment)
+
+func gaveTo(q, r: LcnApIssue): bool =
+  q.mayStand(r)
+
+proc opensMore[R: LcnApAllow or LcnApIssue](r: R, before: openArray[LcnApRule]): bool =
+  ## Whether `r` gives one of `OfflineMethods` that no rule of `before` is shown
+  ## to give the same subjects.
+  for p in r.scopes:
+    for one in offlineOnly(p):
+      var had = false
+      for b in before:
+        let q = b.arm(R)
+        if q.isSome and q.get.gaveTo(r):
+          for old in q.get.scopes:
+            had = had or patternWithin(one, old)
+      if not had:
+        return true
+  false
+
+proc opensMore(r: LcnApRule, before: openArray[LcnApRule]): bool =
+  case r.kind
+  of LcnApRuleKind.lcn_Ap_allow:
+    r.arm_lcn_Ap_allow.opensMore(before)
+  of LcnApRuleKind.lcn_Ap_issue:
+    r.arm_lcn_Ap_issue.opensMore(before)
+  else:
+    false
+
+proc refusedStill(
+    p: LcnApScope, subject: LcnApSubject, after: openArray[LcnApRule]
+): bool =
+  ## Whether a deny rule of `after` refuses `p` to every subject of `subject`.
+  for a in after:
+    if a.kind == LcnApRuleKind.lcn_Ap_deny and
+        subjectWithin(subject, a.arm_lcn_Ap_deny.subject):
+      for q in a.arm_lcn_Ap_deny.scopes:
+        if denyWithin(p, q):
+          return true
+  false
+
+proc refusesLess(r: LcnApRule, after: openArray[LcnApRule]): bool =
+  ## Whether `after`, which does not hold the deny rule `r`, may allow one of
+  ## `OfflineMethods` to a subject that `r` refused it.
+  if r.kind == LcnApRuleKind.lcn_Ap_deny:
+    let d = r.arm_lcn_Ap_deny
+    for p in d.scopes:
+      if not p.refusedStill(d.subject, after):
+        for one in offlineOnly(p):
+          if not one.refusedStill(d.subject, after):
+            return true
+  false
+
 proc policyChange*(before, after: openArray[LcnApRule]): PolicyChange =
   ## [G1373] What the change from the operator's rules `before` to `after` adds
   ## and removes, and whether it gives the `logosctl` instance more control
   ## authority: an allow or an issue rule that can apply to it and holds a
   ## runtime-control, remote-trust or permission pattern not shown to be equal to
   ## or narrower than what it had (a permission together with the starts beside
-  ## it), or the loss of a deny rule that covered it.
+  ## it), or the loss of a deny rule that covered it. [G1393] And whether it gives
+  ## any module one of `OfflineMethods`, by an allow, an issue or a lost deny rule.
   ## Such a change is made offline.
   var had, has: seq[seq[byte]]
   for r in before:
@@ -458,16 +542,29 @@ proc policyChange*(before, after: openArray[LcnApRule]): PolicyChange =
       result.added.add(ruleText(r))
       if result.widens.isNone and r.widening(before):
         result.widens = Opt.some("adding " & ruleText(r))
+      if result.opens.isNone and r.opensMore(before):
+        result.opens = Opt.some("adding " & ruleText(r))
   for i, r in before:
     if had[i] notin has and had[i] notin had[0 ..< i]:
       result.removed.add(ruleText(r))
       if result.widens.isNone and r.loosening(after):
         result.widens = Opt.some("removing " & ruleText(r))
+      if result.opens.isNone and r.refusesLess(after):
+        result.opens = Opt.some("removing " & ruleText(r))
 
-func wideningRefusal*(change: string): string =
-  "this change gives " & CtlInstance &
-    " itself more control authority, which no live command may: " & change & ". " &
-    OfflineWay & ". Nothing was changed"
+func refusal*(c: PolicyChange): Opt[string] =
+  ## Why no live command makes this change, if none may.
+  let (what, change) =
+    if c.widens.isSome:
+      ("gives " & CtlInstance & " itself more control authority", c.widens.get)
+    elif c.opens.isSome:
+      ("can give a module " & OfflineMethods.join(", "), c.opens.get)
+    else:
+      return Opt.none(string)
+  Opt.some(
+    "this change " & what & ", which no live command may: " & change & ". " & OfflineWay &
+      ". Nothing was changed"
+  )
 
 func summary*(c: PolicyChange): string =
   ## For the log: what changed, at most eight rules of each.

@@ -1,10 +1,11 @@
 ## What logosd reads in the operator's own policy rules
 ## (`logos_daemon/operatorrules.nim`; docs/DAEMON.md, "Open Admission" and
 ## "Rules for `logosctl` itself"; G1369, G1373): the rule an Open Admission
-## listener or export needs, each near miss refused, and the live policy
-## changes that would give `logosctl` more control authority.
+## listener or export needs, each near miss refused, the live policy changes
+## that would give `logosctl` more control authority, and those that would give
+## any module one of three control methods (G1393).
 
-import std/strutils
+import std/[sequtils, strutils]
 import unittest2
 import logos_sdk_common/cbor
 import ../logos_daemon/[daemon_config_types, operatorrules]
@@ -192,9 +193,9 @@ suite "operator rules: a live change that gives logosctl more control authority"
       """{"admission": true}""",
       "{\"instances\": [\"logosctl\"], \"runtimes\": [\"" & Id & "\"]}",
     ]:
-      for scope in [Listener, Trust, Permission]:
+      for scope in [rc("\"get_self\""), Trust, Permission]:
         checkpoint subject & " " & scope
-        check policyChange(rules(), rules(allow(subject, scope))).widens.isNone
+        check policyChange(rules(), rules(allow(subject, scope))).refusal.isNone
 
   test "other patterns stay live, for logosctl too":
     let c = policyChange(rules(), rules(allow(Ctl, Use)))
@@ -488,3 +489,197 @@ suite "operator rules: a live change that gives logosctl more control authority"
     let m = policyChange(rules(), rules(many))
     check m.added.len == 12
     check "+ 4 more" in m.summary
+
+suite "operator rules: a live change that gives any module one of three control methods (G1393)":
+  const
+    Named = """{"instances": ["watch-1"]}"""
+    Meter = """{"modules": ["meter_module"]}"""
+    Signed = """{"packages": ["logos.meter"]}"""
+    All = """{"kind": "runtime-control"}"""
+    Methods =
+      ["set_remote_listener", "set_provider_export", "update_permission_settings"]
+
+  proc one(name: string): string =
+    rc("\"" & name & "\"")
+
+  proc live(before, after: seq[LcnApRule]): bool =
+    policyChange(before, after).refusal.isNone
+
+  test "each of the three methods, for an instance, a module, a package and everyone":
+    for subject in [Named, Meter, Signed, """{"admission": true}""", "{}"]:
+      for name in Methods:
+        checkpoint subject & " " & name
+        for scope in [
+          one(name),
+          rc("\"get_self\", \"" & name & "\""),
+          """{"kind": "runtime-control", "methods": ["""" & name &
+            """"], "targets": {"modules": ["meter_module"]}}""",
+        ]:
+          check not live(rules(), rules(allow(subject, scope)))
+          check not live(rules(), rules(issue(Other, subject, scope)))
+      # No `methods` list is every method.
+      check not live(rules(), rules(allow(subject, All)))
+      check not live(rules(), rules(issue(subject, "\"self\"", All)))
+
+  test "the refusal names the methods, the rule and the offline way, and is short":
+    let c = policyChange(rules(), rules(allow(Named, one("set_provider_export"))))
+    check c.widens.isNone
+    let text = c.refusal.get
+    for name in Methods:
+      check name in text
+    check "watch-1" in text
+    check OfflineWay in text
+    check text.len <= 640
+
+  test "a rule of other methods, of events or of another kind stays live":
+    for subject in [Named, Meter, "{}"]:
+      for scope in [
+        """{"kind": "module-execution", "targets": {}, "actions": ["start"]}"""
+      ]:
+        check live(rules(), rules(allow(subject, scope)))
+    for scope in [
+      rc("\"get_self\", \"stop_module\""),
+      """{"kind": "runtime-control", "events": ["module_state_changed"]}""",
+      """{"kind": "runtime-control", "methods": [], "events": ["module_state_changed"]}""",
+      """{"kind": "permission", "permission": "host-ambient"}""",
+    ]:
+      checkpoint scope
+      check live(rules(), rules(allow(Named, scope)))
+      check live(rules(), rules(issue(Other, Named, scope)))
+    check live(rules(), rules(deny(Named, All)))
+
+  test "an equal or narrower rule under an earlier wider one stays live":
+    let had = rules(allow(Meter, All))
+    for name in Methods:
+      check live(had, rules(allow(Meter, one(name))))
+      check live(
+        had,
+        rules(
+          allow("""{"instances": ["m-1"], "modules": ["meter_module"]}""", one(name))
+        ),
+      )
+      check live(rules(allow("{}", one(name))), rules(allow(Named, one(name))))
+    check live(
+      rules(allow(Meter, rc(Methods.mapIt("\"" & it & "\"").join(", ")))),
+      rules(allow(Meter, All)),
+    )
+    # The three given one by one are the three.
+    check live(
+      rules(
+        allow(Named, one(Methods[0])),
+        allow(Named, one(Methods[1])),
+        allow(Named, one(Methods[2])),
+      ),
+      rules(allow(Named, rc(Methods.mapIt("\"" & it & "\"").join(", ")))),
+    )
+    check live(
+      rules(issue(Other, "{}", one(Methods[0]))),
+      rules(issue(Other, Named, one(Methods[0]))),
+    )
+
+  test "an earlier rule for another subject, or for some of the new one's, does not help":
+    for name in Methods:
+      for (had, now) in [
+        (Named, """{"instances": ["watch-2"]}"""),
+        (Named, """{"instances": ["watch-1", "watch-2"]}"""),
+        (Named, Meter), # one of its instances may be watch-1
+        (Named, "{}"),
+        (Meter, "{}"),
+        ("""{"instances": ["m-1"], "modules": ["meter_module"]}""", Meter),
+        ("{}", """{"admission": true}"""),
+        ("{}", "{\"instances\": [\"watch-1\"], \"runtimes\": [\"" & Id & "\"]}"),
+      ]:
+        checkpoint had & " " & now
+        check not live(rules(allow(had, one(name))), rules(allow(now, one(name))))
+
+  test "an earlier rule for less does not help":
+    const Targeted =
+      """{"kind": "runtime-control", "methods": ["update_permission_settings"], "targets": {"modules": ["meter_module"]}}"""
+    check not live(
+      rules(allow(Named, Targeted)),
+      rules(allow(Named, one("update_permission_settings"))),
+    )
+    check not live(
+      rules(allow(Named, one(Methods[0]))), rules(allow(Named, one(Methods[1])))
+    )
+    check not live(rules(allow(Named, one(Methods[0]))), rules(allow(Named, All)))
+    # An issue rule permits a grant, an allow rule a call: neither is the other.
+    check not live(
+      rules(issue(Named, "\"self\"", one(Methods[0]))),
+      rules(allow(Named, one(Methods[0]))),
+    )
+    check not live(
+      rules(
+        allow(Named, one(Methods[0])).replace(
+          "\"scopes\"", "\"commitment\": {\"request\": \"retain-root\"}, \"scopes\""
+        )
+      ),
+      rules(allow(Named, one(Methods[0]))),
+    )
+    # A pattern of another Runtime's control is not this one's.
+    check not live(
+      rules(
+        allow(Named, "{\"kind\": \"runtime-control\", \"runtimes\": [\"" & Id & "\"]}")
+      ),
+      rules(allow(Named, one(Methods[0]))),
+    )
+
+  test "control of a remote Runtime is every method of it, these three too":
+    const Remote = "{\"kind\": \"runtime-control\", \"runtimes\": [\"" & Id & "\"]}"
+    check not live(rules(), rules(allow(Named, Remote)))
+    check not live(rules(allow(Named, All)), rules(allow(Named, Remote)))
+    check live(
+      rules(allow(Named, Remote)), rules(allow(Named, Remote), allow(Named, Remote))
+    )
+    check live(rules(allow("{}", Remote)), rules(allow(Named, Remote)))
+
+  test "what an issue rule may grant counts, to any target and for how long":
+    let had = rules(
+      issue(Other, Named, one(Methods[0])).replace(
+        "\"scopes\"", "\"max_validity_ms\": 5000, \"scopes\""
+      )
+    )
+    check not live(had, rules(issue(Other, "{}", one(Methods[0]))))
+    check not live(had, rules(issue(Other, Named, one(Methods[0]))))
+    check not live(had, rules(issue(Meter, Named, one(Methods[0]))))
+    check live(
+      had,
+      rules(
+        issue(Other, Named, one(Methods[0])).replace(
+          "\"scopes\"", "\"max_validity_ms\": 4000, \"scopes\""
+        )
+      ),
+    )
+
+  test "a deny rule that refused one of the three, taken away or narrowed":
+    for subject in [Named, Meter, "{}"]:
+      for name in Methods:
+        checkpoint subject & " " & name
+        let had = rules(deny(subject, rc("\"get_self\", \"" & name & "\"")))
+        check not live(had, rules())
+        check not live(had, rules(deny(subject, rc("\"get_self\""))))
+        check not live(had, rules(deny("""{"instances": ["none-1"]}""", one(name))))
+        # For everyone, `logosctl` is among them, and its own check counts each
+        # method the rule refused (G1373).
+        check live(had, rules(deny(subject, one(name)))) == (subject != "{}")
+        check live(had, rules(deny("{}", All)))
+      check not live(rules(deny(subject, All)), rules())
+    check live(rules(deny(Named, rc("\"get_self\""))), rules())
+    check live(
+      rules(
+        deny(
+          Named, """{"kind": "runtime-control", "events": ["module_state_changed"]}"""
+        )
+      ),
+      rules(),
+    )
+    # A deny for everyone made one for a module.
+    check not live(
+      rules(deny("{}", one(Methods[0]))), rules(deny(Meter, one(Methods[0])))
+    )
+
+  test "logosctl's own check is as strict as it was":
+    let c = policyChange(rules(), rules(allow(Ctl, rc("\"get_self\""))))
+    check c.widens.isSome
+    check c.opens.isNone
+    check "logosctl itself" in c.refusal.get
