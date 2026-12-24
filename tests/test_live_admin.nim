@@ -44,7 +44,7 @@
 ##     forwarded consumers.
 
 when defined(posix) or defined(windows):
-  import std/[atomics, json, locks, monotimes, net, os, strutils, times]
+  import std/[atomics, json, locks, monotimes, net, os, sequtils, strutils, times]
   import unittest2
   import results
   import logos_sdk_common/abi/types
@@ -1226,6 +1226,22 @@ when defined(posix) or defined(windows):
       must grRc == 0
 
       # 5. RDC-F5: Host groups live CRUD, Orchestration live update, Daemon routing/ordering/stop-deadline
+      # [N1] None of it touches a module that runs: `meter-1` stays the process
+      # it is.
+      proc hostPids(): seq[int] =
+        let (rc, o, _) = runCtl(s.dir, ["host-stats"], root)
+        must rc == 0
+        for h in parseJson(o)["result"]["hosts"]:
+          result.add(h{"pid"}.getInt)
+
+      let hostsBefore = hostPids()
+      must hostsBefore.len > 0
+      template meterUntouched(after: string) =
+        checkpoint "after " & after
+        check meterProviderId() == meterPidBefore
+        check hostsBefore.allIt(it in hostPids())
+
+      meterUntouched("the policy changes")
       let dummySignerHex = repeat("ab", 48)
       let (gcRc, gcOut, gcErr) = runCtl(
         s.dir,
@@ -1242,6 +1258,7 @@ when defined(posix) or defined(windows):
       )
       checkpoint gcOut & gcErr
       must gcRc == 0
+      meterUntouched("group create")
       let (gscRc, gscOut, gscErr) =
         runCtl(s.dir, ["group", "set-controls", "grp-live", "--host-ambient"], root)
       checkpoint gscOut & gscErr
@@ -1260,6 +1277,7 @@ when defined(posix) or defined(windows):
       must glsRc == 0
       check "grp-live" in glsOut
       must runCtl(s.dir, ["group", "delete", "grp-live"], root).code == 0
+      meterUntouched("group delete")
 
       let (osRc, osOut, _) = runCtl(s.dir, ["orchestration", "show"], root)
       must osRc == 0
@@ -1274,8 +1292,43 @@ when defined(posix) or defined(windows):
       )
       checkpoint srOut & srErr
       must srRc == 0
+      meterUntouched("orchestration set-restart")
+      # A start that is added starts nothing the operator stopped, and one that
+      # is removed stops nothing that runs.
+      proc stateOf(instance: string): string =
+        let (rc, o, _) = runCtl(s.dir, ["module", "ls"], root)
+        must rc == 0
+        for m in parseJson(o)["result"]["modules"]:
+          if m{"instance"}.getStr == instance:
+            return m{"state"}.getStr
+        ""
+
+      let tuner = ["tuner_module", "--instance", "tuner-1"]
+      must runCtl(s.dir, @["module", "start"] & @tuner, root).code == 0
+      must waitState(s.dir, "tuner-1", "ready", root)
+      must runCtl(s.dir, @["module", "stop"] & @tuner, root).code == 0
+      must waitState(s.dir, "tuner-1", "unloaded", root)
+      must runCtl(s.dir, ["orchestration", "add-start", "tuner-1"], root).code == 0
+      meterUntouched("orchestration add-start")
+      sleep(1_500)
+      check stateOf("tuner-1") == "unloaded"
+      must runCtl(s.dir, @["module", "start"] & @tuner, root).code == 0
+      must waitState(s.dir, "tuner-1", "ready", root)
+      let hostsWithTuner = hostPids()
+      check hostsWithTuner.len == hostsBefore.len + 1
+      must runCtl(s.dir, ["orchestration", "remove-start", "tuner-1"], root).code == 0
+      meterUntouched("orchestration remove-start")
+      sleep(1_500)
+      check stateOf("tuner-1") == "ready" and hostPids() == hostsWithTuner
+      # Nor when the orchestrator itself started it, also after the next change.
+      must runCtl(s.dir, ["orchestration", "remove-start", "meter-1"], root).code == 0
+      meterUntouched("orchestration remove-start of meter-1")
       must runCtl(s.dir, ["orchestration", "add-start", "tuner-1"], root).code == 0
       must runCtl(s.dir, ["orchestration", "remove-start", "tuner-1"], root).code == 0
+      sleep(1_500)
+      meterUntouched("the changes after it")
+      must runCtl(s.dir, ["orchestration", "add-start", "meter-1"], root).code == 0
+      meterUntouched("orchestration add-start of meter-1")
 
       # Routing / Ordering / Stop-deadline
       let (rtClrRc, rtClrOut, rtClrErr) =

@@ -1354,6 +1354,21 @@ suite "dc.policy: the system rules S1 to S5, decided by the Capability Authority
     check not e.allows(execReq(OrchestratorInstance, "a", stop = true))
     e.close()
 
+  test "[N1] an instance taken off the start list live stays in the orchestrator's rule":
+    let orch = orchestratorValue(dcOf(policyText())).get
+    proc starts(kept: openArray[string]): seq[string] =
+      ## What S2's start rule names.
+      for r in systemRules(orch, keptStarts = kept).get:
+        let text = toDiag(r)
+        if OrchestratorInstance in text and "\"start\"" in text:
+          for id in ["a", "b", "c"]:
+            if ("\"" & id & "\"") in text:
+              result.add(id)
+
+    check starts([]) == @["a", "b"]
+    check starts(["b", "c"]) == @["a", "b", "c"]
+    check systemRules(orch, keptStarts = ["a"]).get == systemRules(orch).get
+
   test "[SPEC CA §3.4] with remote.enabled, S3 also lets logosctl refresh and revoke remote trust, and never provision it":
     let orch = orchestratorValue(dcOf(policyText())).get
     let without = systemRules(orch).get

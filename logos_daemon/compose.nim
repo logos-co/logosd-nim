@@ -427,6 +427,7 @@ proc systemRules*(
     profileName: string = ProfileV2,
     hostGroupNames: openArray[string] = [],
     remote = false,
+    keptStarts: openArray[string] = [],
 ): Result[seq[CborValue], string] =
   ## [G295] S1 to S5 (DAEMON.md §5), and S6 to S8 when the lcn_call instance
   ## is composed (`cli`; G345, G346). Every start rule holds its execution scope and
@@ -442,6 +443,10 @@ proc systemRules*(
   ## v2's, and under v1 they would not load.
   ## The composed Package Manager's start is S2's: `orchestratorValue` puts it in
   ## the orchestrator's start list, so its needs include it.
+  ## [N1] `keptStarts`: instances a live change took off the orchestrator's
+  ## start list. Its rule names them until logosd restarts, since a module that
+  ## runs under a rule ends when no rule allows its start any more (CA
+  ## l.945-955). The orchestrator starts only what its own settings list.
   let n = ?orchestratorNeeds(orch)
   var rules: seq[CborValue]
   # S1: the authority publishes its change notices.
@@ -464,6 +469,9 @@ proc systemRules*(
       stops.add(o.instance)
     else:
       starts.add(o.instance)
+  for x in keptStarts:
+    if x notin starts:
+      starts.add(x)
   methods.add("start_module")
   if stops.len > 0:
     methods.add("stop_module")
@@ -1056,6 +1064,7 @@ proc mergedPolicy*(
     profileName: string = ProfileV2,
     hostGroupNames: openArray[string] = [],
     remote = false,
+    keptStarts: openArray[string] = [],
 ): Result[LcnAuthorityPolicy, string] =
   ## [G295] The operator's rules and options with the system rules, as one
   ## `lcn.authority_policy`, every array canonical.
@@ -1069,6 +1078,7 @@ proc mergedPolicy*(
     profileName,
     hostGroupNames,
     remote = remote,
+    keptStarts = keptStarts,
   )
   for r in p.rules:
     rules.add(toCbor(r))
@@ -1808,6 +1818,7 @@ proc compose*(
     cliCompanion = false,
     installs: openArray[LcnModuleInstallEntry] = [],
     groupAdmissions: openArray[LcnHostGroupAdmission] = [],
+    keptStarts: openArray[string] = [],
 ): Result[Composition, string] =
   ## [G294] The derived host configuration. `exe` is logosd's executable, for
   ## the default `module_host` and `remote_program`; empty: none. `remote` is
@@ -1816,6 +1827,7 @@ proc compose*(
   ## Manager library; true from logosctl, which composes a stand-in for it.
   ## `cliCompanion` [G491]: true from logosctl's check, where a `lcn_call` the
   ## start may compose is not refused as a reader (`pmInputOf`).
+  ## `keptStarts` as for `systemRules`: empty at a start.
   let dc = c.value
   let orch = ?orchestratorValue(dc)
   var orchRecord =
@@ -2095,6 +2107,7 @@ proc compose*(
       profileName = profName,
       hostGroupNames = hostGroupNames,
       remote = c.remote.enabled,
+      keptStarts = keptStarts,
     )
     policy = LcnAppPolicy(
       kind: LcnAppPolicyKind.Capability_authority,
@@ -2232,6 +2245,7 @@ proc prepareDaemon*(
     pmCompanion = PmCompanion,
     installs: openArray[LcnModuleInstallEntry] = [],
     groupAdmissions: openArray[LcnHostGroupAdmission] = [],
+    keptStarts: openArray[string] = [],
 ): Result[Prepared, string] =
   ## DAEMON.md §3's checks 1 to 5 on daemon-config bytes, before anything
   ## starts; `logosctl daemon config check` runs the same. `remote` is what
@@ -2239,6 +2253,7 @@ proc prepareDaemon*(
   ## processes. `pmCompanion` as for `compose`. `installs`: validated durable
   ## `state/module-install-config.cbor` entries merged before `parseHostConfig`.
   ## `groupAdmissions`: validated durable `state/host-groups.cbor` admissions.
+  ## `keptStarts`: for a live change only (`systemRules`).
   let dc = ?decodeDaemonConfig(bytes)
   let c = ?checkDaemonConfig(dc, trust, hooksBuild, checkKey)
   let viewComp = if pmCompanion and not PmCompanion: true else: ViewCompanion
@@ -2254,6 +2269,7 @@ proc prepareDaemon*(
     cliCompanion = pmCompanion and not PmCompanion,
     installs = installs,
     groupAdmissions = groupAdmissions,
+    keptStarts = keptStarts,
   )
   let hc = parseHostConfig(AppConfigFormat, comp.bytes).valueOr:
     return err("the derived host configuration is refused: " & error.message)

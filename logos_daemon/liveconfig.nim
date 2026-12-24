@@ -30,6 +30,7 @@ import logos_sdk_common/cbor
 import logos_sdk_common/crypto/blake3
 import logos_sdk_common/iface/outcome
 import logos_core/durable
+import logos_core/orchestration
 import logos_core/runtime/[host, host_config, plumbing]
 import
   ./[
@@ -57,6 +58,9 @@ type
       ## the configuration file, when a change the Runtime refused stands in it
       ## because taking it back failed
     liveNodesDiverged: bool
+    keptStarts: cstring
+      ## [N1] instances that a live change took off the orchestrator's start
+      ## list, one a line: its rule names them until logosd restarts
     exposureSink: ExposureSink
     groupMgr: HostGroupManager
     groupRec: GroupRecoveryCoordinator
@@ -126,6 +130,7 @@ proc freeLiveConfigManager*(mgr: LiveConfigManager) =
   freeText(mgr.sessionDir)
   freeText(mgr.exe)
   freeText(mgr.cliSocket)
+  freeText(mgr.keptStarts)
   deinitLock(mgr.lock)
   deinitLock(mgr.pushLock)
   deallocShared(mgr)
@@ -192,6 +197,28 @@ proc readCheckedConfig(
     )
   ok((dc, raw))
 
+proc keptStartList(mgr: LiveConfigManager): seq[string] =
+  ## Caller holds `mgr.lock`.
+  if mgr.keptStarts != nil:
+    for name in ($mgr.keptStarts).split('\n'):
+      if name.len > 0:
+        result.add(name)
+
+proc keepStarts(mgr: LiveConfigManager, orch: OrchestratorSettings) =
+  ## [N1] Keeps what `orch` starts in the orchestrator's rule: a module that it
+  ## started runs on when a live change takes the module off its list. Caller
+  ## holds `mgr.lock`.
+  var kept = mgr.keptStartList
+  let before = kept.len
+  let needs = orchestratorNeeds(orch).valueOr:
+    return
+  for o in needs.origins:
+    if o.methodName != "stop_module" and o.instance notin kept:
+      kept.add(o.instance)
+  if kept.len > before:
+    freeText(mgr.keptStarts)
+    mgr.keptStarts = allocText(kept.join("\n"))
+
 proc validateCandidate(
     mgr: LiveConfigManager, nextDc: LcnDaemonConfig
 ): Result[(Prepared, seq[byte], LcnHostGroupsStore, HostConfig), (ErrorCode, string)] =
@@ -227,6 +254,7 @@ proc validateCandidate(
     remote = remoteSeen,
     installs = installDoc.entries,
     groupAdmissions = groupDoc.admissions,
+    keptStarts = mgr.keptStartList,
   ).valueOr:
     return err((ecInvalidParams, error))
   let hc = parseHostConfig(AppConfigFormat, prepared.composition.bytes).valueOr:
@@ -1259,7 +1287,9 @@ proc orchestrationUpdate*(
   ## recomposes S2 via `runtimeReplacePolicy`, preserves composed
   ## `package_manager` and `auto_start` `basecamp_shell` entries in
   ## `orchestratorValue`, refreshes `preparing.setPrepInput`, and pushes live
-  ## via `runtimeUpdateOrchestration` (keeping S5 raw RC denial intact).
+  ## via `runtimeUpdateOrchestration` (keeping S5 raw RC denial intact). [N1]
+  ## It starts and stops nothing: the instances the orchestrator started stay in
+  ## S2 until logosd restarts (`keepStarts`).
   if mgr == nil or mgr.rt == nil:
     return err((ecNotReady, "daemon live configuration manager is not available"))
   acquire(mgr.lock)
@@ -1274,7 +1304,8 @@ proc orchestrationUpdate*(
     return err((ecInvalidParams, "invalid orchestration settings: " & error))
   var nextDc = curDc
   nextDc.orchestration = Opt.some(orch)
-  let (_, _, _, prevHc) = ?mgr.validateCandidate(curDc)
+  let (prev, _, _, prevHc) = ?mgr.validateCandidate(curDc)
+  mgr.keepStarts(prev.composition.orchestrator)
   let (prepared, nextBytes, _, hc) = ?mgr.validateCandidate(nextDc)
   ?mgr.persistConfigAtomic(nextBytes)
   if hc.authorityPolicy.len > 0:
