@@ -747,6 +747,19 @@ when defined(posix):
       # What the earlier rule gives already, and any other method, stay live.
       discard l.run(adds(Methods[1], "--subject-instance", "watch-1"))
       discard l.run(adds("list_modules", "--subject-instance", "lcn_call"))
+      # So does control of another Runtime, whose own policy decides there.
+      const Elsewhere = "3f2b8c1e-5d47-4a90-8e61-7c0d9ab45f12"
+      discard l.run(
+        "policy", "add-rule", "--kind", "allow", "--subject-instance", "lcn_call",
+        "--scope", "runtime-control", "--remote-runtime", Elsewhere,
+      )
+      discard l.run(
+        "policy", "add-rule", "--kind", "issue", "--subject-instance", "lcn_call",
+        "--recipient-instance", "watch-1", "--ttl", "60s", "--scope", "runtime-control",
+        "--remote-runtime", Elsewhere,
+      )
+      discard
+        l.refused("NOT_AUTHORISED", adds(Methods[0], "--subject-runtime", Elsewhere))
       let rule = adds(Methods[0], "--subject-instance", "lcn_call")
       l.stop()
       discard l.run(rule & @["--file", l.s.dir / DaemonConfigName])

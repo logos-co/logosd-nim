@@ -624,14 +624,32 @@ suite "operator rules: a live change that gives any module one of three control 
       rules(allow(Named, one(Methods[0]))),
     )
 
-  test "control of a remote Runtime is every method of it, these three too":
+  test "control of another Runtime opens nothing here, and stays live":
+    # A pattern with `runtimes` covers those Runtimes and never this one (G574).
+    # What the module may do there is that Runtime's own policy.
     const Remote = "{\"kind\": \"runtime-control\", \"runtimes\": [\"" & Id & "\"]}"
-    check not live(rules(), rules(allow(Named, Remote)))
-    check not live(rules(allow(Named, All)), rules(allow(Named, Remote)))
-    check live(
-      rules(allow(Named, Remote)), rules(allow(Named, Remote), allow(Named, Remote))
-    )
-    check live(rules(allow("{}", Remote)), rules(allow(Named, Remote)))
+    for subject in [Named, Meter, Signed]:
+      check live(rules(), rules(allow(subject, Remote)))
+      check live(rules(), rules(issue(Other, subject, Remote)))
+      check live(rules(deny(subject, Remote)), rules())
+      # It takes nothing over from a deny rule for this Runtime.
+      check not live(rules(deny(subject, All)), rules(deny(subject, Remote)))
+    # logosctl's own check asks for it as before (G1373).
+    check not live(rules(), rules(allow(Ctl, Remote)))
+    check not live(rules(), rules(allow("{}", Remote)))
+
+  test "a consumer of another Runtime is a subject like any other":
+    for subject in [
+      "{\"runtimes\": [\"" & Id & "\"]}",
+      "{\"instances\": [\"watch-1\"], \"runtimes\": [\"" & Id & "\"]}",
+    ]:
+      for name in Methods:
+        checkpoint subject & " " & name
+        check not live(rules(), rules(allow(subject, one(name))))
+        check not live(rules(), rules(issue(Other, subject, one(name))))
+        check not live(rules(deny(subject, one(name))), rules())
+      check not live(rules(), rules(allow(subject, All)))
+      check live(rules(), rules(allow(subject, rc("\"get_self\""))))
 
   test "what an issue rule may grant counts, to any target and for how long":
     let had = rules(

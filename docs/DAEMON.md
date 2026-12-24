@@ -938,8 +938,11 @@ same way, with the same offline way named, are
 It stays live when an earlier rule of the same kind already gives the same or more to the same subject or
 a wider one, and for an issue rule to the same recipients for as long. The earlier rule must cover the
 whole new subject: a rule for an instance does not cover its module, which may have another instance. Every
-other live rule for other modules stays live. Two facts remain: starting a module that such a rule already
-names, and installing a package, are live, and the module then has what the operator's rules give it.
+other live rule for other modules stays live. So does a rule for control of another Runtime (`runtimes`,
+`--remote-runtime`): it lets a module connect there, never opens this Runtime, and what the module may do
+there is decided by that Runtime's policy, where this same paragraph holds for a rule whose subject is the
+connecting module. Two facts remain: starting a module that such a rule already names, and installing a
+package, are live, and the module then has what the operator's rules give it.
 
 **A stored rule that the authority refuses** stops the start. The Capability Authority's loader refuses
 rules that would not do what they say, for example a deny pattern that lists a Runtime Control method and an

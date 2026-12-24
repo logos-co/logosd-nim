@@ -451,11 +451,13 @@ proc loosening(r: LcnApRule, after: openArray[LcnApRule]): bool =
 proc offlineOnly(p: LcnApScope): seq[LcnApScope] =
   ## [G1393] What the pattern `p` covers of `OfflineMethods`, one pattern for each.
   ## A pattern without a `methods` list covers all three. One that lists events,
-  ## none too, covers no request that names a method (core's `listCovers`).
+  ## none too, covers no request that names a method (core's `listCovers`). One
+  ## with `runtimes` covers those Runtimes and never this one (G574): what a
+  ## module may do there, that Runtime's own policy says.
   if p.kind != LcnApScopeKind.lcn_Ap_runtime_control:
     return
   let rc = p.arm_lcn_Ap_runtime_control
-  if rc.events.isSome:
+  if rc.events.isSome or rc.runtimes.isSome:
     return
   for name in OfflineMethods:
     if rc.methods.isNone or methodRoot(name) in rootsOf(rc.methods).get:
