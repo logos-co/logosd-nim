@@ -2505,6 +2505,7 @@ startup-only / offline-only settings (require logosd restart):
             encodeCbor(cborArray(merged.rules)),
             showRes.decision_validity_ms,
             showRes.remote_use_decision_ttl_ms,
+            expectedRevision = showRes.policy_revision,
           )
         ).valueOr:
           return err(error[0])

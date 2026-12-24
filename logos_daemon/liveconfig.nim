@@ -510,9 +510,12 @@ proc policyReplace*(
     remoteUseTtlMs: Opt[uint64],
     clearValidity: bool,
     clearRemoteUseTtl: bool,
+    expectedRevision = Opt.none(uint64),
 ): Result[PolicyMutateInfo, (ErrorCode, string)] =
   ## Replaces ONLY operator policy rules + optional TTLs, always recomposing
   ## mandatory system rules S1-S22 + deny guards before persisting and pushing.
+  ## [IMPL-DECISION G1394] With `expectedRevision` only the policy the caller read
+  ## is replaced, so a change made meanwhile is not lost.
   if mgr == nil or mgr.rt == nil:
     return err((ecNotReady, "daemon live configuration manager is not available"))
   acquire(mgr.lock)
@@ -523,6 +526,18 @@ proc policyReplace*(
     return err(
       (ecInvalidParams, "policy replace requires policy.kind == capability-authority")
     )
+  if expectedRevision.isSome:
+    let rev = runtimePolicyRevision(mgr.rt).valueOr:
+      return err((error.code, error.message))
+    if rev != expectedRevision.get:
+      return err(
+        (
+          ecNotReady,
+          "conflict: the policy is at revision " & $rev & ", not at " &
+            $expectedRevision.get & ", which this change was made from. Nothing was " &
+            "changed; repeat the command",
+        )
+      )
   let rules = decodeRulesArray(rulesCbor).valueOr:
     return err((ecInvalidParams, error))
   var nextDc = curDc

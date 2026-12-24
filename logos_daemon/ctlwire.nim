@@ -358,6 +358,7 @@ func policyReplaceMessage*(
     remoteUseTtlMs = Opt.none(uint64),
     clearValidity = false,
     clearRemoteUseTtl = false,
+    expectedRevision = Opt.none(uint64),
 ): LcnCtlMessage =
   LcnCtlMessage(
     command: LcnCtlCommand(
@@ -370,6 +371,7 @@ func policyReplaceMessage*(
         else: Opt.none(bool)),
         clear_remote_use_ttl:
           (if clearRemoteUseTtl: Opt.some(true) else: Opt.none(bool)),
+        expected_revision: expectedRevision,
       ),
     )
   )

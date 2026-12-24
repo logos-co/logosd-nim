@@ -1914,6 +1914,7 @@ lcn.ctl_policy_replace_command = {
   ? remote_use_decision_ttl_ms: uint64,
   ? clear_decision_validity: bool,
   ? clear_remote_use_ttl: bool,
+  ? expected_revision: uint64, ; the policy revision these rules were made from
 }
 
 lcn.ctl_policy_add_rule_command = {
@@ -3665,7 +3666,7 @@ A command writes exactly what was typed, or refuses (DECISIONS G1382 to G1392):
   - `daemon config module-config [--file F] INSTANCE (@FILE | --json STR | --json-file FILE | --patch-json STR | --set KEY=VAL... | --remove)` — validates against the module's embedded `configuration` declaration before atomic write.
 - **Offline / standalone policy builder (`logosctl policy … --file PATH`):**
   - `policy init --out FILE.cbor`, `policy show --file PATH`, `policy diff --file PATH @OTHER`, `policy add-rule --file PATH [--merge-into-existing] [--include-extends] …`, and `policy remove-rule --file PATH (--index N | @RULE | …)`. The options of a rule are in the usage text (`logosctl --help`); `policy add-rule` prints the rule it wrote, in diagnostic notation, and has it as `rule` in the JSON result, online and offline (G1387).
-  - Operates on both standalone `logos-core-nim.authority-policy.v1` files (validated via `loadPolicy`) and `daemon-config.cbor`'s `policy.rules` (validated via `prepareDaemon`). `--merge-into-existing` adds the new scopes to the one `issue` or `allow` rule with the same subject, recipients and longest validity. A rule that holds a start, a stop or a permission is never merged, nor is anything merged into one: the authority allows a start with its permissions by one rule, so joined rules would allow each start with every permission of both (G1386).
+  - Operates on both standalone `logos-core-nim.authority-policy.v1` files (validated via `loadPolicy`) and `daemon-config.cbor`'s `policy.rules` (validated via `prepareDaemon`). `--merge-into-existing` adds the new scopes to the one `issue` or `allow` rule with the same subject, recipients and longest validity. Online it answers `NOT_READY` when the policy changed since it was read, and the command can be repeated (G1394). A rule that holds a start, a stop or a permission is never merged, nor is anything merged into one: the authority allows a start with its permissions by one rule, so joined rules would allow each start with every permission of both (G1386).
   - **A start and its permissions** are one call: `--scope module-execution --action start --target-instance I --permission NAME…`. There is no `--scope permission`.
   - **`discover`** names no provider and no method (`[I148]`): beside them the command writes it as a scope of its own, for every provider, and says so. In a deny rule it is refused beside them.
   - **`--include-extends`** writes the same scope for each contract that the module extends, with each method and event looked up in that contract; it refuses when one of them lacks a name (G1385).

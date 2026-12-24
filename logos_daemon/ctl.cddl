@@ -242,6 +242,7 @@ lcn.ctl_policy_replace_command = {
   ? remote_use_decision_ttl_ms: uint64,
   ? clear_decision_validity: bool,
   ? clear_remote_use_ttl: bool,
+  ? expected_revision: uint64, ; the policy revision these rules were made from
 }
 
 lcn.ctl_policy_add_rule_command = {

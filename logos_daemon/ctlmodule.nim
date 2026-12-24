@@ -4201,6 +4201,7 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
       pc.remote_use_decision_ttl_ms,
       pc.clear_decision_validity.get(false),
       pc.clear_remote_use_ttl.get(false),
+      pc.expected_revision,
     )
     if r.isOk:
       let info = r.get

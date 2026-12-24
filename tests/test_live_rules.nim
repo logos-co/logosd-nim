@@ -752,6 +752,42 @@ when defined(posix):
       discard l.run(rule & @["--file", l.s.dir / DaemonConfigName])
       must l.start()
 
+    test "[G1394] a policy replace made from a policy that has changed since is refused":
+      var l = newLive("lr13", [])
+      defer:
+        l.finish()
+      must l.start()
+      let rule = ctlRule(
+        rcPattern("\"list_modules\""), subject = """{"instances": ["lcn_call"]}"""
+      )
+      let rules = encodeCbor(cborArray([parseDiag(rule).get]))
+      proc replaceAt(revision: uint64): LcnCtlOutcome =
+        let fd = connectCtl(l.s.socketPath, CmdTimeoutMs).expect("the owner socket")
+        defer:
+          closeFd(fd)
+        roundTrip(
+          fd,
+          policyReplaceMessage(rules, expectedRevision = Opt.some(revision)),
+          CmdTimeoutMs,
+        )
+          .expect("a reply").outcome
+
+      let
+        read = uint64(l.run("policy", "revision")["policy_revision"].getInt)
+        before = l.configBytes
+      discard l.run(
+        "policy", "add-rule", "--kind", "allow", "--subject-instance", "lcn_call",
+        "--scope", "runtime-control", "--method", "get_readiness",
+      )
+      let changed = l.configBytes
+      must changed != before
+      let late = rcError(replaceAt(read))
+      check "NOT_READY" in late and "which this change was made from" in late
+      check l.configBytes == changed
+      let now = uint64(l.run("policy", "revision")["policy_revision"].getInt)
+      check replaceAt(now).kind != LcnCtlOutcomeKind.lcn_Ctl_rc_error
+      check l.config.policy.arm_Capability_authority.rules.len == 1
+
     test "[SPEC CA §3.4; G1372] a live trust change: a new Runtime and a new key need the operator's rule, what is enrolled is renewed and withdrawn without one":
       let
         x = newPeer(IdX)
