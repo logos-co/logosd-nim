@@ -30,7 +30,7 @@ nix build 'github:logos-co/logos-sdk-common#lcn-common' -o out/lcn-common
 
 export PATH="$PWD/out/logosctl/bin:$PWD/out/lcn-pkg/bin:$PWD/out/lcn-common/bin:$PATH"
 
-# Python with cbor2, which §3.4, §4.4 and Appendix A read descriptors with:
+# Python with cbor2, which §4.4 and Appendix A read descriptors with:
 lcn_python() {
   nix shell --impure --expr 'with builtins.getFlake "nixpkgs"; legacyPackages.${builtins.currentSystem}.python3.withPackages (p: [ p.cbor2 ])' -c python3 "$@"
 }
@@ -95,7 +95,7 @@ Create a `contracts/` directory with both contract definitions:
 
 **`contracts/counter_module.cddl`**:
 
-```cddl
+```cddl contracts/counter_module.cddl
 ; -- metadata --
 _module = "counter_module"
 
@@ -121,7 +121,7 @@ counter.ticked_event = {
 
 **`contracts/relay_module.cddl`**:
 
-```cddl
+```cddl contracts/relay_module.cddl
 ; -- metadata --
 _module = "relay_module"
 
@@ -156,11 +156,14 @@ The Rust SDK (`github:logos-co/logos-sdk-rust`) generates typed bindings from `.
    nix build 'github:logos-co/logos-sdk-rust#logos-sdk-gen' -o out/logos-sdk-gen
    ./out/logos-sdk-gen/bin/logos-sdk-gen \
      render --out rust-counter/src/generated generated/counter_module.lcnbd
+   cp generated/counter_module.lcnbd rust-counter/
    ```
+
+   The description is copied because a flake reads only files inside its own directory.
 
 2. **`rust-counter/Cargo.toml`**:
 
-   ```toml
+   ```toml rust-counter/Cargo.toml
    [package]
    name = "counter-module"
    version = "0.1.0"
@@ -171,14 +174,14 @@ The Rust SDK (`github:logos-co/logos-sdk-rust`) generates typed bindings from `.
    crate-type = ["cdylib"]
 
    [dependencies]
-   logos-sdk = { git = "https://github.com/logos-co/logos-sdk-rust", tag = "v0.1.3" }
+   logos-sdk = { git = "https://github.com/logos-co/logos-sdk-rust" }
    ```
 
-   *(Run `cargo generate-lockfile` once inside `rust-counter/` so `Cargo.lock` is committed for offline Nix builds.)*
+   The crate and `logos-sdk-gen` must be of one release, since the generated code calls the crate. Nothing here pins one. To pin a release, name its tag in all three places: `github:logos-co/logos-sdk-rust/<tag>` in step 1 and in `flake.nix`, and `tag = "<tag>"` beside `git` here.
 
 3. **`rust-counter/src/lib.rs`**:
 
-   ```rust
+   ```rust rust-counter/src/lib.rs
    #![deny(unsafe_code)]
 
    #[allow(unsafe_code)]
@@ -187,12 +190,14 @@ The Rust SDK (`github:logos-co/logos-sdk-rust`) generates typed bindings from `.
        pub mod counter_module_types;
        pub mod counter_module_provider;
        pub mod counter_module_module;
+
+       // The generated files look for it here, beside them.
+       pub type Hooks = logos_sdk::provider::SharedHooks<
+           counter_module_provider::Runtime<super::imp::Counter>,
+       >;
    }
 
    pub use generated::counter_module_module::*;
-   pub type Hooks = logos_sdk::provider::SharedHooks<
-       generated::counter_module_provider::Runtime<imp::Counter>,
-   >;
 
    #[forbid(unsafe_code)]
    mod imp {
@@ -201,7 +206,7 @@ The Rust SDK (`github:logos-co/logos-sdk-rust`) generates typed bindings from `.
            GetRequest, GetResponse, IncrementRequest, IncrementResponse, TickedEvent,
        };
        use logos_sdk::failure::Failure;
-       use logos_sdk::provider::{ModuleInit, Services};
+       use logos_sdk::provider::{Caller, ModuleInit, Services};
        use logos_sdk::typed::BoundedText;
        use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -221,12 +226,10 @@ The Rust SDK (`github:logos-co/logos-sdk-rust`) generates typed bindings from `.
            fn increment(&self, req: IncrementRequest) -> Result<IncrementResponse, Failure> {
                let next = self.value.fetch_add(req.step, Ordering::SeqCst) + req.step;
                let _ = self.services.publish(&TickedEvent { value: next });
-               let caller = self
-                   .services
-                   .caller()
-                   .ok()
-                   .and_then(|c| c.module_instance)
-                   .unwrap_or_else(|| "unknown".into());
+               let caller = match self.services.caller() {
+                   Ok(Caller::Module { module_instance, .. }) => module_instance,
+                   _ => "unknown".into(),
+               };
                Ok(IncrementResponse {
                    value: next,
                    by: BoundedText::new(caller)
@@ -245,7 +248,7 @@ The Rust SDK (`github:logos-co/logos-sdk-rust`) generates typed bindings from `.
 
 4. **`rust-counter/flake.nix`** & build:
 
-   ```nix
+   ```nix rust-counter/flake.nix
    {
      inputs = {
        logos-sdk-rust.url = "github:logos-co/logos-sdk-rust";
@@ -266,9 +269,14 @@ The Rust SDK (`github:logos-co/logos-sdk-rust`) generates typed bindings from `.
              exportsFile = if pkgs.stdenv.hostPlatform.isDarwin
                then ./src/generated/counter_module.exports
                else ./src/generated/counter_module.map;
-             descFile = ../generated/counter_module.lcnbd;
+             descFile = ./counter_module.lcnbd;
              placement = "process";
              lintSrcDir = "src";
+             # The build is offline: Nix fetches the crates that Cargo.lock names.
+             cargoLock = {
+               lockFile = ./Cargo.lock;
+               allowBuiltinFetchGit = true;
+             };
            };
          });
        };
@@ -276,10 +284,13 @@ The Rust SDK (`github:logos-co/logos-sdk-rust`) generates typed bindings from `.
    ```
 
    ```sh
+   # Once, and again after each change of Cargo.toml: writes rust-counter/Cargo.lock.
+   nix shell nixpkgs#cargo -c cargo generate-lockfile --manifest-path rust-counter/Cargo.toml
+
    nix build ./rust-counter -o out/rust-counter
    # Artifact: out/rust-counter/lib/libcounter_module.{so,dylib}
    # Conformance check:
-   nix build ./rust-counter#packages.$(nix eval --impure --raw --expr builtins.currentSystem).default.conformCheck
+   nix build --no-link "./rust-counter#packages.$(nix eval --impure --raw --expr builtins.currentSystem).default.conformCheck"
    ```
 
 ---
@@ -295,47 +306,29 @@ The Nim SDK (`github:logos-co/logos-sdk-nim`) generates both provider kits (`lcn
    mkdir -p nim-relay/generated
    ./out/lcn-gen/bin/lcn-gen kit   --out:nim-relay/generated contracts/relay_module.cddl
    ./out/lcn-gen/bin/lcn-gen calls --out:nim-relay/generated contracts/counter_module.cddl
+   cp contracts/counter_module.cddl contracts/relay_module.cddl nim-relay/
    ```
 
 2. **`nim-relay/relay_impl.nim`**:
 
-   ```nim
+   ```nim nim-relay/relay_impl.nim
    {.used.}
    import std/locks
-   import generated/[relay_module_kit, counter_module_calls]
+   import ./generated/[relay_module_kit, counter_module_calls]
    import logos_sdk/kit/routes
    import logos_sdk_common/cbor
    import logos_sdk_common/iface/[accept, surface]
 
-   const CounterCddl = staticRead("../contracts/counter_module.cddl")
+   const CounterCddl = staticRead("counter_module.cddl")
 
    type
      Relay* = ref object
        lock: Lock
        set: RouteSet
-       route: RouteHandle
+       route: Opt[RouteHandle]
 
    proc initModule(_: type Relay, init: ModuleInit): Result[Relay, InvocationFailure] =
-     # Compute counter_module's primary contract root and logos.schema_response bytes.
-     let cs = acceptContractSet(CounterCddl).valueOr:
-       return err(failure(ecModule, $error))
-     let root = cs.primary.root
-     let schemaBytes = encodeCbor(schemaResponse(cs, root).valueOr:
-       return err(failure(ecModule, error)))
-
-     # Open a route to whichever instance provides counter_module's primary contract.
-     var rs = ?newRouteSet(init.services)
-     let opened = rs.openRoute(
-       root,
-       schemaBytes,
-       cardinality = Cardinality.Single,
-     ).valueOr:
-       discard rs.close(initFailed = true)
-       return err(error)
-     if opened.routes.len == 0 or opened.routes[0].handle.isErr:
-       discard rs.close(initFailed = true)
-       return err(failure(ecNotReady, "no counter_module route available"))
-     var r = Relay(set: rs, route: opened.routes[0].handle.get)
+     var r = Relay(set: ?newRouteSet(init.services))
      initLock(r.lock)
      ok(r)
 
@@ -343,28 +336,47 @@ The Nim SDK (`github:logos-co/logos-sdk-nim`) generates both provider kits (`lcn
      discard r.set.close()
      deinitLock(r.lock)
 
+   proc counter(r: Relay): Result[RouteHandle, InvocationFailure] =
+     ## The route to whichever instance provides counter_module's primary contract. The first call
+     ## opens it, so the counter may start after this module.
+     if r.route.isNone:
+       # The contract's root and the logos.schema_response that names it:
+       let cs = acceptContractSet(CounterCddl).valueOr:
+         return err(failure(ecModule, $error))
+       let schema = schemaResponse(cs, cs.primary.root).valueOr:
+         return err(failure(ecModule, error))
+       let opened = ?r.set.openRoute(
+         cs.primary.root, encodeCbor(schema), cardinality = Cardinality.Single
+       )
+       if opened.routes.len == 0:
+         return err(failure(ecNotReady, "no counter_module route available"))
+       r.route = Opt.some(?opened.routes[0].handle)
+     ok(r.route.get)
+
    proc bumpTwice(
        r: Relay, req: RelayBumpTwiceRequest
    ): Result[RelayBumpTwiceResponse, InvocationFailure] =
      withLock r.lock:
-       let a = ?r.route.invoke(CounterIncrementRequest(step: req.step))
-       let b = ?r.route.invoke(CounterIncrementRequest(step: req.step))
-       ok(RelayBumpTwiceResponse(first: a.value, second: b.value, source: "nim:" & b.by))
+       let route = ?r.counter()
+       let a = ?route.invoke(CounterIncrementRequest(step: req.step))
+       let b = ?route.invoke(CounterIncrementRequest(step: req.step))
+       return ok(RelayBumpTwiceResponse(first: a.value, second: b.value, source: "nim:" & b.by))
+
+   # The kit's template: it defines the C symbols that the Runtime loads.
+   exportRelayModule(Relay)
    ```
 
-   *(Note: if `counter_module` starts concurrently or may restart, open the route lazily inside `bumpTwice` instead of `initModule`, or start `counter_module` and wait for `ready` before starting `relay_module`.)*
+   The relay keeps its route. When another instance takes the counter's place (§4.6), start the relay again.
 
 3. **`nim-relay/flake.nix`** & build:
 
-   ```nix
+   ```nix nim-relay/flake.nix
    {
      inputs = {
-       logos-sdk-common.url = "github:logos-co/logos-sdk-common";
-       logos-sdk-nim = {
-         url = "github:logos-co/logos-sdk-nim";
-         inputs.logos-sdk-common.follows = "logos-sdk-common";
-       };
-       nixpkgs.follows = "logos-sdk-common/nixpkgs";
+       logos-sdk-nim.url = "github:logos-co/logos-sdk-nim";
+       # The revisions that the SDK is locked to.
+       logos-sdk-common.follows = "logos-sdk-nim/logos-sdk-common";
+       nixpkgs.follows = "logos-sdk-nim/nixpkgs";
      };
 
      outputs = { self, nixpkgs, logos-sdk-common, logos-sdk-nim }:
@@ -375,20 +387,29 @@ The Nim SDK (`github:logos-co/logos-sdk-nim`) generates both provider kits (`lcn
          packages = forAll (system: pkgs:
            let
              t = logos-sdk-nim.lib.forSystem system;
+             # The Nim packages in the SDK's lock file (results, chronos and others).
+             deps = logos-sdk-nim.lib.mkDeps {
+               inherit pkgs;
+               lockFile = "${logos-sdk-nim}/nimble.lock";
+               hashesFile = "${logos-sdk-nim}/nix/nimble-deps.json";
+               overrides.logos_sdk_common = logos-sdk-common;
+             };
              ext = pkgs.stdenv.hostPlatform.extensions.sharedLibrary;
              exportFlags = if pkgs.stdenv.hostPlatform.isDarwin
                then "--passL:-Wl,-exported_symbols_list,generated/relay_module_kit.exports --passL:-Wl,-install_name,@rpath/librelay_module.dylib"
                else "--passL:-Wl,--version-script=generated/relay_module_kit.map";
            in {
-             default = pkgs.stdenv.mkDerivation {
+             default = t.mkNimDerivation { inherit (t) nim; inherit deps; } {
                pname = "nim-relay-module";
                version = "0.1.0";
                src = ./.;
-               nativeBuildInputs = [ t.nim ];
+               # What the LGX bundler calls the package (§4.2, option B).
+               passthru.logosPackage = { package = "example.relay"; version = "1.0.0"; };
                buildPhase = ''
                  mkdir -p build
+                 cp nimble.paths nim.cfg # where the packages of `deps` are
                  nim c --app:lib --mm:orc -d:release -d:noSignalHandler \
-                   --path:${logos-sdk-common} --path:${logos-sdk-nim} \
+                   --path:${logos-sdk-nim} \
                    --import:logos_sdk_common/base/hostsignals \
                    --nimMainPrefix:librelay_module \
                    ${exportFlags} \
@@ -397,7 +418,7 @@ The Nim SDK (`github:logos-co/logos-sdk-nim`) generates both provider kits (`lcn
                '';
                installPhase = ''
                  install -Dm755 build/librelay_module${ext} -t $out/lib/
-                 install -Dm444 ${../contracts/relay_module.cddl} $out/relay_module.cddl
+                 install -Dm444 relay_module.cddl -t $out/
                '';
              };
            });
@@ -416,36 +437,25 @@ The Nim SDK (`github:logos-co/logos-sdk-nim`) generates both provider kits (`lcn
 
 The C++ SDK (`github:logos-co/logos-sdk-cpp`) generates header-only C++20 provider bases, consumer clients, and export lists, and packages modules via `lib.mkLogosCppModule` (statically linking `libstdc++`/`libgcc` on Linux by default).
 
-1. Generate the `relay_module` provider, `counter_module` client headers, and a tiny `counter_contract.hpp` header carrying `counter_module`'s contract root and `logos.schema_response` CBOR:
+1. Generate the `relay_module` provider and the `counter_module` client, and put the C headers that `lcn-common describe` wrote beside them:
 
    ```sh
    mkdir -p cpp-relay/generated
    nix build 'github:logos-co/logos-sdk-cpp#logos-sdk-cpp' -o out/logos-sdk-cpp
    ./out/logos-sdk-cpp/bin/logos-cpp-gen render generated/relay_module.lcnbd   --out:cpp-relay/generated
+   ./out/logos-sdk-cpp/bin/logos-cpp-gen render generated/counter_module.lcnbd --out:cpp-relay/generated
    ./out/logos-sdk-cpp/bin/logos-cpp-gen client generated/counter_module.lcnbd --out:cpp-relay/generated
-
-   lcn_python - <<'PY' > cpp-relay/generated/counter_contract.hpp
-   import cbor2, pathlib
-   root = cbor2.load(open("generated/counter_module.lcnbd", "rb"))["documents"][0]["root"]
-   schema = cbor2.dumps({
-       "schema": pathlib.Path("contracts/counter_module.cddl").read_text("utf-8"),
-       "interface_schemas": [],
-       "supporting_schemas": [],
-   }, canonical=True)
-   print("#pragma once\n#include <array>\n#include <cstdint>")
-   print("inline constexpr std::array<std::uint8_t, 32> kCounterContractRoot = {" +
-         ",".join(f"0x{b:02x}" for b in root) + "};")
-   print(f"inline constexpr std::array<std::uint8_t, {len(schema)}> kCounterSchemaCbor = {{" +
-         ",".join(f"0x{b:02x}" for b in schema) + "};")
-   PY
+   cp generated/{logos_types,relay_module_types,counter_module_types}.h cpp-relay/generated/
+   cp generated/relay_module.lcnbd cpp-relay/
    ```
+
+   The client uses the types that `render` writes for `counter_module`. It also carries the contract's root and schema, which its `route_request()` puts into a route request.
 
 2. **`cpp-relay/src/relay_impl.cpp`**:
 
-   ```cpp
+   ```cpp cpp-relay/src/relay_impl.cpp
    #include "relay_module.hpp"
    #include "counter_module_client.hpp"
-   #include "counter_contract.hpp"
 
    #include <logos/sdk/consumer.hpp>
    #include <memory>
@@ -473,11 +483,7 @@ The C++ SDK (`github:logos-co/logos-sdk-cpp`) generates header-only C++20 provid
            Invocation&, const ::relay::Bump_twice_request& req) override {
            std::lock_guard<std::mutex> lock(mu_);
            if (!route_.has_value()) {
-               RouteRequest rr;
-               rr.cardinality = RouteCardinality::Single;
-               rr.contract_root = kCounterContractRoot;
-               rr.schema_cbor.assign(kCounterSchemaCbor.begin(), kCounterSchemaCbor.end());
-               auto opened = set_.open_route(rr);
+               auto opened = set_.open_route(CounterModuleClient::route_request());
                if (!opened) return unexpected(std::move(opened).error());
                if (opened->routes.empty() || !opened->routes[0].route) {
                    return unexpected(Failure(ErrorCode::NotReady, "no counter_module route"));
@@ -514,8 +520,8 @@ The C++ SDK (`github:logos-co/logos-sdk-cpp`) generates header-only C++20 provid
    ::logos::sdk::Result<std::unique_ptr<RelayModuleBase>> create_relay_module(
        const ::logos::sdk::ModuleInit& init) {
        auto set = RouteSet::create(init.services);
-       if (!set) return unexpected(std::move(set).error());
-       return std::unique_ptr<RelayModuleBase>(std::make_unique<RelayModule>(std::move(*set)));
+       if (!set) return unexpected(Failure(ErrorCode::NotReady, "no Runtime Control binding"));
+       return std::unique_ptr<RelayModuleBase>(std::make_unique<RelayModule>(std::move(set)));
    }
 
    }  // namespace module
@@ -524,7 +530,7 @@ The C++ SDK (`github:logos-co/logos-sdk-cpp`) generates header-only C++20 provid
 
 3. **`cpp-relay/CMakeLists.txt`**:
 
-   ```cmake
+   ```cmake cpp-relay/CMakeLists.txt
    cmake_minimum_required(VERSION 3.24)
    project(relay_module LANGUAGES CXX)
    set(CMAKE_CXX_STANDARD 20)
@@ -548,7 +554,7 @@ The C++ SDK (`github:logos-co/logos-sdk-cpp`) generates header-only C++20 provid
 
 4. **`cpp-relay/flake.nix`** & build:
 
-   ```nix
+   ```nix cpp-relay/flake.nix
    {
      inputs = {
        logos-sdk-cpp.url = "github:logos-co/logos-sdk-cpp";
@@ -569,7 +575,7 @@ The C++ SDK (`github:logos-co/logos-sdk-cpp`) generates header-only C++20 provid
              exportsFile = if pkgs.stdenv.hostPlatform.isDarwin
                then ./generated/relay_module.exp
                else ./generated/relay_module.map;
-             descFile = ../generated/relay_module.lcnbd;
+             descFile = ./relay_module.lcnbd;
              placement = "process";
              cmakeFlags = [ "-DLOGOS_GENERATED_DIR=${./generated}" ];
            };
@@ -581,6 +587,8 @@ The C++ SDK (`github:logos-co/logos-sdk-cpp`) generates header-only C++20 provid
    ```sh
    nix build ./cpp-relay -o out/cpp-relay
    # Artifact: out/cpp-relay/lib/librelay_module.{so,dylib}
+   # Conformance check:
+   nix build --no-link "./cpp-relay#packages.$(nix eval --impure --raw --expr builtins.currentSystem).default.conformCheck"
    ```
 
 ---
@@ -597,11 +605,18 @@ The required C symbols for a synchronous provider `counter_module` are:
 - `logos_counter_module_MODULE_call_surface`
 - `logos_counter_module_MODULE_free`
 - `logos_counter_module_MODULE_dispatch`
-- Typed C entry points matching `counter_module_types.h`: `logos_counter_module_CALL_counter_increment`, `logos_counter_module_CALL_counter_get`
+- Typed C entry points as `counter_module_types.h` declares them: `logos_counter_module_CALL_counter_Increment`, `logos_counter_module_CALL_counter_Get`
+
+A module without an SDK checks each request itself. It answers `INVALID_PARAMS` with a detail that says why: the bytes are not CBOR, not in the deterministic form, or not what the contract asks for.
+
+```sh
+mkdir -p c-counter/src
+cp contracts/counter_module.cddl c-counter/
+```
 
 **`c-counter/src/counter_module.c`**:
 
-```c
+```c c-counter/src/counter_module.c
 #include "logos_types.h"
 #include "counter_module_types.h"
 #include "counter_call_surface.h" /* generated during Nix build from counter_module.lcnbd */
@@ -654,27 +669,87 @@ static size_t cbor_put_text(uint8_t* dst, const char* s) {
     return off + n;
 }
 
-/* Parse deterministic CBOR { "step": <uint64> } (key is 4 bytes). */
-static int parse_step_request(const uint8_t* p, size_t len, uint64_t* out_step) {
-    if (len < 7 || p[0] != 0xa1 || p[1] != 0x64 || memcmp(p + 2, "step", 4) != 0) return 0;
-    uint8_t ai = (uint8_t)(p[6] & 0x1f);
-    if ((p[6] >> 5) != 0) return 0;
-    if (ai < 24 && len == 7) { *out_step = ai; return 1; }
-    if (ai == 24 && len == 8) { *out_step = p[7]; return 1; }
-    if (ai == 25 && len == 9) { *out_step = ((uint64_t)p[7] << 8) | p[8]; return 1; }
-    if (ai == 26 && len == 11) {
-        uint64_t v = 0;
-        for (int i = 0; i < 4; ++i) v = (v << 8) | p[7 + i];
-        *out_step = v;
-        return 1;
+/* Why a request is refused: the detail of INVALID_PARAMS, {"reason": <text>} in CBOR. */
+typedef struct {
+    const char* cbor;
+    size_t len;
+} refusal_t;
+
+#define REFUSAL(text) {text, sizeof(text) - 1}
+static const refusal_t MALFORMED = REFUSAL("\xa1\x66reason\x6emalformed-cbor");
+static const refusal_t NON_DETERMINISTIC = REFUSAL("\xa1\x66reason\x76non-deterministic-cbor");
+static const refusal_t SCHEMA_MISMATCH = REFUSAL("\xa1\x66reason\x6fschema-mismatch");
+
+static logos_result_t refuse(const refusal_t* why) {
+    return (logos_result_t){LOGOS_ERR_INVALID_PARAMS, "the request is not valid",
+                            (const uint8_t*)why->cbor, why->len};
+}
+
+/* Reads the head of a CBOR item: its major type, and its value or length. */
+static const refusal_t* read_head(const uint8_t** p, const uint8_t* end, uint8_t* major, uint64_t* value) {
+    if (*p == end) return &MALFORMED;
+    uint8_t info = **p & 0x1f;
+    *major = (uint8_t)(**p >> 5);
+    ++*p;
+    *value = info;
+    if (info < 24) return NULL;
+    if (info == 31 && *major >= 2 && *major <= 5) return &NON_DETERMINISTIC; /* no length given */
+    if (info > 27) return &MALFORMED;
+    size_t bytes = (size_t)1 << (info - 24);
+    if ((size_t)(end - *p) < bytes) return &MALFORMED;
+    *value = 0;
+    while (bytes-- > 0) *value = (*value << 8) | *(*p)++;
+    /* The shortest form is the only one allowed. */
+    if (info == 24 ? *value < 24 : (*value >> (8u << (info - 25))) == 0) return &NON_DETERMINISTIC;
+    return NULL;
+}
+
+/* Is it one item of deterministic CBOR? The order of map keys is not checked: no request of this
+   contract has more than one. */
+static const refusal_t* check_cbor(const uint8_t* p, size_t len) {
+    const uint8_t* end = p + len;
+    for (uint64_t items = 1; items > 0; --items) {
+        uint8_t major;
+        uint64_t n;
+        const refusal_t* why = read_head(&p, end, &major, &n);
+        if (why) return why;
+        uint64_t rest = (uint64_t)(end - p);
+        switch (major) {
+        case 2: /* bytes */
+        case 3: /* text */
+            if (n > rest) return &MALFORMED;
+            p += n;
+            break;
+        case 4: /* array */
+            if (n > rest) return &MALFORMED;
+            items += n;
+            break;
+        case 5: /* map */
+            if (n > rest / 2) return &MALFORMED;
+            items += 2 * n;
+            break;
+        case 6: /* tag */
+            return &NON_DETERMINISTIC;
+        case 7: /* only false and true are allowed */
+            if (n != 20 && n != 21) return &NON_DETERMINISTIC;
+            break;
+        default: /* an integer */
+            break;
+        }
     }
-    if (ai == 27 && len == 15) {
-        uint64_t v = 0;
-        for (int i = 0; i < 8; ++i) v = (v << 8) | p[7 + i];
-        *out_step = v;
-        return 1;
-    }
-    return 0;
+    return p == end ? NULL : &MALFORMED;
+}
+
+/* {"step": <uint64>} */
+static const refusal_t* read_step(const uint8_t* p, size_t len, uint64_t* step) {
+    static const uint8_t key[] = {0xa1, 0x64, 's', 't', 'e', 'p'};
+    const refusal_t* why = check_cbor(p, len);
+    if (why) return why;
+    if (len <= sizeof key || memcmp(p, key, sizeof key) != 0) return &SCHEMA_MISMATCH;
+    const uint8_t* value = p + sizeof key;
+    uint8_t major;
+    (void)read_head(&value, p + len, &major, step);
+    return major == 0 ? NULL : &SCHEMA_MISMATCH;
 }
 
 EXPORT const char* logos_counter_module_MODULE_name(void) {
@@ -689,11 +764,14 @@ EXPORT const uint8_t* logos_counter_module_MODULE_call_surface(size_t* out_len) 
 EXPORT logos_result_t logos_counter_module_MODULE_init(
     const logos_module_init_input_t* input,
     logos_module_context_t** out_context) {
-    if (!input || !out_context) return err_res(LOGOS_ERR_INVALID_PARAMS, "null init argument");
+    if (!out_context) return err_res(LOGOS_ERR_INVALID_PARAMS, "null init argument");
+    *out_context = NULL;
+    if (!input) return err_res(LOGOS_ERR_INVALID_PARAMS, "null init argument");
     if (input->abi_version != LOGOS_MODULE_INIT_ABI_VERSION ||
         input->struct_size < sizeof(logos_module_init_input_t)) {
         return err_res(LOGOS_ERR_VERSION_MISMATCH, "unsupported init ABI");
     }
+    if (!input->publish) return err_res(LOGOS_ERR_INVALID_PARAMS, "the contract has an event: no publish callback");
     logos_module_context_t* ctx = calloc(1, sizeof(*ctx));
     if (!ctx) return err_res(LOGOS_ERR_MODULE, "out of memory");
     atomic_init(&ctx->value, 0);
@@ -713,7 +791,6 @@ EXPORT void logos_counter_module_MODULE_free(logos_module_context_t* ctx, void* 
 }
 
 static void publish_tick(logos_module_context_t* ctx, uint64_t value) {
-    if (!ctx->publish) return;
     uint8_t ev[32];
     size_t n = 0;
     ev[n++] = 0xa1; /* 1-entry map */
@@ -732,12 +809,13 @@ EXPORT logos_result_t logos_counter_module_MODULE_dispatch(
     if (!ctx || !method || !out_response_cbor || !out_response_len) {
         return err_res(LOGOS_ERR_INVALID_PARAMS, "null dispatch argument");
     }
+    *out_response_cbor = NULL;
+    *out_response_len = 0;
 
-    if (strcmp(method, "counter.increment") == 0) {
+    if (strcmp(method, "increment") == 0) { /* the name without its namespace */
         uint64_t step = 0;
-        if (!parse_step_request(params_cbor, params_len, &step)) {
-            return err_res(LOGOS_ERR_INVALID_PARAMS, "invalid step request");
-        }
+        const refusal_t* why = read_step(params_cbor, params_len, &step);
+        if (why) return refuse(why);
         uint64_t next = atomic_fetch_add(&ctx->value, step) + step;
         publish_tick(ctx, next);
         /* Deterministic CBOR key order by length: "by" (2) before "value" (5). */
@@ -754,10 +832,10 @@ EXPORT logos_result_t logos_counter_module_MODULE_dispatch(
         return ok_res();
     }
 
-    if (strcmp(method, "counter.get") == 0) {
-        if (params_len != 1 || params_cbor[0] != 0xa0) {
-            return err_res(LOGOS_ERR_INVALID_PARAMS, "expected empty map");
-        }
+    if (strcmp(method, "get") == 0) {
+        const refusal_t* why = check_cbor(params_cbor, params_len);
+        if (!why && params_cbor[0] != 0xa0) why = &SCHEMA_MISMATCH; /* {} */
+        if (why) return refuse(why);
         uint64_t cur = atomic_load(&ctx->value);
         uint8_t* buf = malloc(32);
         if (!buf) return err_res(LOGOS_ERR_MODULE, "out of memory");
@@ -773,22 +851,22 @@ EXPORT logos_result_t logos_counter_module_MODULE_dispatch(
     return err_res(LOGOS_ERR_METHOD_NOT_FOUND, "unknown method");
 }
 
-EXPORT logos_result_t logos_counter_module_CALL_counter_increment(
+EXPORT logos_result_t logos_counter_module_CALL_counter_Increment(
     logos_module_context_t* ctx,
     logos_response_owner_t* owner,
     uint64_t in_step,
-    uint64_t* out_value,
-    logos_str_t* out_by) {
+    logos_tstr_size_1_64_t* out_by,
+    uint64_t* out_value) {
     if (!ctx || !owner || !out_value || !out_by) return err_res(LOGOS_ERR_INVALID_PARAMS, "null");
     *owner = (logos_response_owner_t){NULL, NULL};
     uint64_t next = atomic_fetch_add(&ctx->value, in_step) + in_step;
     publish_tick(ctx, next);
     *out_value = next;
-    *out_by = (logos_str_t){"plain-c", 7};
+    *out_by = "plain-c";
     return ok_res();
 }
 
-EXPORT logos_result_t logos_counter_module_CALL_counter_get(
+EXPORT logos_result_t logos_counter_module_CALL_counter_Get(
     logos_module_context_t* ctx,
     logos_response_owner_t* owner,
     uint64_t* out_value) {
@@ -801,7 +879,7 @@ EXPORT logos_result_t logos_counter_module_CALL_counter_get(
 
 **`c-counter/flake.nix`** & build (generates headers, extracts `binding.call_surface` from `.lcnbd`, compiles C17, and runs `lcn-conform check`):
 
-```nix
+```nix c-counter/flake.nix
 {
   inputs = {
     logos-sdk-common.url = "github:logos-co/logos-sdk-common";
@@ -831,9 +909,9 @@ EXPORT logos_result_t logos_counter_module_CALL_counter_get(
             buildPhase = ''
               mkdir -p gen
               lcn-common logos-types --out:gen
-              lcn-common types    --out:gen --module:counter_module ${../contracts/counter_module.cddl}
-              lcn-common describe --out:gen --module:counter_module ${../contracts/counter_module.cddl}
-              lcn-common exports  --out:gen --module:counter_module ${../contracts/counter_module.cddl}
+              lcn-common types    --out:gen --module:counter_module counter_module.cddl
+              lcn-common describe --out:gen --module:counter_module counter_module.cddl
+              lcn-common exports  --out:gen --module:counter_module counter_module.cddl
               python3 -c '
               import cbor2
               d = cbor2.load(open("gen/counter_module.lcnbd", "rb"))
@@ -854,7 +932,7 @@ EXPORT logos_result_t logos_counter_module_CALL_counter_get(
             '';
             installPhase = ''
               install -Dm755 libcounter_module${ext} -t $out/lib/
-              install -Dm444 ${../contracts/counter_module.cddl} $out/counter_module.cddl
+              install -Dm444 counter_module.cddl -t $out/
             '';
           };
         });
@@ -892,7 +970,7 @@ DEV_PUB=$(awk '/^public key:/ {print $3}' dev.pub.txt)
 
 ### 4.2 Package Your Modules into Signed `.lgx` Archives
 
-You have two convenient ways to produce signed `.lgx` archives:
+There are two ways to make a signed `.lgx` archive, and each is enough. Option A packs both modules; option B then makes the relay's archive again, into the same file.
 
 #### Option A — One-Command Manual CLI (`lcn-pkg pack`)
 
@@ -931,18 +1009,20 @@ lcn-pkg pack \
 For reproducible CI/release pipelines, `logos-core-nim` provides an LGX Nix bundler (`bundlers.<system>.lgx`). Pure staging (manifest assembly, contract validation, BLAKE3 artifact hashing) runs inside the Nix sandbox, while signing happens **outside** the Nix store through the generated `bin/sign-lgx` wrapper so private keys never touch `/nix/store`:
 
 ```sh
-# 1. Stage the module reproducibly in Nix (auto-discovers lib/lib*.{so,dylib}, *.cddl,
-#    and optional configuration-declaration.cbor / passthru.logosPackage metadata):
-nix bundle --bundler 'github:logos-co/logos-core-nim#lgx' ./rust-counter -o out/counter-lgx
+# 1. Stage the module reproducibly in Nix. The bundler finds lib/lib*.{so,dylib}, the *.cddl and an
+#    optional configuration-declaration.cbor in the package, and the name in passthru.logosPackage:
+nix bundle --bundler 'github:logos-co/logos-core-nim#lgx' ./nim-relay -o out/relay-lgx
 
 # 2. Sign outside the Nix store and emit the verified .lgx archive:
-./out/counter-lgx/bin/sign-lgx \
+./out/relay-lgx/bin/sign-lgx \
   --kid:dev \
   --key:./dev.key \
-  --out:repo/example.counter-1.0.0.lgx
+  --out:repo/example.relay-1.0.0.lgx
 ```
 
-> **Custom metadata & multi-arch releases:** Set `passthru.logosPackage = { package = "example.counter"; version = "1.0.0"; };` on your module derivation (or call `logos-core-nim.lib.mkLgxStage` directly) to override auto-discovered package names, versions, `implements`, `extends`, or `configDecl`. To combine `linux/x86_64`, `linux/aarch64`, and `darwin/aarch64` builds into one multi-variant `.lgx` archive, use `logos-core-nim.lib.mkMultiPlatformLgxStage` (or `lcn-pkg merge-stages`).
+> **Package metadata:** `passthru.logosPackage` holds `package` and `version`, and may hold `contract`, `implements`, `extends`, `configDecl` and others. Without it the package is named after the Nix derivation (`nim-relay-module`, `0.1.0`). A module whose build does not install its contract has to name it there: `contract = ./counter_module.cddl`. `mkLogosRustModule` is such a build; add the attribute to its result with `.overrideAttrs (old: { passthru = old.passthru // { logosPackage = { … }; }; })`.
+>
+> **Multi-arch releases:** To combine `linux/x86_64`, `linux/aarch64`, and `darwin/aarch64` builds into one multi-variant `.lgx` archive, use `logos-core-nim.lib.mkMultiPlatformLgxStage` (or `lcn-pkg merge-stages`).
 
 ### 4.3 Index the Local Repository & Generate `catalog.cbor` (`lcn-pkg repo-sync`)
 
@@ -1171,44 +1251,48 @@ Suppose you rebuild `counter_module` (for example, swapping the Rust implementat
      --key:dev.key \
      --out:repo/example.counter-1.0.1.lgx
 
-   lcn-pkg repo-sync --dir:./repo --storage:local --sequence:2 | tee repo/sync-v2.txt
-   CATALOG_DIGEST_V2=$(awk '/^digest:/ {print $2}' repo/sync-v2.txt)
+   lcn-pkg repo-sync --dir:./repo --storage:local --sequence:2
    ```
 
-2. Update the protected catalog pointer in `daemon-config.diag` (offline, so `package_manager` verifies the new catalog's BLAKE3-256 digest on restart):
+2. Point the running `package_manager` at the new catalog, and install `1.0.1` beside `1.0.0`:
 
    ```sh
-   logosctl daemon stop --wait
-   sed -i.bak "s/$CATALOG_DIGEST/$CATALOG_DIGEST_V2/g" daemon-config.diag
-   logosctl daemon config set @daemon-config.diag
-   logosctl daemon start --wait-ready
-   logosctl module wait logos_package_manager --instance package_manager --state ready
+   # Writes the catalog's digest to the session's configuration, and restarts package_manager alone:
+   logosctl catalog reload --file repo/catalog.cbor --storage local
+
+   logosctl package install example.counter 1.0.1 --progress
    ```
 
-3. Install `1.0.1` via `package update` and cut over:
+   The running `1.0.0` instance stays untouched until you replace it (RUN-0997).
+
+3. Cut over. A module runs in one package version at a time, so the old instance goes before the new one is made:
 
    ```sh
-   logosctl package update example.counter 1.0.0 --to 1.0.1 --progress
-
-   # Running 1.0.0 instances stay completely untouched until you explicitly replace them (RUN-0997):
-   COUNTER_V2=$(logosctl --json module create counter_module --package example.counter@1.0.1 | jq -r '.result.instance')
-   logosctl module start counter_module --instance "$COUNTER_V2"
-   logosctl module wait  counter_module --instance "$COUNTER_V2" --state ready
-
-   # Verify the new Plain C 1.0.1 instance answers directly:
-   logosctl call counter_module increment step=1 --instance "$COUNTER_V2"
-   # -> {"by":"plain-c","value":1}
-
-   # Stop and retire the old 1.0.0 instance (its Option 2 auto-grants stay until `logosctl grant revoke`),
-   # then remove the old package version:
    logosctl module stop counter_module --instance "$COUNTER_INST"
    logosctl module retire "$COUNTER_INST"
+
+   COUNTER_INST=$(logosctl --json module create counter_module --package example.counter@1.0.1 | jq -r '.result.instance')
+   logosctl module start counter_module --instance "$COUNTER_INST"
+   logosctl module wait  counter_module --instance "$COUNTER_INST" --state ready
+
+   # The Plain C 1.0.1 instance answers:
+   logosctl call counter_module increment step=1
+   # -> {"by":"plain-c","value":1}
+
+   # relay_module keeps its route to the old instance: start it again.
+   logosctl module stop  relay_module --instance "$RELAY_INST"
+   logosctl module start relay_module --instance "$RELAY_INST"
+   logosctl module wait  relay_module --instance "$RELAY_INST" --state ready
+
+   # Nothing uses 1.0.0 any more. (The retired instance's Option 2 auto-grants stay until `logosctl grant revoke`.)
    logosctl package remove example.counter 1.0.0
    ```
 
 ---
 
 ## 5. Tour of `logosctl` Capabilities
+
+The commands below go on from §4: `logosd` runs in `/tmp/lcn-modules` with the relay and the Plain C counter, and the shell still has `$COUNTER_INST`, `$RELAY_INST`, `$COUNTER_ROOT` and `$LOGOSCTL_SESSION_DIR`. The values in the comments are those of the calls in this order.
 
 `logosctl` talks to two Unix sockets inside the session:
 - **`logosctl.sock`** (in-process `logosctl` instance): daemon status, module lifecycle, routes, permissions, and live module configuration. No operator payloads pass through `logosd`.
@@ -1246,7 +1330,7 @@ logosctl permissions get "$COUNTER_INST"
 # Browse catalog entries, installed packages, and package metadata (via lcn_call -> package_manager)
 logosctl catalog list
 logosctl package list
-logosctl package inspect example.counter 1.0.0
+logosctl package inspect example.counter 1.0.1
 
 # Describe a provider's contracts, schema roots, methods, and events (via lcn_call)
 logosctl describe counter_module
@@ -1260,15 +1344,15 @@ logosctl describe relay_module
 ```sh
 # Call counter_module directly
 logosctl call counter_module increment step=3
-# -> {"by":"lcn_call","value":3}
+# -> {"by":"plain-c","value":4}
 
-# Call relay_module, which opens a route to counter_module and calls increment twice!
+# Call relay_module, which calls increment on counter_module twice
 logosctl call relay_module bump_twice step=5
-# -> {"first":8,"second":13,"source":"nim:<relay-instance-id>"}
+# -> {"first":9,"second":14,"source":"nim:plain-c"}
 
 # Verify counter_module's new value directly
 logosctl call counter_module get
-# -> {"value":13}
+# -> {"value":14}
 
 # Pass a structured JSON request (bytes as hex strings, ints > 2^53 as decimal strings)
 logosctl call relay_module bump_twice --request '{"step": 10}'
@@ -1283,26 +1367,25 @@ When a module has several instances, name one with `--instance <id>`. A method o
 
 ### 5.4 Streaming Module Events & Runtime Events
 
-Open a second terminal (or background the command) to watch live events:
+Watch live events in a second terminal, or in the background as here, and trigger them with a call:
 
 ```sh
 # Subscribe to counter_module's ticked_event (stops after 2 events or --for duration)
-logosctl subscribe counter_module ticked --count 2 --for 30s
-```
+logosctl subscribe counter_module ticked --count 2 --for 30s &
+SUBSCRIBER=$!
+sleep 2
 
-In the first terminal, trigger a call through `relay_module`:
-
-```sh
 logosctl call relay_module bump_twice step=1
+wait "$SUBSCRIBER"
 ```
 
-The subscriber immediately prints two `counter.ticked_event` lines (one per call `relay_module` made to `counter_module`).
+The subscriber prints two `counter.ticked_event` lines (one per call `relay_module` made to `counter_module`).
 
 You can also follow Runtime Control lifecycle events (`module_state_changed`, `execution_state_changed`, `inventory_changed`) or Package Manager installed-set events:
 
 ```sh
-logosctl events --for 20s
-logosctl package watch --for 60s
+logosctl events --for 5s
+logosctl package watch --for 5s
 ```
 
 ### 5.5 Module Lifecycle & Runtime Pin Operations
@@ -1313,23 +1396,31 @@ logosctl module stop  relay_module --instance "$RELAY_INST"
 logosctl module start relay_module --instance "$RELAY_INST"
 logosctl module wait  relay_module --instance "$RELAY_INST" --state ready
 
-# Recover an instance that entered `error`
+# Create another instance of a package. The same --request-key again gives the same instance.
+SPARE_INST=$(logosctl --json module create counter_module --package example.counter@1.0.1 \
+  --request-key lcli-demo-0001 | jq -r '.result.instance')
+
+# Retire an instance (its Option 2 auto-grants stay; its state directory too, until the offline `state purge`)
+logosctl module retire "$SPARE_INST"
+```
+
+An instance that entered `error` is brought back with `recover`:
+
+```sh example
 logosctl module recover "$RELAY_INST"
+```
 
-# Create an instance from a package pin or `declarations` entry (idempotent via --request-key)
-logosctl module create counter_module --package example.counter@1.0.0 --request-key lcli-demo-0001
+The durable package pins are listed and removed offline. Existing instances stay untouched; a later `module create` without `--package` needs the pin:
 
-# Retire an instance (its Option 2 auto-grants stay; preserves its state directory until offline `state purge`)
-logosctl module retire "$RELAY_INST"
-
-# Inspect or remove durable runtime package pins offline (stop logosd first; existing instances stay untouched)
+```sh
+logosctl daemon stop --wait
 logosctl pin list
 logosctl pin remove counter_module
 ```
 
 ### 5.6 Offline & Online Configuration Management
 
-**Daemon configuration (offline — stop `logosd` first):**
+**Daemon configuration (offline: `logosd` is stopped since §5.5):**
 
 ```sh
 # Export current daemon-config in diagnostic notation or CBOR
@@ -1341,9 +1432,20 @@ logosctl daemon config check @current.diag
 # Replace daemon-config.cbor (applies on next start)
 logosctl daemon config set @current.diag
 
-# Set or remove one instance's provisioned_configuration
+# Set one instance's provisioned_configuration (--remove in place of the file takes it away)
 logosctl daemon config module-config local_store @local-store-cfg.diag
-logosctl daemon config module-config local_store --remove
+
+# Add a rule: logosctl itself may change permission settings (used in §5.7). A rule that gives logosctl
+# more control is taken only offline, with --file.
+logosctl policy add-rule --file "$LOGOSCTL_SESSION_DIR/daemon-config.cbor" \
+  --kind allow --subject-instance logosctl \
+  --scope runtime-control --method update_permission_settings
+
+logosctl daemon start --wait-ready
+
+# The instances start again by themselves:
+logosctl module wait counter_module --instance "$COUNTER_INST" --state ready
+logosctl module wait relay_module   --instance "$RELAY_INST"   --state ready
 ```
 
 **Module configuration (online — for modules declaring a configuration schema):**
@@ -1352,8 +1454,11 @@ logosctl daemon config module-config local_store --remove
 logosctl config schema  local_store
 logosctl config summary local_store
 logosctl config get     local_store
+```
 
-# Stage, optionally discard, or apply a new configuration value (for live-reconfigurable modules)
+A new value is staged first, and then applied or discarded:
+
+```sh example
 logosctl config stage   <instance> @new-cfg.diag
 logosctl config apply   <instance>
 # or: logosctl config discard <instance>
@@ -1361,44 +1466,68 @@ logosctl config apply   <instance>
 
 ### 5.7 Trust, Live Grants, Audit Evidence, State Disposal, and Remote Nodes
 
-```sh
-# Package trust & evidence keys (offline for writers)
-logosctl trust show
-logosctl trust anchor add --kid release --key @release.pub example.counter
-logosctl trust evidence-keys ls
+**Package trust and evidence keys:**
 
-# Inspect or update permission settings live (operator instances only; system instances are protected).
-# `permissions set` needs an operator rule in policy.diag:
-#   {"kind": "allow", "subject": {"instances": ["logosctl"]}, "scopes": [{"kind": "runtime-control", "methods": ["update_permission_settings"]}]}
+```sh
+lcn-pkg keygen --out:release.key > release.pub
+logosctl trust anchor add --kid release --key @release.pub example.other
+logosctl trust show
+logosctl trust evidence-keys ls
+```
+
+**Permission settings** (operator instances only; system instances are protected). `permissions set` needs the rule that §5.6 added:
+
+```sh
 logosctl permissions get "$COUNTER_INST"
 logosctl permissions set "$COUNTER_INST" --clear
 logosctl permissions set "$COUNTER_INST" --permission logos-core-nim.host-ambient
+```
 
-# Issue bounded live provider-access grants (requires an offline `issue` rule in policy.diag)
-logosctl grant issue \
+**Live grants.** The operator's rules say who may issue and revoke which grants. These two are taken while `logosd` runs:
+
+```sh
+logosctl policy add-rule --kind issue \
+  --subject-instance lcn_call --recipient-package example.relay --ttl 10m \
+  --contract @generated/counter_module.lcnbd \
+  --action discover,establish-route,renew-route,call
+logosctl policy add-rule --kind revoke --subject-instance lcn_call --target-literal issued
+
+GRANT_ID=$(logosctl --json grant issue \
   --target "$RELAY_INST" \
   --contract "$COUNTER_ROOT" \
   --action discover --action establish-route --action renew-route --action call \
   --provider "$COUNTER_INST" \
-  --expires-in 10m
+  --expires-in 10m | jq -r '.result.grant.grant_id')
 
-# Revoke a grant by its id (requires an offline `revoke` rule in policy.diag, for example
-#   {"kind": "revoke", "subject": {"instances": ["lcn_call"]}, "targets": "issued"})
 logosctl grant revoke "$GRANT_ID"
+```
 
-# Call-evidence audit store (when call_audit.store is enabled; read-only, works online or offline)
+**Call evidence** (when `call_audit.store` is enabled; read-only, works online or offline):
+
+```sh example
 logosctl audit evidence ls
 logosctl audit evidence export --seq 1 --out evidence-1.cose
+```
 
-# Persistent module state inspection & disposal (offline, logosd stopped)
+**Module state** (offline):
+
+```sh
+logosctl daemon stop --wait
 logosctl state list
-logosctl state purge <retired-instance> --yes
+logosctl state purge "$SPARE_INST" --yes
+```
 
-# Remote Runtime peering (TLS-TCP mutual authentication; see DAEMON.md §6a-§6b, §10)
+**Remote Runtime peering** (TLS-TCP mutual authentication; see [DAEMON.md](DAEMON.md) §6a, §6b and §10). The trust file and this Runtime's credential are made offline:
+
+```sh
 logosctl remote trust init
 logosctl remote credential new
+```
+
+With the peer's file, `remote.enabled` in the daemon configuration and a policy rule for it:
+
+```sh example
 logosctl remote trust import @peer.cbor --node peer-a --address 10.0.0.2:7443
-# Once remote.enabled is true and policy grants access:
 logosctl call --node peer-a counter_module get
 ```
 
@@ -1502,6 +1631,9 @@ export LOGOSCTL_SESSION_DIR=/tmp/lcn-direct
 logosctl init --config @daemon-config-direct.diag --development
 logosctl daemon start --wait-ready
 logosctl call relay_module bump_twice step=5
+# -> {"first":5,"second":10,"source":"nim:<relay-instance-id>"}
+
+logosctl daemon stop --wait
 ```
 
 *(For production sessions with unpacked libraries, switch `"policy"` back to `"kind": "capability-authority"` and provide explicit `allow` rules for `relay` -> `counter`, `lcn_call` -> `counter`/`relay`, and `counter` `publish-event`.)*
