@@ -108,6 +108,10 @@ when defined(windows):
 proc put*(s: Sink, data: string): Result[void, SinkError] =
   ## Writes all of `data`, or stops at the launcher's cancel or a closed reader.
   when defined(posix):
+    if s.fd < 0:
+      # A request without descriptors, as logosd's `sync-nodes`: there is no
+      # reader, and poll(2) below would wait for ever.
+      return err(seClosed)
     var off = 0
     while off < data.len:
       if not s.regular:

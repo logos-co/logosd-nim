@@ -470,6 +470,42 @@ when defined(posix) or defined(windows):
           discard posix.close(efd)
       check l.run(meterRead(7)).exit == 0 # still serving
 
+    when defined(posix): # on Windows a reply after `accepted` is framed otherwise
+      test "[N4] sync-nodes takes a table whose names are distinct, and refuses one that names a node twice":
+        l = share()
+        check l.run(meterRead(7)).exit == 0
+        func node(name: string, port: uint16): CborValue =
+          cborMap(
+            (cbor("name"), cbor(name)),
+            (cbor("runtime_instance_id"), cbor("0b6f3c3e-9d0f-4c1a-8f43-7a8f2b9b1a01")),
+            (cbor("host"), cbor("127.0.0.1")),
+            (cbor("port"), cbor(uint64(port))),
+          )
+
+        proc sync(nodes: varargs[CborValue]): int =
+          ## The exit status of the push.
+          let m = LcnCliMessage(
+            output: LcnCliOutput(kind: LcnCliOutputKind.Json),
+            command: LcnCliCommand(
+              kind: LcnCliCommandKind.lcn_Cli_sync_nodes_command,
+              arm_lcn_Cli_sync_nodes_command:
+                LcnCliSyncNodesCommand(nodes_cbor: encodeCbor(cborArray(@nodes))),
+            ),
+          )
+          let fd = connectCtl(l.cli, Timeout).expect("a connection")
+          defer:
+            closeFd(fd)
+          check writeRequest(fd, m.encode.expect("an encoding"), [], Timeout).isOk
+          let first = readReply(fd, Timeout).expect("a reply")
+          check first.outcome.kind == LcnCliOutcomeKind.lcn_Cli_accepted
+          let last = readReply(fd, Timeout).expect("an end")
+          check last.outcome.kind == LcnCliOutcomeKind.lcn_Cli_done
+          int(last.outcome.arm_lcn_Cli_done.exit)
+
+        check sync(node("n1", 1), node("n2", 2)) == 0
+        check sync(node("n1", 1), node("n1", 2)) == 1
+        check sync() == 0
+
     test "L-9: lcn_call's host killed: the next command recovers it and succeeds":
       l = share()
       # Not started, so the next command's host is the one new process.
