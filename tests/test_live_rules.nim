@@ -15,7 +15,7 @@
 ## commands cannot add one, which is the point.
 
 when defined(posix):
-  import std/[json, monotimes, net, os, posix, strutils, times]
+  import std/[json, monotimes, net, os, posix, sequtils, strutils, times]
   import unittest2
   import results
   import logos_sdk_common/abi/types
@@ -31,8 +31,8 @@ when defined(posix):
     logos_core/testing/[modulehostbuild, remotebuild, sanitizerenv, shortdir, slowdown]
   import
     ../logos_daemon/[
-      compose, config, ctlhelpers, ctlwire, daemon_config_types, remotetrust, session,
-      sessioninit,
+      compose, config, ctlhelpers, ctlwire, daemon_config_types, liveconfig,
+      remotetrust, session, sessioninit,
     ]
   import ./support/[clibuild, daemonbuild, daemonproc, testbounds]
 
@@ -313,6 +313,60 @@ when defined(posix):
       provider: LcnRtModuleProviderAddress(provider: Provider),
       enabled: enabled,
     )
+
+  suite "live_rules.unit: the listener a change without a flag keeps":
+    test "[G1369; RUNTIME l.3237-3242] a listener's record is found on every page of list_remote_listeners, and an answer that fails is no answer":
+      const Total = 250
+      var asked: seq[string]
+      proc page(params: seq[byte], broken: bool): Result[seq[byte], LiveError] =
+        ## Pages of 100, as the Runtime's own: the cursor is the first index.
+        let v = decodeCbor(params).valueOr:
+          return err((ecInvalidParams, error.msg))
+        let c = v.lookup("cursor")
+        let first =
+          if c.isNone:
+            0
+          else:
+            try:
+              parseInt(c.get.text)
+            except ValueError:
+              return err((ecInvalidParams, "an unknown cursor"))
+        if broken and first > 0:
+          return err((ecInvalidParams, "the cursor expired"))
+        var xs: seq[CborValue]
+        let last = min(first + 100, Total)
+        for i in first ..< last:
+          xs.add(
+            toCbor(
+              LcnRcRemoteListenerRecord(
+                address: tlsAddr(uint16(20_000 + i), OpenProfile),
+                enabled: false,
+                runtime_control_enabled: i mod 2 == 1,
+              )
+            )
+          )
+        var entries = @[(cbor("listeners"), cborArray(xs))]
+        if last < Total:
+          entries.add((cbor("next_cursor"), cbor($last)))
+        ok(encodeCbor(cborMap(entries)))
+
+      proc runtime(broken: bool): RcInvoke =
+        return proc(name: string, params: seq[byte]): Result[seq[byte], LiveError] =
+          {.cast(gcsafe).}:
+            asked.add(name)
+            page(params, broken)
+
+      for i in [0, 99, 101, 249]:
+        let r = listedListener(tlsAddr(uint16(20_000 + i), OpenProfile), runtime(false))
+        must r.isOk and r.get.isSome
+        check r.get.get.runtime_control_enabled == (i mod 2 == 1)
+      check asked.len == 1 + 1 + 2 + 3 and asked.allIt(it == "list_remote_listeners")
+      # Another profile at the same place is another listener.
+      let other =
+        listedListener(tlsAddr(20_101, "logos.remote.tls-tcp"), runtime(false))
+      check other.isOk and other.get.isNone
+      # The first page is not the whole answer.
+      check listedListener(tlsAddr(20_101, OpenProfile), runtime(true)).isErr
 
   suite "live_rules.e2e: what a live change of exposure, policy and trust needs":
     test "[RDC-D1; G1369] without the operator's rule nothing opens Open Admission, live or stored; mutual listeners, and every way of closing, need none":

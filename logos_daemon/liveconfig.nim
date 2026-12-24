@@ -675,25 +675,46 @@ proc checkExposureCallUnlocked*(
     ?mgr.decideExposure(name, r.address, r.enabled)
     ok(r.listenerText)
 
+proc listedListener*(
+    address: LcnRtRemoteListenerAddress, invoke: RcInvoke
+): Result[Opt[LcnRcRemoteListenerRecord], string] =
+  ## The Runtime's record of the listener at `address`, through every page of
+  ## `list_remote_listeners` (RUNTIME l.3237: 100 records a page); none when the
+  ## Runtime has no such listener.
+  let key = ?listenerKey(address)
+  var cursor = Opt.none(CborValue)
+  while true:
+    let params =
+      if cursor.isSome:
+        cborMap((cbor("cursor"), cursor.get))
+      else:
+        cborMap()
+    let listed = invoke("list_remote_listeners", encodeCbor(params)).valueOr:
+      return err(error[1])
+    let v = decodeCbor(listed).valueOr:
+      return err("list_remote_listeners does not decode: " & error.msg)
+    let xs = v.lookup("listeners")
+    if xs.isNone or xs.get.kind != ckArray:
+      return err("list_remote_listeners has no listeners")
+    for x in xs.get.items:
+      let r = LcnRcRemoteListenerRecord.fromCbor(x).valueOr:
+        return err("list_remote_listeners: " & error)
+      if r.address.isAt(key):
+        return ok(Opt.some(r))
+    cursor = v.lookup("next_cursor")
+    if cursor.isNone:
+      return ok(Opt.none(LcnRcRemoteListenerRecord))
+
 proc keptRuntimeControl(
     mgr: LiveConfigManager, address: LcnRtRemoteListenerAddress, invoke: RcInvoke
 ): bool =
   ## [G1369] The listener's `runtime_control_enabled` as it is now: the Runtime's
-  ## record, or the configuration's when the Runtime does not answer; off for a
+  ## record, or the configuration's when the Runtime does not say; off for a
   ## listener neither has.
+  let live = listedListener(address, invoke)
+  if live.isOk:
+    return live.get.isSome and live.get.get.runtime_control_enabled
   let key = listenerKey(address).valueOr:
-    return false
-  let listed = invoke("list_remote_listeners", encodeCbor(cborMap()))
-  if listed.isOk:
-    let v = decodeCbor(listed.get).valueOr:
-      return false
-    let xs = v.lookup("listeners")
-    if xs.isSome and xs.get.kind == ckArray:
-      for x in xs.get.items:
-        let r = LcnRcRemoteListenerRecord.fromCbor(x).valueOr:
-          continue
-        if r.address.isAt(key):
-          return r.runtime_control_enabled
     return false
   let (dc, _) = readDaemonConfig(Session(dir: $mgr.sessionDir)).valueOr:
     return false
