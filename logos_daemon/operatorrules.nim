@@ -94,14 +94,13 @@ proc opens(a: LcnApAllow, p: LcnApScope, name, provider: string): bool =
     t.modules.isNone and t.signers.isNone and t.packages.isNone
 
 proc opensExposure*(rules: openArray[LcnApRule], name: string, provider = ""): bool =
-  ## [G1369] Whether the operator's own rules hold
-  ## the one that lets `logosctl` enable an Open Admission listener (`name` is
-  ## `ListenerMethod`) or the export of `provider` (`ExportMethod`): an allow
-  ## rule whose subject is exactly the `logosctl` instance, with no commitment
-  ## requirement and a runtime-control pattern whose `methods` list names the
-  ## method. An export's pattern may select its provider by `targets.instances`.
-  ## Nothing else counts: no rule without a `methods` list, no subject by
-  ## module, no empty subject.
+  ## [G1369] Whether the operator's own rules hold the one that lets `logosctl`
+  ## enable an Open Admission listener (`name` is `ListenerMethod`) or the export
+  ## of `provider` (`ExportMethod`): an allow rule whose subject is exactly the
+  ## `logosctl` instance, with no commitment requirement and a runtime-control
+  ## pattern whose `methods` list names the method. An export's pattern may
+  ## select its provider by `targets.instances`. Nothing else counts: no rule
+  ## without a `methods` list, no subject by module, no empty subject.
   for r in rules:
     if r.kind == LcnApRuleKind.lcn_Ap_allow:
       for p in r.arm_lcn_Ap_allow.scopes:
@@ -382,12 +381,12 @@ proc loosening(r: LcnApRule, after: openArray[LcnApRule]): bool =
   false
 
 proc policyChange*(before, after: openArray[LcnApRule]): PolicyChange =
-  ## [G1373] What the change from the
-  ## operator's rules `before` to `after` adds and removes, and whether it
-  ## gives the `logosctl` instance more control authority: an allow or an issue
-  ## rule that can apply to it and holds a runtime-control, remote-trust or
-  ## permission pattern not shown to be equal to or narrower than what it had,
-  ## or the loss of a deny rule that covered it. Such a change is made offline.
+  ## [G1373] What the change from the operator's rules `before` to `after` adds
+  ## and removes, and whether it gives the `logosctl` instance more control
+  ## authority: an allow or an issue rule that can apply to it and holds a
+  ## runtime-control, remote-trust or permission pattern not shown to be equal to
+  ## or narrower than what it had, or the loss of a deny rule that covered it.
+  ## Such a change is made offline.
   var had, has: seq[seq[byte]]
   for r in before:
     had.add(bytesOf(r))

@@ -299,8 +299,8 @@ proc persistConfigAtomic(
   ok()
 
 type Undo = object
-  ## [G1375] What could not be taken back after a failed change: none
-  ## of it is silent.
+  ## [G1375] What could not be taken back after a failed change: none of it is
+  ## silent.
   left: seq[string]
 
 proc restoreConfig(undo: var Undo, mgr: LiveConfigManager, prevBytes: openArray[byte]) =
@@ -623,12 +623,11 @@ proc decideExposure(
     enabled: bool,
     provider = "",
 ): Result[void, (ErrorCode, string)] =
-  ## [G1369] A record that is enabled under an
-  ## Open Admission profile needs the operator's rule, whatever the record was
-  ## before; one that is disabled never does. The rules are those of the
-  ## configuration logosd last loaded or wrote. This decides nothing for the
-  ## Capability Authority, which still decides the call that follows. Caller
-  ## holds `mgr.lock` until that call has returned.
+  ## [G1369] A record that is enabled under an Open Admission profile needs the
+  ## operator's rule, whatever the record was before; one that is disabled never
+  ## does. The rules are those of the configuration logosd last loaded or wrote.
+  ## This decides nothing for the Capability Authority, which still decides the
+  ## call that follows. Caller holds `mgr.lock` until that call has returned.
   let profile = address.profileOf
   if not enabled or not isOpenProfile(profile):
     return ok()

@@ -8,11 +8,12 @@
 ##   stop_module("package_manager") -> runtimeReplaceProtectedInput -> start_module("package_manager")
 ## leaving all other running modules untouched.
 ##
-## [SPEC PM §4.1; G1374] A trust reload goes one way: trust.cbor and its mark, then the
-## Runtime, then the Package Manager's input (`applyTrustPlan`). Nothing after
-## the write goes back to the earlier trust, which may be the one the operator
-## withdraws. A step that fails leaves the Package Manager stopped, and the
-## revision that is written waits for the same reload again, or for a restart.
+## [SPEC PM §4.1; G1374] A trust reload goes one way: trust.cbor and its mark,
+## then the Runtime, then the Package Manager's input (`applyTrustPlan`).
+## Nothing after the write goes back to the earlier trust, which may be the one
+## the operator withdraws. A step that fails leaves the Package Manager stopped,
+## and the revision that is written waits for the same reload again, or for a
+## restart.
 
 {.push raises: [], gcsafe.}
 

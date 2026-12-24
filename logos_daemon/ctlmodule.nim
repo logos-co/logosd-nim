@@ -4771,9 +4771,9 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
         planPairing(pinMgr, rc.params)
       else:
         Result[PairPlan, string].ok(PairPlan())
-    # [RDC-D1; G1369] A listener or export sent as it stands needs
-    # the operator's rule as `set-listener` and `set-export` do. The lock keeps
-    # the rules it was decided by until the call has returned.
+    # [RDC-D1; G1369] A listener or export sent as it stands needs the
+    # operator's rule as `set-listener` and `set-export` do. The lock keeps the
+    # rules it was decided by until the call has returned.
     let exposing =
       kind in
       {LcnCtlMethodKind.Set_remote_listener, LcnCtlMethodKind.Set_provider_export}

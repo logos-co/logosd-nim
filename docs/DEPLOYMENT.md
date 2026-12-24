@@ -1107,9 +1107,11 @@ Items 18a–18c and 19.
   It cannot, unless the operator wrote the rule into the configuration with logosd stopped
   ([DAEMON.md](DAEMON.md) §5): enroll a Runtime or accept a peer's new key; open a listener or an export
   under Open Admission, or turn Open Admission on; change an instance's permission settings; or give
-  `logosctl` itself any such rule. These limits hold against the socket, not against the user: the same
-  user can stop logosd and edit the session's files. A deployment that needs a boundary there runs what
-  it does not trust as another user, or as sandboxed modules.
+  `logosctl` itself any such rule. These limits are on what the socket does itself: a live rule can still
+  allow another module the Runtime Control calls among them (a listener, an export, permission settings),
+  and a module that the holder installed and started then makes them. Nor do the limits hold against the
+  user, who can stop logosd and edit the session's files. A deployment that needs a boundary there runs
+  what it does not trust as another user, or as sandboxed modules.
 - **A removed facade's provider id can be used again after a restart.** While logosd runs, the id of a
   facade that `logosctl remote facade remove` took away is not given to another target. That is kept in
   memory only: after a restart of logosd, as after an offline edit, a new facade may have the same id and

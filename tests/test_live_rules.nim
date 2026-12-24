@@ -1,6 +1,6 @@
 ## What a live change needs, and what it says when it fails: the fixes of phase
-## 2's review (G1369 to G1377 without G1370), on one real logosd with
-## remote transport, driven through its owner-only socket.
+## 2's review (G1369, G1371 to G1377), on one real logosd with remote transport,
+## driven through its owner-only socket.
 ##
 ## - Opening an Open Admission listener or export, and turning the switch on,
 ##   need the operator's rule (docs/DAEMON.md §5, "Open Admission"); closing

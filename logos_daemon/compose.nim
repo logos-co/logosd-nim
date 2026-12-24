@@ -563,9 +563,9 @@ proc systemRules*(
     ctlExecScopes.add(groupExecScope(cborMap(), ["start", "stop"], hostGroupNames))
   rules.add rule("allow", ctlSubject, ctlExecScopes)
   if remote:
-    # [SPEC CA §3.4; G1372] A live change of the remote trust file
-    # may renew and withdraw what is enrolled. A Runtime, or a key, that is new
-    # needs the operator's own `provision` rule, or an offline change.
+    # [SPEC CA §3.4; G1372] A live change of the remote trust file may renew
+    # and withdraw what is enrolled. A Runtime, or a key, that is new needs the
+    # operator's own `provision` rule, or an offline change.
     rules.add rule(
       "allow",
       ctlSubject,
