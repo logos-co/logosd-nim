@@ -453,3 +453,77 @@ when defined(posix):
         l.refused("MODULE_ERROR", "orchestration", "set-restart", "disabled")
       l.disarm()
       discard l.run("orchestration", "set-restart", "disabled")
+
+    test "[N4] lcn_call's node table is the newest one: two changes at once, and a restart by the orchestrator":
+      var l = newLive("lrn", [], cli = true)
+      defer:
+        l.finish()
+      must l.start()
+      let cliModule = @["lcn_call", "--instance", "lcn_call"]
+      discard l.run(@["module", "start"] & cliModule)
+      discard l.run(@["module", "wait"] & cliModule)
+      proc knows(name: string): bool =
+        ## lcn_call has the node: a call through it fails for another reason.
+        let r = l.runCtl("call", "meter_module", "read", "channel=1", "--node", name)
+        checkpoint name & ": " & r.text
+        check r.code != 0
+        "unknown node" notin r.text
+
+      proc add(name: string): seq[string] =
+        @[
+          "remote",
+          "node",
+          "add",
+          name,
+          "--runtime",
+          IdX,
+          "--address",
+          hostPort(freePort()),
+        ]
+
+      check not knows("n1")
+      # The push of the first change is held after it read its table; the second
+      # change comes meanwhile.
+      l.arm("push-hold")
+      let first = spawnChild(
+        ctlExe,
+        @["--session-dir", l.s.dir, "--timeout", CtlTimeout, "--json"] & add("n1"),
+        l.root,
+        "add-n1",
+      )
+      let deadline = getMonoTime() + initDuration(milliseconds = ReadyMs)
+      while fileExists(l.faults) and getMonoTime() < deadline:
+        sleep(20)
+      check not fileExists(l.faults)
+      check l.run(add("n2"))["live_pushed"].getBool
+      check waitExit(first, CmdTimeoutMs) == 0
+      check knows("n1") and knows("n2")
+
+      # The orchestrator starts lcn_call again after its process is killed: no
+      # command, and no push, is involved.
+      discard l.run(
+        "orchestration", "set-restart", "backoff", "--initial-delay-ms", "200",
+        "--max-delay-ms", "1000", "--max-attempts", "5",
+      )
+      proc hostPid(): int =
+        ## lcn_call's host, the only one here.
+        for h in l.run("host-stats")["hosts"]:
+          return h["pid"].getInt
+        0
+
+      let pid = hostPid()
+      must pid > 0
+      check signalPid(Pid(pid), SIGKILL) == 0
+      while hostPid() in [0, pid] and getMonoTime() < deadline:
+        sleep(100)
+      discard l.run(@["module", "wait"] & cliModule)
+      check hostPid() notin [0, pid]
+      check knows("n1") and knows("n2")
+
+      # A table that the Runtime did not take for the next start is said to be so.
+      l.arm("nodes-store")
+      let r = l.runCtl("remote", "node", "remove", "n2")
+      l.arm()
+      checkpoint r.text
+      check r.code != 0 and "lcn_call's next start" in r.text
+      check knows("n1") and not knows("n2")

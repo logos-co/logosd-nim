@@ -44,6 +44,9 @@ export results
 type
   LiveConfigManagerObj = object
     lock: Lock
+    pushLock: Lock
+      ## [N4] One push to lcn_call at a time, each of the newest node table.
+      ## Taken before `lock`, never while holding it.
     rt: ptr LogosRuntimeHandle
     sessionDir: cstring
     exe: cstring
@@ -104,6 +107,7 @@ proc newLiveConfigManager*(
 ): LiveConfigManager =
   let mgr = cast[LiveConfigManager](allocShared0(sizeof(LiveConfigManagerObj)))
   initLock(mgr.lock)
+  initLock(mgr.pushLock)
   mgr.rt = rt
   mgr.sessionDir = allocText(s.dir)
   mgr.exe = allocText(exe)
@@ -123,6 +127,7 @@ proc freeLiveConfigManager*(mgr: LiveConfigManager) =
   freeText(mgr.exe)
   freeText(mgr.cliSocket)
   deinitLock(mgr.lock)
+  deinitLock(mgr.pushLock)
   deallocShared(mgr)
 
 proc currentConfigDigestUnlocked*(mgr: LiveConfigManager): Opt[array[32, byte]] =
@@ -808,31 +813,71 @@ proc pushNodesToCliSocket(cliSocket: string, nodes: openArray[LcnCallNode]): boo
     r2.outcome.kind == LcnCliOutcomeKind.lcn_Cli_done and
       r2.outcome.arm_lcn_Cli_done.exit == 0'u8
 
-proc syncLiveNodesOnCliStart*(mgr: LiveConfigManager) =
-  ## [RDC-P2-B2] Called right after `lcn_call` starts/recovers so any
-  ## `remote.nodes` changes persisted during this `logosd` session are pushed
-  ## onto the fresh `lcn_call` realization (whose Runtime `ConfigStore` entry
-  ## still holds boot-time `nodes`). `liveNodesDiverged` stays true for the
-  ## lifetime of the `logosd` session.
-  if mgr == nil:
-    return
-  var nodes: seq[LcnCallNode]
-  var cliSock = ""
+proc currentCallNodes(mgr: LiveConfigManager): Opt[seq[LcnCallNode]] =
+  ## The node table of `daemon-config.cbor` as it is now.
   withLock mgr.lock:
-    if not mgr.liveNodesDiverged:
-      return
-    cliSock = $mgr.cliSocket
     let s = Session(dir: $mgr.sessionDir)
     let (dc, _) = readDaemonConfig(s).valueOr:
-      return
+      return Opt.none(seq[LcnCallNode])
     let trust = checkedTrust(s).valueOr:
-      return
+      return Opt.none(seq[LcnCallNode])
     let checked = checkDaemonConfig(
       dc, trust, hooksBuild = mgr.hooksBuild, checkKey = false
     ).valueOr:
+      return Opt.none(seq[LcnCallNode])
+    return Opt.some(callNodesFromConfig(checked))
+
+proc pushCurrentNodes(mgr: LiveConfigManager): bool =
+  ## [N4] Pushes the node table to `lcn_call`: one push at a time, and each
+  ## reads the table when its turn comes. So the last push carries the last
+  ## change, whichever command's thread is the last one. The push itself runs
+  ## without `mgr.lock`, since `lcn_call` may be slow to answer.
+  withLock mgr.pushLock:
+    let nodes = mgr.currentCallNodes()
+    if nodes.isNone:
+      return false
+    holdOnce(lfPushHold, 3_000)
+    return pushNodesToCliSocket($mgr.cliSocket, nodes.get)
+
+proc storeCallNodes(
+    mgr: LiveConfigManager, prepared: Prepared
+): Result[void, (ErrorCode, string)] =
+  ## [N4] Gives the Runtime `lcn_call`'s new settings, for every later start of
+  ## it. The orchestrator starts it again after a failure without logosd, from
+  ## the value the Runtime holds, so that value changes with the configuration,
+  ## under the same lock. The running `lcn_call` gets the table by the push.
+  for m in prepared.composition.appConfig.modules:
+    if m.instance == CliInstance and m.provisioned_configuration.isSome:
+      let r =
+        if fails(lfNodesStore):
+          Result[void, EngineError].err(engineError(ecModule, "test fault"))
+        else:
+          runtimeUpdateProvisionedConfiguration(
+            mgr.rt, CliInstance, m.provisioned_configuration.get
+          )
+      r.isOkOr:
+        return err(
+          (
+            error.code,
+            "the configuration holds the new node table, but the Runtime did not take it " &
+              "for lcn_call's next start (" & error.message &
+              "): if the orchestrator starts lcn_call again, it has the older table until " &
+              "logosd restarts",
+          )
+        )
+  ok()
+
+proc syncLiveNodesOnCliStart*(mgr: LiveConfigManager) =
+  ## [RDC-P2-B2] Called right after `lcn_call` starts/recovers so any
+  ## `remote.nodes` changes persisted during this `logosd` session are pushed
+  ## onto the fresh `lcn_call` realization. `liveNodesDiverged` stays true for
+  ## the lifetime of the `logosd` session.
+  if mgr == nil:
+    return
+  withLock mgr.lock:
+    if not mgr.liveNodesDiverged:
       return
-    nodes = callNodesFromConfig(checked)
-  if not pushNodesToCliSocket(cliSock, nodes):
+  if not mgr.pushCurrentNodes():
     logWarn("lcn_call: failed to push live remote.nodes after start/recover")
 
 proc remoteNodeList*(mgr: LiveConfigManager): Result[seq[byte], (ErrorCode, string)] =
@@ -855,10 +900,9 @@ proc remoteNodeAdd*(
 ): Result[(string, uint32, bool), (ErrorCode, string)] =
   if mgr == nil or mgr.rt == nil:
     return err((ecNotReady, "daemon live configuration manager is not available"))
-  var callNodes: seq[LcnCallNode]
-  var cliSock = ""
   var nodeName = ""
   var count = 0'u32
+  var stored = Result[void, (ErrorCode, string)].ok()
   block locked:
     acquire(mgr.lock)
     defer:
@@ -885,12 +929,12 @@ proc remoteNodeAdd*(
     nextDc.remote = Opt.some(rem)
     let (prepared, nextBytes, _, _) = ?mgr.validateCandidate(nextDc)
     ?mgr.persistConfigAtomic(nextBytes)
+    stored = mgr.storeCallNodes(prepared)
     mgr.liveNodesDiverged = true
-    callNodes = callNodesFromConfig(prepared.config)
-    cliSock = $mgr.cliSocket
     nodeName = node.name
     count = uint32(ns.len)
-  let pushed = pushNodesToCliSocket(cliSock, callNodes)
+  let pushed = mgr.pushCurrentNodes()
+  ?stored
   ok((nodeName, count, pushed))
 
 proc remoteNodeRemove*(
@@ -898,9 +942,8 @@ proc remoteNodeRemove*(
 ): Result[(string, uint32, bool), (ErrorCode, string)] =
   if mgr == nil or mgr.rt == nil:
     return err((ecNotReady, "daemon live configuration manager is not available"))
-  var callNodes: seq[LcnCallNode]
-  var cliSock = ""
   var count = 0'u32
+  var stored = Result[void, (ErrorCode, string)].ok()
   block locked:
     acquire(mgr.lock)
     defer:
@@ -926,11 +969,11 @@ proc remoteNodeRemove*(
     nextDc.remote = Opt.some(rem)
     let (prepared, nextBytes, _, _) = ?mgr.validateCandidate(nextDc)
     ?mgr.persistConfigAtomic(nextBytes)
+    stored = mgr.storeCallNodes(prepared)
     mgr.liveNodesDiverged = true
-    callNodes = callNodesFromConfig(prepared.config)
-    cliSock = $mgr.cliSocket
     count = uint32(ns.len)
-  let pushed = pushNodesToCliSocket(cliSock, callNodes)
+  let pushed = mgr.pushCurrentNodes()
+  ?stored
   ok((name, count, pushed))
 
 # Live Host Groups (RDC-F5) ---------------------------------------------------
