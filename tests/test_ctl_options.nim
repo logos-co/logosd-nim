@@ -22,7 +22,7 @@ import logos_sdk_common/iface/accept
 import logos_core/durable
 import
   ../logos_daemon/
-    [builders, config, ctlhelpers, ctloptions, daemon_config_types, session]
+    [builders, config, ctlhelpers, ctloptions, daemon_config_types, scopenotes, session]
 import support/[ctlfixture, daemonbuild, daemonproc]
 
 const LogosctlSource = staticRead("../logosctl.nim")
@@ -522,9 +522,68 @@ suite "ctl_options.rules: the rule holds what was typed":
     let j = w.ok(again)
     check j["rule"]["kind"].getStr == "allow"
     check j["rule"]["scopes"].len == 2
-    check j["notes"].len == 1
+    check j["notes"].len == 2
     # Denied so, every provider's discovery would go.
     check w.refuses("discover", again & @["--kind", "deny"])
+
+  test "[G1384] the answer names what an option left out leaves open":
+    let p = w.newPolicy()
+    let add = @["policy", "add-rule", "--file", p, "--subject-instance", "ui"]
+    proc notesOf(args: seq[string]): seq[string] =
+      for x in w.ok(add & args){"notes"}.getElems:
+        result.add(x.getStr)
+
+    let start = @["--scope", "module-execution", "--target-instance", "a", "--action"]
+    check notesOf(start & @["start"]) ==
+      @[
+        "not limited (module-execution: start): every mode and placement, direct and " &
+          "process included"
+      ]
+    check notesOf(start & @["start", "--mode", "local-transport"]) ==
+      @["not limited (module-execution: start): every placement, process included"]
+    check notesOf(
+      start & @["start", "--mode", "local-transport", "--placement", "sandbox"]
+    ).len == 0
+    check notesOf(start & @["start", "--mode", "direct"]).len == 0
+    check notesOf(start & @["stop"]).len == 0
+
+    let access = @["--contract", "@acme_mod.lcnbd", "--action"]
+    check notesOf(access & @["call,subscribe-event"]) ==
+      @[
+        "not limited (provider-access: call, subscribe-event): every provider, every " &
+          "method, every event"
+      ]
+    check notesOf(
+      access & @["call,subscribe-event", "--provider", "acme", "--method", "balance"]
+    ) == @["not limited (provider-access: call, subscribe-event): every event"]
+    # A provider publishes as itself.
+    check notesOf(access & @["publish-event"]) ==
+      @["not limited (provider-access: publish-event): every event"]
+    check notesOf(access & @["call", "--provider", "acme", "--method", "balance"]).len ==
+      0
+
+    let control = @["--scope", "runtime-control", "--method", "stop_module"]
+    check notesOf(control) == @["not limited (runtime-control): every module"]
+    check notesOf(control & @["--target-instance", "a"]).len == 0
+    # A deny rule that names less refuses more.
+    check notesOf(@["--kind", "deny"] & start & @["start"]).len == 0
+
+  test "[G1384] so does a grant's, and it says that a grant never ends":
+    let scopes = cborArray(
+      @[
+        cborMap(
+          (cbor("kind"), cbor("module-execution")),
+          (cbor("runtime"), cbor("local")),
+          (cbor("module"), cbor("acme_mod")),
+          (cbor("actions"), cborArray(@[cbor("start")])),
+        )
+      ]
+    )
+    check leftOpen(scopes, "the grant") ==
+      @[
+        "not limited (module-execution: start): every instance of acme_mod, every " &
+          "mode and placement, direct and process included"
+      ]
 
   test "[G1388] a contract's roots are computed from the file, never read from it":
     # A `.lcnbd` whose stored root is another's.

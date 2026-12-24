@@ -85,7 +85,7 @@ when defined(posix) or defined(windows):
     ./logos_daemon/[
       builders, compose, credential, ctlhelpers, ctloptions, ctlwire, evexport, evkey,
       evstore, hostgroups, moduleinstall, packagepins, remoteexposure, remotetrust,
-      render, session, sessioninit, signsvc, trustfile,
+      render, scopenotes, session, sessioninit, signsvc, trustfile,
     ]
   import ./logos_daemon/cli/[cli_types, daemonstart, launcher, startwait]
   from logos_core/orchestration/prepare import DefaultPrepareGraceMs, HandoffMs
@@ -2218,14 +2218,6 @@ startup-only / offline-only settings (require logosd restart):
     bytes: seq[byte]
     notes: seq[string] ## what the rule holds that the options do not say
 
-  proc discoverNote(spec: ScopeBuildSpec, what: string): seq[string] =
-    ## [I148]
-    if spec.splitsDiscover:
-      result.add(
-        "discover names no provider, method or event: " & what & " allows the " &
-          "discovery of the contract at every provider"
-      )
-
   proc parsePolicyRuleFromCli(c: Cli, argIdx: int): Result[RuleTyped, Fail] =
     ## A rule from `@RULE`, or from options that say it whole: an option its kind
     ## and scope do not read is refused, and so is a part that is missing and
@@ -2354,7 +2346,12 @@ startup-only / offline-only settings (require logosd restart):
       inspectPolicyChanges = kind == "inspect" and c.flag("inspect-policy-changes"),
     ).valueOr:
       return err(fail(ExitUsage, error))
-    ok(RuleTyped(bytes: bytes, notes: discoverNote(spec, "the rule")))
+    var notes: seq[string]
+    if kind in ["allow", "issue"]: # a deny rule that names less refuses more
+      let rule = decodeCbor(bytes).valueOr:
+        return err(fail(ExitUsage, error.msg))
+      notes = leftOpen(rule.lookup("scopes").get(cborArray(@[])), "the rule")
+    ok(RuleTyped(bytes: bytes, notes: notes))
 
   proc indexAlone(c: Cli): Result[void, Fail] =
     ## `--index N` names the rule to remove; a rule beside it could be another.
@@ -5065,12 +5062,12 @@ startup-only / offline-only settings (require logosd restart):
         return err(fail(ExitUsage, error))
       let baseDc = decodeDaemonConfig(baseBytes).valueOr:
         return err(fail(ExitUsage, "base config: " & error))
-      let modules = ?c.listOpt("modules")
-      let hostPrograms = ?c.listOpt("host-program")
-      let exclude = ?c.listOpt("exclude-policy-subjects")
       let overlayDc = decodeDaemonConfig(overlayBytes).valueOr:
         return err(fail(ExitUsage, "overlay config: " & error))
       let startMs = ?c.uint32Opt("startup-deadline-ms")
+      let modules = ?c.listOpt("modules")
+      let hostPrograms = ?c.listOpt("host-program")
+      let exclude = ?c.listOpt("exclude-policy-subjects")
       let mSpec = MergeConfigSpec(
         modules: modules,
         hostPrograms: hostPrograms,

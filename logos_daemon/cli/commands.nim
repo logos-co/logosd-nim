@@ -53,7 +53,7 @@ import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/abi/[checks, types]
 import logos_sdk_common/iface/outcome
 from logos_core/authority/scopes import rcContractInfo
-import ../render
+import ../[render, scopenotes]
 import
   ./[
     args, cli_types, hops, lcn_call_configuration_types, nodes, present, routes, rpc,
@@ -2702,7 +2702,16 @@ proc runGrantScopes(c: Ctx, cmd: LcnCliGrantScopesCommand): Result[void, Stop] =
   let exp = g.lookup("expires_at")
   if exp.isSome and exp.get.getUint64.isSome:
     text.add(" expires_at " & $exp.get.getUint64.get)
-  c.pres.done(jsonOf(v), text).isOkOr:
+  # [G1384] What the grant leaves open, beside the authority's answer.
+  var notes = leftOpen(cborArray(scopes), "the grant")
+  if exp.isNone:
+    notes.add("the grant never expires")
+  var answer = jsonOf(v)
+  if notes.len > 0:
+    answer["notes"] = %notes
+    for n in notes:
+      text.add("\nnote: " & n)
+  c.pres.done(answer, text).isOkOr:
     return err(outputStop(error))
   ok()
 

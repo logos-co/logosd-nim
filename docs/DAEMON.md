@@ -941,8 +941,9 @@ whole new subject: a rule for an instance does not cover its module, which may h
 other live rule for other modules stays live. So does a rule for control of another Runtime (`runtimes`,
 `--remote-runtime`): it lets a module connect there, never opens this Runtime, and what the module may do
 there is decided by that Runtime's policy, where this same paragraph holds for a rule whose subject is the
-connecting module. Two facts remain: starting a module that such a rule already names, and installing a
-package, are live, and the module then has what the operator's rules give it.
+connecting module. What the operator's own rules already give can still reach a module without a restart: a
+start of a module that such a rule names, an installation of a package that it selects, a grant issued under
+an issue rule for one of the three, and a Runtime enrolled later that a rule already names in its subject.
 
 **A stored rule that the authority refuses** stops the start. The Capability Authority's loader refuses
 rules that would not do what they say, for example a deny pattern that lists a Runtime Control method and an
@@ -3032,6 +3033,8 @@ so there is no `--scope permission` (DECISIONS G1386). `--contract` accepts raw 
 commitments or `@FILE.lcnbd`/`@FILE.cddl`, and `--method`/`--publish-event`/`--subscribe-event` accept
 either method/event names (resolved from the contract document) or 64-hex roots. `--admission` /
 `--scope admission` is strictly refused with `INVALID_PARAMS` (CA §3.6 l.472).
+A grant without `--provider`, `--method`, an event option or a target holds every one of them, and
+one without `--expires-in` never expires; the answer says so (`notes`; `note:` lines in text).
 `logosctl grant ls|list [--target INSTANCE]`, `logosctl grant get GRANT_ID`, and
 `logosctl audit query [--consumer INSTANCE] [--kind KIND] [--from MS] [--to MS] [--limit N]`
 route through `lcn_call` under S15 (`list_grants`, `get_grant`, `query_audit`), subject to operator
@@ -3649,8 +3652,11 @@ A command writes exactly what was typed, or refuses (DECISIONS G1382 to G1392):
 - **Nothing left out means everything.** A subject, a recipient, a target of a start or a longest
   validity that is missing is asked for: `--subject-any`, `--recipient-any`, `--target-any` and `--ttl
   any` say it. A permission without limits needs the word `any` (`net-listen`, `net-outbound`,
-  `process-spawn`, `resources`). What needs no word: a `provider-access` scope without a provider or a
-  method is for every one, and a `runtime-control` scope without a target is for every module.
+  `process-spawn`, `resources`). What needs no word is said by the answer, in `notes`: a
+  `provider-access` scope without a provider, a method or an event option is for every one; a
+  `runtime-control` scope without a target is for every module; a start without `--mode` or
+  `--placement` is for every mode and placement, `direct` and `process` included; a grant without
+  `--expires-in` never expires (G1384).
 - **One, not the first of several.** A grant names one `--remote-runtime`, and a merge puts the
   overlay's modules into one `--host-program`; two are refused.
 - **The session's lock.** A target file inside a session directory, `daemon-config.cbor` above all, is

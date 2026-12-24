@@ -1214,6 +1214,52 @@ when defined(posix) or defined(windows):
       must giRc == 0
       let grantId = parseJson(giOut)["result"]["grant"]["grant_id"].getStr
       must grantId.len > 0
+      # [G1384] What the grant leaves open is in the answer: nothing but the
+      # discovery here, and with less typed the rest, in text too.
+      let gNotes = parseJson(giOut)["result"]{"notes"}.getElems
+      check gNotes.len == 1 and "at every provider" in gNotes[0].getStr
+      let endless = @[
+        "--kind",
+        "issue",
+        "--subject-instance",
+        CliInstance,
+        "--recipient-instance",
+        CliInstance,
+        "--ttl",
+        "any",
+        "--contract",
+        "@" & meterFile,
+        "--action",
+        "call",
+      ]
+      let (enRc, enOut, enErr) = runCtl(s.dir, @["policy", "add-rule"] & endless, root)
+      checkpoint enOut & enErr
+      must enRc == 0
+      let (wideRc, wideOut, wideErr) = runCtl(
+        s.dir,
+        [
+          "--text",
+          "grant",
+          "issue",
+          "--target",
+          CliInstance,
+          "--contract",
+          "@" & meterFile,
+          "--action",
+          "call",
+        ],
+        root,
+        jsonOut = false,
+      )
+      checkpoint wideOut & wideErr
+      must wideRc == 0
+      check "note: not limited (provider-access: call): every provider, every method" in
+        wideOut
+      check "note: the grant never expires" in wideOut
+      let (enOffRc, enOffOut, enOffErr) =
+        runCtl(s.dir, @["policy", "remove-rule"] & endless, root)
+      checkpoint enOffOut & enOffErr
+      must enOffRc == 0
 
       # grant ls & grant get show the issued grant
       let (gl1Rc, gl1Out, gl1Err) = runCtl(s.dir, ["grant", "ls"], root)
