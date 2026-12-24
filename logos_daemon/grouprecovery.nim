@@ -19,8 +19,9 @@
 ##   the Runtime's to say (`runtime.startup_deadline_ms`): the coordinator waits
 ##   for as long as the instance is `loaded`, and counts nothing until the
 ##   Runtime reports an `error` or the group's host ends. `startup-timeout` does
-##   count: the Runtime then ends the group's host, and every member with it, so
-##   a member that never starts must end in quarantine like one that crashes.
+##   count: when the member's realization is still unanswered then, the Runtime
+##   ends the group's host, and every member with it, so a member that never
+##   starts must end in quarantine like one that crashes.
 ##   One failure (one execution revision) counts once, and a start that nobody
 ##   accepted counts nothing.
 ## - One worker serves all groups, one after the other. A group's wait ends with
@@ -58,8 +59,9 @@ const
     "configuration-missing", "static-binding-mismatch",
   ]
   StartupTimeout = "startup-timeout"
-    ## [RUNTIME §3.4 l.633] The Runtime ends the host of a start that takes too
-    ## long: the member shows the failure a little before the host is gone.
+    ## [RUNTIME §3.4 l.633] A start that took too long. The Runtime ends the host
+    ## only when the member's realization is still unanswered then: the member
+    ## shows the failure a little before that host is gone.
   HostEndMs = 10_000'i64 ## the longest wait for the report of that end
   UndecidedFailureKinds =
     ["authority-evaluation-failed", "authority-expired", "prerequisite-unavailable"]

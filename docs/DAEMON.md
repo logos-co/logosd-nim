@@ -1513,9 +1513,13 @@ omitted, the shell reads the current revision via `get_permission_settings` firs
 `display`, where they are the basic access.
 For `net-listen`, `net-outbound`, `process-spawn` and `resources` empty constraints mean no limit at all, so
 the command wants that said: `--permission net-outbound=any` (DECISIONS G1383); the bare name is refused.
-A full name that is none of these eight goes to logosd as it was typed, with empty `constraints` or with
-those of `=@FILE`, and logosd decides (CA §3.4: whoever defines a permission names it). Its limits have no
-short form, so `=SPEC` is refused; so is a short name, one without a dot, that is none of the eight.
+The same empty map from `=@FILE` was written on purpose, so it goes on, and the answer has a note that it
+allows everything. A full name that is none of these eight goes to logosd as it was typed, with empty
+`constraints` or with those of `=@FILE`, and logosd decides (CA §3.5: whoever defines a permission names
+it). Where the `constraints` are empty the answer has a note that says so, a refusal by logosd too: what
+they allow is for whoever defines the permission to say. Its limits have no short form, so `=SPEC` is
+refused; so is a short name, one without a dot, that is none of the eight. A deployment may define a
+permission whose name has no dot: give it in an `@FILE` here, and in a rule as `@RULE`.
 `--permission` and its short forms (`--net-listen SPEC` and the others) exclude `@FILE` and `--clear`. `--clear`
 sends an empty array (stopping a running instance and refusing subsequent starts until permissions are
 restored). System instances are protected by S4, S5, S8 and S12 (`NOT_AUTHORISED`, exit 4); a stale
@@ -3629,16 +3633,18 @@ and `recovery` policy (`G1245`).
     bootstrap settles.
   - `disabled`: no automatic recovery; operator restarts explicitly.
 
-  A slow start is not a crash (`G1378`). The coordinator waits for as long as the Runtime says that
-  the member is starting (`loaded`), and counts a failure only when the Runtime reports `error` or
-  the group's host ends. A start past `runtime.startup_deadline_ms` is such a failure
-  (`startup-timeout`): the Runtime then ends the group's host, and every member with it. Each failure
-  counts once, and a start that was refused counts nothing. The end of the host counts against the
-  group and not against a member that only shows it, and nothing is started again before a host that
-  is ending is gone. One worker recovers all groups in turn,
-  so another group's recovery waits while a member starts slowly: at most that deadline for each
-  member, and for a group whose members start slowly one after the other, the sum. The deadline is the
-  operator's (120 s is only the default). Stopping the group or logosd ends the wait.
+  A slow start is not a crash (`G1378`). The coordinator waits for as long as the Runtime says that the
+  member is starting (`loaded`), and counts a failure only when the Runtime reports `error` or the
+  group's host ends. A start past `runtime.startup_deadline_ms` is such a failure (`startup-timeout`):
+  when the Loader has not answered the member's realization by then, the module's own initialization
+  included, the Runtime ends the group's host, and every member with it. Each failure counts once, and a
+  start that was refused counts nothing. The end of the host counts against the group and not against a
+  member that only shows it, and nothing is started again before a host that is ending is gone. One
+  worker recovers all groups in turn, so another group's recovery waits while a member starts slowly: at
+  most that deadline for each member, and for a group whose members start slowly one after the other,
+  the sum. After a start that timed out the worker also waits, once and for at most 10 s, for the report
+  that the group's host has ended. The deadline is the operator's (120 s is only the default). Stopping
+  the group or logosd ends each wait.
 
 ## 8. Administration
 
@@ -3657,9 +3663,11 @@ A command writes exactly what was typed, or refuses (DECISIONS G1382 to G1392):
   any` say it. A permission without limits needs the word `any` (`net-listen`, `net-outbound`,
   `process-spawn`, `resources`), and another's permission is given by its full name (§7). What needs no
   word is said by the answer, in `notes`: a `provider-access` scope without a provider, a method or an
-  event option is for every one; a `runtime-control` scope without a target is for every module; a start
-  without `--mode` or `--placement` is for every mode and placement, `direct` and `process` included; a
-  grant without `--expires-in` never expires (G1384).
+  event option is for every one; a `runtime-control` scope without a target is for every module, with
+  methods it holds every Runtime Control event, and for a remote Runtime it is whole; a start without
+  `--mode` or `--placement` is for every mode and placement, `direct` and `process` included; a grant
+  without `--expires-in` never expires (G1384); and what empty `constraints` of a permission allow
+  (G1383, §7).
 - **One, not the first of several.** A grant names one `--remote-runtime`, and a merge puts the
   overlay's modules into one `--host-program`; two are refused.
 - **The session's lock.** A target file inside a session directory, `daemon-config.cbor` above all, is
