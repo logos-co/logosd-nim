@@ -22,6 +22,8 @@ type LiveFault* = enum
   lfCatalogSwap = "catalog-swap" ## the Runtime refuses package_manager's input
   lfNodesStore = "nodes-store"
   lfPushHold = "push-hold" ## one push to lcn_call waits after it read the table
+  lfGroupHold = "group-hold"
+    ## host-group recovery waits once between a host's status and its members'
 
 when defined(lcnTestHooks):
   import std/[os, strutils]

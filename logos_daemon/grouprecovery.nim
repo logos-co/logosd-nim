@@ -39,7 +39,7 @@ import logos_sdk_common/base/perthread
 import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/iface/outcome
 import logos_core/runtime/[bell, host]
-import ./[config, hostgroups, logging, session]
+import ./[config, hostgroups, livefaults, logging, session]
 
 export results
 
@@ -48,6 +48,7 @@ const
   SafetyResyncMs = 5_000'i64
   PollSliceMs = 25'i64
   RcCallTimeoutMs = 30_000 ## for the Runtime's own answers; none waits for a start
+  GroupHoldMs = 5_000 ## the test step `group-hold`
   StartSliceMs = 1_000
     ## One wait for the answer of `recover_module`, which comes when the start
     ## has ended: a cancel is seen between two.
@@ -56,6 +57,10 @@ const
     "authority-denied", "authority-revoked", "permission-enforcement-failed",
     "configuration-missing", "static-binding-mismatch",
   ]
+  StartupTimeout = "startup-timeout"
+    ## [RUNTIME §3.4 l.633] The Runtime ends the host of a start that takes too
+    ## long: the member shows the failure a little before the host is gone.
+  HostEndMs = 10_000'i64 ## the longest wait for that end
   UndecidedFailureKinds =
     ["authority-evaluation-failed", "authority-expired", "prerequisite-unavailable"]
     ## Recovered again, but no crash of the member: it did not run, or was
@@ -115,6 +120,9 @@ type
     crashAccounted: bool
     coPresent: seq[(string, string)] ## (instance, module) last observed settled/ready
     manualWatch: Table[string, tuple[module: string, readySinceMs: int64, gen: uint64]]
+    timedOut: Table[string, uint64]
+      ## instance -> the last `startup-timeout` revision whose host's end was
+      ## awaited, or had come
     accountedErrors: Table[string, uint64]
       ## [D2-R2] instance -> last crash Error execRevision already accounted or cleared
     nonCrashLogged: Table[string, uint64]
@@ -228,6 +236,29 @@ proc isCancelled(
   if q or g != startGen:
     return true
   c.groupMgr.isStopping(groupName)
+
+proc hostEndWaits(c: GroupRecoveryCoordinator, groupName: string): bool =
+  ## Whether the Runtime has reported an end of this group's host that no pass has
+  ## taken yet. It reports one before any member shows the failure (G1248).
+  withLock c.eventLock:
+    if c.overflow:
+      return true
+    for i in 0 ..< c.ringCount:
+      let ev = c.ring[(c.ringHead + i) mod RingSlots]
+      if ev.kind == hgeHostEnded and slotName(ev.nameBuf, ev.nameLen) == groupName:
+        return true
+  false
+
+proc hostEndComes(
+    c: GroupRecoveryCoordinator, groupName: string, startGen: uint64
+): bool =
+  ## Waits for that report; `false`: none came. A cancel ends the wait too.
+  let deadline = getMonoTime() + initDuration(milliseconds = HostEndMs)
+  while getMonoTime() < deadline:
+    if c.hostEndWaits(groupName) or c.isCancelled(groupName, startGen):
+      return true
+    c.bell.wait(Opt.some(getMonoTime() + initDuration(milliseconds = PollSliceMs)))
+  false
 
 # Runtime Control helpers (via ctlmodule's S3 binding) ------------------------
 
@@ -633,6 +664,8 @@ proc collectGroupSnapshots(
   let rt = c.groupMgr.rtOf
   let st = runtimeHostGroupStatus(rt, cfg.name).valueOr:
     return err("hostGroupStatus(" & cfg.name & "): " & error.message)
+  if st.hostAlive:
+    holdOnce(lfGroupHold, GroupHoldMs)
   var instSet = initHashSet[string]()
   for id in st.managedInstances:
     instSet.incl(id)
@@ -668,6 +701,34 @@ proc processGroup(
   let (st, snaps) = snapPair
   let mgr = c.groupMgr
   let rec = cfg.recovery
+
+  # [D2-R2] On explicit operator `clear-group-quarantine` resync, mark all
+  # pre-existing Error revisions as accounted and clear pending crashAccounted
+  # so recovery begins cleanly without burning a phantom crash slot.
+  if cleanResync:
+    track.crashAccounted = false
+    for s in snaps:
+      if s.state == LogosNSRuntimeControlStateKind.Error:
+        track.accountedErrors[s.instance] = s.execRevision
+
+  # The members are read after the host, one by one, so an error among them may be
+  # the end of the host since then. The next pass, which has that event, counts it
+  # as the group's crash; here it would look like a failure of that member alone.
+  # A member whose start timed out takes the host with it: started again before the
+  # host is gone, it would run without its bootstrap member, which would then be
+  # charged with the next failure.
+  var endDue = false
+  for s in snaps:
+    if s.state == LogosNSRuntimeControlStateKind.Error and
+        s.failureKind == StartupTimeout and
+        track.timedOut.getOrDefault(s.instance, uint64.high) != s.execRevision:
+      track.timedOut[s.instance] = s.execRevision
+      endDue = st.hostAlive
+  if not hostEndedUnexpected and (
+    c.hostEndWaits(cfg.name) or
+    (endDue and rec.mode != grmDisabled and c.hostEndComes(cfg.name, startGen))
+  ):
+    return
 
   # Check manual-start exoneration for quarantined members (plan §5.3 item 3)
   var doc = readStoreLocked(mgr).valueOr:
@@ -711,15 +772,6 @@ proc processGroup(
   # Disabled mode: zero automatic recovery (`P8` still suppresses orchestrator!)
   if rec.mode == grmDisabled:
     return
-
-  # [D2-R2] On explicit operator `clear-group-quarantine` resync, mark all
-  # pre-existing Error revisions as accounted and clear pending crashAccounted
-  # so recovery begins cleanly without burning a phantom crash slot.
-  if cleanResync:
-    track.crashAccounted = false
-    for s in snaps:
-      if s.state == LogosNSRuntimeControlStateKind.Error:
-        track.accountedErrors[s.instance] = s.execRevision
 
   # Identify members needing recovery: intent == requested and state in {error, unloaded}.
   # [D2-R2] Filter Case D (`NonCrashFailureKinds`) upfront so non-crash policy/config

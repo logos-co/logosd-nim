@@ -3592,7 +3592,9 @@ and `recovery` policy (`G1245`).
   the member is starting (`loaded`), and counts a failure only when the Runtime reports `error` or
   the group's host ends. A start past `runtime.startup_deadline_ms` is such a failure
   (`startup-timeout`): the Runtime then ends the group's host, and every member with it. Each failure
-  counts once, and a start that was refused counts nothing. One worker recovers all groups in turn,
+  counts once, and a start that was refused counts nothing. The end of the host counts against the
+  group and not against a member that only shows it, and nothing is started again before a host that
+  is ending is gone. One worker recovers all groups in turn,
   so another group's recovery waits while a member starts slowly: at most that deadline for each
   member, and for a group whose members start slowly one after the other, the sum. The deadline is the
   operator's (120 s is only the default). Stopping the group or logosd ends the wait.

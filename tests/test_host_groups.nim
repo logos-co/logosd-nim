@@ -1349,6 +1349,19 @@ when defined(posix) or defined(windows):
             if s.instance == instance:
               return int(s.attributed_crashes)
 
+    proc waitSettled(c: Case, group: string): bool =
+      ## Whether every member of a recovery wave stayed ready for `settle_ms`: the
+      ## crashes in a row are then 0 again.
+      let until = getMonoTime() + initDuration(milliseconds = ReadyMs)
+      while getMonoTime() < until:
+        for ep in readHostGroupsStore(c.s).expect("store reads").recovery_episodes.get(
+          @[]
+        ):
+          if ep.group == group and ep.consecutive_crashes == 0'u32:
+            return true
+        sleep(25)
+      false
+
     test "GRP-06c: a member that is only slow to start is waited for, not quarantined, and a stop of the group ends the wait":
       # Longer than the coordinator's own two limits of 30 s were, one after the
       # other; below the Runtime's startup deadline (120 s).
@@ -1365,7 +1378,9 @@ when defined(posix) or defined(windows):
       check c.attributedTo("slow_grp", "grp_slow") == 0
       check c.stateOf("grp_boot") == "ready"
 
-      # Slow once more; the operator does not wait for it.
+      # Slow once more; the operator does not wait for it. The host must not end
+      # before the wave has settled: until then its end counts against `grp_slow`.
+      check c.waitSettled("slow_grp")
       c.killHost("slow_grp")
       check c.waitState("grp_slow", "loaded")
       let stopped = getMonoTime()
@@ -1392,9 +1407,47 @@ when defined(posix) or defined(windows):
         check g != nil and g{"quarantined"}.getElems.len == 1
         check g{"quarantined"}.getElems[0]{"crashes_attributed"}.getInt == 2
         check readFile(trace).count("init:") == 2
+        for ep in readHostGroupsStore(c.s).expect("store reads").recovery_episodes.get(
+          @[]
+        ):
+          check ep.bootstrap_crashes == 0'u32
         check c.waitState("grp_boot", "ready")
         check c.waitState("grp_slow", "unloaded")
         c.stop(d)
+
+    test "[G1378] a host that ends while recovery reads its members is the group's crash, not one member's":
+      let c = slowCase(quarantineAfter = 1)
+      let faults = c.dir / "faults"
+      putEnv("LCN_LIVE_TEST_FAULTS", faults)
+      var d = c.startFast()
+      delEnv("LCN_LIVE_TEST_FAULTS")
+      c.startSlowGroup()
+      let g = c.groupInfoOf("slow_grp")
+      check g != nil and g{"host_pid"}.getInt > 0
+      let pid = g{"host_pid"}.getInt
+      # The file goes when recovery has found the host alive, before it asks for
+      # the members.
+      writeFile(faults, "group-hold\n")
+      let until = getMonoTime() + initDuration(milliseconds = ReadyMs)
+      while fileExists(faults) and getMonoTime() < until:
+        sleep(10)
+      check not fileExists(faults)
+      forceKillPid(pid)
+      check pidGone(pid)
+      while getMonoTime() < until and c.attributedTo("slow_grp", "grp_slow") == 0:
+        let now = c.groupInfoOf("slow_grp")
+        if now != nil and now{"host_alive"}.getBool and now{"host_pid"}.getInt != pid and
+            c.stateOf("grp_slow") == "ready":
+          break
+        sleep(100)
+      check c.attributedTo("slow_grp", "grp_slow") == 0
+      check c.stateOf("grp_slow") == "ready"
+      check c.stateOf("grp_boot") == "ready"
+      let doc = readHostGroupsStore(c.s).expect("store reads")
+      check doc.quarantined.get(@[]).len == 0
+      let eps = doc.recovery_episodes.get(@[])
+      check eps.len == 1 and eps[0].crash_timestamps_ms.len == 1
+      c.stop(d)
 
     test "GRP-08 [Q-E Option 1]: clean-start refusal on synthetic pre-overlay v0.6.x CA meta.cbor and offline daemon config set fail-closed on stale admissions":
       let c = newCase()
