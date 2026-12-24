@@ -342,7 +342,8 @@ DURATION is milliseconds, or a number with ms, s, m or h: each socket command's
 bound (default 65 s), and daemon start's whole wait (default 120 s).
 daemon stop --wait: exits 0 once that logosd has ended and the session is free;
 2 when it has not ended in time (the shutdown goes on). Without --timeout the
-time is 65 s, or logosd's longest exit by the session's configuration if longer.
+time is 65 s and what preparations may take more, or logosd's longest exit by
+the session's configuration and 5 s, if that is longer.
 daemon start: runs the logosd beside logosctl, detached, its log in
 <session>/logs/logosd.log, and exits 0 once it answers status; 1 when the
 session is held (session-locked, naming its holder's pid), there is no usable
@@ -361,6 +362,9 @@ startup-only / offline-only settings (require logosd restart):
   trust development on|off, trust catalog/provenance profiles, trust reestablish,
   host_groups[].bootstrap_digest, ui_views / basecamp_shell wiring."""
     DefaultTimeoutMs = 65_000
+    AfterExitMs = 5_000
+      ## [G1398] What `daemon stop --wait` adds to logosd's longest exit: after
+      ## its last bound logosd frees what it holds, and the Module Hosts end.
     ExitOk = 0
     ExitUsage = 1
     ExitUnreachable = 2
@@ -1688,14 +1692,14 @@ startup-only / offline-only settings (require logosd restart):
     ## session back, or the session's lock names another process (the next
     ## logosd, which a service manager may start at once). `--timeout` bounds
     ## the call and the wait together, with what the call may take more (G568).
-    ## Without it, the wait is no shorter than logosd's longest exit.
+    ## Without it, the wait is longer than logosd's longest exit.
     let path = socketOf(s)
     cl.extraMs = preparationMs(s, shutdown = true)
     var allMs = c.timeoutMs + cl.extraMs
     if not c.timeoutGiven:
       let dc = readDaemonConfig(s)
       if dc.isOk:
-        allMs = max(allMs, int(dc.get[0].longestExitMs))
+        allMs = max(allMs, int(dc.get[0].longestExitMs) + AfterExitMs)
     let until = cl.deadline + initDuration(milliseconds = allMs - c.timeoutMs)
     # Who answers here, read while it does.
     let peer = peerOf(cl.fd)

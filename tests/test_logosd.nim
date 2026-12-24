@@ -864,16 +864,20 @@ when defined(posix) or defined(windows):
       check "no daemon" in again.stdout & again.stderr
 
     when kitMm == "orc" and kitSanitizer.len == 0:
-      test "[IMPL-DECISION G1398] daemon stop --wait without --timeout waits as long as logosd may take by its configuration, here longer than 65 s":
+      test "[IMPL-DECISION G1398] daemon stop --wait without --timeout sees the end of a shutdown that takes all the time its configuration allows, here longer than 65 s":
         # In these builds only: the time is the same in every one.
+        const GraceMs = 30_500
         let c = newCase()
-        var h = c.holdStop(graceMs = 40_000)
+        var h = c.holdStop(graceMs = GraceMs) # and never given back
         defer:
           h.letGo()
-        let stop = c.spawnStop()
-        check waitExit(stop, 67_000) < 0
-        h.letGo()
-        check waitExit(stop, StopMs) == 0
+        let t0 = getMonoTime()
+        let r = c.ctl("daemon", "stop", "--wait")
+        let took = (getMonoTime() - t0).inMilliseconds
+        checkpoint(r.stdout & r.stderr & " after " & $took & " ms")
+        check r.code == 0
+        check took >= 2 * GraceMs + DestroyExtraMs
+        check waitExit(h.d, StopMs) == 3
 
     when defined(posix):
       test "[IMPL-DECISION G1398] a process has ended once its files are closed, the session's lock with them: thousands of open files, and a first thread that ends before the others":

@@ -4076,7 +4076,8 @@ the lock is free.
 
 - **Its time.** `--timeout`, 65 s by default, bounds the call and this wait together, plus what the preparation
   phase may add to the call (§14). Without `--timeout` it is never shorter than logosd's worst exit by the
-  session's configuration (below).
+  session's configuration (below) plus 5 s, for what comes after its last bound: logosd frees what it holds,
+  and the Module Hosts end.
 - **When the time is up,** logosctl exits 2 with "the daemon did not stop within N ms: logosd has not ended
   (pid P)". The shutdown goes on in logosd. Its socket is gone by then, so a second `daemon stop` answers "no
   daemon" at once and does not wait: try the offline command again until it is no longer refused, or wait for
@@ -4237,7 +4238,7 @@ back.
 | A socket connection without a complete message | `ctl.idle_timeout_ms` |
 | `logosctl daemon start`: logosd answering, then (`--wait-ready`) the start list | `--timeout`, 120 s by default, over both (§13) |
 | One Runtime Control call through the socket | at most 60 s |
-| `logosctl`'s wait for a reply | `--timeout`, 65 s by default. With preparations in the session's daemon configuration, plus: for `daemon stop`, twice `prepare_grace_ms` + 1 s (the phase, then its end after a refusal); for `module stop`, the longest entry's `deadline_ms` + 1 s and its undo's `deadline_ms` + 1 s. The configuration is read as it is when the command runs (§7). For `daemon stop --wait` the same time, counted once, also covers the wait for logosd's end, and without `--timeout` it is never shorter than logosd's exit from the first signal, as this table gives it without the Module Hosts' (§13) |
+| `logosctl`'s wait for a reply | `--timeout`, 65 s by default. With preparations in the session's daemon configuration, plus: for `daemon stop`, twice `prepare_grace_ms` + 1 s (the phase, then its end after a refusal); for `module stop`, the longest entry's `deadline_ms` + 1 s and its undo's `deadline_ms` + 1 s. The configuration is read as it is when the command runs (§7). For `daemon stop --wait` the same time, counted once, also covers the wait for logosd's end, and without `--timeout` it is never shorter than logosd's exit from the first signal, as this table gives it, with 5 s for the Module Hosts' (§13) |
 | A service manager's stop | `TimeoutStopSec`, `ExitTimeOut`: 90 s |
 
 ## 15. Loader loss
