@@ -10,6 +10,10 @@
 ## - `crash_after_ms`: integer milliseconds; spawns a lightweight helper thread that
 ##   sleeps that duration and exits the shared host process via `_exit(42)` (if
 ##   `crash_budget` is absent or > 0), simulating an in-settle canary crash.
+## - `slow_init_ms`: integer milliseconds that `_MODULE_init` takes: a member that
+##   is slow and healthy.
+## - `fail_on_init`: if present, `_MODULE_init` answers an error: the member fails
+##   and the shared host lives on.
 ## - `hang_destroy`: if present during `_MODULE_destroy`, sleeps for 60 s so
 ##   graceful stop times out and `--force` / `runtimeForceStopHostGroup` is tested.
 
@@ -131,6 +135,13 @@ proc groupProbeCreate(init: ModuleInit): Result[pointer, InvocationFailure] =
     when defined(posix) or defined(windows):
       if fileExists(sdir / "crash_on_init") and consumeCrashBudget(sdir):
         c_exit(42)
+    try:
+      if fileExists(sdir / "slow_init_ms"):
+        sleep(parseInt(readFile(sdir / "slow_init_ms").strip))
+    except CatchableError:
+      discard
+    if fileExists(sdir / "fail_on_init"):
+      return err(failure(ecModule, "told to fail"))
   let inst = GroupProbe(stateDir: sdir)
   when defined(posix) or defined(windows):
     if sdir.len > 0 and fileExists(sdir / "crash_after_ms") and consumeCrashBudget(sdir):

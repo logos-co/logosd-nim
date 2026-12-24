@@ -20,6 +20,8 @@
 ##   `bootstrap-then-serial` canary attribution + persistent quarantine across
 ##   restart (initial resync pass) + zero collateral penalty + `clear-quarantine`,
 ##   `disabled` mode suppressing `lcn_orchestrator` via P8, and `bootstrap-only`
+##   A member that is only slow to start is waited for, and one whose start
+##   passes the Runtime's deadline is quarantined
 ## - GRP-08: `Q-E` Option 1 clean-start refusal on synthetic pre-overlay v0.6.x
 ##   CA `meta.cbor` + offline `daemon config set` fail-closed on stale admissions
 ## - GRP-09: Windows `host_groups` + `require_host_assignment` (`G1127`, `O11`)
@@ -1284,6 +1286,115 @@ when defined(posix) or defined(windows):
             check ep.consecutive_crashes == 0'u32
             check ep.bootstrap_crashes == 0'u32
       c4.stop(d4)
+
+    proc slowCase(quarantineAfter: uint32, startupMs = Opt.none(uint32)): Case =
+      ## `slow_grp`: `grp_boot`, then `grp_slow`, whose sentinels are not set.
+      result = newCase()
+      var cfg = grpConfig(
+        groups = @[
+          makeHostGroup(
+            "slow_grp",
+            members = @[
+              memberByDigest("meter_module", meterDigest),
+              memberByDigest("beacon_module", probeDigest),
+            ],
+            bootstrapMember = Opt.some("grp_boot"),
+            recovery = Opt.some(
+              LcnDcGroupRecovery(
+                mode: LcnDcGroupRecoveryModeChoice(
+                  kind: LcnDcGroupRecoveryModeChoiceKind.Bootstrap_then_serial
+                ),
+                settle_ms: Opt.some(uint32(500 * Slow)),
+                crash_window_ms: Opt.some(uint32(60_000 * Slow)),
+                max_group_restarts: Opt.some(5'u32),
+                quarantine_after: Opt.some(quarantineAfter),
+                backoff_initial_ms: Opt.some(100'u32),
+                backoff_max_ms: Opt.some(400'u32),
+              )
+            ),
+          )
+        ],
+        extraModules = @[
+          hostedEntry("grp_boot", "meter_module", meterLib, meterRoot, "grp_boot"),
+          hostedEntry("grp_slow", "beacon_module", probeLib, beaconRoot, "grp_slow"),
+        ],
+      )
+      if startupMs.isSome:
+        cfg.runtime.startup_deadline_ms = startupMs
+      check result.initWith(cfg).code == 0
+      result.stock(grpCatalog, grpObjects)
+      createDir(result.probeStateDir("grp_slow"))
+
+    proc startSlowGroup(c: Case) =
+      for (m, i) in [("meter_module", "grp_boot"), ("beacon_module", "grp_slow")]:
+        check c.ctlJson("module", "start", m, "--instance", i)[0] == 0
+        check c.waitState(i, "ready")
+
+    proc killHost(c: Case, group: string) =
+      let g = c.groupInfoOf(group)
+      check g != nil and g{"host_pid"}.getInt > 0
+      let pid = g{"host_pid"}.getInt
+      forceKillPid(pid)
+      check pidGone(pid)
+
+    proc attributedTo(c: Case, group, instance: string): int =
+      ## What the store holds against `instance`; -1: it is quarantined.
+      let doc = readHostGroupsStore(c.s).expect("store reads")
+      for q in doc.quarantined.get(@[]):
+        if q.group == group and q.instance == instance:
+          return -1
+      for ep in doc.recovery_episodes.get(@[]):
+        if ep.group == group:
+          for s in ep.suspects:
+            if s.instance == instance:
+              return int(s.attributed_crashes)
+
+    test "GRP-06c: a member that is only slow to start is waited for, not quarantined, and a stop of the group ends the wait":
+      # Longer than the coordinator's own two limits of 30 s were, one after the
+      # other; below the Runtime's startup deadline (120 s).
+      const SlowInitMs = 65_000
+      let c =
+        slowCase(quarantineAfter = 1, startupMs = Opt.some(uint32(120_000 * Slow)))
+      var d = c.startFast()
+      c.startSlowGroup()
+      writeFile(c.probeStateDir("grp_slow") / "slow_init_ms", $SlowInitMs & "\n")
+      let since = getMonoTime()
+      c.killHost("slow_grp")
+      check c.waitState("grp_slow", "ready", SlowInitMs + ReadyMs)
+      check inMilliseconds(getMonoTime() - since) >= SlowInitMs
+      check c.attributedTo("slow_grp", "grp_slow") == 0
+      check c.stateOf("grp_boot") == "ready"
+
+      # Slow once more; the operator does not wait for it.
+      c.killHost("slow_grp")
+      check c.waitState("grp_slow", "loaded")
+      let stopped = getMonoTime()
+      let (code, _, raw) = c.ctlJson("group", "stop", "slow_grp", "--force")
+      checkpoint raw
+      check code == 0
+      check c.waitState("grp_slow", "unloaded")
+      c.stop(d)
+      check inMilliseconds(getMonoTime() - stopped) < SlowInitMs
+      check c.attributedTo("slow_grp", "grp_slow") == 0
+
+    test "GRP-06d: a start past the Runtime's startup deadline, and one that fails while the host lives, are the member's failures, each counted once":
+      for (sentinel, value) in [("slow_init_ms", "600000"), ("fail_on_init", "")]:
+        checkpoint sentinel
+        let c =
+          slowCase(quarantineAfter = 2, startupMs = Opt.some(uint32(8_000 * Slow)))
+        var d = c.startFast()
+        c.startSlowGroup()
+        let trace = c.s.modulesDir / "slow-trace"
+        writeFile(c.probeStateDir("grp_slow") / "trace_target", trace & "\n")
+        writeFile(c.probeStateDir("grp_slow") / sentinel, value & "\n")
+        c.killHost("slow_grp")
+        let g = c.waitQuarantined("slow_grp", "grp_slow")
+        check g != nil and g{"quarantined"}.getElems.len == 1
+        check g{"quarantined"}.getElems[0]{"crashes_attributed"}.getInt == 2
+        check readFile(trace).count("init:") == 2
+        check c.waitState("grp_boot", "ready")
+        check c.waitState("grp_slow", "unloaded")
+        c.stop(d)
 
     test "GRP-08 [Q-E Option 1]: clean-start refusal on synthetic pre-overlay v0.6.x CA meta.cbor and offline daemon config set fail-closed on stale admissions":
       let c = newCase()

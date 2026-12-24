@@ -15,6 +15,17 @@
 ##   pass to recover persisted `intent == requested, state == unloaded` group
 ##   members in `bootstrap_member`-first order (uncounted as a crash retry,
 ##   RUN-1064).
+## - A slow start is not a crash [IMPL]. How long a member may take to start is
+##   the Runtime's to say (`runtime.startup_deadline_ms`): the coordinator waits
+##   for as long as the instance is `loaded`, and counts nothing until the
+##   Runtime reports an `error` or the group's host ends. `startup-timeout` does
+##   count: the Runtime then ends the group's host, and every member with it, so
+##   a member that never starts must end in quarantine like one that crashes.
+##   One failure (one execution revision) counts once, and a start that nobody
+##   accepted counts nothing.
+## - One worker serves all groups, one after the other. A group's wait ends with
+##   its member's start, so at the Runtime's startup deadline at the latest, or
+##   as soon as the group is stopped or logosd stops.
 ## - Thread safety: `GroupRecoveryCoordinatorObj` lives in `allocShared0`
 ##   manual memory with zero GC-managed fields shared across threads; the
 ##   worker calls `releasePerThread()` before exit and NEVER holds `groupLock`
@@ -36,12 +47,19 @@ const
   RingSlots = 64
   SafetyResyncMs = 5_000'i64
   PollSliceMs = 25'i64
-  RcCallTimeoutMs = 30_000
+  RcCallTimeoutMs = 30_000 ## for the Runtime's own answers; none waits for a start
+  StartSliceMs = 1_000
+    ## One wait for the answer of `recover_module`, which comes when the start
+    ## has ended: a cancel is seen between two.
   MaxQuiescedGroups = 64
   NonCrashFailureKinds = [
     "authority-denied", "authority-revoked", "permission-enforcement-failed",
     "configuration-missing", "static-binding-mismatch",
   ]
+  UndecidedFailureKinds =
+    ["authority-evaluation-failed", "authority-expired", "prerequisite-unavailable"]
+    ## Recovered again, but no crash of the member: it did not run, or was
+    ## stopped while its authority could not be decided.
 
 type
   RcCallOutcome* = object
@@ -273,35 +291,57 @@ proc rcGetReadiness(
     snap.failureKind = resp.failure.get
   ok(snap)
 
+proc isCrash(s: MemberSnapshot): bool =
+  ## The member failed by itself or with its host, as the Runtime classified it.
+  s.state == LogosNSRuntimeControlStateKind.Error and
+    s.failureKind notin NonCrashFailureKinds and
+    s.failureKind notin UndecidedFailureKinds
+
 proc rcRecoverModule(
-    c: GroupRecoveryCoordinator, module, instance: string
+    c: GroupRecoveryCoordinator,
+    groupName: string,
+    startGen: uint64,
+    module, instance: string,
 ): Result[void, string] =
-  ## [RUNTIME §9.3 recover_module] Supplies `expected_execution_revision` from
-  ## fresh `get_readiness`, decodes `RecoverModuleResponse`, and retries briefly
-  ## while previous realization teardown (`ecNotReady`) or `Stale_revision` settles.
-  for attempt in 0 ..< 60:
-    if c.quit.load:
-      return err("coordinator stopping")
+  ## [RUNTIME §9.3 recover_module] Starts the member again and returns when that
+  ## start has ended, however it ended: `get_readiness` says how. Only the
+  ## Runtime ends a start that takes too long. An error: nothing was started.
+  ## Supplies `expected_execution_revision` from fresh `get_readiness`, and
+  ## retries briefly while previous realization teardown (`ecNotReady`) or
+  ## `Stale_revision` settles.
+  var refusals = 0
+  var asked = Opt.none(uint64)
+    ## The execution revision of a request whose answer did not come in time. A
+    ## later one means that it was accepted.
+  while true:
+    if c.isCancelled(groupName, startGen):
+      return err("cancelled")
     let rd = ?c.rcGetReadiness(module, instance)
     if rd.state == LogosNSRuntimeControlStateKind.Ready:
       return ok()
     if rd.intent != LogosNSRuntimeControlExecutionStateIntentChoiceKind.Requested:
       return err("recover_module: execution intent is not requested")
+    if rd.state == LogosNSRuntimeControlStateKind.Loaded:
+      asked = Opt.some(0'u64)
+      c.bell.wait(Opt.some(getMonoTime() + initDuration(milliseconds = PollSliceMs)))
+      continue
+    if asked.isSome and rd.execRevision != asked.get:
+      return ok()
+    asked = Opt.none(uint64)
     var req: LogosNSRuntimeControlRecoverModuleRequest
     req.module = module
     req.instance = instance
     req.expected_execution_revision = rd.execRevision
     let params = req.encode.valueOr:
       return err("recover_module encode: " & error)
-    let o = c.rcInvoke("recover_module", params, RcCallTimeoutMs)
-    if o.code == ecNotReady:
-      if attempt < 59:
-        c.bell.wait(Opt.some(getMonoTime() + initDuration(milliseconds = 50)))
-        continue
-      return err(
-        "recover_module: " & $o.code &
-          (if o.message.isSome: ": " & o.message.get else: "")
-      )
+    let o = c.rcInvoke("recover_module", params, StartSliceMs)
+    if o.code == ecTimeout:
+      asked = Opt.some(rd.execRevision)
+      continue
+    if o.code == ecNotReady and refusals < 59:
+      inc refusals
+      c.bell.wait(Opt.some(getMonoTime() + initDuration(milliseconds = 50)))
+      continue
     if o.code != ecOk:
       return err(
         "recover_module: " & $o.code &
@@ -311,12 +351,12 @@ proc rcRecoverModule(
       return err("recover_module decode: " & error)
     if resp.kind == LogosNSRuntimeControlRecoverModuleResponseKind.Map_error:
       let ek = resp.arm_Map_error.error.code.kind
-      if ek == LogosNSRuntimeControlErrorCodeKind.Stale_revision and attempt < 59:
+      if ek == LogosNSRuntimeControlErrorCodeKind.Stale_revision and refusals < 59:
+        inc refusals
         c.bell.wait(Opt.some(getMonoTime() + initDuration(milliseconds = 25)))
         continue
       return err("recover_module error: " & $ek)
     return ok()
-  err("recover_module: retries exhausted")
 
 proc rcStopModule(
     c: GroupRecoveryCoordinator, module, instance: string
@@ -512,23 +552,26 @@ type SettleOutcome = enum
   soSettled ## member reached `ready` and stayed ready for `settle_ms`
   soHostCrashed ## GroupHost ended or generation changed
   soMemberFailed ## member entered `msError` while host stayed alive
-  soNonCrashRefusal ## Case D: policy/config refusal while host stayed alive
-  soCancelled ## coordinator quitting or `stop-group` quiesced `group`
+  soNonCrashRefusal ## Case D: policy/config refusal, or a stop by the Runtime
+  soCancelled
+    ## coordinator quitting, `stop-group` quiesced `group`, the member stopped by
+    ## a client, or no answer about its state
 
 proc waitMemberSettle(
     c: GroupRecoveryCoordinator,
     cfg: HostGroupSettings,
+    track: var GroupRuntimeTrack,
     startGen: uint64,
     module, instance: string,
     genBefore: uint64,
     expectNewHost: bool,
 ): SettleOutcome =
-  ## Waits for `instance` to reach `ready` and remain `ready` continuously for
-  ## `cfg.recovery.settleMs`. Detects host crashes (`not hostAlive` or
-  ## generation drop), single-member failures, and Case D non-crash refusals.
+  ## After `rcRecoverModule`: waits for `instance` to remain `ready`
+  ## continuously for `cfg.recovery.settleMs`. Detects host crashes (`not
+  ## hostAlive` or generation drop), single-member failures, and Case D
+  ## non-crash refusals. A member still `loaded` is starting, whatever the time.
   let rt = c.groupMgr.rtOf
-  let initTimeoutMs = 30_000'i64
-  let startMono = monoMsNow()
+  var lastRead = monoMsNow()
   var readySince = -1'i64
   var seenHostGen = if expectNewHost: 0'u64 else: genBefore
   while true:
@@ -548,32 +591,39 @@ proc waitMemberSettle(
           return soHostCrashed
     if rdRes.isOk:
       let rd = rdRes.get
+      let now = monoMsNow()
+      lastRead = now
       if rd.state == LogosNSRuntimeControlStateKind.Ready:
-        let now = monoMsNow()
         if readySince < 0:
           readySince = now
         if now - readySince >= int64(cfg.recovery.settleMs):
           return soSettled
       elif rd.state == LogosNSRuntimeControlStateKind.Error:
+        if not rd.isCrash:
+          return soNonCrashRefusal
         if stRes.isOk and stRes.get.hostAlive and
             (seenHostGen == 0'u64 or stRes.get.hostGeneration == seenHostGen):
-          if rd.failureKind in NonCrashFailureKinds:
-            return soNonCrashRefusal
+          # Counted by the caller: not once more by the next pass.
+          track.accountedErrors[instance] = rd.execRevision
           return soMemberFailed
         return soHostCrashed
-      elif rd.state == LogosNSRuntimeControlStateKind.Unloaded and
-          rd.intent != LogosNSRuntimeControlExecutionStateIntentChoiceKind.Requested:
+      elif rd.state == LogosNSRuntimeControlStateKind.Loaded:
+        readySince = -1'i64
+      elif rd.intent != LogosNSRuntimeControlExecutionStateIntentChoiceKind.Requested:
         return soCancelled
       else:
-        readySince = -1'i64
-    if readySince < 0 and monoMsNow() - startMono >= initTimeoutMs:
-      if stRes.isOk and not stRes.get.hostAlive:
-        return soHostCrashed
-      return soMemberFailed
+        return soNonCrashRefusal
+    elif monoMsNow() - lastRead >= RcCallTimeoutMs:
+      return soCancelled
     let sliceEnd = getMonoTime() + initDuration(milliseconds = PollSliceMs)
     c.bell.wait(Opt.some(sliceEnd))
 
 # Per-group recovery evaluation -----------------------------------------------
+
+proc isNewCrash(track: GroupRuntimeTrack, s: MemberSnapshot): bool =
+  ## A failure of `s` that no pass has counted: each counts once.
+  s.isCrash and
+    track.accountedErrors.getOrDefault(s.instance, uint64.high) != s.execRevision
 
 proc collectGroupSnapshots(
     c: GroupRecoveryCoordinator,
@@ -695,7 +745,7 @@ proc processGroup(
         s.state in
         {LogosNSRuntimeControlStateKind.Error, LogosNSRuntimeControlStateKind.Unloaded}:
       if s.state == LogosNSRuntimeControlStateKind.Error:
-        if track.accountedErrors.getOrDefault(s.instance, uint64.high) != s.execRevision:
+        if track.isNewCrash(s):
           hasNewCrashError = true
       if cfg.bootstrapMember.isSome and s.instance == cfg.bootstrapMember.get:
         needBootstrap = Opt.some(s)
@@ -727,7 +777,8 @@ proc processGroup(
       if doc.isQuarantinedIn(cfg.name, p.instance):
         discard c.rcStopModule(p.module, p.instance)
         continue
-      if p.state == LogosNSRuntimeControlStateKind.Error:
+      if track.isNewCrash(p):
+        track.accountedErrors[p.instance] = p.execRevision
         let tsNow = nowMsHostGroups()
         var shouldQuarantine = false
         var attrCount = 0'u32
@@ -760,7 +811,7 @@ proc processGroup(
           )
           discard c.rcStopModule(p.module, p.instance)
           continue
-      discard c.rcRecoverModule(p.module, p.instance)
+      discard c.rcRecoverModule(cfg.name, startGen, p.module, p.instance)
     if needBootstrap.isSome:
       let b = needBootstrap.get
       if b.state == LogosNSRuntimeControlStateKind.Error and
@@ -771,12 +822,15 @@ proc processGroup(
         )
       else:
         let tsNow = nowMsHostGroups()
+        let crashed = track.isNewCrash(b)
+        if crashed:
+          track.accountedErrors[b.instance] = b.execRevision
         var exhaustedNow = false
         let upd = updateStoreLocked(
           mgr,
           proc(d: var LcnHostGroupsStore) =
             var ep = d.getOrCreateEpisode(cfg.name)
-            if b.state == LogosNSRuntimeControlStateKind.Error:
+            if crashed:
               inc ep.bootstrap_crashes
               if ep.bootstrap_crashes >= rec.maxGroupRestarts:
                 ep.exhausted = true
@@ -787,7 +841,7 @@ proc processGroup(
         if upd.isOk:
           doc = upd.get
         if not exhaustedNow:
-          discard c.rcRecoverModule(b.module, b.instance)
+          discard c.rcRecoverModule(cfg.name, startGen, b.module, b.instance)
     return
 
   # Case 2: Shared Host Crash (`hostAlive == false`) OR Initial/Clean Resync
@@ -913,12 +967,12 @@ proc processGroup(
       )
       let stBefore = runtimeHostGroupStatus(mgr.rtOf, cfg.name)
       let genBefore = if stBefore.isOk: stBefore.get.hostGeneration else: 0'u64
-      let rr = c.rcRecoverModule(b.module, b.instance)
+      let rr = c.rcRecoverModule(cfg.name, startGen, b.module, b.instance)
       if rr.isErr:
         logWarn("host-group " & cfg.name & ": bootstrap recover failed: " & rr.error)
         return
       let outcome =
-        c.waitMemberSettle(cfg, startGen, b.module, b.instance, genBefore, true)
+        c.waitMemberSettle(cfg, track, startGen, b.module, b.instance, genBefore, true)
       case outcome
       of soSettled:
         track.coPresent = @[]
@@ -963,12 +1017,12 @@ proc processGroup(
     )
     let stBefore = runtimeHostGroupStatus(mgr.rtOf, cfg.name)
     let genBefore = if stBefore.isOk: stBefore.get.hostGeneration else: 0'u64
-    let rr = c.rcRecoverModule(b.module, b.instance)
+    let rr = c.rcRecoverModule(cfg.name, startGen, b.module, b.instance)
     if rr.isErr:
       logWarn("host-group " & cfg.name & ": bootstrap recover failed: " & rr.error)
       return
     let outcome =
-      c.waitMemberSettle(cfg, startGen, b.module, b.instance, genBefore, true)
+      c.waitMemberSettle(cfg, track, startGen, b.module, b.instance, genBefore, true)
     case outcome
     of soSettled:
       let stAfter = runtimeHostGroupStatus(mgr.rtOf, cfg.name)
@@ -1035,7 +1089,7 @@ proc processGroup(
     )
     var settledPeers: seq[(string, string)]
     var waveAborted = false
-    for idx, p in candidates:
+    for p in candidates:
       if c.isCancelled(cfg.name, startGen):
         return
       let recTs = nowMsHostGroups()
@@ -1049,22 +1103,21 @@ proc processGroup(
       let stBefore = runtimeHostGroupStatus(mgr.rtOf, cfg.name)
       let genBefore = if stBefore.isOk: stBefore.get.hostGeneration else: waveGen
       let expectNew =
-        needBootstrap.isNone and idx == 0 and
+        needBootstrap.isNone and settledPeers.len == 0 and
         (stBefore.isErr or not stBefore.get.hostAlive)
-      let rr = c.rcRecoverModule(p.module, p.instance)
+      let rr = c.rcRecoverModule(cfg.name, startGen, p.module, p.instance)
       if rr.isErr:
-        let stAfterErr = runtimeHostGroupStatus(mgr.rtOf, cfg.name)
-        let rdAfterErr = c.rcGetReadiness(p.module, p.instance)
-        if stAfterErr.isOk and stAfterErr.get.hostAlive and
-            (genBefore == 0'u64 or stAfterErr.get.hostGeneration == genBefore) and
-            rdAfterErr.isOk and rdAfterErr.get.failureKind in NonCrashFailureKinds:
-          logWarn(
-            "host-group " & cfg.name & ": skipping " & p.instance &
-              " (non-crash recover_module refusal while host alive: " & rr.error & ")"
-          )
-          continue
-      let outcome =
-        c.waitMemberSettle(cfg, startGen, p.module, p.instance, genBefore, expectNew)
+        # Nothing was started, so nothing is counted: a later pass asks again.
+        if c.isCancelled(cfg.name, startGen):
+          return
+        logWarn(
+          "host-group " & cfg.name & ": skipping " & p.instance & " (not started: " &
+            rr.error & ")"
+        )
+        continue
+      let outcome = c.waitMemberSettle(
+        cfg, track, startGen, p.module, p.instance, genBefore, expectNew
+      )
       case outcome
       of soSettled:
         settledPeers.add((p.instance, p.module))
@@ -1153,7 +1206,7 @@ proc processGroup(
     for p in candidates:
       if c.isCancelled(cfg.name, startGen):
         return
-      if c.rcRecoverModule(p.module, p.instance).isOk:
+      if c.rcRecoverModule(cfg.name, startGen, p.module, p.instance).isOk:
         startedPeers.add((p.instance, p.module))
     track.coPresent = startedPeers
     if startedPeers.len > 0:

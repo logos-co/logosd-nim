@@ -3573,6 +3573,14 @@ and `recovery` policy (`G1245`).
     bootstrap settles.
   - `disabled`: no automatic recovery; operator restarts explicitly.
 
+  A slow start is not a crash. The coordinator waits for as long as the Runtime says that the member
+  is starting (`loaded`), and counts a failure only when the Runtime reports `error` or the group's
+  host ends. A start past `runtime.startup_deadline_ms` is such a failure (`startup-timeout`): the
+  Runtime then ends the group's host, and every member with it. Each failure counts once, and a start
+  that was refused counts nothing. One worker recovers all groups in turn, so another group's
+  recovery may wait for a slow start, at most until that deadline. Stopping the group or logosd ends
+  the wait.
+
 ## 8. Administration
 
 The session owner administers `logosd` either **online** over the owner-only `logosctl.sock` (`policy`, `remote`, `trust`, `group`, `orchestration`, `daemon`, `permissions`, `config`, `reload-package-trust`, `reload-package-catalog`, `reload-remote-trust`; see §7b) or **offline / standalone** using `logosctl`'s first-class configuration builders (`logos_daemon/builders.nim`), without hand-crafting CBOR or external scripts. Every builder encodes deterministic RFC 8949 CBOR, recomputes all contract, subtree, and value roots directly from CDDL/`.lcnbd` via `logos_sdk_common`, sorts and deduplicates canonical CA sets (`[SPEC CA §3]`), validates through `checkDaemonConfig` / `prepareDaemon` / `loadPolicy` / CDDL schemas before writing, and persists atomically (`0600` + fsync). The `ui_views` sockets administer nothing (§7c; [DEPLOYMENT.md](DEPLOYMENT.md) §17).

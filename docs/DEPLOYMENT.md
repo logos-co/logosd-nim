@@ -931,7 +931,9 @@ preparation phase's 1 to 600,000:
   Group recovery defaults (`daemon_config.cddl` `host_groups[].recovery`): `mode: "bootstrap-only"`
   when `bootstrap_member` is set (else `"bootstrap-then-serial"`), `settle_ms: 5000`,
   `crash_window_ms: 60000`, `max_group_restarts: 5`, `quarantine_after: 2`,
-  `backoff_initial_ms: 1000`, `backoff_max_ms: 30000`.
+  `backoff_initial_ms: 1000`, `backoff_max_ms: 30000`. Recovery has no deadline of its own for a
+  member's start: `runtime.startup_deadline_ms` (120 s by default) decides, and passing it counts as
+  a crash of the member. Raise it for a module that starts more slowly on the host at hand.
 - **A payload module's figures** (its stop time, the shutdown grace its profile sets) are in §26.
 - **Large packages and `logosctl --timeout`:** a maximal install or update passes the default 65 s on every host,
   and its client `TIMEOUT` leaves the outcome unknown (§12, "A large reply's passes").
