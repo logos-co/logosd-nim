@@ -608,6 +608,33 @@ when defined(posix):
       let st = l.run("remote", "open-admission", "status")
       check st["enabled"].getBool == false and st["next_start"].getBool
 
+    test "[G1369, G1373] the rule that a live command refuses is added offline by policy add-rule --file, and counts from the next start":
+      var l = newLive("lr10", [])
+      defer:
+        l.finish()
+      let
+        rule = @[
+          "policy", "add-rule", "--kind", "allow", "--subject-instance", "logosctl",
+          "--scope", "runtime-control", "--method", "set_remote_listener",
+        ]
+        open = @[
+          "remote",
+          "listener",
+          "enable",
+          "--address",
+          hostPort(l.open),
+          "--profile",
+          OpenProfile,
+        ]
+      must l.start()
+      check "policy add-rule" in l.refused("NOT_AUTHORISED", open)
+      check "policy add-rule" in l.refused("NOT_AUTHORISED", rule)
+      l.stop()
+      discard l.run(rule & @["--file", l.s.dir / DaemonConfigName])
+      must l.start()
+      discard l.run(open)
+      check l.listener(l.open)["enabled"].getBool
+
     test "[G1373] no live policy command gives logosctl more control authority; every other change stays live":
       let kept = ctlRule(rcPattern("\"set_provider_export\""))
       proc started(instance: string): string =
@@ -659,6 +686,18 @@ when defined(posix):
         rcPattern("\"list_modules\""), subject = """{"instances": ["lcn_call"]}"""
       )
       discard l.run("policy", "replace", "@" & file("same", [kept, other]))
+      # `--merge-into-existing` sends a replace, so it is held to the same.
+      proc merge(instance, methodName: string): seq[string] =
+        @[
+          "policy", "add-rule", "--merge-into-existing", "--kind", "allow",
+          "--subject-instance", instance, "--scope", "runtime-control", "--method",
+          methodName,
+        ]
+
+      check "With logosd stopped" in
+        l.refused("NOT_AUTHORISED", merge("logosctl", "set_remote_listener"))
+      discard l.run(merge("lcn_call", "get_readiness"))
+      check l.config.policy.arm_Capability_authority.rules.len == 2
       discard l.run("policy", "replace", "@" & file("less", [other]))
       check l.config.policy.arm_Capability_authority.rules.len == 1
       let log = l.log

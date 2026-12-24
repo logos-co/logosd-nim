@@ -24,7 +24,8 @@ const
   ListenerMethod* = "set_remote_listener"
   ExportMethod* = "set_provider_export"
   OfflineWay* =
-    "With logosd stopped, edit policy.rules (logosctl daemon config get, set), then " &
+    "With logosd stopped, edit policy.rules in the session's daemon-config.cbor " &
+    "(logosctl policy add-rule|remove-rule --file, or daemon config get, set), then " &
     "start logosd again"
   MaxRuleText = 160 ## [IMPL] a rule's text in a refusal and in a log line
 

@@ -919,8 +919,10 @@ pattern; and one that takes away or narrows a deny rule that covers it. What log
 equal or narrower than one earlier rule counts as wider. A permission is compared together with the
 starts in the same rule, since the authority allows a start with a permission only when one rule holds
 both: the same permission beside another start is a wider rule. Taking such a rule away, sending again
-the ones that are there, and every other change stay live. To add one: stop logosd, `logosctl daemon config get`, edit
-`policy.rules`, `logosctl daemon config set`, start logosd.
+the ones that are there, and every other change stay live. To add one: stop logosd, then `logosctl
+policy add-rule --file <session>/daemon-config.cbor …` (§8), or `daemon config get`, edit
+`policy.rules` and `daemon config set`; then start logosd. The offline commands ask for no rule: whoever
+can write the session's files is the operator.
 
 **allow-all** gives every operation to everyone (RUNTIME l.1547). logosd accepts it only with the
 development switch on (§6).

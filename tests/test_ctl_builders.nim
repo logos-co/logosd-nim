@@ -574,6 +574,25 @@ suite "ctl_builders.daemon_config: init, set-runtime, add-module, merge, diff, m
     check noAcme.modules.get.len == 1
     check noAcme.ordering.isNone
 
+  test "[G1371] a merge keeps the base's stored Open Admission switch, and diff names it":
+    let selfExe = getAppFilename()
+    var base = initDaemonConfig(policySource = "base").expect("init base")[0]
+    base.remote =
+      Opt.some(LcnDcRemote(enabled: true, open_admission_enabled: Opt.some(false)))
+    var overlay = initDaemonConfig(policySource = "node").expect("init overlay")[0]
+    overlay.remote = Opt.some(LcnDcRemote(enabled: true))
+    let (merged, mergedBytes) = mergeDaemonConfigs(
+        base, overlay, MergeConfigSpec(moduleHost: Opt.some(selfExe))
+      )
+      .expect("mergeDaemonConfigs")
+    check merged.remote.get.open_admission_enabled == Opt.some(false)
+    var on = merged
+    on.remote.get.open_admission_enabled = Opt.none(bool)
+    let d = diffDaemonConfigs(mergedBytes, on.encode.expect("encode")).expect("diff")
+    check d.entries.len == 1
+    check d.entries[0].path == "remote.open_admission_enabled"
+    check d.entries[0].kind == "removed"
+
   test "NC-P3-2: prepareDaemon / loadPolicy rejects cyclic ordering and invalid policy (discover with providers) before write":
     let dir = makeTestFixtureDir()
     defer:
