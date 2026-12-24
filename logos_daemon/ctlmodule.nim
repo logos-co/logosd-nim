@@ -561,6 +561,22 @@ proc replyOf(s: ptr Server, o: Outcome): LcnCtlReply =
   else:
     rcErrorReply(s.production, uint8(ord(o.code)), o.message, o.detail)
 
+func clipped(m: string): string =
+  ## A reply's message holds at most 512 bytes (`ctl.cddl`): a longer one would
+  ## not encode, and the reply would never be sent. Cut on a UTF-8 boundary.
+  const Max = 512
+  if m.len <= Max:
+    return m
+  var n = Max - 3
+  while n > 0 and (uint8(m[n]) and 0xC0'u8) == 0x80'u8:
+    dec n
+  m[0 ..< n] & "..."
+
+func oneLine(text: string): string =
+  ## Text a client sent, for one line of the log.
+  for c in text:
+    result.add(if c < ' ' or c == '\x7f': '?' else: c)
+
 proc daemonInfo(s: ptr Server): (LcnCtlReply, string) =
   let params = LogosNSRuntimeControlGetSelfRequest().encode.valueOr:
     return (
@@ -754,17 +770,6 @@ func shutdownRefused(o: Outcome): bool =
   ## a transport error leaves it unknown, and the orchestrator's own limit ends
   ## the phase then (G563).
   o.code notin {ecOk, ecTimeout, ecCancelled, ecTransport}
-
-func clipped(m: string): string =
-  ## A reply's message holds at most 512 bytes (`ctl.cddl`): a longer one would
-  ## not encode, and the reply would never be sent. Cut on a UTF-8 boundary.
-  const Max = 512
-  if m.len <= Max:
-    return m
-  var n = Max - 3
-  while n > 0 and (uint8(m[n]) and 0xC0'u8) == 0x80'u8:
-    dec n
-  m[0 ..< n] & "..."
 
 # UI apps' view pairs (G975; plan §2.2; Fable's basecamp-stage2-points §4) ------------
 
@@ -1477,6 +1482,20 @@ proc appOfInstance(mgr: PinManager, instance: string): Opt[string] =
       return Opt.some(p.get.app)
   Opt.none(string)
 
+proc startsPm(kind: LcnCtlMethodKind, params: openArray[byte]): bool =
+  ## Whether the request starts or recovers the Package Manager.
+  case kind
+  of LcnCtlMethodKind.Start_module:
+    let q = LogosNSRuntimeControlStartModuleRequest.decode(params).valueOr:
+      return false
+    q.module == PmModule
+  of LcnCtlMethodKind.Recover_module:
+    let q = LogosNSRuntimeControlRecoverModuleRequest.decode(params).valueOr:
+      return false
+    q.module == PmModule
+  else:
+    false
+
 proc checkStartTarget(
     s: ptr Server, kind: LcnCtlMethodKind, params: seq[byte]
 ): Result[void, string] =
@@ -1505,6 +1524,18 @@ proc checkStartTarget(
       return ok()
     module = q.module
     instance = Opt.some(q.instance)
+  if module == PmModule:
+    # A trust reload that failed after its write: with its earlier input the
+    # Package Manager would trust a signer that is being withdrawn. The caller
+    # holds the reloader's lock.
+    let rel = currentPmReloader()
+    if rel != nil:
+      let waiting = rel.waitingTrustRevision()
+      if waiting.isSome:
+        return err(
+          "trust.cbor holds revision " & $waiting.get & ", which package_manager does " &
+            "not have yet; repeat reload-package-trust with it, or restart logosd"
+        )
   if module == ViewModule:
     # [G975] a view starts only as a ready pair's, provisioned in this run
     var views: seq[string]
@@ -3452,6 +3483,7 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
   ## prepared first when the deployment configured preparations.
   delay(s)
   var what, outcome: string
+  var changed = "" ## [N6] what a live change of exposure, policy or trust changed
   case m.command.kind
   of LcnCtlCommandKind.lcn_Ctl_info_command:
     what = "daemon-info"
@@ -3649,88 +3681,59 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
           )
           outcome = $code
         else:
-          # 2. [RDC-F3] Invalidate withdrawn package signers on the Runtime
-          #    engine thread (clears activeSigner, stops unadmitted D32 group
-          #    members, revokes signer-dependent executions & routes).
-          let inv = runtimeInvalidatePackageTrust(rel.rtOf, p.trustBytes)
-          if inv.isErr:
+          # 2. [SPEC PM §4.1] The files, the Runtime, the protected input, in
+          #    that order, and never back.
+          let applied = applyTrustPlan(rel, p)
+          if applied.isErr:
+            let f = applied.error
+            if f.written:
+              changed = p.changed
+            let message =
+              if f.written:
+                clipped(f.message)
+              else:
+                failedReload(s, f.message)
             result = rcErrorReply(
-              s.production,
-              uint8(ord(inv.error.code)),
-              Opt.some(failedReload(s, inv.error.message)),
-              Opt.none(seq[byte]),
+              s.production, uint8(ord(f.code)), Opt.some(message), Opt.none(seq[byte])
             )
-            outcome = $inv.error.code
+            outcome = $f.code
           else:
-            # 3. Persist trust.cbor only after unloaded and invalidated; the
-            #    mark comes after the swap (Fable's replaceProtected review, finding 4).
-            let persisted = persistTrustPlan(rel, p)
-            if persisted.isErr:
-              let (code, msg) = persisted.error
+            changed = p.changed
+            withLock s.lock:
+              s.trustRevision = p.revision
+            let started = startPmToReady(s)
+            if started.isErr:
+              let (code, msg) = started.error
               result = rcErrorReply(
                 s.production,
                 uint8(ord(code)),
-                Opt.some(failedReload(s, msg)),
+                Opt.some(
+                  clipped(
+                    "trust revision " & $p.revision &
+                      " is in force, but package_manager " & "did not start: " & msg
+                  )
+                ),
                 Opt.none(seq[byte]),
               )
               outcome = $code
             else:
-              # 4. Swap protected input; put the previous trust.cbor back if the swap fails.
-              let applied = applyProtectedInput(rel, p.pmInputBytes)
-              if applied.isErr:
-                var note = ""
-                rollbackTrustPlan(rel, p).isOkOr:
-                  note =
-                    "; trust.cbor could not be put back (" & error &
-                    "): the file on disk is revision " & $p.revision &
-                    ", which the next start applies, and online reloads are refused until then"
-                let (code, msg) = applied.error
+              let enc =
+                LcnCtlReloadTrustResult(
+                  previous_revision: p.previousRevision,
+                  revision: p.revision,
+                  anchors: p.anchors,
+                ).encode
+              if enc.isOk:
+                result = okReply(s.production, Opt.some(enc.get))
+                outcome = "ok"
+              else:
                 result = rcErrorReply(
                   s.production,
-                  uint8(ord(code)),
-                  Opt.some(failedReload(s, msg & note)),
+                  uint8(ord(ecModule)),
+                  Opt.some(enc.error),
                   Opt.none(seq[byte]),
                 )
-                outcome = $code
-              else:
-                # 5. Commit in-memory state immediately after protected input swap succeeds,
-                #    before restarting package_manager so a start error never wedges retries.
-                commitTrustReload(rel, p.trustBytes, p.pmInputBytes)
-                withLock s.lock:
-                  s.trustRevision = p.revision
-                # 6. Advance the mark. A failure leaves a newer file with an older
-                #    mark, which the next start accepts as an advance.
-                markTrustPlan(rel, p).isOkOr:
-                  logInfo(
-                    "logosctl: reload-package-trust: revision " & $p.revision &
-                      " is in force, but trust-mark.cbor was not advanced (" & error &
-                      "); the next start advances it"
-                  )
-                let started = startPmToReady(s)
-                if started.isErr:
-                  let (code, msg) = started.error
-                  result = rcErrorReply(
-                    s.production, uint8(ord(code)), Opt.some(msg), Opt.none(seq[byte])
-                  )
-                  outcome = $code
-                else:
-                  let enc =
-                    LcnCtlReloadTrustResult(
-                      previous_revision: p.previousRevision,
-                      revision: p.revision,
-                      anchors: p.anchors,
-                    ).encode
-                  if enc.isOk:
-                    result = okReply(s.production, Opt.some(enc.get))
-                    outcome = "ok"
-                  else:
-                    result = rcErrorReply(
-                      s.production,
-                      uint8(ord(ecModule)),
-                      Opt.some(enc.error),
-                      Opt.none(seq[byte]),
-                    )
-                    outcome = $ecModule
+                outcome = $ecModule
   of LcnCtlCommandKind.lcn_Ctl_reload_catalog_command:
     let rcCmd = m.command.arm_lcn_Ctl_reload_catalog_command
     what = "reload-package-catalog"
@@ -4709,6 +4712,16 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
         )
       else:
         Result[void, string].ok()
+    # [SPEC PM §4.1] A start of the Package Manager and a trust reload take
+    # turns: one that was allowed before the reload must not start it between
+    # the reload's steps, with the earlier input.
+    let pmRel = currentPmReloader()
+    let startingPm = pmRel != nil and startsPm(kind, rc.params)
+    if startingPm:
+      lockReloader(pmRel)
+    defer:
+      if startingPm:
+        unlockReloader(pmRel)
     # [G969] An instance nobody approved is never started through logosctl.
     let startChecked =
       if kind in {LcnCtlMethodKind.Start_module, LcnCtlMethodKind.Recover_module}:
@@ -4993,7 +5006,8 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
       pinMgr.unlockPairs()
   logInfo(
     "logosctl: " & what & " from uid " & $c.uid & " pid " & pidText(c.pid) & ": " &
-      outcome
+      outcome & (if changed.len > 0: " (" & oneLine(changed) & ")"
+    else: "")
   )
 
 proc serve(s: ptr Server, worker: int, c: Conn) =

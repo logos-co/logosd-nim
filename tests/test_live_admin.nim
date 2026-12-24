@@ -1496,6 +1496,10 @@ when defined(posix) or defined(windows):
         let st2 = writeTrustFile(s, trustV2).expect("writeTrustFile")
         writeMark(s, st2).expect("writeMark")
 
+        let faults = root / "faults"
+        putEnv("LCN_LIVE_TEST_FAULTS", faults)
+        defer:
+          delEnv("LCN_LIVE_TEST_FAULTS")
         let dChild = spawnChild(dExe, ["--session-dir", s.dir], root, "logosd-la-e2")
         defer:
           if dChild.alive:
@@ -1563,6 +1567,49 @@ when defined(posix) or defined(windows):
         let devCombined = (devOut & devErr).toLowerAscii
         check "session-locked" in devCombined or "lock" in devCombined or
           "holds" in devCombined or "held" in devCombined or "running" in devCombined
+
+        # [B1, O2; SPEC PM §4.1 l.407-410] A withdrawal goes file, mark,
+        # Runtime, Package Manager, and never back: after a failure at any step
+        # package_manager stays stopped, the answer says what is in force, and
+        # the same command again goes on from there.
+        proc call(): int =
+          runCtl(
+            s.dir,
+            ["call", "meter_module", "read", "channel=3", "--instance", watchInst],
+            root,
+          ).code
+
+        proc withdraw(fault: string): (int, string) =
+          writeFile(faults, fault & "\n")
+          let (rc, o, e) =
+            runCtl(s.dir, ["trust", "anchor", "remove", "--kid", "pub-1"], root)
+          removeFile(faults)
+          (rc, o & e)
+
+        proc fileRevision(): uint64 =
+          readTrust(s).expect("trust.cbor").file.revision
+
+        block:
+          let (rc, said) = withdraw("trust-write")
+          checkpoint said
+          check rc != 0 and "nothing was changed" in said
+          check fileRevision() == 2 and call() == 0
+          check waitState(s.dir, PmInstance, "ready", root)
+        for (fault, stillTrusted) in [
+          ("trust-mark", true), ("trust-runtime", true), ("trust-swap", false)
+        ]:
+          let (rc, said) = withdraw(fault)
+          checkpoint fault & ": " & said
+          check rc != 0
+          check "revision 3" in said and "left stopped" in said
+          check ("the Runtime still has revision 2" in said) == stillTrusted
+          check fileRevision() == 3
+          check (call() == 0) == stillTrusted
+          let (stRc, stOut, stErr) =
+            runCtl(s.dir, ["module", "start", "logos_package_manager"], root)
+          checkpoint stOut & stErr
+          check stRc != 0 and "revision 3" in stOut & stErr
+          check waitState(s.dir, PmInstance, "unloaded", root)
 
         # NC-P2-4: Auto-online `logosctl trust anchor remove --kid pub-1`!
         let (rmRc, rmOut, rmErr) =

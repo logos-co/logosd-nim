@@ -186,20 +186,6 @@ suite "ctl_extensions.unit: online package trust enforcement (G966 / RDC-F3)":
     check readMark(s).expect("mark after prepare").get.revision == 2'u64
     check readTrust(s).expect("trust after prepare").file.revision == 2'u64
 
-    # 2. persistTrustPlan writes the file only: the mark comes after the swap,
-    #    so a failed swap never lowers it (Fable's replaceProtected review,
-    #    finding 4). rollbackTrustPlan restores rev 2, and a retry of rev 3 is
-    #    not wedged.
-    persistTrustPlan(rel, plan1).expect("persistTrustPlan")
-    check readMark(s).expect("mark after persist").get.revision == 2'u64
-    check readTrust(s).expect("trust after persist").file.revision == 3'u64
-    rollbackTrustPlan(rel, plan1).expect("rollbackTrustPlan")
-    check readMark(s).expect("mark after rollback").get.revision == 2'u64
-    check readTrust(s).expect("trust after rollback").file.revision == 2'u64
-    # Retry succeeds cleanly with the exact same rev 3 payload!
-    let planRetry = prepareTrustReload(rel, trustV3Bytes).expect("retry after rollback")
-    check planRetry.revision == 3'u64
-
     # 2b. An offline edit waiting for a restart is not overwritten in silence
     #     (finding 6): with trust.cbor on disk other than the trust in force,
     #     the reload is refused and names it; nothing on disk changes.
@@ -213,12 +199,25 @@ suite "ctl_extensions.unit: online package trust enforcement (G966 / RDC-F3)":
     check readMark(s).expect("mark after refusal").get.revision == 2'u64
     discard writeTrustFile(s, trustV2).expect("undo the offline edit")
 
-    # 2c. After a good swap the mark advances (file, swap, mark).
-    let planMark = prepareTrustReload(rel, trustV3Bytes).expect("prepare for mark")
-    persistTrustPlan(rel, planMark).expect("persist for mark")
-    markTrustPlan(rel, planMark).expect("markTrustPlan")
-    check readMark(s).expect("mark after mark").get.revision == 3'u64
-    check readTrust(s).expect("trust after mark").file.revision == 3'u64
+    # 2c. [B1, O2] The file and the mark are written before the Runtime hears of
+    #     the change (here there is none, so that step fails), and never go
+    #     back: the reload says what is in force, keeps the Package Manager
+    #     from starting, and the same reload again is accepted.
+    check waitingTrustRevision(rel).isNone
+    let planGo = prepareTrustReload(rel, trustV3Bytes).expect("prepare")
+    let gone = applyTrustPlan(rel, planGo)
+    check gone.isErr and gone.error.written
+    checkpoint(gone.error.message)
+    check "the Runtime still has revision 2" in gone.error.message
+    check "package_manager is left stopped" in gone.error.message
+    check gone.error.message.len <= 512
+    check readTrust(s).expect("trust after").file.revision == 3'u64
+    check readMark(s).expect("mark after").get.revision == 3'u64
+    check waitingTrustRevision(rel) == Opt.some(3'u64)
+    check prepareTrustReload(rel, trustV3Bytes).isOk
+    var other = trustV2.withoutAnchor(a1.kid).expect("another change")
+    other.revision = 3'u64
+    check prepareTrustReload(rel, other.encode.get).isErr
 
     # 3. prepareCatalogReload MUST fail closed when daemon-config.cbor is missing!
     let missingCfg = prepareCatalogReload(rel, "main", catObj2, catDig2)

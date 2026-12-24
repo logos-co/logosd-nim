@@ -424,6 +424,29 @@ func checkOnlineTrust*(cur, next: LcnPackageTrust): Result[void, string] =
     )
   ok()
 
+func signerChanges*(cur, next: LcnPackageTrust): seq[string] =
+  ## For the log: the package signers `next` adds, withdraws or changes, each by
+  ## its key id, and the package names it may sign.
+  func at(t: LcnPackageTrust, kid: seq[byte]): int =
+    for i, a in t.signing.anchors:
+      if a.kid == kid:
+        return i
+    -1
+
+  for a in next.signing.anchors:
+    let i = cur.at(a.kid)
+    if i < 0:
+      result.add("add signer " & a.kid.toHex & " for " & a.packages.join(", "))
+      continue
+    let was = cur.signing.anchors[i]
+    if was.public_key != a.public_key:
+      result.add("replace the key of signer " & a.kid.toHex)
+    if was.packages != a.packages:
+      result.add("signer " & a.kid.toHex & " now for " & a.packages.join(", "))
+  for a in cur.signing.anchors:
+    if next.at(a.kid) < 0:
+      result.add("withdraw signer " & a.kid.toHex)
+
 func checkAdditiveTrust*(cur, next: LcnPackageTrust): Result[void, string] =
   ## Backwards-compatible alias for `checkOnlineTrust` (`RDC-F3` lifted the
   ## additive-only anchor/name withdrawal ban while keeping `development`,
