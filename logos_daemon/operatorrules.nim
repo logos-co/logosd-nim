@@ -189,13 +189,20 @@ proc declsOf(xs: Opt[seq[LcnApDecl]]): Opt[seq[seq[byte]]] =
     r.add(encodeCbor(toCbor(d)))
   Opt.some(r)
 
+func modulesOnly(s: LcnApSelector): bool =
+  s.modules.isSome and s.instances.isNone and s.signers.isNone and s.packages.isNone
+
 func targetsWithin(inner, outer: Opt[LcnApSelector]): bool =
   if outer.isNone:
     true
   elif inner.isNone:
     false
   else:
-    factsWithin(inner.get, outer.get)
+    # A request that names a module (`create_module`) is covered by a target of
+    # modules alone, never by one with another fact or with none (core's
+    # `covers`).
+    (not inner.get.modulesOnly or outer.get.modulesOnly) and
+      factsWithin(inner.get, outer.get)
 
 proc controlWithin(inner, outer: LcnApRuntimeControl): bool =
   ## An allowed runtime-control pattern within another.
@@ -279,44 +286,105 @@ proc unlocked(a: LcnApAllow, p: LcnApScope): seq[string] =
     if a.opens(p, name, provider):
       result.add(name)
 
-proc allowed(r: LcnApAllow, p: LcnApScope, before: openArray[LcnApRule]): bool =
-  ## Whether `logosctl` had, under one of the rules `before`, all that the
-  ## pattern `p` of the allow rule `r` gives it.
-  let opened = r.unlocked(p)
-  for b in before:
-    if b.kind != LcnApRuleKind.lcn_Ap_allow:
-      continue
-    let q = b.arm_lcn_Ap_allow
-    if not q.subject.matchesCtl or (
-      q.commitment.isSome and q.commitment != r.commitment
-    ):
-      continue
-    for old in q.scopes:
-      if not patternWithin(p, old):
-        continue
-      let had = q.unlocked(old)
-      var all = true
-      for name in opened:
-        all = all and name in had
-      if all:
-        return true
+proc sameIn(p: LcnApScope, scopes: openArray[LcnApScope]): bool =
+  let mine = encodeCbor(canonicalPolicyCbor(toCbor(p)))
+  for q in scopes:
+    if encodeCbor(canonicalPolicyCbor(toCbor(q))) == mine:
+      return true
   false
 
-proc issuable(r: LcnApIssue, p: LcnApScope, before: openArray[LcnApRule]): bool =
-  for b in before:
-    if b.kind != LcnApRuleKind.lcn_Ap_issue:
-      continue
-    let q = b.arm_lcn_Ap_issue
-    if not subjectWithin(r.subject, q.subject) or not targetWithin(r.targets, q.targets) or
-    (
-      q.max_validity_ms.isSome and
-      (r.max_validity_ms.isNone or r.max_validity_ms.get > q.max_validity_ms.get)
-    ):
-      continue
-    for old in q.scopes:
-      if patternWithin(p, old):
-        return true
+iterator guarded(scopes: openArray[LcnApScope]): LcnApScope =
+  for p in scopes:
+    if p.guards:
+      for one in atoms(p):
+        yield one
+
+func withPermission(scopes: openArray[LcnApScope]): bool =
+  for p in scopes:
+    if p.kind == LcnApScopeKind.lcn_Ap_permission:
+      return true
   false
+
+proc startsIn(inner, outer: openArray[LcnApScope]): bool =
+  ## Whether every module-execution pattern of `inner` stands in `outer`.
+  for p in inner:
+    if p.kind == LcnApScopeKind.lcn_Ap_module_execution and not p.sameIn(outer):
+      return false
+  true
+
+func mayStand(q, r: LcnApAllow): bool =
+  ## Whether the earlier allow rule `q` counts for `logosctl` where `r` does.
+  q.subject.matchesCtl and (q.commitment.isNone or q.commitment == r.commitment)
+
+proc holds(q: LcnApAllow, r: LcnApAllow, p: LcnApScope): bool =
+  ## Whether `logosctl` had, under one pattern of the earlier rule `q`, all that
+  ## the pattern `p` of the allow rule `r` gives it.
+  let opened = r.unlocked(p)
+  for old in q.scopes:
+    if not patternWithin(p, old):
+      continue
+    let had = q.unlocked(old)
+    var all = true
+    for name in opened:
+      all = all and name in had
+    if all:
+      return true
+  false
+
+func mayStand(q, r: LcnApIssue): bool =
+  ## Whether the earlier issue rule `q` permits a grant where `r` does.
+  subjectWithin(r.subject, q.subject) and targetWithin(r.targets, q.targets) and (
+    q.max_validity_ms.isNone or
+    (r.max_validity_ms.isSome and r.max_validity_ms.get <= q.max_validity_ms.get)
+  )
+
+proc holds(q: LcnApIssue, r: LcnApIssue, p: LcnApScope): bool =
+  for old in q.scopes:
+    if patternWithin(p, old):
+      return true
+  false
+
+func arm(r: LcnApRule, T: type LcnApAllow): Opt[LcnApAllow] =
+  if r.kind == LcnApRuleKind.lcn_Ap_allow:
+    Opt.some(r.arm_lcn_Ap_allow)
+  else:
+    Opt.none(LcnApAllow)
+
+func arm(r: LcnApRule, T: type LcnApIssue): Opt[LcnApIssue] =
+  if r.kind == LcnApRuleKind.lcn_Ap_issue:
+    Opt.some(r.arm_lcn_Ap_issue)
+  else:
+    Opt.none(LcnApIssue)
+
+proc covered[R: LcnApAllow or LcnApIssue](r: R, before: openArray[LcnApRule]): bool =
+  ## Whether the rules `before` are shown to give all that the guarded patterns
+  ## of the rule `r` give.
+  ##
+  ## The authority allows a request, and permits a grant, only when one rule holds
+  ## every scope of it. A start asks for its execution scope and its permission
+  ## scopes together, so a permission pattern gives "this start, with this
+  ## permission": a rule that holds one is compared as a whole with one earlier
+  ## rule. Every other guarded pattern is the only scope of its request and is
+  ## compared by itself.
+  if r.scopes.withPermission:
+    for b in before:
+      let q = b.arm(R)
+      if q.isNone or not q.get.mayStand(r) or not startsIn(r.scopes, q.get.scopes):
+        continue
+      var all = true
+      for p in guarded(r.scopes):
+        all = all and q.get.holds(r, p)
+      if all:
+        return true
+    return false
+  for p in guarded(r.scopes):
+    var one = false
+    for b in before:
+      let q = b.arm(R)
+      one = one or (q.isSome and q.get.mayStand(r) and q.get.holds(r, p))
+    if not one:
+      return false
+  true
 
 proc denyWithin(inner, outer: LcnApScope): bool =
   ## Whether everything the denied pattern `inner` refuses, `outer` refuses
@@ -353,23 +421,12 @@ proc widening(r: LcnApRule, before: openArray[LcnApRule]): bool =
   case r.kind
   of LcnApRuleKind.lcn_Ap_allow:
     let a = r.arm_lcn_Ap_allow
-    if a.subject.matchesCtl:
-      for p in a.scopes:
-        if p.guards:
-          for one in atoms(p):
-            if not a.allowed(one, before):
-              return true
+    a.subject.matchesCtl and not a.covered(before)
   of LcnApRuleKind.lcn_Ap_issue:
     let i = r.arm_lcn_Ap_issue
-    if i.subject.matchesCtl or i.targets.matchesCtl(i.subject):
-      for p in i.scopes:
-        if p.guards:
-          for one in atoms(p):
-            if not i.issuable(one, before):
-              return true
+    (i.subject.matchesCtl or i.targets.matchesCtl(i.subject)) and not i.covered(before)
   else:
-    discard
-  false
+    false
 
 proc loosening(r: LcnApRule, after: openArray[LcnApRule]): bool =
   ## Whether `after`, which does not hold the deny rule `r`, may let `logosctl`
@@ -385,7 +442,8 @@ proc policyChange*(before, after: openArray[LcnApRule]): PolicyChange =
   ## and removes, and whether it gives the `logosctl` instance more control
   ## authority: an allow or an issue rule that can apply to it and holds a
   ## runtime-control, remote-trust or permission pattern not shown to be equal to
-  ## or narrower than what it had, or the loss of a deny rule that covered it.
+  ## or narrower than what it had (a permission together with the starts beside
+  ## it), or the loss of a deny rule that covered it.
   ## Such a change is made offline.
   var had, has: seq[seq[byte]]
   for r in before:

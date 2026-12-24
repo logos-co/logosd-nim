@@ -916,8 +916,10 @@ add-rule`, `policy replace` and `policy remove-rule` refuse (`NOT_AUTHORISED`, n
 change that adds or widens an allow or an issue rule that can apply to the `logosctl` instance, by
 instance, by module or with no subject, and holds a `runtime-control`, `remote-trust` or `permission`
 pattern; and one that takes away or narrows a deny rule that covers it. What logosd cannot show to be
-equal or narrower counts as wider. Taking such a rule away, sending again the ones that are there,
-and every other change stay live. To add one: stop logosd, `logosctl daemon config get`, edit
+equal or narrower than one earlier rule counts as wider. A permission is compared together with the
+starts in the same rule, since the authority allows a start with a permission only when one rule holds
+both: the same permission beside another start is a wider rule. Taking such a rule away, sending again
+the ones that are there, and every other change stay live. To add one: stop logosd, `logosctl daemon config get`, edit
 `policy.rules`, `logosctl daemon config set`, start logosd.
 
 **allow-all** gives every operation to everyone (RUNTIME l.1547). logosd accepts it only with the

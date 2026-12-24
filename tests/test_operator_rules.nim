@@ -283,6 +283,122 @@ suite "operator rules: a live change that gives logosctl more control authority"
       ),
     ).widens.isNone
 
+  # [G1373] The authority allows a request only when one rule holds every scope
+  # of it. A start asks for its execution scope and its permission scopes
+  # together, so a permission pattern gives nothing by itself: it gives "this
+  # start, with this permission".
+  proc start(targets: string): string =
+    """{"kind": "module-execution", "targets": """ & targets &
+      """, "actions": ["start"]}"""
+
+  proc named(permission: string): string =
+    Permission.replace("host-ambient", permission)
+
+  const
+    A = """{"instances": ["a"]}"""
+    B = """{"instances": ["b"]}"""
+
+  test "a permission the rules have, beside another start, widens":
+    let had = rules(allow(Ctl, start(A), Permission))
+    for scopes in [
+      @[start(B), Permission],
+      @[start("{}"), Permission],
+      @[start(A), start(B), Permission],
+      @[start(A).replace("[\"start\"]", "[\"start\", \"stop\"]"), Permission],
+    ]:
+      checkpoint scopes.join(" ")
+      check policyChange(had, rules(allow(Ctl, scopes))).widens.isSome
+      # The earlier rule still there beside it does not cover it either.
+      check policyChange(
+        had, rules(allow(Ctl, start(A), Permission), allow(Ctl, scopes))
+      ).widens.isSome
+
+  test "the same start and permission again, or less of them, stays live":
+    let had = rules(allow(Ctl, start(A), start(B), named("p"), named("q"), Listener))
+    for scopes in [
+      @[start(B), start(A), named("q"), named("p"), Listener],
+      @[start(A), named("p"), named("q")],
+      @[start(B), named("p")],
+      @[start(A)],
+      @[named("p")],
+      @[Listener],
+    ]:
+      checkpoint scopes.join(" ")
+      check policyChange(had, rules(allow(Ctl, scopes))).widens.isNone
+    # Its subject is another one that matches logosctl.
+    check policyChange(
+      rules(allow("{}", start(A), Permission)), rules(allow(Ctl, start(A), Permission))
+    ).widens.isNone
+
+  test "a permission moved between two rules widens":
+    let had = rules(allow(Ctl, start(A), named("p")), allow(Ctl, start(B), named("q")))
+    check policyChange(
+      had, rules(allow(Ctl, start(A), named("q")), allow(Ctl, start(B), named("p")))
+    ).widens.isSome
+    # Two rules made one: the start of `a` with `q` was in neither.
+    check policyChange(
+      had, rules(allow(Ctl, start(A), start(B), named("p"), named("q")))
+    ).widens.isSome
+    # The start of `a` with both was in neither.
+    check policyChange(
+      rules(allow(Ctl, start(A), named("p")), allow(Ctl, start(A), named("q"))),
+      rules(allow(Ctl, start(A), named("p"), named("q"))),
+    ).widens.isSome
+    # One rule made two stays live.
+    check policyChange(
+      rules(allow(Ctl, start(A), start(B), named("p"), named("q"))),
+      rules(allow(Ctl, start(A), named("q")), allow(Ctl, start(B), named("p"))),
+    ).widens.isNone
+
+  test "a permission beside its start needs the commitment it had":
+    let bound = rules(
+      allow(Ctl, start(A), Permission).replace(
+        "\"scopes\"", "\"commitment\": {\"request\": \"retain-root\"}, \"scopes\""
+      )
+    )
+    check policyChange(bound, rules(allow(Ctl, start(A), Permission))).widens.isSome
+    check policyChange(rules(allow(Ctl, start(A), Permission)), bound).widens.isNone
+
+  test "an issue rule's permission is judged with the start beside it too":
+    let had = rules(
+      issue(Ctl, Other, start(A), named("p")), issue(Ctl, Other, start(B), named("q"))
+    )
+    check policyChange(had, rules(issue(Ctl, Other, start(B), named("p")))).widens.isSome
+    check policyChange(had, rules(issue(Ctl, Other, start(A), start(B), named("p")))).widens.isSome
+    check policyChange(had, rules(issue(Ctl, Other, start(A), named("p"), named("q")))).widens.isSome
+    check policyChange(
+      had,
+      rules(
+        issue(Ctl, Other, named("q"), start(B)),
+        issue(Ctl, Other, start(A), named("p")),
+        issue(Ctl, Other, start(A)),
+      ),
+    ).widens.isNone
+
+  test "an earlier rule with an empty target names no module":
+    # In the authority `targets: {}` covers no request that names a module, and
+    # a target that names modules alone does.
+    proc lifecycle(targets: string): string =
+      """{"kind": "runtime-control", "methods": ["create_module"], "targets": """ &
+        targets & "}"
+
+    const Meter = """{"modules": ["meter_module"]}"""
+    for old in ["{}", """{"instances": ["a"], "modules": ["meter_module"]}"""]:
+      checkpoint old
+      check policyChange(
+        rules(allow(Ctl, lifecycle(old))), rules(allow(Ctl, lifecycle(Meter)))
+      ).widens.isSome
+    check policyChange(
+      rules(allow(Ctl, lifecycle("{}"))), rules(allow(Ctl, lifecycle(A)))
+    ).widens.isNone
+    check policyChange(
+      rules(allow(Ctl, lifecycle("""{"modules": ["meter_module", "watch_module"]}"""))),
+      rules(allow(Ctl, lifecycle(Meter))),
+    ).widens.isNone
+    check policyChange(
+      rules(allow(Ctl, rc("\"create_module\""))), rules(allow(Ctl, lifecycle(Meter)))
+    ).widens.isNone
+
   test "a dropped commitment requirement widens, an added one does not":
     let bare = rules(allow(Ctl, Listener))
     let bound = rules(

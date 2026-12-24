@@ -610,7 +610,15 @@ when defined(posix):
 
     test "[G1373] no live policy command gives logosctl more control authority; every other change stays live":
       let kept = ctlRule(rcPattern("\"set_provider_export\""))
-      var l = newLive("lr7", [kept])
+      proc started(instance: string): string =
+        ## This start, with this permission: neither gives anything alone.
+        ctlRule(
+          """{"kind": "module-execution", "targets": {"instances": [""" & "\"" & instance &
+            "\"" & """]}, "actions": ["start"]}, """ &
+            """{"kind": "permission", "permission": "logos-core-nim.host-ambient"}"""
+        )
+
+      var l = newLive("lr7", [kept, started("meter-1")])
       defer:
         l.finish()
       must l.start()
@@ -637,6 +645,12 @@ when defined(posix):
           "NOT_AUTHORISED", "policy", "replace", "@" & file("w" & $i, [kept, r])
         )
         check "With logosd stopped" in text
+      discard l.refused(
+        "NOT_AUTHORISED",
+        "policy",
+        "replace",
+        "@" & file("other-start", [kept, started("meter-1"), started("meter-2")]),
+      )
       check l.configBytes == before
       check l.run("policy", "revision")["policy_revision"].getInt == revision
       # The rule that is there, sent again; a rule about another instance; and
