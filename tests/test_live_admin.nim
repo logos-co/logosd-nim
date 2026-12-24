@@ -1385,6 +1385,21 @@ when defined(posix) or defined(windows):
 
       # 6. NC-P2-3: Offline edit of daemon-config.cbor while logosd runs ->
       #    live mutator fails closed (`conflict`) without clobbering offline edit!
+      #    [G1375] So does a command that shows what the file holds: it would
+      #    show the edit as if it were in force.
+      proc show(args: varargs[string]): (int, string) =
+        let (rc, o, e) = runCtl(s.dir, args, root)
+        checkpoint args.join(" ") & ": " & o & e
+        (rc, o & e)
+
+      const Shows = [
+        @["policy", "show"],
+        @["orchestration", "show"],
+        @["remote", "facade", "ls"],
+        @["remote", "node", "ls"],
+      ]
+      for args in Shows:
+        check show(args)[0] == 0
       let (diskDc, _) = readDaemonConfig(s).expect("read disk dc")
       var editedDc = diskDc
       editedDc.policy.arm_Capability_authority.source = "offline-sentinel-edit"
@@ -1405,6 +1420,11 @@ when defined(posix) or defined(windows):
       # Verify offline edit was NOT clobbered!
       let (afterDc, _) = readDaemonConfig(s).expect("read after conflict")
       check afterDc.policy.arm_Capability_authority.source == "offline-sentinel-edit"
+      for args in Shows:
+        let (rc, said) = show(args)
+        check rc != 0 and "conflict" in said and "offline-sentinel-edit" notin said
+      # What the Runtime says itself is in force.
+      check show("policy", "revision")[0] == 0
 
   # ---------------------------------------------------------------------------
   # Suite 3: Online Package Trust Withdrawal (RDC-F3 / NC-P2-4)

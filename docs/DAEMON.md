@@ -3153,7 +3153,12 @@ lcn.module_install_peer = {
     (failing closed with `conflict` without clobbering offline edits), validate via `prepareDaemon`,
     persist atomically (`0600` + fsync + dir fsync), and push live into the running Runtime. A change the
     Runtime refuses is taken back; when a step of that fails too, the answer says so first, with what the
-    file holds and what the next start applies (G1375). The log line of a change says what it changed:
+    file holds and what the next start applies (G1375). When it is the file that could not be put back,
+    later live changes, `reload-package-catalog` too, answer `conflict` until it holds the earlier
+    configuration again or `logosd` restarts. What `logosctl` shows from the configuration (`policy show`,
+    `orchestration show`, `remote facade ls`, `remote node ls`) answers `conflict` too while the file is
+    not the one logosd last loaded or wrote, since it is not in force. The log line of a change says what
+    it changed:
     - **`PolicyReloader`:** operates strictly on operator policy rules and always recomposes mandatory
       system rules S1–S22 and deny guards (S4, S5, S7, S8, S12, S16) before calling `runtimeReplacePolicy`.
       A change that gives `logosctl` itself more control authority is refused (§5).

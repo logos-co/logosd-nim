@@ -429,14 +429,16 @@ proc decodeRulesArray(bytes: openArray[byte]): Result[seq[LcnApRule], string] =
 proc policyShow*(mgr: LiveConfigManager): Result[PolicyShowInfo, (ErrorCode, string)] =
   ## Returns the operator policy rules (never raw composed system rules) and
   ## the live Capability Authority policy revision.
+  ##
+  ## [G1375] As every command that shows what the configuration holds, it
+  ## answers `conflict` when the file is not what logosd last loaded or wrote:
+  ## those rules are not in force.
   if mgr == nil or mgr.rt == nil:
     return err((ecNotReady, "daemon live configuration manager is not available"))
   acquire(mgr.lock)
   defer:
     release(mgr.lock)
-  let s = Session(dir: $mgr.sessionDir)
-  let (dc, _) = readDaemonConfig(s).valueOr:
-    return err((ecModule, "failed to read daemon-config.cbor: " & error))
+  let (dc, _) = ?mgr.readCheckedConfig()
   case dc.policy.kind
   of LcnDcPolicyKind.Allow_all:
     return ok(PolicyShowInfo(kind: "allow-all", rulesCbor: encodeCbor(cborArray(@[]))))
@@ -974,9 +976,7 @@ proc facadeList*(mgr: LiveConfigManager): Result[seq[byte], (ErrorCode, string)]
   acquire(mgr.lock)
   defer:
     release(mgr.lock)
-  let s = Session(dir: $mgr.sessionDir)
-  let (dc, _) = readDaemonConfig(s).valueOr:
-    return err((ecModule, "failed to read daemon-config.cbor: " & error))
+  let (dc, _) = ?mgr.readCheckedConfig()
   var items: seq[CborValue]
   if dc.remote.isSome and dc.remote.get.facades.isSome:
     for f in dc.remote.get.facades.get:
@@ -1218,9 +1218,7 @@ proc remoteNodeList*(mgr: LiveConfigManager): Result[seq[byte], (ErrorCode, stri
   acquire(mgr.lock)
   defer:
     release(mgr.lock)
-  let s = Session(dir: $mgr.sessionDir)
-  let (dc, _) = readDaemonConfig(s).valueOr:
-    return err((ecModule, "failed to read daemon-config.cbor: " & error))
+  let (dc, _) = ?mgr.readCheckedConfig()
   var items: seq[CborValue]
   if dc.remote.isSome and dc.remote.get.nodes.isSome:
     for n in dc.remote.get.nodes.get:
@@ -1576,9 +1574,7 @@ proc orchestrationShow*(
   acquire(mgr.lock)
   defer:
     release(mgr.lock)
-  let s = Session(dir: $mgr.sessionDir)
-  let (dc, _) = readDaemonConfig(s).valueOr:
-    return err((ecModule, "failed to read daemon-config.cbor: " & error))
+  let (dc, _) = ?mgr.readCheckedConfig()
   let orch = dc.orchestration.get(LcnDcOrchestration())
   let bytes = orch.encode.valueOr:
     return err((ecModule, "failed to encode orchestration: " & error))
