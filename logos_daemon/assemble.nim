@@ -48,7 +48,6 @@ else:
 export results, compose, diagdrain, supervise
 
 const
-  DestroyExtraMs* = 5_000 ## [IMPL] destroy is retried for the grace plus this
   ExitClean* = 0
   ExitRefused* = 1 ## usage, session, configuration, trust or key binding
   ExitStartFailed* = 2 ## create, register or start

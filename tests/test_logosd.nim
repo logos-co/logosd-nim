@@ -46,6 +46,7 @@ when defined(posix) or defined(windows):
     logos_core/testing/[kittree, modulehostbuild, shortdir, signals, slowdown],
     logos_sdk_common/testing/[specdata, testdirs],
     logos_sdk/testing/kitbuild
+  from logos_core/testing/childbuild import buildChild
 
   when defined(posix):
     import std/posix
@@ -53,7 +54,6 @@ when defined(posix) or defined(windows):
   elif defined(windows):
     import ../logos_daemon/winutil
     from std/osproc import execCmdEx
-    from logos_core/testing/childbuild import buildChild
     const StopSigName = "CTRL_EVENT"
 
   const
@@ -528,10 +528,11 @@ when defined(posix) or defined(windows):
     except IOError:
       discard
 
-  proc holdStop(c: Case, replyMs = 0): HeldStop =
+  proc holdStop(c: Case, replyMs = 0, graceMs = 0): HeldStop =
     ## A logosd whose shutdown lasts until `letGo`: its `chatter-1`, realized in
     ## logosd's own process, does not come back from `_MODULE_init`. `replyMs`:
-    ## how long each command waits for its answer.
+    ## how long each command waits for its answer. `graceMs`: another
+    ## `runtime.shutdown_grace_ms`.
     result.hold = c.dir / "chatter-hold"
     var dc = defaultDaemonConfig("assigned-by-init")
     dc.modules = Opt.some(
@@ -542,6 +543,11 @@ when defined(posix) or defined(windows):
       ]
     )
     check c.initWith(dc).code == 0
+    if graceMs > 0:
+      c.editConfig(
+        proc(dc: var LcnDaemonConfig) =
+          dc.runtime.shutdown_grace_ms = Opt.some(uint32(graceMs))
+      )
     if replyMs > 0:
       check c.ctl("trust", "development", "on").code == 0
       c.editConfig(
@@ -580,6 +586,31 @@ when defined(posix) or defined(windows):
       "stop",
     )
     children.add(result)
+
+  when defined(posix):
+    proc sawEndedEarly(c: Case, lockHolder, how: string): int =
+      ## How often `processEnded` said that a process has ended which still held
+      ## the session's lock, looked at without a pause until both are over.
+      let go = c.dir / ("go-" & how & "-" & $children.len)
+      let holder = spawnChild(lockHolder, [c.s.dir, how, go], c.dir, "holder")
+      children.add(holder)
+      let pid = int(holder.pid)
+      let until = getMonoTime() + initDuration(milliseconds = StopMs)
+      while not fileExists(go & ".ready") and getMonoTime() < until:
+        sleep(5)
+      check not processEnded(pid) and not c.lockFree
+      writeFile(go, "")
+      while getMonoTime() < until:
+        let ended = processEnded(pid)
+        if c.lockFree:
+          # Nobody asks for its status before this, so it can only be a zombie.
+          while not processEnded(pid) and getMonoTime() < until:
+            sleep(1)
+          check processEnded(pid)
+          return
+        if ended:
+          inc result
+      fail()
 
   proc socketGone(c: Case): bool =
     let until = getMonoTime() + initDuration(milliseconds = StopMs)
@@ -810,7 +841,7 @@ when defined(posix) or defined(windows):
       check waitExit(stop, StopMs) == 0
       check c.ctl("state", "list").code == 0
 
-    test "[IMPL-DECISION G1398] daemon stop --wait whose time runs out: exit 2, the text says who still holds the session, and --timeout bounds the reply and the wait together":
+    test "[IMPL-DECISION G1398] daemon stop --wait whose time runs out: exit 2, the text names the logosd that has not ended, and --timeout bounds the reply and the wait together":
       let c = newCase()
       const
         TimeoutMs = 6_000 * Slow
@@ -824,9 +855,35 @@ when defined(posix) or defined(windows):
       checkpoint(r.stdout & r.stderr & " after " & $took & " ms")
       check r.code == 2
       check "the daemon did not stop within " & $TimeoutMs & " ms" in r.stdout & r.stderr
-      check "held by logosd, pid " & $h.d.pid in r.stdout & r.stderr
+      check "logosd has not ended (pid " & $h.d.pid & ")" in r.stdout & r.stderr
       check took >= TimeoutMs
       check took < TimeoutMs + ReplyMs - 500
+      # Nobody answers any more, so a second one does not go on waiting.
+      let again = c.ctl("daemon", "stop", "--wait")
+      check again.code == 2
+      check "no daemon" in again.stdout & again.stderr
+
+    when kitMm == "orc" and kitSanitizer.len == 0:
+      test "[IMPL-DECISION G1398] daemon stop --wait without --timeout waits as long as logosd may take by its configuration, here longer than 65 s":
+        # In these builds only: the time is the same in every one.
+        let c = newCase()
+        var h = c.holdStop(graceMs = 40_000)
+        defer:
+          h.letGo()
+        let stop = c.spawnStop()
+        check waitExit(stop, 67_000) < 0
+        h.letGo()
+        check waitExit(stop, StopMs) == 0
+
+    when defined(posix):
+      test "[IMPL-DECISION G1398] a process has ended once its files are closed, the session's lock with them: thousands of open files, and a first thread that ends before the others":
+        let c = newCase()
+        check c.initDefault().code == 0
+        let holder =
+          buildChild("tests/support/lockholder.nim", "lockholder", "lockholder")
+        for _ in 1 .. 5:
+          check c.sawEndedEarly(holder, "all") == 0
+        check c.sawEndedEarly(holder, "first") == 0
 
     test "[IMPL-DECISION G1398] daemon stop --wait ends when logosd ends without a word: its lock file and its socket stay, and nobody holds the session":
       let c = newCase()

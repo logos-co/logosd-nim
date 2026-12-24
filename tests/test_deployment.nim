@@ -53,7 +53,8 @@ when defined(posix) or defined(windows):
     CliInstance, CliModule, DefaultCliWorkers, DefaultCliStreams, DefaultIdleTimeoutMs,
     DefaultRouteIdleMs, PmInstance, PmModule, presetResolverLimits,
     DefaultFacadeFreshnessMs, MinFacadeFreshnessMs, MaxFacadeFreshnessMs,
-    DefaultMaxContinuationHops, MinContinuationHops, MaxContinuationHops
+    DefaultMaxContinuationHops, MinContinuationHops, MaxContinuationHops,
+    DestroyExtraMs, longestExitMs
   from ../logos_daemon/cli/hops import MaxHops
   from logos_core/orchestration/settings import OrchestratorModule
   from logos_core/orchestration/prepare import DefaultPrepareGraceMs, HandoffMs
@@ -737,6 +738,21 @@ when defined(posix) or defined(windows):
       check worst(0, grace) == 25_000
       check worst(DefaultPrepareGraceMs, grace) == 56_000
       check worst(DefaultPrepareGraceMs, node) == 76_000
+      # [G1398] `logosctl daemon stop --wait` waits that long by the configuration.
+      var dc = defaultDaemonConfig("assigned-by-init")
+      check dc.longestExitMs == worst(0, grace)
+      dc.runtime.shutdown_grace_ms = Opt.some(uint32(node))
+      check dc.longestExitMs == worst(0, node)
+      var o = dc.orchestration.get(LcnDcOrchestration())
+      o.prepare_grace_ms = Opt.some(uint32(20_000))
+      dc.orchestration = Opt.some(o)
+      check dc.longestExitMs == worst(0, node) # nothing prepares
+      o.preparations = Opt.some(@[LcnDcPreparation()])
+      dc.orchestration = Opt.some(o)
+      check dc.longestExitMs == worst(20_000, node)
+      o.prepare_grace_ms = Opt.none(uint32)
+      dc.orchestration = Opt.some(o)
+      check dc.longestExitMs == worst(DefaultPrepareGraceMs, node)
       for unit in [systemd, launchd]:
         check worst(0, grace) < unit * 1000
         check worst(DefaultPrepareGraceMs, grace) < unit * 1000

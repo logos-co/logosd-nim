@@ -302,27 +302,42 @@ proc holderOf*(s: Session): Opt[Holder] =
     Opt.none(Holder)
 
 when defined(macosx):
-  proc cProcPidPath(
-    pid: cint, buffer: pointer, buffersize: uint32
-  ): cint {.importc: "proc_pidpath", header: "<libproc.h>".}
+  type ProcShortInfo {.importc: "struct proc_bsdshortinfo", header: "<libproc.h>".} = object
+    pbsi_status {.importc.}: uint32
+
+  var
+    ProcPidShortInfo {.importc: "PROC_PIDT_SHORTBSDINFO", header: "<libproc.h>".}: cint
+    StatusZombie {.importc: "SZOMB", header: "<sys/proc.h>".}: uint32
+
+  proc cProcPidInfo(
+    pid, flavor: cint, arg: uint64, buffer: pointer, buffersize: cint
+  ): cint {.importc: "proc_pidinfo", header: "<libproc.h>".}
 
 proc processEnded*(pid: int): bool =
-  ## [G1398] Whether process `pid` has ended, so that no lock is its any more.
-  ## One whose parent has not asked for its status yet (a zombie) has ended,
-  ## though a signal to it still succeeds.
+  ## [G1398] Whether process `pid` has ended and closed its files, so that no
+  ## lock is its any more. One whose parent has not asked for its status yet (a
+  ## zombie) has ended, though a signal to it still succeeds. While the system
+  ## takes a process apart there is a moment without an answer: not ended yet.
   when defined(posix):
+    errno = 0
     if kill(Pid(pid), 0) != 0:
       return errno == ESRCH
     when defined(linux):
+      # `<pid> (<name>) <state> …`: the first thread's state, which is `Z` too
+      # while other threads go on and hold the files. The 17th field after it
+      # counts the threads.
       try:
         let stat = readFile("/proc/" & $pid & "/stat")
-        let state = stat.rfind(')') + 2 # `<pid> (<name>) <state> ...`
-        state in 2 ..< stat.len and stat[state] in {'Z', 'X'}
+        let fields = stat[stat.rfind(')') + 1 .. ^1].splitWhitespace
+        fields.len > 17 and fields[0] in ["Z", "X"] and fields[17] in ["0", "1"]
       except IOError:
         false
     elif defined(macosx):
-      var path: array[4096, char]
-      cProcPidPath(cint(pid), addr path[0], uint32(path.len)) <= 0 and errno == ESRCH
+      # With 1 for `arg` a zombie has its record too. `proc_pidpath` fails with
+      # ESRCH earlier, before the files are closed.
+      var info: ProcShortInfo
+      cProcPidInfo(cint(pid), ProcPidShortInfo, 1, addr info, cint(sizeof(info))) ==
+        cint(sizeof(info)) and info.pbsi_status == StatusZombie
     else:
       false
   elif defined(windows):

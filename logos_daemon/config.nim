@@ -11,6 +11,7 @@
 {.push raises: [].}
 
 import std/[os, sets, strutils, tables]
+from std/times import inMilliseconds
 import results
 import logos_sdk_common/cbor
 import logos_sdk_common/base/hex
@@ -22,10 +23,10 @@ from logos_core/pm/input import
 from logos_core/runtime/authscopes import AuthorityModule
 from logos_core/orchestration/settings import OrchestratorModule
 from logos_core/orchestration/prepare import
-  DefaultPrepareGraceMs, Preparation, PreparationUndo, entryName, validatePreparations,
-  validatePrepareGrace
+  DefaultPrepareGraceMs, HandoffMs, Preparation, PreparationUndo, entryName,
+  validatePreparations, validatePrepareGrace
 from logos_core/runtime/host_config import checkProgramFile, PackageManagerModule
-from logos_core/runtime/plumbing import isValidHostChannelName
+from logos_core/runtime/plumbing import DefaultShutdownGrace, isValidHostChannelName
 from logos_core/permissions import
   HostAmbient, HostAmbientConstraints, ProfileV3, isNormalizedAbsPath
 from logos_sdk_common/iface/names import checkModuleName
@@ -87,6 +88,8 @@ const
     ## operator rule must allow (G729)
   DefaultWorkers* = 4
   MaxWorkers* = 32
+  DestroyExtraMs* = 5_000
+    ## [IMPL] `assemble.destroyRuntime` retries for the grace plus this
   DefaultIdleTimeoutMs* = 30_000
   MinIdleTimeoutMs* = 100
   MaxIdleTimeoutMs* = 600_000
@@ -316,6 +319,18 @@ func effectiveRequireHostAssignment*(dc: LcnDaemonConfig): bool =
   if dc.runtime.require_host_assignment.isSome:
     return dc.runtime.require_host_assignment.get
   dc.runtime.host_programs.isSome and dc.runtime.host_programs.get.len > 0
+
+func longestExitMs*(dc: LcnDaemonConfig): int64 =
+  ## [G563, G568, G1398] The longest that logosd's own exit takes from the first
+  ## signal or `daemon stop` on (DAEMON.md §13): the preparation phase with its
+  ## handoff, when anything prepares; the grace; the destroy retries. The Module
+  ## Hosts' exit comes on top.
+  let grace = dc.runtime.shutdown_grace_ms
+  result = 2 * int64(grace.get(uint32(DefaultShutdownGrace.inMilliseconds)))
+  result += DestroyExtraMs
+  let o = dc.orchestration.get(LcnDcOrchestration())
+  if o.preparations.get(@[]).len > 0:
+    result += int64(o.prepare_grace_ms.get(uint32(DefaultPrepareGraceMs))) + HandoffMs
 
 func builtinPairOf*(app: string): string =
   ## [G984] A built-in app's pair id: the first 4 bytes of BLAKE3 over the

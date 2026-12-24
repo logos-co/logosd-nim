@@ -38,7 +38,7 @@
 ## |---|---|
 ## | 0 | done |
 ## | 1 | usage, a refused frame or command, an offline command that failed; `daemon start`: the session is held (`session-locked`), no usable logosd, or logosd ended with 1 |
-## | 2 | no daemon, busy, or the outcome unknown; `daemon stop --wait`: logosd still held the session when the time was up; `daemon start`: logosd did not answer in time (it still runs) or ended otherwise |
+## | 2 | no daemon, busy, or the outcome unknown; `daemon stop --wait`: logosd had not ended when the time was up; `daemon start`: logosd did not answer in time (it still runs) or ended otherwise |
 ## | 4 | the Runtime Control call failed: its code and message; `daemon start --wait-ready`: a start list instance failed (logosd still runs) |
 ## | 5 | `call`: the provider's error channel answered (G349) |
 ## | 6 | a stream `lcn_call` ended (N-2c) |
@@ -88,6 +88,7 @@ when defined(posix) or defined(windows):
       render, scopenotes, session, sessioninit, signsvc, trustfile,
     ]
   import ./logos_daemon/cli/[cli_types, daemonstart, launcher, startwait]
+  from ./logos_daemon/config import longestExitMs
   from logos_core/orchestration/prepare import DefaultPrepareGraceMs, HandoffMs
   from ./logos_daemon/logging import parseLevel
   from logos_sdk_common/codegen/nimrt import wipeTyped
@@ -340,7 +341,8 @@ with remote.enabled (a cutover).
 DURATION is milliseconds, or a number with ms, s, m or h: each socket command's
 bound (default 65 s), and daemon start's whole wait (default 120 s).
 daemon stop --wait: exits 0 once that logosd has ended and the session is free;
-2 when it still holds the session after DURATION (the shutdown goes on).
+2 when it has not ended in time (the shutdown goes on). Without --timeout the
+time is 65 s, or logosd's longest exit by the session's configuration if longer.
 daemon start: runs the logosd beside logosctl, detached, its log in
 <session>/logs/logosd.log, and exits 0 once it answers status; 1 when the
 session is held (session-locked, naming its holder's pid), there is no usable
@@ -1686,9 +1688,15 @@ startup-only / offline-only settings (require logosd restart):
     ## session back, or the session's lock names another process (the next
     ## logosd, which a service manager may start at once). `--timeout` bounds
     ## the call and the wait together, with what the call may take more (G568).
+    ## Without it, the wait is no shorter than logosd's longest exit.
     let path = socketOf(s)
     cl.extraMs = preparationMs(s, shutdown = true)
-    let until = cl.deadline + initDuration(milliseconds = cl.extraMs)
+    var allMs = c.timeoutMs + cl.extraMs
+    if not c.timeoutGiven:
+      let dc = readDaemonConfig(s)
+      if dc.isOk:
+        allMs = max(allMs, int(dc.get[0].longestExitMs))
+    let until = cl.deadline + initDuration(milliseconds = allMs - c.timeoutMs)
     # Who answers here, read while it does.
     let peer = peerOf(cl.fd)
     let pid =
@@ -1729,13 +1737,9 @@ startup-only / offline-only settings (require logosd restart):
       cl.close()
       while stopping():
         if getMonoTime() >= until:
-          var why =
-            "the daemon did not stop within " & $(c.timeoutMs + cl.extraMs) & " ms"
+          var why = "the daemon did not stop within " & $allMs & " ms"
           if pid > 0:
-            why.add(
-              ": the session " & s.dir & " is still " &
-                holderText(Opt.some(session.Holder(pid: pid, program: "logosd")))
-            )
+            why.add(": logosd has not ended (pid " & $pid & ")")
           return err(fail(ExitUnreachable, why))
         sleep(50)
       text = "stopped"
