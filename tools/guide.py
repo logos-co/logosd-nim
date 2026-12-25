@@ -9,8 +9,9 @@ A guide as the shell script its reader types, on stdout. It does what the guide 
   in place of a <name>;
 - a `sh example` block is not run: it needs something that the guide does not make.
 
-Any other block is an error, so that a new one is not left out by mistake. The script stops at the first command
-that fails. SECTION is a heading's number ("3.2"); its subsections go with it.
+Any other block is an error, so that a new one is not left out by mistake: also one in a quote, or one between
+tildes. Only code that is a block by its indent alone is not seen, so a guide does not use that form. The script
+stops at the first command that fails. SECTION is a heading's number ("3.2"); its subsections go with it.
 
     python3 tools/guide.py docs/TUTORIAL.md | bash
 
@@ -30,7 +31,7 @@ def blocks(lines):
     for n, line in rest:
         if m := re.match(r"#+ (?:Appendix )?([\d.]*\d|[A-Z])[.:]? ", line):
             section = m[1]
-        if m := re.match(r"( *)```(\S*) *(.*)", line):
+        if m := re.match(r"( *)```(\w+) *([^`]*)$", line):
             body = []
             for _, inner in rest:
                 if inner.strip() == "```":
@@ -39,6 +40,8 @@ def blocks(lines):
             else:
                 sys.exit(f"line {n}: a block without an end")
             yield n, section, m[2], m[3], "\n".join(body) + "\n"
+        elif "```" in line or "~~~" in line:
+            sys.exit(f"line {n}, section {section}: a block, or the end of one, in a form that this program does not know")
 
 
 def checked(text, where):

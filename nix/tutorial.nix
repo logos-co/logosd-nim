@@ -8,6 +8,7 @@
 #
 # Not covered: §3.2 (Rust) and §3.4 (C++), whose SDKs are no inputs of this flake, and what `nix` itself does
 # with the published addresses. A run of the script with the real Nix covers both (tools/guide.py's header).
+# Nor macOS: the check is there on Linux only.
 {
   pkgs,
   nixpkgs,
@@ -154,10 +155,17 @@ pkgs.runCommand "tutorial"
     passthru = { inherit sources nimRelay cCounter; };
   }
   ''
+    set -o pipefail
     export HOME=$TMPDIR
     ${script (map (s: "--skip=${s}") skipped)} > guide.sh
-    if ! bash guide.sh; then
+    if ! bash guide.sh | tee said; then
       tail -n 40 /tmp/lcn-*/logs/logosd.log
+      exit 1
+    fi
+    # §5.4's subscriber also ends well when `--for` is over and no event came. So its two events are counted.
+    events=$(grep -c '^{"event":"counter.ticked_event","data":' said || true)
+    if [ "$events" != 2 ]; then
+      echo "§5.4: the guide says that the subscriber prints two counter.ticked_event lines; it printed $events" >&2
       exit 1
     fi
     touch $out
