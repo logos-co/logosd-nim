@@ -34,6 +34,10 @@ import
     sessioninit, trustfile,
   ]
 import support/ctlfixture
+when defined(windows):
+  from ../logos_daemon/winutil import winProtectPath
+  # `module_host` is this program in some cases: protected, as in test_daemon_facts.
+  winProtectPath(getAppFilename()).expect("the suite's program protected")
 
 proc makeTestCert(runtime: string): (seq[byte], seq[byte]) =
   let key = newMlDsa65Key().expect("newMlDsa65Key")

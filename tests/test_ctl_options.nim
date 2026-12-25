@@ -25,6 +25,10 @@ import
   ../logos_daemon/
     [builders, config, ctlhelpers, ctloptions, daemon_config_types, scopenotes, session]
 import support/[ctlfixture, daemonbuild, daemonproc]
+when defined(windows):
+  from ../logos_daemon/winutil import winProtectPath
+  # `module_host` is this program in some cases: protected, as in test_daemon_facts.
+  winProtectPath(getAppFilename()).expect("the suite's program protected")
 
 const LogosctlSource = staticRead("../logosctl.nim")
 
