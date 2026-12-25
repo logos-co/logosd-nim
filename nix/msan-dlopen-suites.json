@@ -15,6 +15,7 @@
   "test_logosd_installs",
   "test_logosd_pkg_selection",
   "test_logosd_pkg_ui",
+  "test_logosd_pkg_ui_pairs",
   "test_logosd_pm",
   "test_remote_e2e",
   "test_remote_facades_e2e",
