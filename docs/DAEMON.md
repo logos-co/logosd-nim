@@ -1001,14 +1001,16 @@ also implement interfaces, contracts that several modules share, such as `lcn.st
   events before. A deny of the interface for the same subject ends an allow rule's note too.
 - **One action alone** can leave a note where there is nothing to allow: a subject that only subscribes on the
   module's own contract, and an interface without events, or one that only calls, and an interface without methods.
-  The roots do not tell this, so the note stands. A deny on the interface ends it.
+  The roots do not tell this, so the note stands. The same action written for the interface ends it, and for an
+  allow rule a deny there does too.
 - **A deny rule** gets no note as long as nobody may use the interface, since it leaves nothing out then. It gets one
   as soon as an allow or issue rule gives the interface to anybody, until the subject of the deny has a deny of
   `call`, `subscribe-event` or `establish-route` there. logosd's own rules and grants count too: with a
-  `package_manager` section every interface counts as given, and with `ui_views` the contracts that `intents` and
-  `builtin_apps` name. Grants that an earlier rule let somebody issue are not looked at.
-- **`publish-event`** is compared by itself, and in an allow or issue rule only when a rule lets somebody subscribe
-  to that interface.
+  `package_manager` section every interface counts as given, with `ui_views` the contracts that `intents` and
+  `builtin_apps` name, and with `orchestration.preparations` the `contract` that an entry states. Grants that an
+  earlier rule let somebody issue are not looked at.
+- **`publish-event`** is compared by itself: in an allow or issue rule only when a rule lets somebody subscribe to
+  the interface's events, and in a deny rule only when a rule lets somebody publish them.
 - **Subjects** are compared as they are written, and a rule for everybody (`{}`) counts for each subject of this
   Runtime. Two rules for two instances do not count for one rule that names both: it keeps its note.
 - **`providers`** is not compared: a scope on the interface for one provider counts for the others too.

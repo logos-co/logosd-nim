@@ -141,9 +141,9 @@ proc resolvedOf(
         " interfaces: give the one you mean, as its own file or its 64-hex root"
     )
   if primary.isSome:
-    # None of these is a declaration of the contract too, or of an earlier one: the
-    # documents of a module have a namespace each, and it is part of the root
-    # [SPEC INTERFACE §1.4].
+    # None of these is a declaration of the contract too, or of an earlier one, as
+    # long as the module's namespace is not the interface's: each document has its
+    # own, and it is part of the root [SPEC INTERFACE §1.4].
     for i in interfaces:
       for d in i.model.declarations:
         if d.kind in {dkMethod, dkEvent}:

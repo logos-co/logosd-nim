@@ -189,8 +189,9 @@ func subscribed(all: openArray[Asked], root: seq[byte]): bool =
     if x.kind != LcnApRuleKind.lcn_Ap_deny and x.root == root and Subscribe in x.actions:
       return true
 
-func givenByLogosd(dc: LcnDaemonConfig, root: seq[byte]): bool =
-  ## Whether somebody may have the interface `root` without a rule of the operator's.
+func givenByLogosd(dc: LcnDaemonConfig, root: seq[byte], what: string): bool =
+  ## Whether somebody may have the interface `root` without a rule of the operator's:
+  ## to publish its events, or to use it.
   ## With the Package Manager logosd writes rules of its own on `lcn.storage_fetch`,
   ## and grants of its own on whatever a package's instance provides (DAEMON.md §5
   ## S9 to S11 and S22, §7), so then it cannot be excluded for any interface.
@@ -204,6 +205,11 @@ func givenByLogosd(dc: LcnDaemonConfig, root: seq[byte]): bool =
     for app in v.builtin_apps.get(@[]):
       if app.contract_root == root:
         return true
+  if dc.orchestration.isSome and what != Publish:
+    # S2: the orchestrator calls the contract that a preparation states.
+    for e in dc.orchestration.get.preparations.get(@[]):
+      if e.contract.isSome and e.contract.get.schema_root == root:
+        return true
 
 func given(
     dc: LcnDaemonConfig, all: openArray[Asked], root: seq[byte], what: string
@@ -212,7 +218,7 @@ func given(
   ## it. A deny on the module's own contract leaves nothing out as long as nobody
   ## does. One action of a use is enough, and so is a scope that lists names: in
   ## doubt the interface is given, since a deny left unsaid is worse than a note.
-  if dc.givenByLogosd(root):
+  if dc.givenByLogosd(root, what):
     return true
   for x in all:
     if x.kind == LcnApRuleKind.lcn_Ap_deny or x.root != root:

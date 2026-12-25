@@ -933,6 +933,34 @@ suite "operator rules: a rule on a module's own contract does not cover its inte
       check interfaceNotes(dc) == named
       dc.ui_views = Opt.some(views(Own))
       check interfaceNotes(dc).len == 0
+    # The contract that the orchestrator calls before a stop, when its entry states
+    # one. Nobody publishes by that.
+    proc prepared(contract: Opt[SchemaCommitment]): Opt[LcnDcOrchestration] =
+      Opt.some(
+        LcnDcOrchestration(
+          preparations: Opt.some(
+            @[
+              LcnDcPreparation(
+                instance: Opt.some(quiet.modules.get[0].instance),
+                `method`: "stop",
+                deadline_ms: 1000,
+                contract: contract,
+              )
+            ]
+          )
+        )
+      )
+
+    dc = quiet
+    dc.orchestration = prepared(Opt.some(root(Metrics)))
+    check interfaceNotes(dc) == named
+    check newInterfaceNotes(quiet, dc) == named
+    for contract in [Opt.some(root(Own)), Opt.none(SchemaCommitment)]:
+      dc.orchestration = prepared(contract)
+      check interfaceNotes(dc).len == 0
+    dc.orchestration = prepared(Opt.some(root(Metrics)))
+    dc.policy = policy([deny(Storage, scope(Own, [Publish]))])
+    check interfaceNotes(dc).len == 0
 
   test "nothing is said of a rule that names its methods, discover alone, or a module without an interface":
     let m = module(Metrics)
