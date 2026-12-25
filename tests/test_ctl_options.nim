@@ -1495,7 +1495,7 @@ suite "ctl_options.daemon_config: a merge says what it leaves out, a check what 
     check ("\nnote: " & want) in text.stdout
     # In a session, the check, and the set that writes it.
     proc inSession(args: varargs[string]): Ran =
-      runOnce(logosctlProgram(), @["--session-dir", w / "s1"] & @args, w.dir)
+      runOnce(logosctlAlone(), @["--session-dir", w / "s1"] & @args, w.dir)
 
     check inSession("init").code == 0
     dc.edit(
