@@ -31,7 +31,7 @@ def blocks(lines):
     for n, line in rest:
         if m := re.match(r"#+ (?:Appendix )?([\d.]*\d|[A-Z])[.:]? ", line):
             section = m[1]
-        if m := re.match(r"( *)```(\w+) *([^`]*)$", line):
+        if m := re.match(r"( *)```([^\s`]+) *([^`]*)$", line):
             body = []
             for _, inner in rest:
                 if inner.strip() == "```":

@@ -370,8 +370,8 @@ The Nim SDK (`github:logos-co/logos-sdk-nim`) generates both provider kits (`lcn
        ?r.openRoute()
      let answer = r.counter.invoke(CounterIncrementRequest(step: step))
      if answer.isErr:
-       if answer.error.code in {ecNotAuthorised, ecNotReady}:
-         # The route has ended: the next call opens another one.
+       if answer.error.code in {ecNotAuthorised, ecNotReady, ecTransport}:
+         # The route has ended, or its connection has: the next call opens another one.
          discard r.set.closeRoute(r.route)
          discard r.set.release(r.counter)
          r.counter = nil
@@ -627,7 +627,7 @@ The required C symbols for a synchronous provider `counter_module` are:
 - `logos_counter_module_MODULE_dispatch`
 - Typed C entry points as `counter_module_types.h` declares them: `logos_counter_module_CALL_counter_Increment`, `logos_counter_module_CALL_counter_Get`
 
-A module without an SDK checks each request itself. It answers `INVALID_PARAMS` with a detail that says why: the bytes are not CBOR, not in the deterministic form, or not what the contract asks for.
+A module without an SDK checks each request itself. It answers `INVALID_PARAMS` with a detail that says why: the bytes are not CBOR, not in the deterministic form, or not what the contract asks for. Only a request with too many arrays and maps in each other gets no detail.
 
 ```sh
 mkdir -p c-counter/src
@@ -753,6 +753,7 @@ static const refusal_t* read_item(reader_t* r, int depth) {
         return NULL;
     }
     if (major >= 4 && depth == MAX_DEPTH) return &TOO_DEEP;
+    if (major == 4 && !open && n > rest) return &MALFORMED;
     if (major == 5 && !open) { /* a key and a value for each entry */
         if (n > rest / 2) return &MALFORMED;
         n *= 2;
