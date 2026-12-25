@@ -47,7 +47,8 @@ lcn.cli_command =
 
 ; A provider: the instance or provider id of a module (instance and provider
 ; are exclusive), and the contract to use, an implemented interface or earlier
-; contract by its root; absent, the primary contract.
+; contract by its root. Absent, a method or event selects the contract that
+; defines it, the primary contract or an implemented interface.
 lcn.cli_provider = {
   module: tstr .size (1..64),
   ? instance: tstr .size (1..128),

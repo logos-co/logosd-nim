@@ -9,9 +9,12 @@
 ##   any consumer validates one (`acceptCallSurfaceDescriptor`); the Runtime
 ##   describes a provider only if every one of its contracts may be discovered
 ##   (R l.428), and its refusal is printed as it came.
-## - **Contract.** The primary contract, or the exact contract view
-##   `--contract` names: an implemented interface or an earlier contract the
-##   provider extends (R l.90-91). The surface projected to it (`schemaResponse`) is
+## - **Contract.** The one that defines the method or event (G1425): the primary
+##   contract, else the implemented interface that has the name, since a route
+##   carries what its selected contract defines and nothing more (R l.411-420,
+##   l.878-886). Or the exact contract view `--contract` names: an implemented
+##   interface or an earlier contract the provider extends (R l.90-91), and then
+##   that one's names alone. The surface projected to it (`schemaResponse`) is
 ##   accepted again (`acceptSchemaResponse`): the set the arguments are typed
 ##   by, and the bytes `materialize_route` takes (IF l.3905).
 ## - **Call.** The method by its bare or its qualified name. The arguments are
@@ -53,7 +56,7 @@ import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/abi/[checks, types]
 import logos_sdk_common/iface/outcome
 from logos_core/authority/scopes import rcContractInfo
-import ../[render, scopenotes]
+import ../[contractview, render, scopenotes]
 import
   ./[
     args, cli_types, hops, lcn_call_configuration_types, nodes, present, routes, rpc,
@@ -135,9 +138,13 @@ type
     module, instance: string
     address: LogosNSRuntimeModuleProviderAddress
     binding: ModuleBinding
+    named: bool ## `--contract` chose the contract
+    byName: string
+      ## [G1425] the method or event whose name chose an interface in place of the
+      ## primary contract, else empty
     selected: Digest
     set: ContractSet
-    surface: CallSurface
+    surface: CallSurface ## the selected contract's own methods and events
     schema: seq[byte] ## the encoded projected `logos.schema_response`
     record: LogosNSRuntimeControlModuleRecord ## `list_modules`' record
 
@@ -639,11 +646,14 @@ proc project(p: var Provider, selected: Digest): Result[void, Stop] =
   let (set, bytes) = ?projectView(p.binding, p.module, selected)
   p.selected = selected
   p.set = set
-  p.surface = callSurface(set)
+  p.surface = ownSurface(set)
   p.schema = bytes
   ok()
 
-proc provider(c: Ctx, sel: LcnCliProvider): Result[Provider, Stop] =
+proc provider(c: Ctx, sel: LcnCliProvider, member = false): Result[Provider, Stop] =
+  ## The provider `sel` names, with the contract `--contract` names or its primary
+  ## one selected. `member`: a method's or an event's name selects next
+  ## (`selectMethod`, `selectEvent`), so a module of interfaces alone is one too.
   let rec = ?c.findRecord(sel.module, sel.instance, sel.provider)
   let binding =
     if rec.mode.kind == LogosNSRuntimeControlModeKind.Remote_transport:
@@ -671,9 +681,10 @@ proc provider(c: Ctx, sel: LcnCliProvider): Result[Provider, Stop] =
         )
       )
     ?p.project(want)
+    p.named = true
   elif p.binding.primary.isSome:
     ?p.project(p.binding.primary.get.root)
-  else:
+  elif not member:
     var names: seq[string] = @[]
     for i in p.binding.interfaces:
       names.add(i.model.namespace & " " & hexOf(i.root))
@@ -699,11 +710,24 @@ func outputStop(e: SinkError): Stop =
 # describe ------------------------------------------------------------------------------
 
 proc describeOne(p: Provider): (JsonNode, JsonNode, seq[string]) =
-  ## The selected contract's methods and events, as JSON and text lines.
+  ## The selected contract's methods and events, as JSON and text lines. [G1425]
+  ## Without `--contract`, those of the implemented interfaces too, each with its
+  ## contract: `call` and `subscribe` reach them by their names.
+  let surface =
+    if p.named:
+      p.surface
+    else:
+      callSurface(p.set)
+  func where(contract: Digest, namespace: string): string =
+    if contract == p.selected:
+      ""
+    else:
+      "  [interface " & namespace & "]"
+
   var methods = newJArray()
   var events = newJArray()
   var lines: seq[string] = @[]
-  for m in p.surface.methods:
+  for m in surface.methods:
     let req = requestShape(p.set, m)
     let resp = responseShape(p.set, m)
     let reqText = (if req.isOk: req.get.fieldList else: "?")
@@ -721,13 +745,14 @@ proc describeOne(p: Provider): (JsonNode, JsonNode, seq[string]) =
     )
     lines.add(
       "  " & m.bare & " " & reqText & " -> " & respText &
-        (if marked: "  [marked: not callable through this CLI]" else: "")
+        (if marked: "  [marked: not callable through this CLI]" else: "") &
+        where(m.contract, m.namespace)
     )
-  for e in p.surface.events:
+  for e in surface.events:
     let sh = eventShape(p.set, e)
     let t = (if sh.isOk: sh.get.ruleText else: "?")
     events.add(%*{"event": e.id, "contract": hexOf(e.contract), "payload": t})
-    lines.add("  event " & e.id & ": " & t)
+    lines.add("  event " & e.id & ": " & t & where(e.contract, e.namespace))
   (methods, events, lines)
 
 proc runDescribe(c: Ctx, sel: LcnCliProvider): Result[void, Stop] =
@@ -804,6 +829,55 @@ func methodNames(s: CallSurface): string =
     "(none)"
   else:
     names.join(", ")
+
+func elsewhere(p: Provider, contract: Digest, namespace, name: string): string =
+  ## [G1425] Where `name` is, when `--contract` named another contract.
+  "; " & name & " belongs to " & (
+    if p.binding.primary.isSome and p.binding.primary.get.root == contract:
+      "the primary contract "
+    else: "the interface "
+  ) & namespace & " (" & hexOf(contract) & ")"
+
+proc selectMethod(p: var Provider, name: string): Result[SurfaceMethod, Stop] =
+  ## [IMPL-DECISION G1425; SPEC RUNTIME l.878-886] The method `name`, on the
+  ## contract that defines it: the primary one, else the interface that has it,
+  ## which is selected in its place. Two exposed methods never share a bare name
+  ## (IF §1.4). With `--contract`, the named contract's own alone.
+  let here = p.surface.methodNamed(name)
+  if here.isSome:
+    return ok(here.get)
+  let all = callSurface(p.binding)
+  let there = all.methodNamed(name)
+  if p.named:
+    return err(
+      refused(
+        "contract " & hexOf(p.selected) & " of " & p.module & " has no method " & name &
+          "; its methods: " & p.surface.methodNames & (
+          if there.isSome:
+            p.elsewhere(there.get.contract, there.get.namespace, name)
+          else: ""
+        )
+      )
+    )
+  if there.isNone:
+    return err(
+      refused(p.module & " has no method " & name & "; its methods: " & all.methodNames)
+    )
+  ?p.project(there.get.contract)
+  p.byName = name
+  let m = p.surface.methodNamed(name).valueOr:
+    return err(refused(name & " is not declared"))
+  ok(m)
+
+proc routeFailure(p: Provider, s: Stop): Stop =
+  ## [G1425] A refused route to an interface that a name chose says so: an operator
+  ## who allowed the module's own contract alone did not name this one.
+  result = s
+  if p.byName.len > 0 and s.code == $ecNotAuthorised:
+    result.message.add(
+      " (the route was to the interface " & p.set.primary.model.namespace & ", " &
+        hexOf(p.selected) & ", which defines " & p.byName & ")"
+    )
 
 func routeKey*(
     target: string,
@@ -1007,14 +1081,8 @@ proc runCall(c: Ctx, cmd: LcnCliCallCommand): Result[void, Stop] =
   ## once decoded, the value once written. lcn_call wipes them for every
   ## call (IF l.385 allows it); only a marked response's output and a marked
   ## request's typing differ.
-  let p = ?c.provider(cmd.provider)
-  let m = p.surface.methodNamed(cmd.`method`).valueOr:
-    return err(
-      refused(
-        p.module & " has no method " & cmd.`method` & "; its methods: " &
-          p.surface.methodNames
-      )
-    )
+  var p = ?c.provider(cmd.provider, member = true)
+  let m = ?p.selectMethod(cmd.`method`)
   let marked = m.sensitiveRequest or m.sensitiveResponse
   if marked:
     if c.target != LocalNode or
@@ -1092,7 +1160,7 @@ proc runCall(c: Ctx, cmd: LcnCliCallCommand): Result[void, Stop] =
   var outcome = c.callWithRetry(spec, "methods", root, m.bare, params)
   wipe(params)
   if outcome.isErr:
-    return err(outcome.error)
+    return err(p.routeFailure(outcome.error))
   if outcome.get.cancelled:
     if outcome.get.ok:
       wipe(outcome.value.response)
@@ -1102,6 +1170,8 @@ proc runCall(c: Ctx, cmd: LcnCliCallCommand): Result[void, Stop] =
     return err(cancelled())
   if not outcome.get.ok:
     var st = classify(outcome.get)
+    if not marked: # a marked method's failure text is copied no further
+      st = p.routeFailure(st)
     st.marked = marked
     if marked:
       wipe(outcome.value.failure.message)
@@ -1171,6 +1241,38 @@ func eventNames(s: CallSurface): string =
     "(none)"
   else:
     names.join(", ")
+
+proc selectEvent(p: var Provider, name: string): Result[SurfaceEvent, Stop] =
+  ## [IMPL-DECISION G1425; SPEC RUNTIME l.878-886] As `selectMethod`, for an event.
+  ## A short name that two contracts' events share is refused with both.
+  let all = callSurface(p.binding)
+  let within = (if p.named: p.surface else: all)
+  let found = within.eventsNamed(name)
+  if found.len > 1:
+    var ids: seq[string] = @[]
+    for e in found:
+      ids.add(e.id)
+    return err(refused(name & " names more than one event: " & ids.join(", ")))
+  if found.len == 0:
+    let there = all.eventsNamed(name)
+    return err(
+      refused(
+        (if p.named: "contract " & hexOf(p.selected) & " of " else: "") & p.module &
+          " has no event " & name & "; its events: " & within.eventNames & (
+          if there.len > 0:
+            p.elsewhere(there[0].contract, there[0].namespace, there[0].id)
+          else: ""
+        )
+      )
+    )
+  if p.named:
+    return ok(found[0])
+  if found[0].contract != p.selected:
+    ?p.project(found[0].contract)
+    p.byName = found[0].id
+  let e = p.surface.findEvent(found[0].id).valueOr:
+    return err(refused(name & " is not declared"))
+  ok(e)
 
 proc limits(count, forMs: Opt[uint32]): Result[(Opt[int], Opt[int]), Stop] =
   if count.isSome and count.get == 0:
@@ -1339,20 +1441,8 @@ proc runSubscribe(c: Ctx, cmd: LcnCliSubscribeCommand): Result[void, Stop] =
   ## route whose access names that event only; the stream lasts at most the
   ## route's session (P5).
   let (count, forMs) = ?limits(cmd.count, cmd.for_ms)
-  let p = ?c.provider(cmd.provider)
-  let found = p.surface.eventsNamed(cmd.event)
-  if found.len == 0:
-    return err(
-      refused(
-        p.module & " has no event " & cmd.event & "; its events: " & p.surface.eventNames
-      )
-    )
-  if found.len > 1:
-    var ids: seq[string] = @[]
-    for e in found:
-      ids.add(e.id)
-    return err(refused(cmd.event & " names more than one event: " & ids.join(", ")))
-  let e = found[0]
+  var p = ?c.provider(cmd.provider, member = true)
+  let e = ?p.selectEvent(cmd.event)
   let root = ?p.memberRoot(e.doc, e.id)
   let spec = RouteSpec(
     key: routeKey(c.target, p.address, p.selected, "subscribe_events", root),
@@ -1362,7 +1452,7 @@ proc runSubscribe(c: Ctx, cmd: LcnCliSubscribeCommand): Result[void, Stop] =
     schema: p.schema,
   )
   let lease = c.acquireRoute(spec, "subscribe_events", root, Opt.none(int)).valueOr:
-    return err(error)
+    return err(p.routeFailure(error))
   let s = c.env.hub.open(lease.handle, 1).valueOr:
     c.env.routes.done(lease)
     return err(Stop(exit: ExitUnreachable, message: error))

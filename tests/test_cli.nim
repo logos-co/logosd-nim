@@ -16,7 +16,7 @@ when defined(posix) or defined(windows):
   import logos_sdk_common/base/hex
   import logos_sdk_common/iface/[accept, outcome, surface]
   import logos_sdk_common/contracts/rc_types
-  import ../logos_daemon/render
+  import ../logos_daemon/[contractview, render]
   import logos_core/transport/io/sock
   import ../logos_daemon/cli/[args, fdpass, markedout, present, wire]
   from ../logos_daemon/cli/commands import
@@ -1544,6 +1544,15 @@ cliargs.multi_response = {}
       check set.primary.root == oldRoot
       let names = callSurface(set).methods.mapIt(it.bare)
       check "ping" in names and "pong" notin names
+
+    test "[IMPL-DECISION G1425] a contract's own surface has no name of an interface it implements":
+      for (root, want) in [
+        (b.get.primary.get.root, @["ping", "pong"]),
+        (oldRoot, @["ping"]),
+        (alphaRoot, @["get"]),
+      ]:
+        let (set, _) = projectView(b.get, "demo_module", root).expect("a view")
+        check ownSurface(set).methods.mapIt(it.bare) == want
 
     test "a root that is no view of the provider does not project":
       var other = oldRoot

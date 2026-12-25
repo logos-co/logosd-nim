@@ -600,8 +600,8 @@ EOF
 1. **`rln` -> `lez_rln`**: `discover` + `call`, `renew-route`, `establish-route` (and Runtime Control route management methods for `rln`, `delivery`, and `openmetrics`).
 2. **`delivery` -> `rln`**: `discover` + `call`, `renew-route`, `establish-route`, `subscribe-event` (bound specifically to instance `"rln"`; `subscribe-event` is required because `rln_module.cddl` declares `membership_state_changed_event` and `delivery` requests unconstrained route access).
 3. **`openmetrics` -> `blockchain`, `storage`, `delivery` (least-privilege)**: **ONLY** `lcn.metrics_source` (`METRICS_SOURCE_ROOT`) `discover` and `call`/`establish-route`/`renew-route` on those three instances. `openmetrics` receives zero authority over primary contracts (no blockchain wallet/spend methods, no storage upload/delete, no delivery send, no RLN secrets).
-4. **`lcn_call` -> all 7 configured modules**: `discover`, `call`, `renew-route`, `establish-route`, and `subscribe-event` where applicable, with `discover` on `lcn.storage_fetch` and `lcn.metrics_source` too. The Runtime describes a provider only if each of its contracts may be discovered. For `blockchain` these are four roots, v3's, v2's, v1's and `lcn.metrics_source`'s: with one missing every call is `NOT_AUTHORISED`.
-5. **`publish-event`**: for `storage`, `rln` (`membership_state_changed_event`), `delivery`, and `blockchain` on their own primary contracts.
+4. **`lcn_call` -> all 7 configured modules**: `discover`, `call`, `renew-route`, `establish-route`, and `subscribe-event` where applicable, on the module's own contract. A route carries the methods and events of the one contract it selects, so each interface has its scopes too: `lcn.storage_fetch` at `storage`, and `lcn.metrics_source` at `storage` and `delivery`. `logosctl call storage_module collect_metrics` uses the second. Leave them out, all but `discover`, if the session's user should not read the metrics or the stored objects. The Runtime describes a provider only if each of its contracts may be discovered. For `blockchain` these are four roots, v3's, v2's, v1's and `lcn.metrics_source`'s: with one missing every call is `NOT_AUTHORISED`.
+5. **`publish-event`**: for `storage`, `rln` (`membership_state_changed_event`), `delivery`, and `blockchain` on their own primary contracts, and for `storage` on `lcn.storage_fetch` too: without that nobody gets this interface's event, and nothing says so.
 
 On `blockchain`, `lcn_call` gets the module's policy classes (`policy-classes.json`) under contracts v3, v2 and v1: `chain-read`, `node-status`, `wallet-read`, `spend`, `keys` and `pow-mining` (`pow_start_mining` and `pow_stop_mining`, v3 only). Leave out the classes the session's user may not call. `spend`, `keys` and `pow-mining` are for local subjects only (`"remote": "never"`): never grant them to a subject that names a Runtime. The methods of `lcn.metrics_source` are in no class: `openmetrics` has them on that interface's own root.
 
@@ -792,9 +792,31 @@ cat > cfg/policy.diag <<EOF
           "commitment_model": "logos.commitment-model.2026-10",
           "hash_profile": "logos.hash-profile.2026-08.choice-index",
           "hash_suite": "logos.hash-suite.blake3-256",
+          "schema_root": h'$STORAGE_FETCH_ROOT'
+        },
+        "actions": ["call", "renew-route", "establish-route", "subscribe-event"],
+        "providers": {"instances": ["storage"]}
+      },
+      {
+        "kind": "provider-access",
+        "contract": {
+          "commitment_model": "logos.commitment-model.2026-10",
+          "hash_profile": "logos.hash-profile.2026-08.choice-index",
+          "hash_suite": "logos.hash-suite.blake3-256",
           "schema_root": h'$METRICS_SOURCE_ROOT'
         },
         "actions": ["discover"]
+      },
+      {
+        "kind": "provider-access",
+        "contract": {
+          "commitment_model": "logos.commitment-model.2026-10",
+          "hash_profile": "logos.hash-profile.2026-08.choice-index",
+          "hash_suite": "logos.hash-suite.blake3-256",
+          "schema_root": h'$METRICS_SOURCE_ROOT'
+        },
+        "actions": ["call", "renew-route", "establish-route"],
+        "providers": {"instances": ["storage", "delivery"]}
       },
       {
         "kind": "provider-access",
@@ -915,6 +937,16 @@ $(cat cfg/blockchain-scopes.diag),
           "hash_profile": "logos.hash-profile.2026-08.choice-index",
           "hash_suite": "logos.hash-suite.blake3-256",
           "schema_root": h'$STORAGE_ROOT'
+        },
+        "actions": ["publish-event"]
+      },
+      {
+        "kind": "provider-access",
+        "contract": {
+          "commitment_model": "logos.commitment-model.2026-10",
+          "hash_profile": "logos.hash-profile.2026-08.choice-index",
+          "hash_suite": "logos.hash-suite.blake3-256",
+          "schema_root": h'$STORAGE_FETCH_ROOT'
         },
         "actions": ["publish-event"]
       }

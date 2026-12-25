@@ -58,7 +58,7 @@ import logos_sdk/codegen/kitrt
 from logos_sdk/kit/rcclient import checkBinding, `$`
 import logos_core/runtime/bell
 import logos_core/transport/io/[peercred, sock]
-import ../logging
+import ../[contractview, logging]
 from ../ctlwire import isSameOwner, userText, peerOf
 from logos_core/runtime/protinput import readProtectedInput
 import ./[basecamp_view_kit, files, viewsettings, wire]
@@ -1066,7 +1066,8 @@ proc describeTarget(
     module: string,
     provider: LogosNSRuntimeModuleProviderAddress,
 ): Result[void, (ErrorCode, string)] =
-  ## [SPEC RUNTIME §2.4] The provider's surface, projected to the target's root.
+  ## [SPEC RUNTIME §2.4] The provider's surface, projected to the target's root:
+  ## what the route carries, so no method or event of an interface (G1425).
   let s = cs.server
   let reqBytes = LogosNSRuntimeControlDescribeProviderRequest(provider: provider).encode.valueOr:
     return err((ecModule, error))
@@ -1085,7 +1086,7 @@ proc describeTarget(
   let cset = acceptSchemaResponse(bytes, opts).valueOr:
     return err((ecModule, "the projected schema: " & error))
   cs.targets[ti].schema = bytes
-  cs.targets[ti].surface = callSurface(cset)
+  cs.targets[ti].surface = ownSurface(cset)
   ok()
 
 proc materialize(

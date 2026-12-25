@@ -15,6 +15,7 @@ elif defined(windows):
   import std/winlean
   from logos_core/transport/io/sock import winCreateEvent, winSetEvent, winCloseHandle
   import ../../logos_daemon/winutil
+import logos_sdk_common/contracts/generated/lcn_storage_fetch_root
 import logos_sdk_common/testing/specdata
 import unittest2
 import logos_core/testing/sanitizerenv
@@ -77,6 +78,9 @@ const
   ShapesInstance = "shapes-1"
   VaultInstance = "vault-1"
   BulkInstance = "bulk-1"
+  FetchInstance = "fetch-1"
+    ## fetch_fake_module, which implements `lcn.storage_fetch`; in the sessions
+    ## whose `Shape.fetch` asks for it only
   MeterState = "meter-state"
   # Started at boot. [DECISIONS G277] A refc Runtime or Module Host starts no
   # marked provider, so `vault-1` is only declared there and L-5 skips.
@@ -154,8 +158,23 @@ let
     acceptContractSet(mirror("IFC/3.9.1.module.cddl")).expect("the meter").primary.root
   )
   shapesRoot = rootOf(fixtureDir / "shapes_module.cddl")
+  fetchRoot = @(
+    acceptContractSet(
+      readFile(fixtureDir / "fetch_fake_module.cddl"),
+      [readFile(sdkContractDir / "lcn_storage_fetch.cddl")],
+    )
+    .expect("the fetch fake").primary.root
+  )
   vaultRoot = rootOf(coreKitDir / "vault_module.cddl")
   bulkRoot = rootOf(coreKitDir / "bulk_module.cddl")
+
+var fetchLibrary = ""
+
+proc fetchLib(): string =
+  ## The fetch fake's library, built for the first session that has it.
+  if fetchLibrary.len == 0:
+    fetchLibrary = buildKitLibraryIn(liveTree, "fetch_fake_impl.nim", "lcfetch")
+  fetchLibrary
 
 proc hosted(
     instance, module: string, root: seq[byte], lib: string, state = ""
@@ -240,6 +259,12 @@ const
   ]
   Streaming = @Full & @[LcnApActionKind.Subscribe_event]
 
+type Fetch = enum
+  ## [G1425] The fetch fake in the session, and the rules for `lcn_call` on it.
+  fNone ## not there
+  fOwn ## all on its own contract, `discover` alone on `lcn.storage_fetch`
+  fBoth ## all on both contracts
+
 type Shape = object ## What a case changes in the session.
   workers: uint8 = 4
   routeIdleMs: int ## 0: the default
@@ -249,6 +274,7 @@ type Shape = object ## What a case changes in the session.
   meterGrant: bool
     ## the meter's `subscribe-event` is not in its rule: `lcn_call` issues it
     ## itself (L-11), with the authority's methods granted
+  fetch: Fetch
   stopDeadlineMs: int = StopBoundMs ## `stop_deadline_ms`
   providers: seq[string]
     ## [IMPL] the providers started at boot, of `Providers`; empty: all. A
@@ -256,10 +282,13 @@ type Shape = object ## What a case changes in the session.
     ## sanitizer, so a case starts only those it uses.
 
 func started(shape: Shape): seq[string] =
-  if shape.providers.len == 0:
-    Providers
-  else:
-    shape.providers.filterIt(it in Providers)
+  result =
+    if shape.providers.len == 0:
+      Providers
+    else:
+      shape.providers.filterIt(it in Providers)
+  if shape.fetch != fNone:
+    result.add(FetchInstance)
 
 var
   sessions = 0
@@ -289,6 +318,10 @@ proc newSession(shape = Shape()): Session =
       hosted(BulkInstance, "bulk_module", bulkRoot, bulkLib),
     ]
   )
+  if shape.fetch != fNone:
+    var fetch = hosted(FetchInstance, "fetch_fake_module", fetchRoot, fetchLib())
+    fetch.implements = Opt.some(@[SchemaCommitment(schema_root: @LcnStorageFetchRoot)])
+    dc.modules.get.add(fetch)
   var o = dc.orchestration.get(LcnDcOrchestration())
   o.start = Opt.some(shape.started)
   startedIn[s.dir] = shape.started
@@ -309,6 +342,13 @@ proc newSession(shape = Shape()): Session =
     rules.add(grant(bulkRoot, Streaming))
   elif shape.bulkDiscover:
     rules.add(grant(bulkRoot, [LcnApActionKind.Discover]))
+  if shape.fetch != fNone:
+    rules.add(grant(fetchRoot, Streaming))
+    rules.add(publishes(FetchInstance, fetchRoot))
+    rules.add(publishes(FetchInstance, @LcnStorageFetchRoot))
+    let there = (if shape.fetch == fBoth: Streaming
+    else: @[LcnApActionKind.Discover])
+    rules.add(grant(@LcnStorageFetchRoot, there))
   sortSet(rules)
   dc.policy.arm_Capability_authority.rules = rules
   if shape.validityMs > 0:

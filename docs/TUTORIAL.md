@@ -1279,7 +1279,7 @@ logosctl call counter_module increment step=@step.txt
 printf '1\n' | logosctl call counter_module increment step=@-
 ```
 
-When multiple instances or implemented interfaces exist, select them explicitly with `--instance <id>` and `--contract <64-hex-root>`.
+When a module has several instances, name one with `--instance <id>`. A method or an event selects the contract that defines it, the module's own or an interface it implements, and `lcn_call` needs a rule for that contract. `--contract <64-hex-root>` names one yourself, such as an earlier contract that the module still offers.
 
 ### 5.4 Streaming Module Events & Runtime Events
 

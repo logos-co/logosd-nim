@@ -1,5 +1,5 @@
 ## lcn_call, the CLI module, in a logosd in this process (Tier 5 steps N-2b
-## and N-2c; DECISIONS G343-G350; docs/DAEMON.md §7a; plan §5, L-1 to L-13).
+## and N-2c; DECISIONS G343-G350; docs/DAEMON.md §7a; plan §5, L-1 to L-13; L-14: G1425).
 ##
 ## A session is made with `logosctl init`'s library function: the meter,
 ## shapes, vault (orc and arc only, G277) and bulk kit modules hosted as
@@ -29,6 +29,8 @@ when defined(posix) or defined(windows):
   const LivePrefix = "lcc" ## the short directories' prefix
   include ./support/lcncall_live
   from ../logos_daemon/cli/wire import ExitRc
+
+  const FetchEvent = "lcn.storage_fetch.fetch_readiness_changed_event"
 
   proc restarted(l: Live): bool =
     ## The execution intent an explicit stop made `stopped` is `requested`
@@ -962,6 +964,147 @@ when defined(posix) or defined(windows):
       check heldUnknown.load
       check l.heldLines == 1
       check l.reaches(MeterInstance, LogosNSRuntimeControlStateKind.Unloaded)
+
+    proc on(cmd: LcnCliCommand, root: openArray[byte]): LcnCliCommand =
+      ## `cmd` with `--contract`.
+      result = cmd
+      let contract = Opt.some(@root)
+      case cmd.kind
+      of LcnCliCommandKind.lcn_Cli_call_command:
+        result.arm_lcn_Cli_call_command.provider.contract = contract
+      of LcnCliCommandKind.lcn_Cli_describe_command:
+        result.arm_lcn_Cli_describe_command.provider.contract = contract
+      of LcnCliCommandKind.lcn_Cli_subscribe_command:
+        result.arm_lcn_Cli_subscribe_command.provider.contract = contract
+      else:
+        doAssert false
+
+    func ready(state: string): LcnCliCommand =
+      callOf(
+        "fetch_fake_module",
+        "set_readiness",
+        request = "{\"readiness\": \"" & state & "\", \"held\": []}",
+      )
+
+    func stat(size: int): LcnCliCommand =
+      callOf(
+        "fetch_fake_module",
+        "stat_object",
+        request =
+          "{\"object\": \"" & toHex("fetch-fake/" & $size & "/seed").toLowerAscii & "\"}",
+      )
+
+    test "L-14: a method or an event selects the contract that defines it; --contract keeps to the one it names [IMPL-DECISION G1425]":
+      let noted = logText().count("interface-rules: ")
+      l = boot(newSession(Shape(fetch: fBoth, providers: @[FetchInstance])))
+      check logText().count("interface-rules: ") == noted
+      let iface = @LcnStorageFetchRoot
+      proc contracts(l: Live): seq[string] =
+        ## Those of `lcn_call`'s routes, sorted.
+        l.cliRoutes.mapIt(hexOf(it.expected_contract.get.schema_root)).sorted
+
+      # Without `--contract` the list has both contracts' names, each with its own.
+      let d = l.run(describeOf("fetch_fake_module"))
+      checkpoint d.said
+      check d.exit == 0
+      check d.env{"result", "selected"}.getStr == hexOf(fetchRoot)
+      proc names(d: Ran, field, name, root: string): bool =
+        d.env{"result", field}.getElems.anyIt(
+          it{name}.getStr in ["set_readiness", "stat_object", FetchEvent] and
+            it{"contract"}.getStr == root
+        )
+
+      check d.names("methods", "method", hexOf(fetchRoot))
+      check d.names("methods", "method", hexOf(iface))
+      check d.names("events", "event", hexOf(iface))
+      let text = l.run(describeOf("fetch_fake_module"), text = true)
+      checkpoint text.said
+      for line in text.output.splitLines:
+        if "stat_object" in line or "  event " in line:
+          check line.endsWith("  [interface lcn.storage_fetch]")
+        elif "set_readiness" in line:
+          check "[interface" notin line
+      # With it, that contract's alone.
+      let own = l.run(describeOf("fetch_fake_module").on(fetchRoot))
+      checkpoint own.said
+      check own.names("methods", "method", hexOf(fetchRoot))
+      check not own.names("methods", "method", hexOf(iface))
+      check own.env{"result", "events"}.getElems.len == 0
+
+      check l.cliRoutes.len == 0
+      check l.run(ready("ready")).exit == 0
+      check l.contracts == @[hexOf(fetchRoot)]
+      let s = l.run(stat(7))
+      checkpoint s.said
+      check s.exit == 0
+      check s.env{"result", "size"}.getInt == 7
+      check l.contracts == @[hexOf(fetchRoot), hexOf(iface)].sorted
+      check l.run(stat(8).on(iface)).exit == 0
+      check l.cliRoutes.len == 2 # the same route
+
+      # A name of the other contract is refused before any call, and says where it is.
+      for (cmd, there) in [
+        (
+          stat(7).on(fetchRoot),
+          "the interface lcn.storage_fetch (" & hexOf(iface) & ")",
+        ),
+        (
+          subscribeOf("fetch_fake_module", FetchEvent).on(fetchRoot),
+          "the interface lcn.storage_fetch (" & hexOf(iface) & ")",
+        ),
+        (
+          ready("ready").on(iface),
+          "the primary contract fetch_fake (" & hexOf(fetchRoot) & ")",
+        ),
+      ]:
+        let r = l.run(cmd)
+        checkpoint r.said
+        check r.exit == 1
+        check " belongs to " & there in r.env{"message"}.getStr
+      let no = l.run(callOf("fetch_fake_module", "nosuch"))
+      checkpoint no.said
+      check no.exit == 1
+      check "set_readiness" in no.env{"message"}.getStr
+      check "stat_object" in no.env{"message"}.getStr
+      check l.cliRoutes.len == 2
+
+      # The event too, by its short name.
+      l.stream(subscribeOf("fetch_fake_module", "fetch_readiness_changed", count = 1))
+      var state = "offline"
+      proc turn(l: Live) =
+        ## The provider publishes at each change of its readiness.
+        state = (if state == "ready": "offline" else: "ready")
+        discard l.run(ready(state))
+
+      check within(streamEnded(), l.turn())
+      check endStream() == 0
+      checkpoint saidStream()
+      check streamLines().len == 1
+      check streamLines()[0]{"event"}.getStr == FetchEvent
+
+    test "L-14: a rule on the module's own contract alone: its methods answer, an interface's is NOT_AUTHORISED and says which contract it needs (4) [IMPL-DECISION G1425]":
+      l = boot(newSession(Shape(fetch: fOwn, providers: @[FetchInstance])))
+      # The start says it, with what it leaves out.
+      let noted = logText().splitLines.filterIt("interface-rules: " in it)
+      check noted.len == 1
+      check noted.allIt(
+        " allows call, subscribe-event on a contract of fetch_fake_module, which does " &
+          "not cover the interface " & hexOf(LcnStorageFetchRoot) in it
+      )
+      check l.run(ready("ready")).exit == 0
+      for cmd in [stat(7), subscribeOf("fetch_fake_module", FetchEvent, count = 1)]:
+        let r = l.run(cmd)
+        checkpoint r.said
+        check r.exit == 4
+        check r.env{"code"}.getStr == "NOT_AUTHORISED"
+        check "the route was to the interface lcn.storage_fetch, " &
+          hexOf(LcnStorageFetchRoot) in r.env{"message"}.getStr
+      # Named by `--contract`, nothing chose for the user.
+      let named = l.run(stat(7).on(LcnStorageFetchRoot))
+      checkpoint named.said
+      check named.exit == 4
+      check "the route was to" notin named.env{"message"}.getStr
+      check l.cliRoutes.allIt(it.expected_contract.get.schema_root == fetchRoot)
 else:
   import unittest2
 

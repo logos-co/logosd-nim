@@ -2589,7 +2589,8 @@ lcn.cli_command =
 
 ; A provider: the instance or provider id of a module (instance and provider
 ; are exclusive), and the contract to use, an implemented interface or earlier
-; contract by its root; absent, the primary contract.
+; contract by its root. Absent, a method or event selects the contract that
+; defines it, the primary contract or an implemented interface.
 lcn.cli_provider = {
   module: tstr .size (1..64),
   ? instance: tstr .size (1..128),
@@ -2799,12 +2800,14 @@ lcn.cli_refused = {
   remote node bindings; refused on `local`). A provider is a module, an optional `instance` or `provider`
   selector (mutually exclusive; `--provider P` targets a remote-module facade or disambiguates when multiple
   records share a module name), and an optional `contract` root that selects any of its exact contract views
-  (primary, implemented interface or extended view; absent: primary). For a `remote-transport` facade record
-  that is started but not yet refreshed (or whose reflected state exceeded `facade_freshness_ms`), `lcn_call`
-  does not abort early on `state != ready` and triggers consumer-attributed facade refresh via `establish_route`
-  (or follows continuations via `hops.nim` on `--node NAME`) before reading the call surface. On a remote
-  node, continuations from `establish_route` are followed through `hops.nim` over configured node addresses
-  only (at most 4 hops, cycle-checked, own Runtime refused) for both `call` and `subscribe`.
+  (primary, implemented interface or extended view). Absent, the name of the method or event selects:
+  the primary contract if that defines it, else the implemented interface that does ("Which contract",
+  below). For a `remote-transport` facade record that is started but not yet refreshed (or whose
+  reflected state exceeded `facade_freshness_ms`), `lcn_call` does not abort early on `state != ready`
+  and triggers consumer-attributed facade refresh via `establish_route` (or follows continuations via
+  `hops.nim` on `--node NAME`) before reading the call surface. On a remote node, continuations from
+  `establish_route` are followed through `hops.nim` over configured node addresses only (at most 4 hops,
+  cycle-checked, own Runtime refused) for both `call` and `subscribe`.
 - On POSIX, the descriptors travel as `SCM_RIGHTS` on the frame's first byte, at most 16. `lcn_call` makes them
   close-on-exec at once, closes every one it received when it refuses a frame, and closes them all when
   the command ends, before it answers, so a reader of a pipe sees its end. On Windows (where AF_UNIX
@@ -2856,9 +2859,18 @@ lcn.cli_refused = {
   is part of a text or byte value (use `printf %s`, or a file without one). Text a provider puts in its
   own failure is its own and is shown "(declared)": a provider that quotes a secret there discloses it
   (CONFORMANCE.md).
+- **Which contract** (DECISIONS G1425). A route carries the methods and events that its selected contract
+  defines, and none of an interface which that contract implements (RUNTIME l.411-420, l.878-886). So
+  `call` and `subscribe` select by the name: the module's primary contract, else the interface that defines
+  it. No two exposed methods of a module share a name (INTERFACE §1.4); a short event name that two contracts
+  share is refused with both. With `--contract` only the named contract's names count, and the refusal of
+  another says which contract has it. The rules are read for the contract selected: a `NOT_AUTHORISED` for an
+  interface that a name selected adds "the route was to the interface NAMESPACE, ROOT, which defines NAME".
 - **`describe`** lists the provider's contract views (primary, interfaces, extended views) with their
   roots, the roots its module record carries, and the selected contract's methods (request fields and
-  response rule) and events.
+  response rule) and events. Without `--contract` it also lists those of the implemented interfaces, since
+  `call` and `subscribe` reach them by name: each has its contract in JSON, and `[interface NAMESPACE]` after
+  it in text.
 - **`module wait MODULE [--instance I | --provider P] [--state S]`** is a logosctl instance command: it polls
   `get_readiness` (100 ms, backing off to 1 s) until the state is `S` (default `ready`; exit 0), the
   target is in `error` (exit 4, with its failure), or `--timeout` (exit 2, naming the last state).
@@ -2912,8 +2924,11 @@ them or nothing; R l.413-416, l.428, l.90-91), and `establish-route`, `renew-rou
 ```
 
 with one more `discover` scope for each other contract view of the provider; `logosctl describe`
-prints the roots. Where the Runtime answers `NOT_AUTHORISED`, the launcher prints that code and the
-Runtime's message; it guesses no reason. Every process of logosd's user can use `lcn_call` with all of
+prints the roots. To call the methods of an interface that the module implements, or to follow its events,
+add the same scope with the interface's root: the scope on the module's own contract does not cover them
+(§5, "Interfaces"). Where the Runtime answers `NOT_AUTHORISED`, the launcher prints that code and the
+Runtime's message, with the interface when the name selected one; it guesses no reason. Every process of
+logosd's user can use `lcn_call` with all of
 these grants, as with the logosctl instance (§7): grant it what the session's user may call.
 
 **Example: a payload module** (`blockchain_module`; [DEPLOYMENT.md](DEPLOYMENT.md) §26; DECISIONS
@@ -2924,8 +2939,8 @@ under `implements`; the Runtime compares the sets exactly (G393), so with one mi
 rules it needs are two. The first is the rule above for `lcn_call`, with `subscribe-event` added, with one
 scope on each of the four roots (v3's, v2's, v1's and `lcn.metrics_source`'s): the Runtime describes a
 provider only if each of its contracts may be discovered, so with one missing every call is
-`NOT_AUTHORISED`. With it `logosctl call`, `describe` and `subscribe` reach the module, on v3 by default
-and on an earlier view with `--contract <its root>`. A rule that narrows
+`NOT_AUTHORISED`. With it `logosctl call`, `describe` and `subscribe` reach the module, on v3 or
+`lcn.metrics_source` by the name and on an earlier view with `--contract <its root>`. A rule that narrows
 `access.methods` names the methods of the module's policy classes the session's user may call (the
 module's `policy-classes.json`); its `spend`, `keys` and `pow-mining` classes are for local subjects only.
 The second allows the `blockchain_module` instance its own `publish-event` on v3's root; without it every
@@ -2945,7 +2960,8 @@ the snapshot").
   only (`subscribe_events: [root]`), so the grant needs `establish-route` and `subscribe-event` on the
   contract (Grants), then subscribes on it. A refused subscription writes nothing but the failure (4).
   Each delivery also needs the provider's own `publish-event` on that contract (CA l.244-247), an
-  operator rule naming the provider's instance, as S1 does for the Capability Authority. Without it
+  operator rule naming the provider's instance, as S1 does for the Capability Authority. For the event of
+  an interface that is `publish-event` on the interface's root. Without it
   every publication is skipped: the stream stays open and sees nothing.
 - **`events [NAME]... [--count N] [--for DURATION]`**: this Runtime's Runtime Control events, on
   `lcn_call`'s own binding. NAME as above (`module_state_changed`,
