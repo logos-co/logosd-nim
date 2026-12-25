@@ -1087,7 +1087,9 @@ when defined(posix) or defined(windows):
       )
 
       # [fix 9] clear-package-pin with a pair: the backend's module's pin goes,
-      # and the pair with it.
+      # and the pair with it. A create before the Package Manager is back is refused,
+      # `declaration-unavailable`.
+      check c.reaches(d, PmInstance, "ready")
       let (nc, nj, nraw) = c.ctlJson(
         "module", "create", "meter_module", "--package", "logos.uimeter@1.0.0",
         "--expect-commitment", uiRoot, "--request-key", "s2-k3",
