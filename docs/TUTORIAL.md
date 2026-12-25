@@ -224,7 +224,7 @@ The Rust SDK (`github:logos-co/logos-sdk-rust`) generates typed bindings from `.
            }
 
            fn increment(&self, req: IncrementRequest) -> Result<IncrementResponse, Failure> {
-               let next = self.value.fetch_add(req.step, Ordering::SeqCst) + req.step;
+               let next = self.value.fetch_add(req.step, Ordering::SeqCst).wrapping_add(req.step);
                let _ = self.services.publish(&TickedEvent { value: next });
                let caller = match self.services.caller() {
                    Ok(Caller::Module { module_instance, .. }) => module_instance,
@@ -640,6 +640,7 @@ cp contracts/counter_module.cddl c-counter/
 #include "counter_call_surface.h" /* generated during Nix build from counter_module.lcnbd */
 
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -697,65 +698,85 @@ typedef struct {
 static const refusal_t MALFORMED = REFUSAL("\xa1\x66reason\x6emalformed-cbor");
 static const refusal_t NON_DETERMINISTIC = REFUSAL("\xa1\x66reason\x76non-deterministic-cbor");
 static const refusal_t SCHEMA_MISMATCH = REFUSAL("\xa1\x66reason\x6fschema-mismatch");
+static const refusal_t TOO_DEEP = {NULL, 0}; /* this one has no detail */
+#define MAX_DEPTH 128 /* arrays and maps in each other; no limit may be lower */
 
 static logos_result_t refuse(const refusal_t* why) {
     return (logos_result_t){LOGOS_ERR_INVALID_PARAMS, "the request is not valid",
                             (const uint8_t*)why->cbor, why->len};
 }
 
-/* Reads the head of a CBOR item: its major type, and its value or length. */
-static const refusal_t* read_head(const uint8_t** p, const uint8_t* end, uint8_t* major, uint64_t* value) {
-    if (*p == end) return &MALFORMED;
-    uint8_t info = **p & 0x1f;
-    *major = (uint8_t)(**p >> 5);
-    ++*p;
-    *value = info;
-    if (info < 24) return NULL;
-    if (info == 31 && *major >= 2 && *major <= 5) return &NON_DETERMINISTIC; /* no length given */
-    if (info > 27) return &MALFORMED;
+/* What is left to read of a request. `det` goes false at a form that is well-formed CBOR and not deterministic. */
+typedef struct {
+    const uint8_t* p;
+    const uint8_t* end;
+    bool det;
+} reader_t;
+
+/* Reads the head of an item: its major type, and its value or length. `open`: no length is given, and a
+   break ends the item. False: it is not well-formed. */
+static bool read_head(reader_t* r, uint8_t* major, uint64_t* n, bool* open) {
+    if (r->p == r->end) return false;
+    uint8_t info = *r->p & 0x1f;
+    *major = (uint8_t)(*r->p++ >> 5);
+    *open = info == 31;
+    *n = info;
+    if (info < 24 || *open) return true;
+    if (info > 27) return false;
     size_t bytes = (size_t)1 << (info - 24);
-    if ((size_t)(end - *p) < bytes) return &MALFORMED;
-    *value = 0;
-    while (bytes-- > 0) *value = (*value << 8) | *(*p)++;
+    if ((size_t)(r->end - r->p) < bytes) return false;
+    *n = 0;
+    while (bytes-- > 0) *n = (*n << 8) | *r->p++;
     /* The shortest form is the only one allowed. */
-    if (info == 24 ? *value < 24 : (*value >> (8u << (info - 25))) == 0) return &NON_DETERMINISTIC;
+    if (info == 24 ? *n < 24 : (*n >> (8u << (info - 25))) == 0) r->det = false;
+    return *major != 7 || info != 24 || *n >= 32;
+}
+
+/* Reads one item with all that is in it, `depth` arrays and maps deep. NULL: it is well-formed. */
+static const refusal_t* read_item(reader_t* r, int depth) {
+    uint8_t major;
+    uint64_t n;
+    bool open;
+    do {
+        if (!read_head(r, &major, &n, &open)) return &MALFORMED;
+        if (open && (major < 2 || major > 5)) return &MALFORMED;
+        /* Not allowed: an open length, a tag, and of the simple values and floats all but false and true. */
+        if (open || major == 6 || (major == 7 && n != 20 && n != 21)) r->det = false;
+    } while (major == 6); /* a tag stands before its item */
+    uint64_t rest = (uint64_t)(r->end - r->p);
+    if (major < 2 || major == 7) return NULL;
+    if (major < 4 && !open) { /* bytes or text */
+        if (n > rest) return &MALFORMED;
+        r->p += n;
+        return NULL;
+    }
+    if (major >= 4 && depth == MAX_DEPTH) return &TOO_DEEP;
+    if (major == 5 && !open) { /* a key and a value for each entry */
+        if (n > rest / 2) return &MALFORMED;
+        n *= 2;
+    }
+    for (uint64_t i = 0; open || i < n; ++i) {
+        if (open && r->p < r->end && *r->p == 0xff) { /* the break */
+            ++r->p;
+            return major == 5 && i % 2 == 1 ? &MALFORMED : NULL;
+        }
+        /* Open bytes and text are made of parts of the same type that have a length. */
+        if (major < 4 && (r->p == r->end || *r->p >> 5 != major || (*r->p & 0x1f) == 31)) return &MALFORMED;
+        const refusal_t* why = read_item(r, depth + 1);
+        if (why) return why;
+    }
     return NULL;
 }
 
-/* Is it one item of deterministic CBOR? The order of map keys is not checked: no request of this
-   contract has more than one. */
+/* Is it one item of deterministic CBOR? A module with another contract has more to check: that the keys of
+   a map are in the order of their encoded bytes, that no key is there twice (both NON_DETERMINISTIC), and
+   that a text is UTF-8 (SCHEMA_MISMATCH). Here a request has one key at most, and no text beside it. */
 static const refusal_t* check_cbor(const uint8_t* p, size_t len) {
-    const uint8_t* end = p + len;
-    for (uint64_t items = 1; items > 0; --items) {
-        uint8_t major;
-        uint64_t n;
-        const refusal_t* why = read_head(&p, end, &major, &n);
-        if (why) return why;
-        uint64_t rest = (uint64_t)(end - p);
-        switch (major) {
-        case 2: /* bytes */
-        case 3: /* text */
-            if (n > rest) return &MALFORMED;
-            p += n;
-            break;
-        case 4: /* array */
-            if (n > rest) return &MALFORMED;
-            items += n;
-            break;
-        case 5: /* map */
-            if (n > rest / 2) return &MALFORMED;
-            items += 2 * n;
-            break;
-        case 6: /* tag */
-            return &NON_DETERMINISTIC;
-        case 7: /* only false and true are allowed */
-            if (n != 20 && n != 21) return &NON_DETERMINISTIC;
-            break;
-        default: /* an integer */
-            break;
-        }
-    }
-    return p == end ? NULL : &MALFORMED;
+    reader_t r = {p, p + len, true};
+    const refusal_t* why = read_item(&r, 0);
+    if (why) return why;
+    if (r.p != r.end) return &MALFORMED;
+    return r.det ? NULL : &NON_DETERMINISTIC;
 }
 
 /* {"step": <uint64>} */
@@ -764,9 +785,10 @@ static const refusal_t* read_step(const uint8_t* p, size_t len, uint64_t* step) 
     const refusal_t* why = check_cbor(p, len);
     if (why) return why;
     if (len <= sizeof key || memcmp(p, key, sizeof key) != 0) return &SCHEMA_MISMATCH;
-    const uint8_t* value = p + sizeof key;
+    reader_t value = {p + sizeof key, p + len, true};
     uint8_t major;
-    (void)read_head(&value, p + len, &major, step);
+    bool open;
+    (void)read_head(&value, &major, step, &open);
     return major == 0 ? NULL : &SCHEMA_MISMATCH;
 }
 
@@ -836,7 +858,7 @@ EXPORT logos_result_t logos_counter_module_MODULE_dispatch(
         if (why) return refuse(why);
         uint64_t next = atomic_fetch_add(&ctx->value, step) + step;
         publish_tick(ctx, next);
-        /* Deterministic CBOR key order by length: "by" (2) before "value" (5). */
+        /* Deterministic CBOR orders map keys by their encoded bytes: "by" (62 62 79) before "value" (65 76 ...). */
         uint8_t* buf = malloc(64);
         if (!buf) return err_res(LOGOS_ERR_MODULE, "out of memory");
         size_t n = 0;
