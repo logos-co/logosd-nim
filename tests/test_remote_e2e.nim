@@ -76,11 +76,18 @@ when defined(posix) or defined(windows):
       ## [IMPL] a `call --node b`'s tries in all (`callNodeB`: step 2's first call and
       ## step 7's call after the restart)
     ValidityMs = 8_000 * Slow * Load
-      ## [IMPL] How long B's decision on A's route lasts in the renewal case, and
-      ## so the route and its session. Inside one of them the first call's route
-      ## must be established and its handle connected. With 1,500 ms in every
-      ## build the decision ended in between: a TSan run on a loaded host
-      ## answered NOT_AUTHORISED, "the Hello exchange failed or timed out".
+      ## [IMPL] How long B's decision on A's route lasts in the renewal case's
+      ## first round, and so the route and its session. Inside one of them the
+      ## first call's route must be established and its handle connected, and in
+      ## half of one the second call must renew it. With 1,500 ms in every build
+      ## the decision ended in between: a TSan run on a loaded host answered
+      ## NOT_AUTHORISED, "the Hello exchange failed or timed out". A machine too
+      ## slow for it gets another round with twice the time (`renewalRound`): on
+      ## a Windows CI runner a first call took 13.5 s.
+    LongestValidityMs = 120_000
+      ## The last round's. Half of it stays below logosctl's deadline (65 s),
+      ## which must outlast what is left of the decision for the second call to
+      ## renew it (G348 R5).
     MeterInstance = "meter-1"
     VaultInstance = "vault-1"
     HopId = "3c4d5e6f-7a8b-4c9d-9e0f-1a2b3c4d5e6f"
@@ -882,19 +889,17 @@ when defined(posix) or defined(windows):
 
   proc routeFromA(p: Pair): RouteSeen =
     ## The route to `meter_module` that A's `lcn_call` made last: of the ready ones
-    ## that B's `route ls` shows, the one that ends last. A first call that was tried
-    ## again (`callNodeB`) leaves the route of the failed try until its decision ends.
-    let (code, j, raw) =
-      ctlJson(p.sB, p.base, "route", "ls", "--module", "meter_module")
+    ## that B's `route ls` shows, the one that ends last; an empty one when none is
+    ## ready, or when B does not answer. A first call that was tried again
+    ## (`callNodeB`) leaves the route of the failed try until its decision ends.
+    let (_, j, raw) = ctlJson(p.sB, p.base, "route", "ls", "--module", "meter_module")
     checkpoint raw
-    check code == 0
     for r in j{"result", "routes"}.getElems:
       let ends = r{"expires_at"}.getBiggestInt
       if r{"state"}.getStr == "ready" and ends > result.expiresAt:
         result = RouteSeen(
           route: r{"route"}.getStr, decision: $r{"decision_id"}, expiresAt: ends
         )
-    check result.route.len > 0
 
   proc sessionLines(b: Child, route, what: string): int =
     ## How often B's log says `what` ("admitted" or "ended") of a remote session of
@@ -902,6 +907,106 @@ when defined(posix) or defined(windows):
     for line in b.errText.splitLines:
       if "remote session rs-" in line and " of route " & route & " " & what in line:
         inc result
+
+  proc lapsed(b: Child, amiss: bool): string =
+    ## What to say when an execution authorization of B's own ran out, or "". B renews it
+    ## in the last third of its validity, and its Capability Authority answers only
+    ## between two writes of its audit log, which wait for the disk. The provider stops
+    ## with it, and the routes to that provider end. logosd prints that up to a second
+    ## later, when the provider may be back already: after a step that went `amiss`, the
+    ## line has 5 s to come.
+    const Line = "the execution authorization of "
+    let until = nowWallMs() + (if amiss: 5_000 else: 0)
+    while true:
+      for line in b.errText.splitLines:
+        if Line in line and line.endsWith("authority-expired"):
+          return "B did not renew it in time: " & line[line.find(Line) .. ^1]
+      if nowWallMs() >= until:
+        return
+      sleep(100)
+
+  proc renewalRound(p: Pair, b: Child, validityMs: int, route: var string): string =
+    ## Three calls from A to B, whose decision on `route` lasts `validityMs`: the first
+    ## establishes the route, the second renews it before the decision ends, the third
+    ## comes after that end.
+    ##
+    ## [IMPL] Each step counts only when it was done before the decision it relies on
+    ## ended. One that was not proves nothing: the round ends there, unchecked, and the
+    ## text says which step it was. Such a decision was made after the step's start, so
+    ## it ends `validityMs` after that at the earliest. The same holds when B was too slow
+    ## to renew an authorization of its own (`lapsed`). In a step that came in time, a
+    ## call that fails or a route that is not the first one is a fault, however slow the
+    ## machine.
+    # 1. The first call succeeds over Mutual Enrollment PQ TLS 1.3.
+    let started = nowWallMs()
+    let (c1, j1, r1) = p.callNodeB(11, "first call --node b (renewal)")
+    let first = p.routeFromA()
+    let openMs = nowWallMs() - started
+    if (c1 != 0 or first.route.len == 0) and openMs >= validityMs:
+      return "the first call and the look at its route took " & $openMs & " ms"
+    let lapse1 = b.lapsed(amiss = c1 != 0 or first.route.len == 0)
+    if lapse1.len > 0:
+      return lapse1
+    checkpoint r1
+    if c1 != 0:
+      checkpoint b.errText # why B refused or ended it
+    check c1 == 0
+    check j1{"result", "label"}.getStr == "ch11"
+    check first.route.len > 0
+    route = first.route
+    if route.len == 0:
+      return # in time, and there is nothing to renew
+
+    # 2. A call in the middle of B's decision renews the route: logosctl's deadline
+    #    (65 s) outlasts what is left of the decision (G348 R5). The successor ends half
+    #    a validity later, which is the room the third call has.
+    sleep(int(max(first.expiresAt - validityMs div 2 - nowWallMs(), 0)))
+    let second = nowWallMs()
+    let (c2, j2, r2) =
+      ctlJson(p.sA, p.base, "call", "meter_module", "read", "channel=12", "--node", "b")
+    if nowWallMs() >= first.expiresAt:
+      return
+        "the second call ended " & $(nowWallMs() - first.expiresAt) &
+        " ms after the first decision"
+    let renewed = p.routeFromA()
+    if renewed.route.len == 0 and nowWallMs() - second >= validityMs:
+      return "the look at the renewed route came after its end"
+    let lapse2 = b.lapsed(
+      amiss =
+        c2 != 0 or renewed.route != first.route or renewed.expiresAt <= first.expiresAt
+    )
+    if lapse2.len > 0:
+      return lapse2
+    checkpoint r2
+    check c2 == 0
+    check j2{"result", "label"}.getStr == "ch12"
+    check renewed.route == first.route
+    check renewed.decision != first.decision
+    check renewed.expiresAt > first.expiresAt
+    if renewed.expiresAt <= first.expiresAt:
+      return # in time, and not renewed
+
+    # 3. Past the end of the first decision, and so of the session as first opened.
+    sleep(int(max(first.expiresAt + 200 - nowWallMs(), 0)))
+    let third = nowWallMs()
+    let (c3, j3, r3) =
+      ctlJson(p.sA, p.base, "call", "meter_module", "read", "channel=5", "--node", "b")
+    let ended = b.sessionLines(first.route, "ended")
+    if nowWallMs() >= renewed.expiresAt:
+      return
+        "the third call ended " & $(nowWallMs() - renewed.expiresAt) &
+        " ms after the second decision"
+    let last = p.routeFromA()
+    if last.route.len == 0 and nowWallMs() - third >= validityMs:
+      return "the look at the route after the third call came after its end"
+    let lapse3 = b.lapsed(amiss = c3 != 0 or last.route != first.route or ended != 0)
+    if lapse3.len > 0:
+      return lapse3
+    checkpoint r3
+    check c3 == 0
+    check j3{"result", "label"}.getStr == "ch5"
+    check last.route == first.route
+    check ended == 0
 
   suite "remote.e2e: two logosd sessions, lcn_call --node, rc op, hops, crash recovery, payload path":
     teardown:
@@ -1340,64 +1445,47 @@ when defined(posix) or defined(windows):
       var p = buildPair(withVault = false, withHop = false)
       defer:
         cleanupPair(p)
-      # B's decision lasts `ValidityMs`. A's `remote_use_scope` decision lasts a third more,
+      # B's decision lasts `validityMs`. A's `remote_use_scope` decision lasts a third more,
       # so it is B's that ends first. A call before that end renews the route over its live
       # session (SessionRenewal), and a call after it still goes over the same session.
-      block tunePolicy:
+      proc tunePolicy(validityMs: int) =
         var (curA, _) = readDaemonConfig(p.sA).expect("dc A")
         curA.policy.arm_Capability_authority.remote_use_decision_ttl_ms =
-          Opt.some(uint64(ValidityMs * 4 div 3))
+          Opt.some(uint64(validityMs * 4 div 3))
         let setA = p.base / "set-a-renew.cbor"
         writeFile(setA, textOf(curA.encode.expect("enc A")))
         check ctl(p.sA, p.base, "daemon", "config", "set", "@" & setA).code == 0
 
         var (curB, _) = readDaemonConfig(p.sB).expect("dc B")
         curB.policy.arm_Capability_authority.decision_validity_ms =
-          Opt.some(uint64(ValidityMs))
+          Opt.some(uint64(validityMs))
         let setB = p.base / "set-b-renew.cbor"
         writeFile(setB, textOf(curB.encode.expect("enc B")))
         check ctl(p.sB, p.base, "daemon", "config", "set", "@" & setB).code == 0
 
-      let dB = startLogosd(p.sB, p.base, "logosd-b-renew")
-      let dA = startLogosd(p.sA, p.base, "logosd-a-renew")
-      check waitReady(p.sB, p.base, dB)
-      check waitReady(p.sA, p.base, dA)
-      check waitProvidersReady(p.sB, p.base, @[MeterInstance]).isOk
-
-      # 1. First call succeeds over Mutual Enrollment PQ TLS 1.3.
-      let (c1, j1, r1) = p.callNodeB(11, "first call --node b (renewal)")
-      checkpoint r1
-      if c1 != 0:
-        checkpoint dB.errText # why B refused or ended it
-      check c1 == 0
-      check j1{"result", "label"}.getStr == "ch11"
-
-      # 2. A call in the middle of B's decision renews the route: logosctl's deadline
-      #    (65 s) outlasts what is left of the decision (G348 R5), 40 s at most here. The
-      #    successor ends half a validity later, which is the room the third call has.
-      let first = p.routeFromA()
-      sleep(int(max(first.expiresAt - ValidityMs div 2 - nowWallMs(), 0)))
-      let (c2, j2, r2) = ctlJson(
-        p.sA, p.base, "call", "meter_module", "read", "channel=12", "--node", "b"
-      )
-      checkpoint r2
-      check c2 == 0
-      check j2{"result", "label"}.getStr == "ch12"
-      let renewed = p.routeFromA()
-      check renewed.route == first.route
-      check renewed.decision != first.decision
-      check renewed.expiresAt > first.expiresAt
-
-      # 3. Past the end of the first decision, and so of the session as first opened.
-      sleep(int(max(first.expiresAt + 200 - nowWallMs(), 0)))
-      let (c3, j3, r3) = ctlJson(
-        p.sA, p.base, "call", "meter_module", "read", "channel=5", "--node", "b"
-      )
-      checkpoint r3
-      check c3 == 0
-      check j3{"result", "label"}.getStr == "ch5"
-      check p.routeFromA().route == first.route
-      check dB.sessionLines(first.route, "ended") == 0
+      # Steps 1 to 3, with two fresh daemons and twice the time after a round for which
+      # the machine was too slow.
+      var dA, dB: Child
+      var route: string
+      var validityMs = ValidityMs
+      while true:
+        tunePolicy(validityMs)
+        dB = startLogosd(p.sB, p.base, "logosd-b-renew-" & $validityMs)
+        dA = startLogosd(p.sA, p.base, "logosd-a-renew-" & $validityMs)
+        check waitReady(p.sB, p.base, dB)
+        check waitReady(p.sA, p.base, dA)
+        check waitProvidersReady(p.sB, p.base, @[MeterInstance]).isOk
+        let late = p.renewalRound(dB, validityMs, route)
+        if late.len == 0:
+          break
+        echo "  renewal case, decisions of ", validityMs, " ms: too slow, ", late
+        if validityMs >= LongestValidityMs:
+          checkpoint dB.errText
+          fail()
+          break
+        check stopChild(dA, StopMs) == 0
+        check stopChild(dB, StopMs) == 0
+        validityMs = min(validityMs * 2, LongestValidityMs)
 
       # 4. Live remote trust update (`reload-remote-trust` -> `runtimeUpdateRemoteTrust`):
       #    revoke A on running B without restarting B; A's next call must fail.
@@ -1417,12 +1505,12 @@ when defined(posix) or defined(windows):
       # The revocation ends A's session. It was the route's only one: all three calls went
       # over it, the third past the end it was opened with, so it was renewed while live.
       let until = getMonoTime() + initDuration(seconds = Patience)
-      while first.route.len > 0 and dB.sessionLines(first.route, "ended") == 0 and
+      while route.len > 0 and dB.sessionLines(route, "ended") == 0 and
           getMonoTime() < until:
         sleep(20)
       checkpoint dB.errText
-      check dB.sessionLines(first.route, "ended") == 1
-      check dB.sessionLines(first.route, "admitted") == 1
+      check dB.sessionLines(route, "ended") == 1
+      check dB.sessionLines(route, "admitted") == 1
       let (c4, j4, r4) = ctlJson(
         p.sA, p.base, "call", "meter_module", "read", "channel=3", "--node", "b"
       )
