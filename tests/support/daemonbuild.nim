@@ -23,7 +23,7 @@ when defined(posix):
 elif defined(windows):
   import ../../logos_daemon/winutil
 
-var builtD, builtCtl, builtHolder, builtHookedHolder: string
+var builtD, builtCtl, linkedCtl, builtHolder, builtHookedHolder: string
 
 proc logosdProgram*(): string =
   if builtD.len > 0:
@@ -55,16 +55,40 @@ proc linkLogosd(ctl: string): string =
     moveFile(fresh, dst)
   ctl
 
-proc logosctlProgram*(): string =
-  if builtCtl.len > 0:
-    return builtCtl
+# [IMPL] On Windows logosctl keeps no stack trace, whose bookkeeping at every call goes
+# through MinGW's emulated thread-local storage there: a start, most of which is reading
+# the contracts, takes 0.6 s without it and 2.3 s with it, and a suite makes hundreds.
+# Assertions and run-time checks are as in the other builds.
+const LogosctlSwitches: seq[string] =
+  when defined(windows):
+    @["--stackTrace:off", "--lineTrace:off"]
+  else:
+    @[]
+
+proc givenLogosctl(): string =
+  ## The prebuilt one `LCN_LOGOSCTL` names, or "".
   let given = getEnv("LCN_LOGOSCTL")
-  builtCtl =
-    if given.len > 0 and fileExists(given):
-      absolutePath(given)
-    else:
-      linkLogosd(buildChild("logosctl.nim", "logosctl", "logosctl"))
+  if given.len > 0 and fileExists(given):
+    absolutePath(given)
+  else:
+    ""
+
+proc logosctlAlone*(): string =
+  ## [IMPL] logosctl for a suite that has no use for a logosd: building one only to put
+  ## it beside logosctl was over a quarter of test_ctl_options' time under refc.
+  if builtCtl.len == 0:
+    builtCtl = givenLogosctl()
+    if builtCtl.len == 0:
+      builtCtl =
+        buildChild("logosctl.nim", "logosctl", "logosctl", extra = LogosctlSwitches)
   builtCtl
+
+proc logosctlProgram*(): string =
+  if linkedCtl.len == 0:
+    linkedCtl = logosctlAlone()
+    if givenLogosctl().len == 0:
+      linkedCtl = linkLogosd(linkedCtl)
+  linkedCtl
 
 proc keyholderProgram*(): string =
   ## [G410, Tier 5 step 5-7a-1] `logos_keyholder`, a program logosd starts:

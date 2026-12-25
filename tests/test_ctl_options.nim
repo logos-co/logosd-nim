@@ -56,7 +56,7 @@ proc run(w: World, args: varargs[string]): Ran =
       full.add(at & w / name)
     else:
       full.add(a)
-  runOnce(logosctlProgram(), full, w.dir, timeoutMs = 120_000)
+  runOnce(logosctlAlone(), full, w.dir, timeoutMs = 120_000)
 
 proc said(r: Ran): string =
   r.stdout & r.stderr
@@ -1045,7 +1045,7 @@ suite "ctl_options.files: a session's file is under its lock, and no file is los
 
   test "[G1389] a target in a session's directory needs that session's lock":
     let dir = w / "held"
-    let r = runOnce(logosctlProgram(), ["--session-dir", dir, "init"], w.dir)
+    let r = runOnce(logosctlAlone(), ["--session-dir", dir, "init"], w.dir)
     check r.code == 0
     let config = dir / "daemon-config.cbor"
     let before = bytesOf(config)
@@ -1592,7 +1592,7 @@ suite "ctl_options.daemon_config: a merge says what it leaves out, a check what 
       let remote = pkg / "libexec" / "logos-core" / "logos_remote"
       for d in [ctl.parentDir, pkg / "bin", host.parentDir]:
         createDir(d)
-      copyFileWithPermissions(logosctlProgram(), ctl)
+      copyFileWithPermissions(logosctlAlone(), ctl)
       for program in [pkg / "bin" / "logosd", host, remote]:
         writeFile(program, "")
         check chmod(cstring(program), 0o755) == 0
