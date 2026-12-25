@@ -3,12 +3,15 @@
 ## contract defines and nothing more, so an interface needs a route of its own and
 ## the rules for it. A missing one shows late: a caller gets a refusal, which the
 ## Runtime explains in its log in some cases only, and an event that its provider
-## may not publish reaches nobody. `daemon config check`, `daemon config set` and
-## logosd's start name such rules before that.
+## may not publish reaches nobody. A deny rule there does not stop the interface
+## either. `daemon config check`, `daemon config set` and logosd's start name such
+## rules before that; a command that changes a rule names what the change leaves so.
+##
+## Only roots are known here: neither the names nor whether an interface has events.
 
 {.push raises: [].}
 
-import std/[strutils, tables]
+import std/[sequtils, strutils, tables]
 import results
 import logos_sdk_common/cbor
 import logos_sdk_common/contracts/generated/lcn_storage_fetch_root
@@ -19,13 +22,30 @@ type
     module: string
     interfaces: seq[seq[byte]]
 
+  Who = object ## A rule's subject, or an issue rule's targets.
+    bytes: seq[byte]
+    local: bool ## whether it matches instances of this Runtime
+
   Asked = object ## One provider-access scope of the operator's rules.
     rule: int
     kind: LcnApRuleKind
-    who: seq[byte] ## the rule's subject and, of an issue rule, its targets
+    subject: Who
+    targets: Who ## of an issue rule
     root: seq[byte]
     actions: seq[string]
     open: seq[string] ## of `actions`, those that name no method or event
+
+  Note = object
+    rule: int
+    bytes: seq[byte] ## the rule itself, since its place changes with others
+    text: string
+
+const
+  Everybody = [0xA0'u8] ## `{}`: every instance of this Runtime (G47)
+  Call = "call"
+  Subscribe = "subscribe-event"
+  Publish = "publish-event"
+  Route = "establish-route"
 
 func hexOf(root: openArray[byte]): string =
   for b in root:
@@ -67,18 +87,35 @@ proc implementing(dc: LcnDaemonConfig): Table[seq[byte], Implementing] =
   for d in dc.declarations.get(@[]):
     result.add(d.module, d.primary_contract, d.implements, d.extends)
 
+proc whoOf(s: LcnApSubject): Who =
+  Who(
+    bytes: encodeCbor(s.toCbor), local: s.runtimes.isNone and not s.admission.get(false)
+  )
+
+func covers(w, other: Who): bool =
+  ## Whether a rule for `w` is one for `other` too: the same words, or everybody.
+  w.bytes == other.bytes or (w.bytes == Everybody and other.local)
+
 proc asked(rules: openArray[LcnApRule]): seq[Asked] =
-  ## The scopes that allow a contract, or its grant, to somebody.
+  ## The scopes that allow a contract, or its grant, to somebody, or deny it.
   for i, r in rules:
-    var who: seq[byte]
+    var subject, targets: Who
     var scopes: seq[LcnApScope]
     case r.kind
     of LcnApRuleKind.lcn_Ap_allow:
-      who = encodeCbor(r.arm_lcn_Ap_allow.subject.toCbor)
+      subject = whoOf(r.arm_lcn_Ap_allow.subject)
       scopes = r.arm_lcn_Ap_allow.scopes
+    of LcnApRuleKind.lcn_Ap_deny:
+      subject = whoOf(r.arm_lcn_Ap_deny.subject)
+      scopes = r.arm_lcn_Ap_deny.scopes
     of LcnApRuleKind.lcn_Ap_issue:
       let x = r.arm_lcn_Ap_issue
-      who = encodeCbor(cborArray(x.subject.toCbor, x.targets.toCbor))
+      subject = whoOf(x.subject)
+      targets =
+        if x.targets.kind == LcnApTargetKind.lcn_Ap_subject:
+          whoOf(x.targets.arm_lcn_Ap_subject)
+        else:
+          Who(bytes: encodeCbor(x.targets.toCbor), local: true)
       scopes = x.scopes
     else:
       continue
@@ -91,38 +128,80 @@ proc asked(rules: openArray[LcnApRule]): seq[Asked] =
       var a = Asked(
         rule: i,
         kind: r.kind,
-        who: who,
+        subject: subject,
+        targets: targets,
         root: p.contract.arm_logos_Schema_commitment.schema_root,
       )
       let access = p.access.get(LcnApAccess())
       for x in p.actions:
         let open =
           case x.kind
-          of LcnApActionKind.Call: access.methods.isNone
-          of LcnApActionKind.Publish_event: access.publish_events.isNone
-          of LcnApActionKind.Subscribe_event: access.subscribe_events.isNone
-          else: false
+          of LcnApActionKind.Call:
+            access.methods.isNone
+          of LcnApActionKind.Publish_event:
+            access.publish_events.isNone
+          of LcnApActionKind.Subscribe_event:
+            access.subscribe_events.isNone
+          of LcnApActionKind.Establish_route:
+            # In an allow it opens nothing alone; a deny of it ends every use.
+            r.kind == LcnApRuleKind.lcn_Ap_deny and access.methods.isNone and
+              access.publish_events.isNone and access.subscribe_events.isNone
+          else:
+            false
         a.actions.add(nameOf(x.kind))
         if open:
           a.open.add(nameOf(x.kind))
       result.add(a)
 
-func gives(all: openArray[Asked], a: Asked, root: seq[byte], action: string): bool =
-  ## Whether the same subject has a scope for `action` on `root` too.
+func has(
+    all: openArray[Asked],
+    a: Asked,
+    kind: LcnApRuleKind,
+    root: seq[byte],
+    action: string,
+): bool =
+  ## Whether a rule of `kind` names `action` on `root` for whom `a` is.
   for x in all:
-    if x.kind == a.kind and x.who == a.who and x.root == root and action in x.actions:
+    if x.kind == kind and x.subject.covers(a.subject) and x.targets.covers(a.targets) and
+        x.root == root and action in x.actions:
       return true
 
-proc interfaceNotes*(dc: LcnDaemonConfig): seq[string] =
-  ## One line for each scope that gives a contract of a module with interfaces and
-  ## names no method or event, while its subject has no scope for the same on one of
-  ## the interfaces; a scope that lists names was written for those names. And one
-  ## line for a module that publishes the events of its own contract alone, while a
-  ## rule lets somebody subscribe to those of an interface it implements.
+func denied(all: openArray[Asked], a: Asked, root: seq[byte]): bool =
+  for x in [Call, Subscribe, Route]:
+    if all.has(a, LcnApRuleKind.lcn_Ap_deny, root, x):
+      return true
+
+func answered(all: openArray[Asked], a: Asked, root: seq[byte]): bool =
+  ## Whether the operator has written a rule for the interface `root` too, for whom
+  ## `a` is: to use it, or against that. One that calls or subscribes there and has
+  ## the route counts whole. An interface without an event has no subscribe-event,
+  ## and that cannot be seen here.
+  if a.kind == LcnApRuleKind.lcn_Ap_deny:
+    return all.denied(a, root)
+  let used = all.has(a, a.kind, root, Call) or all.has(a, a.kind, root, Subscribe)
+  let routed = all.has(a, a.kind, root, Route) or not all.has(a, a.kind, a.root, Route)
+  (used and routed) or (a.kind == LcnApRuleKind.lcn_Ap_allow and all.denied(a, root))
+
+func subscribed(all: openArray[Asked], root: seq[byte]): bool =
+  ## Whether a rule lets somebody subscribe to the contract's events.
+  for x in all:
+    if x.kind != LcnApRuleKind.lcn_Ap_deny and x.root == root and Subscribe in x.actions:
+      return true
+
+func uncovered(all: openArray[Asked], a: Asked, root: seq[byte], action: string): bool =
+  ## Whether `action`, open on the module's own contract, has no rule for the
+  ## interface `root` beside it, and the operator should know.
+  if action != Publish:
+    return not all.answered(a, root)
+  (a.kind == LcnApRuleKind.lcn_Ap_deny or all.subscribed(root)) and
+    not all.has(a, a.kind, root, Publish)
+
+proc notesOf(dc: LcnDaemonConfig): seq[Note] =
   if dc.policy.kind != LcnDcPolicyKind.Capability_authority:
     return
+  let rules = dc.policy.arm_Capability_authority.rules
   let modules = implementing(dc)
-  let all = asked(dc.policy.arm_Capability_authority.rules)
+  let all = asked(rules)
   for a in all:
     if a.root notin modules:
       continue
@@ -132,14 +211,7 @@ proc interfaceNotes*(dc: LcnDaemonConfig): seq[string] =
     for i in m.interfaces:
       var here = false
       for x in a.open:
-        if x == nameOf(LcnApActionKind.Publish_event):
-          var wanted = false
-          for y in all:
-            if y.root == i and nameOf(LcnApActionKind.Subscribe_event) in y.actions:
-              wanted = true
-          if not wanted:
-            continue
-        if not all.gives(a, i, x):
+        if all.uncovered(a, i, x):
           here = true
           if x notin actions:
             actions.add(x)
@@ -147,14 +219,43 @@ proc interfaceNotes*(dc: LcnDaemonConfig): seq[string] =
         missing.add(shown(i))
     if missing.len == 0:
       continue
-    let line =
-      "policy.rules[" & $a.rule & "] " & (
-        if a.kind == LcnApRuleKind.lcn_Ap_issue: "lets grants be issued for "
-        else: "allows "
-      ) & actions.join(", ") & " on a contract of " & m.module &
-      ", which does not cover the interface" & (if missing.len > 1: "s" else: "") & " " &
-      missing.join(", ") & ": an interface needs a scope of its own"
-    if line notin result:
-      result.add(line)
+    let (does, reach, needs) =
+      case a.kind
+      of LcnApRuleKind.lcn_Ap_deny:
+        ("denies ", "hold for", "a deny")
+      of LcnApRuleKind.lcn_Ap_issue:
+        ("lets grants be issued for ", "cover", "a scope")
+      else:
+        ("allows ", "cover", "a scope")
+    let note = Note(
+      rule: a.rule,
+      bytes: encodeCbor(rules[a.rule].toCbor),
+      text:
+        does & actions.join(", ") & " on a contract of " & m.module & ", which does not " &
+        reach & " the interface" & (if missing.len > 1: "s" else: "") & " " &
+        missing.join(", ") & ": an interface needs " & needs & " of its own",
+    )
+    if note notin result:
+      result.add(note)
+
+func line(n: Note): string =
+  "policy.rules[" & $n.rule & "] " & n.text
+
+proc interfaceNotes*(dc: LcnDaemonConfig): seq[string] =
+  ## One line for each scope on a contract of a module with interfaces that names no
+  ## method or event and leaves out one of them: an allow or issue rule whose subject
+  ## has no rule for that interface, and a deny rule whose subject has no deny there.
+  ## A scope that lists names was written for those names. And one line for a module
+  ## that publishes the events of its own contract alone, while a rule lets somebody
+  ## subscribe to those of an interface it implements.
+  for n in notesOf(dc):
+    result.add(n.line)
+
+proc newInterfaceNotes*(was, dc: LcnDaemonConfig): seq[string] =
+  ## Of `interfaceNotes`, what the change of `was` to `dc` brought.
+  let before = notesOf(was).mapIt((it.bytes, it.text))
+  for n in notesOf(dc):
+    if (n.bytes, n.text) notin before:
+      result.add(n.line)
 
 {.pop.}

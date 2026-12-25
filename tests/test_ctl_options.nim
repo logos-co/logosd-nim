@@ -1367,6 +1367,50 @@ suite "ctl_options.daemon_config: a merge says what it leaves out, a check what 
       check r.code == 0
       check parseJson(r.stdout)["result"]["notes"] == %*[want]
 
+  test "[IMPL-DECISION G1425] a command that changes a rule names what the change leaves uncovered, and no more":
+    let dc = w.config("dc.cbor", "extra")
+    let iface = w.root("iface.cddl")
+    dc.edit(
+      proc(dc: var LcnDaemonConfig) =
+        dc.modules.get[0].implements =
+          Opt.some(@[SchemaCommitment(schema_root: hex.fromHex(iface).expect("hex"))])
+    )
+    proc rule(who, root: string): string =
+      """{"kind": "allow", "subject": {"instances": [""" & "\"" & who & "\"" &
+        """]}, "scopes": [{"kind": "provider-access", "contract": """ & commitment(root) &
+        """, "actions": ["call"]}]}"""
+
+    proc change(command, text: string): (JsonNode, seq[string]) =
+      writeFile(w / "rule.diag", text)
+      let r = w.ok("policy", command, "--file", dc, "@rule.diag")
+      (r, r{"notes"}.getElems.mapIt(it.getStr))
+
+    let own = w.root("acme_mod.lcnbd")
+    let want =
+      " allows call on a contract of acme_mod, which does not cover the interface " &
+      iface & ": an interface needs a scope of its own"
+    let (_, first) = change("add-rule", rule("ui", own))
+    check first == @["policy.rules[0]" & want]
+    # The second rule has a note of its own; the first one's is not said again.
+    let (_, second) = change("add-rule", rule("cron", own))
+    check second.len == 1 and second[^1].endsWith(want)
+    let (_, third) = change("add-rule", rule("ui", iface))
+    check third.len == 0
+    # Without the interface's rule the first is named again.
+    let (_, fourth) = change("remove-rule", rule("ui", iface))
+    check fourth.len == 1 and fourth[^1].endsWith(want)
+    let (_, fifth) = change("remove-rule", rule("cron", own))
+    check fifth.len == 0
+    # A module that comes after its rule, by a `daemon config` command.
+    let late = w.config("late.cbor")
+    late.addRule(rule("ui", own))
+    let added = w.ok(
+      @["daemon", "config", "add-module", "--file", late, "--instance", "acme"] &
+        @["--module", "acme_mod", "--lib", w / "libacme_mod.so"] &
+        @["--contract", "@acme_mod.lcnbd", "--implements", iface]
+    )
+    check added["notes"].getElems.countIt(it.getStr == "policy.rules[0]" & want) == 1
+
   when defined(posix): # Windows gets an archive, which has every program in one place
     test "[G1396] without a daemon, the Module Host is the one of the logosd that would start":
       # As the Nix packages lie: beside logosctl only a link to logosd, whose own

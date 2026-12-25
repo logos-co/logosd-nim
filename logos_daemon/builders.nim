@@ -31,8 +31,8 @@ from logos_core/runtime/host_config import parseHostConfig
 from logos_core/transport/tls/mldsa65 import certificateSpki
 import
   ./[
-    compose, config, ctlhelpers, daemon_config_types, remotetrust, scopenotes, session,
-    sessioninit, trustfile,
+    compose, config, ctlhelpers, daemon_config_types, interfacenotes, remotetrust,
+    scopenotes, session, sessioninit, trustfile,
   ]
 
 when defined(posix):
@@ -155,6 +155,8 @@ type
     rulesCbor*: seq[byte]
     ruleCount*: int
     joined*: Opt[CborValue] ## the rule a merge put the new scopes in, as it is now
+    notes*: seq[string]
+      ## [G1425] of a daemon-config: the interfaces a change leaves without a rule
 
   BuiltTrustRecord* = object
     record*: Enrollment
@@ -2298,7 +2300,9 @@ proc editRules(path: string, edit: RuleEdit): Result[PolicyFileInfo, string] =
     info.decisionValidityMs = pol.decision_validity_ms
     info.remoteUseDecisionTtlMs = pol.remote_use_decision_ttl_ms
   of pfkDaemonConfig:
+    let was = dc
     dc.policy.arm_Capability_authority.rules = rules
+    info.notes = newInterfaceNotes(was, dc)
     let bytes = ?dc.encode
     discard ?validateDaemonConfigStandalone(bytes)
     ?writeAtomicFile(path, bytes)

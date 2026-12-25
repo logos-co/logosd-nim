@@ -973,16 +973,38 @@ also implement interfaces, contracts that several modules share, such as `lcn.st
   actions and provider. `logosctl describe MODULE` prints the roots.
 - **For an interface's events** the provider also needs `publish-event` on the interface's root. Without it
   nothing is delivered, and nobody gets an error.
-- **A deny rule on an interface** holds whichever contract a caller names. Before version 0.7.0 a route to the
-  module's own contract carried its interfaces too, decided by the rules on the module's own contract alone.
+- **A deny rule on an interface** holds whichever contract a caller names. **One on the module's own contract does
+  not stop the interface**, also when it lists the interface's method. Before version 0.7.0 it was the other way
+  round: a route to the module's own contract carried its interfaces too, decided by the rules on that contract
+  alone. So whoever denied something of an interface that way must deny it on the interface's root as well, before
+  a scope there allows it.
 - **After an update** a rule from before loads as it did, and a call of an interface's method under it is
   refused. `logosctl daemon config check` and `daemon config set` name such rules in a note (`notes` in JSON),
   and logosd logs the same at its start as `interface-rules:`. For example: `policy.rules[3] allows call,
   subscribe-event on a contract of storage_module, which does not cover the interfaces ROOT, ROOT: an interface
-  needs a scope of its own`. `N` in `policy.rules[N]` counts the rules of the daemon-config file from 0.
-- **What the note goes by.** It is about modules whose `modules` or `declarations` entry states `implements`,
-  and about scopes that list no method or event. A subject that already has the same action on the interface
-  gets no note. `publish-event` is named only when a rule lets somebody subscribe to that interface.
+  needs a scope of its own`; or `policy.rules[4] denies call on a contract of storage_module, which does not hold
+  for the interface ROOT: an interface needs a deny of its own`. `N` in `policy.rules[N]` counts the rules of the
+  daemon-config file from 0.
+- **Commands that change the file** (`policy add-rule|remove-rule --file` on a daemon-config, and the `daemon config`
+  commands for the runtime, a module or a group) print the notes that their change brings. A change of the live
+  policy prints none.
+
+**What the notes go by.** They are about modules whose `modules` or `declarations` entry states `implements`.
+
+- **Lists are not looked at.** The configuration has a contract's root and not its names, so a scope that lists
+  methods or events gets no note, even where a name in it is an interface's. Such a name allows nothing there and
+  denies nothing. `logosctl schema roots FILE.lcnbd` prints each contract's methods and events with their roots.
+- **An allow or issue rule** gets no note for an interface where its subject also has `call` or `subscribe-event`,
+  with `establish-route` if it has that on the module's own contract. Such a rule was written for the interface,
+  which may have no events. So nothing is said of a subject that has `call` alone there and got the interface's
+  events before. A deny of the interface for the same subject ends an allow rule's note too.
+- **A deny rule** gets no note for an interface where its subject also has a deny of `call`, `subscribe-event` or
+  `establish-route`.
+- **`publish-event`** is compared by itself, and in an allow or issue rule only when a rule lets somebody subscribe
+  to that interface.
+- **Subjects** are compared as they are written, and a rule for everybody (`{}`) counts for each subject of this
+  Runtime. Two rules for two instances do not count for one rule that names both: it keeps its note.
+- **`providers`** is not compared: a scope on the interface for one provider counts for the others too.
 
 **A stored rule that the authority refuses** stops the start. The Capability Authority's loader refuses
 rules that would not do what they say, for example a deny pattern that lists a Runtime Control method and an

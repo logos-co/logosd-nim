@@ -716,6 +716,9 @@ suite "operator rules: a rule on a module's own contract does not cover its inte
     Subscribe = "subscribe-event"
     Publish = "publish-event"
     Discover = "discover"
+    Route = "establish-route"
+    Used = [Call, Route, "renew-route", Subscribe]
+    Called = [Call, Route, "renew-route"]
     Ui = """{"instances": ["ui"]}"""
     Cron = """{"instances": ["cron"]}"""
     Cli = """{"instances": ["lcn_call"]}"""
@@ -757,6 +760,11 @@ suite "operator rules: a rule on a module's own contract does not cover its inte
       (if interfaces.len > 1: "s " else: " ") & interfaces.mapIt(text(it)).join(", ") &
       ": an interface needs a scope of its own"
 
+  func saidOfDeny(rule: int, what: string, interfaces: varargs[byte]): string =
+    said(rule, what, interfaces).multiReplace(
+      {"does not cover": "does not hold for", "needs a scope": "needs a deny"}
+    )
+
   test "what a rule leaves open on the module's own contract is said once for each interface without it":
     let m = module(Metrics, Links)
     check m.notes(allow(Ui, scope(Own, [Discover, Call, Subscribe]))) ==
@@ -784,14 +792,84 @@ suite "operator rules: a rule on a module's own contract does not cover its inte
     check (toHex(LcnStorageFetchRoot).toLowerAscii & " (lcn.storage_fetch): ") in
       known.notes(allow(Ui, scope(Own, [Call])))[0]
 
-  test "nothing is said of a rule that names its methods, a deny, discover alone, or a module without an interface":
+  test "a route with calls or subscriptions on the interface was written for it, so nothing more is asked":
+    # What lcn-node writes for `lcn_call`: `lcn.metrics_source` has no event, so its
+    # scope has no subscribe-event.
+    let m = module(Metrics)
+    check m.notes(
+      allow(
+        Cli,
+        scope(Own, [Discover]),
+        scope(Own, Used),
+        scope(Metrics, [Discover]),
+        scope(Metrics, Called),
+      )
+    ).len == 0
+    check m.notes(allow(Ui, scope(Own, Used)), allow(Ui, scope(Metrics, Called))).len ==
+      0
+    check m.notes(allow(Ui, scope(Own, Used), scope(Metrics, [Route, Subscribe]))).len ==
+      0
+    # Less is no use of the interface: its route is missing, or what the route is for.
+    for some in [@[Discover], @[Route], @[Call], @[Subscribe, Discover]]:
+      check m.notes(allow(Ui, scope(Own, Used), scope(Metrics, some))) ==
+        @[said(0, "allows call, subscribe-event", Metrics)]
+    # A deny on the interface is an answer too.
+    check m.notes(allow(Ui, scope(Own, Used)), deny(Ui, scope(Metrics, [Call]))).len == 0
+
+  test "a rule for everybody covers a subject of this Runtime, and no other":
+    let m = module(Metrics)
+    check m.notes(allow(Ui, scope(Own, Used)), allow(Any, scope(Metrics, Called))).len ==
+      0
+    check m.notes(allow(Any, scope(Own, Used)), allow(Ui, scope(Metrics, Called))) ==
+      @[said(0, "allows call, subscribe-event", Metrics)]
+    for remote in [
+      """{"runtimes": ["""" & Id & """"], "instances": ["ui"]}""",
+      """{"admission": true}""",
+    ]:
+      check m.notes(allow(remote, scope(Own, Used)), allow(Any, scope(Metrics, Called))) ==
+        @[said(0, "allows call, subscribe-event", Metrics)]
+    # An issue rule has two of them: who issues, and who gets the grant.
+    check m.notes(
+      issue(Cli, Ui, scope(Own, Used)), issue(Any, Any, scope(Metrics, Called))
+    ).len == 0
+    check m.notes(
+      issue(Cli, Any, scope(Own, Used)), issue(Any, Ui, scope(Metrics, Called))
+    ) == @[said(0, "lets grants be issued for call, subscribe-event", Metrics)]
+
+  test "a deny on the module's own contract is named until its subject has one on the interface":
+    let m = module(Metrics, Links)
+    check m.notes(deny(Ui, scope(Own, [Call]))) ==
+      @[saidOfDeny(0, "denies call", Metrics, Links)]
+    check m.notes(deny(Ui, scope(Earlier, [Route]))) ==
+      @[saidOfDeny(0, "denies establish-route", Metrics, Links)]
+    # An allow there is no deny, and another's deny is not this one's.
+    check m.notes(
+      deny(Ui, scope(Own, [Call]), scope(Links, [Call])),
+      allow(Ui, scope(Metrics, Called)),
+      deny(Cron, scope(Metrics, [Call])),
+    ) == @[saidOfDeny(0, "denies call", Metrics)]
+    for some in [@[Call], @[Route], @[Subscribe]]:
+      check m.notes(
+        deny(Ui, scope(Own, [Call, Subscribe]), scope(Links, some)),
+        deny(Any, scope(Metrics, some)),
+      ).len == 0
+    check m.notes(deny(Ui, scope(Own, [Call]), scope(Links, [Discover, Call]))) ==
+      @[saidOfDeny(0, "denies call", Metrics)]
+    # A provider's own events: action by action, as in an allow rule.
+    check module(Metrics).notes(
+      deny(Storage, scope(Own, [Publish]), scope(Metrics, [Call]))
+    ) == @[saidOfDeny(0, "denies publish-event", Metrics)]
+
+  test "nothing is said of a rule that names its methods, discover alone, or a module without an interface":
     let m = module(Metrics)
     check m.notes(allow(Ui, scope(Own, [Call], Named))).len == 0
     # The list is for the calls; the events stay open.
     check m.notes(allow(Ui, scope(Own, [Call, Subscribe], Named))) ==
       @[said(0, "allows subscribe-event", Metrics)]
-    check m.notes(deny(Ui, scope(Own, [Call]))).len == 0
+    # Nor of a deny that names them: it may be complete, and no name is known here.
+    check m.notes(deny(Ui, scope(Own, [Call, Route], Named))).len == 0
     check m.notes(allow(Ui, scope(Own, [Discover]))).len == 0
+    check m.notes(deny(Ui, scope(Own, [Discover]))).len == 0
     check module().notes(allow(Ui, scope(Own, [Call]))).len == 0
     check m.notes(allow(Ui, scope(7, [Call]))).len == 0
 
@@ -821,6 +899,7 @@ suite "operator rules: a rule on a module's own contract does not cover its inte
     let publishes = allow(Storage, scope(Own, [Publish]))
     check m.notes(publishes).len == 0
     check m.notes(publishes, allow(Ui, scope(Metrics, [Call]))).len == 0
+    check m.notes(publishes, deny(Ui, scope(Metrics, [Subscribe]))).len == 0
     let subscribed = allow(Ui, scope(Metrics, [Subscribe]))
     check m.notes(publishes, subscribed) == @[said(0, "allows publish-event", Metrics)]
     check m.notes(publishes, subscribed, allow(Storage, scope(Metrics, [Publish]))).len ==

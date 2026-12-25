@@ -84,8 +84,8 @@ when defined(posix) or defined(windows):
   import
     ./logos_daemon/[
       builders, compose, credential, ctlhelpers, ctloptions, ctlwire, evexport, evkey,
-      evstore, hostgroups, moduleinstall, packagepins, remoteexposure, remotetrust,
-      render, scopenotes, session, sessioninit, signsvc, trustfile,
+      evstore, hostgroups, interfacenotes, moduleinstall, packagepins, remoteexposure,
+      remotetrust, render, scopenotes, session, sessioninit, signsvc, trustfile,
     ]
   import ./logos_daemon/cli/[cli_types, daemonstart, launcher, startwait]
   from ./logos_daemon/config import longestExitMs
@@ -2411,15 +2411,18 @@ startup-only / offline-only settings (require logosd restart):
       for n in notes:
         result[1].add("\nnote: " & n)
 
-  proc ruleShown(rule: RuleTyped, merged = Opt.none(seq[byte])): (JsonNode, string) =
+  proc ruleShown(
+      rule: RuleTyped, merged = Opt.none(seq[byte]), more: seq[string] = @[]
+  ): (JsonNode, string) =
     ## [IMPL-DECISION G1387] The rule a command wrote, for its JSON result and as
-    ## text; `merged`: the rule it was joined to, as it is now.
+    ## text; `merged`: the rule it was joined to, as it is now; `more`: notes on
+    ## the file it is in.
     var j = %*{"rule": jsonOfBytes(rule.bytes)}
     var text = "\nrule: " & diagOf(rule.bytes)
     if merged.isSome:
       j["merged_rule"] = jsonOfBytes(merged.get)
       text.add("\nnow one rule: " & diagOf(merged.get))
-    withNotes(j, text, rule.notes)
+    withNotes(j, text, rule.notes & more)
 
   proc parsePolicyFileForReplace(
       spec: string
@@ -4786,7 +4789,7 @@ startup-only / offline-only settings (require logosd restart):
         lock.release()
       let info = policyFileAddRule(filePath, rule.bytes, merge).valueOr:
         return err(fail(ExitUsage, error))
-      let (j, shown) = ruleShown(rule, info.joined.map(encodeCbor))
+      let (j, shown) = ruleShown(rule, info.joined.map(encodeCbor), info.notes)
       j["file"] = %filePath
       j["format"] = %($info.fileKind)
       j["rules"] = %info.ruleCount
@@ -4817,13 +4820,12 @@ startup-only / offline-only settings (require logosd restart):
         lock.release()
       let info = policyFileRemoveRule(filePath, idx32, ruleOpt).valueOr:
         return err(fail(ExitUsage, error))
-      ok(
-        standaloneDone(
-          "policy remove-rule",
-          %*{"file": filePath, "format": $info.fileKind, "rules": info.ruleCount},
-          "policy rule removed from " & filePath & " (" & $info.ruleCount & " rule(s))",
-        )
+      let (j, text) = withNotes(
+        %*{"file": filePath, "format": $info.fileKind, "rules": info.ruleCount},
+        "policy rule removed from " & filePath & " (" & $info.ruleCount & " rule(s))",
+        info.notes,
       )
+      ok(standaloneDone("policy remove-rule", j, text))
     of "diff":
       let filePath = c.opt("file").valueOr:
         return err(usage("offline policy diff requires --file PATH"))
@@ -5040,6 +5042,7 @@ startup-only / offline-only settings (require logosd restart):
       text.add(" in " & path)
       if after != nil:
         notes = after(next)
+      notes.add(newInterfaceNotes(dc, next))
     else:
       var lock = ?locked(s)
       defer:
@@ -5054,10 +5057,8 @@ startup-only / offline-only settings (require logosd restart):
       text.add("; it applies at the next start")
       if after != nil:
         notes = after(next)
-    if notes.len > 0:
-      j["notes"] = %notes
-      for n in notes:
-        text.add("\nnote: " & n)
+      notes.add(newInterfaceNotes(dc, next))
+    (j, text) = withNotes(j, text, notes)
     if file.isSome:
       ok(standaloneDone(command, j, text))
     else:
