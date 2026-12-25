@@ -325,7 +325,8 @@ The Nim SDK (`github:logos-co/logos-sdk-nim`) generates both provider kits (`lcn
      Relay* = ref object
        lock: Lock
        set: RouteSet
-       route: Opt[RouteHandle]
+       route: string ## the Runtime's name for the route to the counter
+       counter: RouteHandle ## its handle; nil when there is no route
 
    proc initModule(_: type Relay, init: ModuleInit): Result[Relay, InvocationFailure] =
      var r = Relay(set: ?newRouteSet(init.services))
@@ -336,37 +337,58 @@ The Nim SDK (`github:logos-co/logos-sdk-nim`) generates both provider kits (`lcn
      discard r.set.close()
      deinitLock(r.lock)
 
-   proc counter(r: Relay): Result[RouteHandle, InvocationFailure] =
-     ## The route to whichever instance provides counter_module's primary contract. The first call
-     ## opens it, so the counter may start after this module.
-     if r.route.isNone:
-       # The contract's root and the logos.schema_response that names it:
-       let cs = acceptContractSet(CounterCddl).valueOr:
-         return err(failure(ecModule, $error))
-       let schema = schemaResponse(cs, cs.primary.root).valueOr:
-         return err(failure(ecModule, error))
-       let opened = ?r.set.openRoute(
-         cs.primary.root, encodeCbor(schema), cardinality = Cardinality.Single
-       )
-       if opened.routes.len == 0:
-         return err(failure(ecNotReady, "no counter_module route available"))
-       r.route = Opt.some(?opened.routes[0].handle)
-     ok(r.route.get)
+   proc failed(what: string, code: ErrorCode): InvocationFailure =
+     ## What a method answers when a call of its own failed. A method may not pass on every code: the caller
+     ## would get NOT_READY or NOT_AUTHORISED as a MODULE_ERROR with no message. So the message has the code.
+     failure(ecModule, what & ": " & $code)
+
+   proc openRoute(r: Relay): Result[void, InvocationFailure] =
+     ## Opens a route to whichever instance provides counter_module's primary contract.
+     # The contract's root and the logos.schema_response that names it:
+     let cs = acceptContractSet(CounterCddl).valueOr:
+       return err(failure(ecModule, $error))
+     let schema = schemaResponse(cs, cs.primary.root).valueOr:
+       return err(failure(ecModule, error))
+     let opened = r.set.openRoute(
+       cs.primary.root, encodeCbor(schema), cardinality = Cardinality.Single
+     ).valueOr:
+       return err(failed("no route to counter_module", error.code))
+     if opened.routes.len == 0:
+       return err(failure(ecModule, "no route to counter_module"))
+     r.counter = opened.routes[0].handle.valueOr:
+       return err(failed("no route to counter_module", error.code))
+     r.route = opened.routes[0].record.route
+     ok()
+
+   proc increment(
+       r: Relay, step: uint64
+   ): Result[CounterIncrementResponse, InvocationFailure] =
+     ## One call to the counter. The first one opens the route, so the counter may start after this module.
+     if r.counter.isNil:
+       ?r.openRoute()
+     let answer = r.counter.invoke(CounterIncrementRequest(step: step))
+     if answer.isErr:
+       if answer.error.code in {ecNotAuthorised, ecNotReady}:
+         # The route has ended: the next call opens another one.
+         discard r.set.closeRoute(r.route)
+         discard r.set.release(r.counter)
+         r.counter = nil
+       return err(failed("counter_module's increment", answer.error.code))
+     ok(answer.get)
 
    proc bumpTwice(
        r: Relay, req: RelayBumpTwiceRequest
    ): Result[RelayBumpTwiceResponse, InvocationFailure] =
      withLock r.lock:
-       let route = ?r.counter()
-       let a = ?route.invoke(CounterIncrementRequest(step: req.step))
-       let b = ?route.invoke(CounterIncrementRequest(step: req.step))
+       let a = ?r.increment(req.step)
+       let b = ?r.increment(req.step)
        return ok(RelayBumpTwiceResponse(first: a.value, second: b.value, source: "nim:" & b.by))
 
    # The kit's template: it defines the C symbols that the Runtime loads.
    exportRelayModule(Relay)
    ```
 
-   The relay keeps its route. When another instance takes the counter's place (§4.6), start the relay again.
+   A route ends when the counter stops, and also when the decision that allowed it does: under §4.4's policy after an hour, unless `policy.decision_validity_ms` says otherwise. The call that finds the route ended fails, and the next one opens another. The relay never repeats a failed call itself. The C++ SDK has a route lease that does all of this and renews a route before its end (§3.4). The Nim SDK's lease takes over this part of the code once it exists.
 
 3. **`nim-relay/flake.nix`** & build:
 
@@ -459,8 +481,7 @@ The C++ SDK (`github:logos-co/logos-sdk-cpp`) generates header-only C++20 provid
 
    #include <logos/sdk/consumer.hpp>
    #include <memory>
-   #include <mutex>
-   #include <optional>
+   #include <string>
    #include <utility>
 
    namespace {
@@ -469,35 +490,27 @@ The C++ SDK (`github:logos-co/logos-sdk-cpp`) generates header-only C++20 provid
    using logos::client::CounterModuleClient;
    using logos::module::RelayModuleBase;
 
+   // What a method answers when a call of its own failed. A method may not pass on every code: the caller would
+   // get NOT_READY or NOT_AUTHORISED as a MODULE_ERROR with no message. So the message has the code.
+   Failure failed(const Failure& why) {
+       return Failure(ErrorCode::Module, "counter_module's increment: " + std::string(name(why.code)));
+   }
+
    class RelayModule final : public RelayModuleBase {
    public:
-       explicit RelayModule(RouteSet set) : set_(std::move(set)) {}
+       RelayModule(RouteSet set, RouteLease counter) : set_(std::move(set)), counter_(std::move(counter)) {}
 
-       void destroy() noexcept override {
-           std::lock_guard<std::mutex> lock(mu_);
-           route_.reset();
-           set_.close();
-       }
+       // Closes the lease and its route too.
+       void destroy() noexcept override { set_.close(); }
 
        Result<::relay::Bump_twice_response> bump_twice(
            Invocation&, const ::relay::Bump_twice_request& req) override {
-           std::lock_guard<std::mutex> lock(mu_);
-           if (!route_.has_value()) {
-               auto opened = set_.open_route(CounterModuleClient::route_request());
-               if (!opened) return unexpected(std::move(opened).error());
-               if (opened->routes.empty() || !opened->routes[0].route) {
-                   return unexpected(Failure(ErrorCode::NotReady, "no counter_module route"));
-               }
-               route_.emplace(std::move(*opened->routes[0].route));
-           }
-
-           CounterModuleClient client(*route_);
            ::counter::Increment_request inc;
            inc.step = req.step;
-           auto a = client.increment(inc);
-           if (!a) return unexpected(std::move(a).error());
-           auto b = client.increment(inc);
-           if (!b) return unexpected(std::move(b).error());
+           auto a = counter_.increment(inc);
+           if (!a) return unexpected(failed(a.error()));
+           auto b = counter_.increment(inc);
+           if (!b) return unexpected(failed(b.error()));
 
            ::relay::Bump_twice_response resp;
            resp.first = a->value;
@@ -507,9 +520,8 @@ The C++ SDK (`github:logos-co/logos-sdk-cpp`) generates header-only C++20 provid
        }
 
    private:
-       std::mutex mu_;
        RouteSet set_;
-       std::optional<Route> route_;
+       CounterModuleClient counter_;
    };
 
    }  // namespace
@@ -521,12 +533,18 @@ The C++ SDK (`github:logos-co/logos-sdk-cpp`) generates header-only C++20 provid
        const ::logos::sdk::ModuleInit& init) {
        auto set = RouteSet::create(init.services);
        if (!set) return unexpected(Failure(ErrorCode::NotReady, "no Runtime Control binding"));
-       return std::unique_ptr<RelayModuleBase>(std::make_unique<RelayModule>(std::move(set)));
+       // A route to whichever instance provides counter_module's primary contract. The first call opens it, so
+       // the counter may start after this module.
+       auto counter = set.lease(CounterModuleClient::route_request());
+       if (!counter) return unexpected(std::move(counter).error());
+       return std::unique_ptr<RelayModuleBase>(std::make_unique<RelayModule>(std::move(set), std::move(*counter)));
    }
 
    }  // namespace module
    }  // namespace logos
    ```
+
+   `set.lease` gives a route lease. It renews the route before its end, opens another one when the counter was replaced (§4.6), and repeats a call only when the first one never reached the counter.
 
 3. **`cpp-relay/CMakeLists.txt`**:
 
@@ -1257,7 +1275,8 @@ Suppose you rebuild `counter_module` (for example, swapping the Rust implementat
 2. Point the running `package_manager` at the new catalog, and install `1.0.1` beside `1.0.0`:
 
    ```sh
-   # Writes the catalog's digest to the session's configuration, and restarts package_manager alone:
+   # Writes the catalog's digest to the session's configuration, and restarts package_manager alone. It returns
+   # when package_manager is ready again:
    logosctl catalog reload --file repo/catalog.cbor --storage local
 
    logosctl package install example.counter 1.0.1 --progress
@@ -1279,10 +1298,11 @@ Suppose you rebuild `counter_module` (for example, swapping the Rust implementat
    logosctl call counter_module increment step=1
    # -> {"by":"plain-c","value":1}
 
-   # relay_module keeps its route to the old instance: start it again.
-   logosctl module stop  relay_module --instance "$RELAY_INST"
-   logosctl module start relay_module --instance "$RELAY_INST"
-   logosctl module wait  relay_module --instance "$RELAY_INST" --state ready
+   # relay_module runs on. Its route ended with the old instance: the Nim relay's next call says so and
+   # fails, and the one after it opens a route to the new instance. (With the C++ relay's lease none fails.)
+   logosctl call relay_module bump_twice step=0 || echo "the old route has ended"
+   logosctl call relay_module bump_twice step=0
+   # -> {"first":1,"second":1,"source":"nim:plain-c"}
 
    # Nothing uses 1.0.0 any more. (The retired instance's Option 2 auto-grants stay until `logosctl grant revoke`.)
    logosctl package remove example.counter 1.0.0
