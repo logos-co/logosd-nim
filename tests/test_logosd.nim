@@ -578,10 +578,10 @@ when defined(posix) or defined(windows):
     else:
       killChild(d)
 
-  proc spawnStop(c: Case): Child =
+  proc spawnStop(c: Case, options: varargs[string]): Child =
     result = spawnChild(
       ctlExe,
-      ["--session-dir", c.s.dir, "--text", "daemon", "stop", "--wait"],
+      @["--session-dir", c.s.dir, "--text"] & @options & @["daemon", "stop", "--wait"],
       c.dir,
       "stop",
     )
@@ -850,14 +850,26 @@ when defined(posix) or defined(windows):
       defer:
         h.letGo()
       let t0 = getMonoTime()
-      let r = c.ctl("--timeout", $TimeoutMs & "ms", "daemon", "stop", "--wait")
-      let took = (getMonoTime() - t0).inMilliseconds
-      checkpoint(r.stdout & r.stderr & " after " & $took & " ms")
-      check r.code == 2
-      check "the daemon did not stop within " & $TimeoutMs & " ms" in r.stdout & r.stderr
-      check "logosd has not ended (pid " & $h.d.pid & ")" in r.stdout & r.stderr
+      let stop = c.spawnStop("--timeout", $TimeoutMs & "ms")
+      # logosd answers `ReplyMs` after it was asked, and its socket goes with that. What
+      # is left of the time then is what a shared bound leaves the wait. How long
+      # `logosctl` takes to start does not count: 4 s of it on a slow machine.
+      check c.socketGone()
+      let answered = getMonoTime()
+      let code = waitExit(stop, StopMs)
+      let ended = getMonoTime()
+      let took = (ended - t0).inMilliseconds
+      let waited = (ended - answered).inMilliseconds
+      let said = stop.outText & stop.errText
+      checkpoint(
+        said & " after " & $took & " ms, " & $waited & " of them after the reply"
+      )
+      check code == 2
+      check "the daemon did not stop within " & $TimeoutMs & " ms" in said
+      check "logosd has not ended (pid " & $h.d.pid & ")" in said
       check took >= TimeoutMs
-      check took < TimeoutMs + ReplyMs - 500
+      # `TimeoutMs - ReplyMs` when the reply's time counts, `TimeoutMs` when it does not.
+      check waited < TimeoutMs - ReplyMs div 2
       # Nobody answers any more, so a second one does not go on waiting.
       let again = c.ctl("daemon", "stop", "--wait")
       check again.code == 2
