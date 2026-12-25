@@ -19,98 +19,84 @@ concurrency:
 jobs:
   nix:
     if: ${{ !inputs.nimble_only }}
-    name: nix (${{ matrix.os }}, ${{ matrix.group }} ${{ matrix.shard }}/${{ ((matrix.group == 'asan' || matrix.group == 'msan' || (matrix.group == 'orc-spec' && matrix.os != 'macos-latest')) && 3) || 2 }})
+    name: nix (${{ matrix.os }}, ${{ matrix.group }} ${{ matrix.shard }}/${{ matrix.of }})
     environment: ${{ github.ref == 'refs/heads/master' && 'public-cache' || '' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
-        group: [orc-spec, refc, orc-release, asan, tsan, msan]
-        shard: [1]
-        exclude:
-          - os: macos-latest
-            group: asan
-          - os: macos-latest
-            group: tsan
-          - os: macos-latest
-            group: msan
-        # [DECISIONS G951] `shardCount` in flake.nix's `legacyPackages`: on Linux 3 for orc-spec,
-        # asan and msan, 2 for refc, orc-release and tsan; on macOS 2 for orc-spec, refc and
-        # orc-release. The shards past 1 are in `include`.
+        # [DECISIONS G951] `of`: `shardCount` in flake.nix's `legacyPackages`, which each job
+        # compares with it.
         include:
-          - os: ubuntu-latest
-            group: orc-spec
-            shard: 2
-          - os: ubuntu-latest
-            group: orc-spec
-            shard: 3
-          - os: ubuntu-latest
-            group: orc-release
-            shard: 2
-          - os: ubuntu-24.04-arm
-            group: orc-spec
-            shard: 2
-          - os: ubuntu-24.04-arm
-            group: orc-spec
-            shard: 3
-          - os: ubuntu-24.04-arm
-            group: orc-release
-            shard: 2
-          - os: macos-latest
-            group: orc-spec
-            shard: 2
-          - os: macos-latest
-            group: refc
-            shard: 2
-          - os: macos-latest
-            group: orc-release
-            shard: 2
-          - os: ubuntu-latest
-            group: refc
-            shard: 2
-          - os: ubuntu-24.04-arm
-            group: refc
-            shard: 2
-          - os: ubuntu-latest
-            group: tsan
-            shard: 2
-          - os: ubuntu-24.04-arm
-            group: tsan
-            shard: 2
-          - os: ubuntu-latest
-            group: asan
-            shard: 3
-          - os: ubuntu-24.04-arm
-            group: asan
-            shard: 3
-          - os: ubuntu-latest
-            group: asan
-            shard: 2
-          - os: ubuntu-24.04-arm
-            group: asan
-            shard: 2
-          - os: ubuntu-latest
-            group: msan
-            shard: 2
-          - os: ubuntu-24.04-arm
-            group: msan
-            shard: 2
-          - os: ubuntu-latest
-            group: msan
-            shard: 3
-          - os: ubuntu-24.04-arm
-            group: msan
-            shard: 3
+          - { os: ubuntu-latest, group: orc-spec, shard: 1, of: 4 }
+          - { os: ubuntu-latest, group: orc-spec, shard: 2, of: 4 }
+          - { os: ubuntu-latest, group: orc-spec, shard: 3, of: 4 }
+          - { os: ubuntu-latest, group: orc-spec, shard: 4, of: 4 }
+          - { os: ubuntu-latest, group: refc, shard: 1, of: 4 }
+          - { os: ubuntu-latest, group: refc, shard: 2, of: 4 }
+          - { os: ubuntu-latest, group: refc, shard: 3, of: 4 }
+          - { os: ubuntu-latest, group: refc, shard: 4, of: 4 }
+          - { os: ubuntu-latest, group: orc-release, shard: 1, of: 4 }
+          - { os: ubuntu-latest, group: orc-release, shard: 2, of: 4 }
+          - { os: ubuntu-latest, group: orc-release, shard: 3, of: 4 }
+          - { os: ubuntu-latest, group: orc-release, shard: 4, of: 4 }
+          - { os: ubuntu-latest, group: asan, shard: 1, of: 6 }
+          - { os: ubuntu-latest, group: asan, shard: 2, of: 6 }
+          - { os: ubuntu-latest, group: asan, shard: 3, of: 6 }
+          - { os: ubuntu-latest, group: asan, shard: 4, of: 6 }
+          - { os: ubuntu-latest, group: asan, shard: 5, of: 6 }
+          - { os: ubuntu-latest, group: asan, shard: 6, of: 6 }
+          - { os: ubuntu-latest, group: tsan, shard: 1, of: 4 }
+          - { os: ubuntu-latest, group: tsan, shard: 2, of: 4 }
+          - { os: ubuntu-latest, group: tsan, shard: 3, of: 4 }
+          - { os: ubuntu-latest, group: tsan, shard: 4, of: 4 }
+          - { os: ubuntu-latest, group: msan, shard: 1, of: 6 }
+          - { os: ubuntu-latest, group: msan, shard: 2, of: 6 }
+          - { os: ubuntu-latest, group: msan, shard: 3, of: 6 }
+          - { os: ubuntu-latest, group: msan, shard: 4, of: 6 }
+          - { os: ubuntu-latest, group: msan, shard: 5, of: 6 }
+          - { os: ubuntu-latest, group: msan, shard: 6, of: 6 }
+          - { os: ubuntu-24.04-arm, group: orc-spec, shard: 1, of: 5 }
+          - { os: ubuntu-24.04-arm, group: orc-spec, shard: 2, of: 5 }
+          - { os: ubuntu-24.04-arm, group: orc-spec, shard: 3, of: 5 }
+          - { os: ubuntu-24.04-arm, group: orc-spec, shard: 4, of: 5 }
+          - { os: ubuntu-24.04-arm, group: orc-spec, shard: 5, of: 5 }
+          - { os: ubuntu-24.04-arm, group: refc, shard: 1, of: 4 }
+          - { os: ubuntu-24.04-arm, group: refc, shard: 2, of: 4 }
+          - { os: ubuntu-24.04-arm, group: refc, shard: 3, of: 4 }
+          - { os: ubuntu-24.04-arm, group: refc, shard: 4, of: 4 }
+          - { os: ubuntu-24.04-arm, group: orc-release, shard: 1, of: 3 }
+          - { os: ubuntu-24.04-arm, group: orc-release, shard: 2, of: 3 }
+          - { os: ubuntu-24.04-arm, group: orc-release, shard: 3, of: 3 }
+          - { os: ubuntu-24.04-arm, group: asan, shard: 1, of: 5 }
+          - { os: ubuntu-24.04-arm, group: asan, shard: 2, of: 5 }
+          - { os: ubuntu-24.04-arm, group: asan, shard: 3, of: 5 }
+          - { os: ubuntu-24.04-arm, group: asan, shard: 4, of: 5 }
+          - { os: ubuntu-24.04-arm, group: asan, shard: 5, of: 5 }
+          - { os: ubuntu-24.04-arm, group: tsan, shard: 1, of: 3 }
+          - { os: ubuntu-24.04-arm, group: tsan, shard: 2, of: 3 }
+          - { os: ubuntu-24.04-arm, group: tsan, shard: 3, of: 3 }
+          - { os: ubuntu-24.04-arm, group: msan, shard: 1, of: 1 }
+          - { os: macos-latest, group: orc-spec, shard: 1, of: 4 }
+          - { os: macos-latest, group: orc-spec, shard: 2, of: 4 }
+          - { os: macos-latest, group: orc-spec, shard: 3, of: 4 }
+          - { os: macos-latest, group: orc-spec, shard: 4, of: 4 }
+          - { os: macos-latest, group: refc, shard: 1, of: 4 }
+          - { os: macos-latest, group: refc, shard: 2, of: 4 }
+          - { os: macos-latest, group: refc, shard: 3, of: 4 }
+          - { os: macos-latest, group: refc, shard: 4, of: 4 }
+          - { os: macos-latest, group: orc-release, shard: 1, of: 3 }
+          - { os: macos-latest, group: orc-release, shard: 2, of: 3 }
+          - { os: macos-latest, group: orc-release, shard: 3, of: 3 }
     runs-on: ${{ matrix.os }}
-    # [DECISIONS G951] 240 minutes for a sanitizer group, 120 for the others: in run 47365409037
-    # (32a5d44) single checks took longer than the former 150 under a sanitizer (test_logosd-asan
-    # about 162 minutes on x86_64, nix/ci-weights.json), and nine jobs stopped at 90 or 150
-    # while still building, as in every run since 46548950363.
+    # [DECISIONS G951] 240 minutes for a sanitizer group, 120 for the others. The shards are planned
+    # a third below that (flake.nix), since the runners differ that much. In run 51734671500
+    # (2857cba) thirteen jobs of this workflow stopped at their limits while still building.
     timeout-minutes: ${{ contains(fromJSON('["asan", "tsan", "msan"]'), matrix.group) && 240 || 120 }}
     continue-on-error: ${{ contains(fromJSON('["asan", "tsan", "msan"]'), matrix.group) && vars.SANITIZERS_BLOCKING != 'true' }}
     env:
       GROUP: ${{ matrix.group }}
       SHARD: ${{ matrix.shard }}
+      OF: ${{ matrix.of }}
     steps:
       - uses: actions/checkout@v4
 
@@ -140,6 +126,13 @@ jobs:
       # and the step fails if either does. As core's workflow does.
       - name: Checks in group ${{ matrix.group }}
         run: |
+          have=$(nix eval --raw .#ciLayout --apply "l:
+            toString (builtins.length (builtins.filter
+              (n: builtins.match \"$GROUP-[0-9]+\" n != null) (builtins.attrNames l)))")
+          if [ "$have" != "$OF" ]; then
+            echo "::error::flake.nix cuts $GROUP into $have shards, this matrix into $OF"
+            exit 1
+          fi
           label="$GROUP-$SHARD"
           head=$(nix eval --raw ".#ciLayout.$label.head")
           if [ -z "$head" ]; then
@@ -157,23 +150,32 @@ jobs:
           [ "$headRc" = 0 ] && [ "$tailRc" = 0 ]
 
   nimble:
-    # [DECISIONS G951] Two shards of the suites on Linux (`LCN_SHARD`, logos_daemon.nimble), one on
-    # macOS: in run 47365409037 the Linux `test` job stopped at 90 minutes after 17 of 21 suites.
-    name: nimble (${{ matrix.os }}, ${{ matrix.task }}, ${{ matrix.shard }}/${{ matrix.os == 'macos-latest' && 1 || 2 }})
+    # [DECISIONS G951] The suites in shards (`LCN_SHARD`), cut in logos_daemon.nimble by
+    # tools/ci/suite-minutes.txt.
+    name: nimble (${{ matrix.os }}, ${{ matrix.task }}, ${{ matrix.shard }}/${{ matrix.of }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        task: [test, test_refc]
-        shard: [1, 2]
-        exclude:
-          - os: macos-latest
-            shard: 2
+        include:
+          - { os: ubuntu-latest, task: test, shard: 1, of: 4 }
+          - { os: ubuntu-latest, task: test, shard: 2, of: 4 }
+          - { os: ubuntu-latest, task: test, shard: 3, of: 4 }
+          - { os: ubuntu-latest, task: test, shard: 4, of: 4 }
+          - { os: ubuntu-latest, task: test_refc, shard: 1, of: 4 }
+          - { os: ubuntu-latest, task: test_refc, shard: 2, of: 4 }
+          - { os: ubuntu-latest, task: test_refc, shard: 3, of: 4 }
+          - { os: ubuntu-latest, task: test_refc, shard: 4, of: 4 }
+          - { os: macos-latest, task: test, shard: 1, of: 3 }
+          - { os: macos-latest, task: test, shard: 2, of: 3 }
+          - { os: macos-latest, task: test, shard: 3, of: 3 }
+          - { os: macos-latest, task: test_refc, shard: 1, of: 3 }
+          - { os: macos-latest, task: test_refc, shard: 2, of: 3 }
+          - { os: macos-latest, task: test_refc, shard: 3, of: 3 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
       TASK: ${{ matrix.task }}
-      LCN_SHARD: ${{ matrix.shard }}/${{ matrix.os == 'macos-latest' && 1 || 2 }}
+      LCN_SHARD: ${{ matrix.shard }}/${{ matrix.of }}
     steps:
       - uses: actions/checkout@v4
 
@@ -212,22 +214,22 @@ jobs:
         run: nix develop -c nimble --useSystemNim "$TASK"
 
   windows:
-    name: windows (${{ matrix.os }}, ${{ matrix.shard }}/4)
+    name: windows (${{ matrix.os }}, ${{ matrix.shard }}/6)
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2025]
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     runs-on: ${{ matrix.os }}
-    # [IMPL] 120 minutes, as the nimble jobs': run 50062228232 (fe6f649) stopped shard 3 at the
-    # former 90 inside test_logosd_pkg_selection, which took 70 minutes of it there and 53 in run
-    # 49923899405 (585c90f) on a faster runner. Its UI-app cases are test_logosd_pkg_ui since.
+    # [IMPL] The shards are cut as the nimble jobs', at about 66 minutes each. The limit leaves room
+    # for a slow runner: test_logosd_pkg_selection took 70 minutes in run 50062228232 (fe6f649) and
+    # 53 in run 49923899405 (585c90f).
     timeout-minutes: 120
     defaults:
       run:
         shell: pwsh
     env:
-      LCN_SHARD: ${{ matrix.shard }}/4
+      LCN_SHARD: ${{ matrix.shard }}/6
     steps:
       - uses: actions/checkout@v4
 

@@ -67,6 +67,46 @@ proc shardOf(spec: string): (int, int) =
     quit(QuitFailure)
   (k, n)
 
+proc suiteMinutes(suite: string): float =
+  ## [IMPL] What `suite` takes on this system in CI, its build included, by
+  ## tools/ci/suite-minutes.txt; 5 for one the file lacks.
+  const column =
+    when defined(windows):
+      3
+    elif defined(macosx):
+      2
+    else:
+      1
+  for line in readFile("tools/ci/suite-minutes.txt").splitLines:
+    let fields = line.splitWhitespace
+    if fields.len == 4 and fields[0] == suite:
+      return parseFloat(fields[column])
+  5.0
+
+proc cutShards(
+    suites: seq[string], n: int
+): seq[tuple[minutes: float, suites: seq[string]]] =
+  ## [IMPL] `suites` in `n` shards, as nix/ci-layout.nix cuts CI's groups: the longest first,
+  ## each to the shard with the least so far. Every shard works the same cut out, so each suite
+  ## is in exactly one; a missing or stale time only makes it less even.
+  var longest: seq[(float, string)]
+  for suite in suites:
+    longest.add (-suiteMinutes(suite), suite)
+  longest.sort()
+  result.setLen(n)
+  var placed = 0
+  for (minutes, suite) in longest:
+    var least = 0
+    for i in 1 ..< n:
+      if result[i].minutes < result[least].minutes:
+        least = i
+    result[least].minutes -= minutes
+    result[least].suites.add suite
+    inc placed
+  doAssert placed == suites.len
+  for shard in result.mitems:
+    shard.suites.sort()
+
 proc checkInstalls() =
   # [DECISIONS G436] Nimble 0.26.2 checks none of nimble.lock's checksums (draft #191), so every
   # install nimble.paths names is first compared with the lock's.
@@ -85,27 +125,28 @@ proc runSuites(flags, outDir: string, sanitizer = false) =
   for file in listFiles("tests"):
     let name = file.extractFilename
     if name.startsWith("test_") and name.endsWith(".nim"):
-      suites.add file
-  suites.sort()
+      suites.add name.changeFileExt("")
   let (k, n) = shardOf(getEnv("LCN_SHARD"))
+  let shard = cutShards(suites, n)[k - 1]
   if n > 1:
-    echo "Shard " & $k & "/" & $n & " of " & $suites.len & " suites"
+    echo "Shard " & $k & "/" & $n & ", " & $shard.suites.len & " of " & $suites.len &
+      " suites, about " & $int(shard.minutes) & " minutes: " & shard.suites.join(", ")
   var ran = 0
   var failed: seq[string]
-  for i, file in suites:
-    if i mod n == k - 1:
-      let suite = file.extractFilename.changeFileExt("")
-      let command = "nim c -r " & flags & " --outdir:build/tests/" & outDir & " " & file
-      inc ran
-      try:
-        if sanitizer:
-          exec "bash tools/sanitizer/reports.sh run --suite " & suite &
-            " --dir build/tests/" & outDir & "/sanitizer-reports/" & suite & " -- " &
-            command
-        else:
-          exec command
-      except OSError: # what `exec` raises for a non-zero exit
-        failed.add suite
+  for suite in shard.suites:
+    let command =
+      "nim c -r " & flags & " --outdir:build/tests/" & outDir & " tests/" & suite &
+      ".nim"
+    inc ran
+    try:
+      if sanitizer:
+        exec "bash tools/sanitizer/reports.sh run --suite " & suite &
+          " --dir build/tests/" & outDir & "/sanitizer-reports/" & suite & " -- " &
+          command
+      else:
+        exec command
+    except OSError: # what `exec` raises for a non-zero exit
+      failed.add suite
   if failed.len > 0:
     echo $failed.len & " of " & $ran & " suites failed: " & failed.join(", ")
     quit(QuitFailure)

@@ -1,0 +1,40 @@
+# The minutes each suite takes in CI, its build included: on Linux, macOS and Windows.
+# `runSuites` in logos_daemon.nimble cuts LCN_SHARD's shards by them. A suite that is not here
+# counts 5. Measured in run 51734671500 (2857cba) from one suite's end to the next one's, the
+# longer of `test` and `test_refc`. Not reached there: test_ui_views and test_wipe_cli on macOS
+# (scaled from Linux), test_remote_facades_e2e, test_remote_lifecycle, test_remote_trust and
+# test_ui_views on Windows (run 50357944510, 58b295f). test_logosd_pkg_ui_pairs was part of
+# test_logosd_pkg_ui there: each has the whole suite's minutes less the other's cases.
+test_cli                    1.2   0.8   0.5
+test_ctl_builders           3.2   2.0   2.0
+test_ctl_extensions        15.9   9.0  11.2
+test_ctl_module             5.5   3.3   5.4
+test_ctl_options            6.7   6.8  26.9
+test_daemon_config          3.7   1.8   2.7
+test_daemon_facts           2.3   1.3   1.4
+test_daemon_gen_current     0.4   0.3   0.2
+test_daemon_rmap            0.6   0.3   0.2
+test_daemon_sandbox        12.4   2.8   6.7
+test_daemon_start           5.0   3.6  11.1
+test_deployment             5.5   3.2   3.9
+test_evidence_store         2.5   1.2   1.0
+test_host_groups           16.3  10.6  39.1
+test_lcn_call               7.8   5.5  11.0
+test_live_admin            10.0   6.1  16.7
+test_live_rules             7.2   4.3   0.3
+test_local_store            4.4   2.9   7.4
+test_logosd                11.7   8.2  48.6
+test_logosd_installs        7.6   4.6  19.6
+test_logosd_pkg_selection   8.7   6.7  32.1
+test_logosd_pkg_ui         10.4   5.5  30.2
+test_logosd_pkg_ui_pairs    7.5   4.4  18.1
+test_logosd_pm              9.2   5.5  27.5
+test_operator_rules         0.8   0.5   0.4
+test_remote_e2e             9.5   6.1  14.2
+test_remote_facades_e2e    10.3   7.0  23.6
+test_remote_lifecycle       4.5   4.3   8.6
+test_remote_rc              5.6   2.7  13.5
+test_remote_signing         2.5   1.3   2.3
+test_remote_trust           4.8   2.5   9.4
+test_ui_views               5.6   3.4   5.0
+test_wipe_cli               8.1   5.0   4.1

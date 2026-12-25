@@ -100,21 +100,18 @@
       );
 
       # CI's groups (the SDK's nix/ci-layout.nix), split into shards across runners. [DECISIONS G951]
-      # On Linux 3 for orc-spec, asan and msan, 2 for refc, orc-release and tsan; on macOS 2 for
-      # orc-spec, refc and orc-release. A check of 25 minutes or more heads its shard on Linux,
-      # so it starts with the job, as in core's flake.
-      # The weights (nix/ci-weights.json) are run 47365409037's (32a5d44), measured by the SDK's
-      # tools/ci_weights.py. The counts match .github/workflows/ci.yml's.
-      # [IMPL] x86_64's orc-release ran into its 120-minute limit in runs 47440782215 and
-      # 47473516117 (01d0ffca: 20 of 21 checks done, about 409 check-minutes against the
-      # weights' 304), where aarch64's took 80 minutes and macOS's 90. After D1/D2/WS6-2 added
-      # host-group and install suites, aarch64's orc-release also hit the 120-minute limit twice
-      # in run 50467262963 (f926a1a). Two shards for Linux orc-release on both x86_64 and aarch64.
-      # [IMPL] macOS's refc took 92 minutes at d5d7f2b (run 47664561047), 112 at ca32ede
-      # (47720759918), and was cut off at its 120-minute limit at 9382d47 and 56f666e (47917511137,
-      # 48144135716), the remote suites twice as long after the relock to core v0.6.0. Two shards.
-      # [IMPL] macOS's orc-release took 88 minutes at ca32ede, 96 at 9382d47 and 113 at 56f666e
-      # (runs 47720759918, 47917511137, 48144135716), 7 short of its limit. Two shards as well.
+      # A check of 25 minutes or more heads its shard on Linux, so it starts with the job, as in
+      # core's flake. The counts are .github/workflows/ci.yml's, and each job there compares them.
+      # [IMPL] A shard is planned a third below its job's limit: at 80 minutes of 120 at the most,
+      # and a sanitizer's at 160 of 240. The weights (nix/ci-weights.json) are run 51734671500's
+      # (2857cba), measured by the SDK's tools/ci_weights.py; that run was itself still cut by run
+      # 47365409037's, which had none for ten later suites. Each system has its own counts: the
+      # same check takes longer on x86_64, and aarch64 has no -msan check for a suite in
+      # nix/msan-dlopen-suites.json.
+      # No count makes a job shorter than its longest suite. By these weights that is 175 minutes
+      # under asan and tsan, and 250 for the two UI package suites under msan; they are from before
+      # config.nims made the sanitizer builds faster. Measure again after the next complete run,
+      # when suites are added, or when a job passes 90 minutes (180 under a sanitizer).
       legacyPackages = sdk.lib.forAllSystems (
         system:
         let
@@ -126,20 +123,30 @@
           checks = self.checks.${system};
           shardCount =
             group:
-            if isLinux then
-              {
-                orc-spec = 3;
-                refc = 2;
-                orc-release = 2;
-                asan = 3;
-                tsan = 2;
-                msan = 3;
-              }
-              .${group} or 1
-            else if group == "orc-spec" || group == "refc" || group == "orc-release" then
-              2
-            else
-              1;
+            {
+              x86_64-linux = {
+                orc-spec = 4;
+                refc = 4;
+                orc-release = 4;
+                asan = 6;
+                tsan = 4;
+                msan = 6;
+              };
+              aarch64-linux = {
+                orc-spec = 5;
+                refc = 4;
+                orc-release = 3;
+                asan = 5;
+                tsan = 3;
+                msan = 1;
+              };
+              aarch64-darwin = {
+                orc-spec = 4;
+                refc = 4;
+                orc-release = 3;
+              };
+            }
+            .${system}.${group} or 1;
           headMinutes = if isLinux then 25 else null;
           weights =
             if builtins.pathExists ./nix/ci-weights.json then lib.importJSON ./nix/ci-weights.json else { };
