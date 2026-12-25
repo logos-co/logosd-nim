@@ -838,9 +838,11 @@ suite "operator rules: a rule on a module's own contract does not cover its inte
 
   test "a deny on the module's own contract is named until its subject has one on the interface":
     let m = module(Metrics, Links)
-    check m.notes(deny(Ui, scope(Own, [Call]))) ==
+    # Somebody has both interfaces, so the deny leaves something out.
+    let theirs = allow(Cron, scope(Metrics, Called), scope(Links, Called))
+    check m.notes(deny(Ui, scope(Own, [Call])), theirs) ==
       @[saidOfDeny(0, "denies call", Metrics, Links)]
-    check m.notes(deny(Ui, scope(Earlier, [Route]))) ==
+    check m.notes(deny(Ui, scope(Earlier, [Route])), theirs) ==
       @[saidOfDeny(0, "denies establish-route", Metrics, Links)]
     # An allow there is no deny, and another's deny is not this one's.
     check m.notes(
@@ -852,13 +854,85 @@ suite "operator rules: a rule on a module's own contract does not cover its inte
       check m.notes(
         deny(Ui, scope(Own, [Call, Subscribe]), scope(Links, some)),
         deny(Any, scope(Metrics, some)),
+        theirs,
       ).len == 0
-    check m.notes(deny(Ui, scope(Own, [Call]), scope(Links, [Discover, Call]))) ==
+    check m.notes(deny(Ui, scope(Own, [Call]), scope(Links, [Discover, Call])), theirs) ==
       @[saidOfDeny(0, "denies call", Metrics)]
     # A provider's own events: action by action, as in an allow rule.
     check module(Metrics).notes(
-      deny(Storage, scope(Own, [Publish]), scope(Metrics, [Call]))
+      deny(Storage, scope(Own, [Publish]), scope(Metrics, [Call])),
+      allow(Any, scope(Metrics, [Publish])),
     ) == @[saidOfDeny(0, "denies publish-event", Metrics)]
+
+  test "a deny is complete as long as nobody may have the interface, and in doubt it is named":
+    let m = module(Metrics)
+    let own = deny(Ui, scope(Own, [Call, Route]))
+    let named = @[saidOfDeny(0, "denies call, establish-route", Metrics)]
+    const Authority =
+      """{"kind": "provider-access", "contract": """ &
+      """"capability-authority", "actions": ["call"]}"""
+    for nobody in [
+      allow(Cron, scope(Links, Used)),
+      allow(Cron, scope(Metrics, [Discover])),
+      allow(Storage, scope(Metrics, [Publish])),
+      deny(Cron, scope(Metrics, Used)),
+      # Of the scopes that name no root, none reaches a module's interface.
+      allow(Any, Authority),
+      allow(Any, """{"kind": "runtime-control"}"""),
+    ]:
+      check m.notes(own, nobody).len == 0
+    # The module's own contract gives nothing of the interface: only the allow
+    # rule has a note.
+    let onOwn = m.notes(own, allow(Cron, scope(Own, [Call])))
+    check onOwn.len == 1 and onOwn.allIt(it.startsWith("policy.rules[1] allows call"))
+    for somebody in [
+      allow(Cron, scope(Metrics, [Call])),
+      allow(Cron, scope(Metrics, [Subscribe])),
+      # Neither of these is a use by itself.
+      allow(Cron, scope(Metrics, [Route])),
+      allow(Cron, scope(Metrics, [Call], Named)),
+      # Subjects that name no instance.
+      allow(Any, scope(Metrics, Called)),
+      allow("""{"admission": true}""", scope(Metrics, Called)),
+      allow("""{"runtimes": ["""" & Id & """"]}""", scope(Metrics, Called)),
+      issue(Cli, Any, scope(Metrics, Called)),
+    ]:
+      check m.notes(own, somebody) == named
+    # To publish is not to use, and the other way round.
+    let publishes = deny(Storage, scope(Own, [Publish]))
+    check m.notes(publishes, allow(Cron, scope(Metrics, Used))).len == 0
+    check m.notes(publishes, allow(Storage, scope(Metrics, [Publish]))) ==
+      @[saidOfDeny(0, "denies publish-event", Metrics)]
+
+  test "what logosd gives by itself counts for a deny too":
+    let quiet = LcnDaemonConfig(
+      modules: Opt.some(@[module(Metrics)]),
+      policy: policy([deny(Ui, scope(Own, [Call]))]),
+    )
+    let named = @[saidOfDeny(0, "denies call", Metrics)]
+    check interfaceNotes(quiet).len == 0
+    # Its rules on lcn.storage_fetch, and its grants on what a package provides.
+    var dc = quiet
+    dc.package_manager = Opt.some(LcnDcPackageManager())
+    check interfaceNotes(dc) == named
+    check newInterfaceNotes(quiet, dc) == named
+    # The shell's contract, and a built-in app's.
+    proc intents(b: byte): LcnDcUiViews =
+      LcnDcUiViews(
+        intents: Opt.some(LcnDcUiViewsIntents(contract_root: root(b).schema_root))
+      )
+
+    proc app(b: byte): LcnDcUiViews =
+      LcnDcUiViews(
+        builtin_apps: Opt.some(@[LcnDcBuiltinApp(contract_root: root(b).schema_root)])
+      )
+
+    for views in [intents, app]:
+      dc = quiet
+      dc.ui_views = Opt.some(views(Metrics))
+      check interfaceNotes(dc) == named
+      dc.ui_views = Opt.some(views(Own))
+      check interfaceNotes(dc).len == 0
 
   test "nothing is said of a rule that names its methods, discover alone, or a module without an interface":
     let m = module(Metrics)
@@ -867,9 +941,10 @@ suite "operator rules: a rule on a module's own contract does not cover its inte
     check m.notes(allow(Ui, scope(Own, [Call, Subscribe], Named))) ==
       @[said(0, "allows subscribe-event", Metrics)]
     # Nor of a deny that names them: it may be complete, and no name is known here.
-    check m.notes(deny(Ui, scope(Own, [Call, Route], Named))).len == 0
+    let theirs = allow(Cron, scope(Metrics, Called))
+    check m.notes(deny(Ui, scope(Own, [Call, Route], Named)), theirs).len == 0
     check m.notes(allow(Ui, scope(Own, [Discover]))).len == 0
-    check m.notes(deny(Ui, scope(Own, [Discover]))).len == 0
+    check m.notes(deny(Ui, scope(Own, [Discover])), theirs).len == 0
     check module().notes(allow(Ui, scope(Own, [Call]))).len == 0
     check m.notes(allow(Ui, scope(7, [Call]))).len == 0
 

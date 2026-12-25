@@ -46,6 +46,7 @@ const
   Subscribe = "subscribe-event"
   Publish = "publish-event"
   Route = "establish-route"
+  Discover = "discover"
 
 func hexOf(root: openArray[byte]): string =
   for b in root:
@@ -188,9 +189,49 @@ func subscribed(all: openArray[Asked], root: seq[byte]): bool =
     if x.kind != LcnApRuleKind.lcn_Ap_deny and x.root == root and Subscribe in x.actions:
       return true
 
-func uncovered(all: openArray[Asked], a: Asked, root: seq[byte], action: string): bool =
+func givenByLogosd(dc: LcnDaemonConfig, root: seq[byte]): bool =
+  ## Whether somebody may have the interface `root` without a rule of the operator's.
+  ## With the Package Manager logosd writes rules of its own on `lcn.storage_fetch`,
+  ## and grants of its own on whatever a package's instance provides (DAEMON.md §5
+  ## S9 to S11 and S22, §7), so then it cannot be excluded for any interface.
+  if dc.package_manager.isSome:
+    return true
+  if dc.ui_views.isSome:
+    # S17 and S20: the contracts are the operator's to name, an interface too.
+    let v = dc.ui_views.get
+    if v.intents.isSome and v.intents.get.contract_root == root:
+      return true
+    for app in v.builtin_apps.get(@[]):
+      if app.contract_root == root:
+        return true
+
+func given(
+    dc: LcnDaemonConfig, all: openArray[Asked], root: seq[byte], what: string
+): bool =
+  ## Whether anybody may have the interface `root`: to publish its events, or to use
+  ## it. A deny on the module's own contract leaves nothing out as long as nobody
+  ## does. One action of a use is enough, and so is a scope that lists names: in
+  ## doubt the interface is given, since a deny left unsaid is worse than a note.
+  if dc.givenByLogosd(root):
+    return true
+  for x in all:
+    if x.kind == LcnApRuleKind.lcn_Ap_deny or x.root != root:
+      continue
+    for action in x.actions:
+      if (action == Publish) == (what == Publish) and action != Discover:
+        return true
+
+func uncovered(
+    dc: LcnDaemonConfig,
+    all: openArray[Asked],
+    a: Asked,
+    root: seq[byte],
+    action: string,
+): bool =
   ## Whether `action`, open on the module's own contract, has no rule for the
   ## interface `root` beside it, and the operator should know.
+  if a.kind == LcnApRuleKind.lcn_Ap_deny and not dc.given(all, root, action):
+    return false
   if action != Publish:
     return not all.answered(a, root)
   (a.kind == LcnApRuleKind.lcn_Ap_deny or all.subscribed(root)) and
@@ -211,7 +252,7 @@ proc notesOf(dc: LcnDaemonConfig): seq[Note] =
     for i in m.interfaces:
       var here = false
       for x in a.open:
-        if all.uncovered(a, i, x):
+        if dc.uncovered(all, a, i, x):
           here = true
           if x notin actions:
             actions.add(x)
@@ -244,7 +285,8 @@ func line(n: Note): string =
 proc interfaceNotes*(dc: LcnDaemonConfig): seq[string] =
   ## One line for each scope on a contract of a module with interfaces that names no
   ## method or event and leaves out one of them: an allow or issue rule whose subject
-  ## has no rule for that interface, and a deny rule whose subject has no deny there.
+  ## has no rule for that interface, and a deny rule whose subject has no deny there,
+  ## once somebody may have the interface.
   ## A scope that lists names was written for those names. And one line for a module
   ## that publishes the events of its own contract alone, while a rule lets somebody
   ## subscribe to those of an interface it implements.

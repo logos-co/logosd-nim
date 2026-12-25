@@ -202,6 +202,7 @@ when defined(posix):
       records: seq[Enrollment] = @[],
       listenerControl = false,
       cli = false,
+      declares: seq[LcnAppDeclaration] = @[],
   ): Live =
     ## A session with remote transport and two listeners, one of each profile,
     ## both off; `rules` are the operator's.
@@ -225,6 +226,8 @@ when defined(posix):
     dc.withTestBounds()
     if cli:
       dc.cli = Opt.some(LcnDcCli(artifact: Opt.some(cliArt)))
+    if declares.len > 0:
+      dc.declarations = Opt.some(declares)
     dc.remote = Opt.some(
       LcnDcRemote(
         enabled: true,
@@ -784,6 +787,54 @@ when defined(posix):
       l.stop()
       discard l.run(rule & @["--file", l.s.dir / DaemonConfigName])
       must l.start()
+
+    test "[IMPL-DECISION G1425] a live rule that gives somebody an interface: the log names the deny that does not hold there":
+      let (own, iface) = (repeat("11", 32), repeat("22", 32))
+      func commitment(rootHex: string): SchemaCommitment =
+        SchemaCommitment(schema_root: hex.fromHex(rootHex).expect("hex"))
+
+      # Declared, never started: the notes read the configuration alone.
+      let gauge = LcnAppDeclaration(
+        module: "gauge_module",
+        primary_contract: Opt.some(commitment(own)),
+        implements: Opt.some(@[commitment(iface)]),
+        implementation: LcnAppImplementation(
+          kind: LcnAppImplementationKind.Direct_dynamic,
+          arm_Direct_dynamic: LcnAppImplementationARDirectDynamicMap(artifact: cliArt),
+        ),
+      )
+      let refuses =
+        """{"kind": "deny", "subject": {"instances": ["ui"]}, "scopes": [
+            {"kind": "provider-access", "contract": """ &
+        toDiag(toCbor(commitment(own))) & """, "actions": ["call"]}]}"""
+      var l = newLive("lr17", [refuses], declares = @[gauge])
+      defer:
+        l.finish()
+      proc noted(l: Live): seq[string] =
+        l.log.splitLines.filterIt("interface-rules: " in it)
+
+      must l.start()
+      check l.noted.len == 0
+      proc give(who: string): seq[string] =
+        @[
+          "policy", "add-rule", "--kind", "allow", "--subject-instance", who,
+          "--contract", iface, "--action", "call",
+        ]
+
+      discard l.run(give("cron"))
+      checkpoint l.log
+      check l.noted.len == 1
+      check l.noted.allIt(
+        " denies call on a contract of gauge_module, which does not hold for the " &
+          "interface " & iface in it
+      )
+      # Said once: the next change brings nothing new.
+      discard l.run(give("wallet"))
+      check l.noted.len == 1
+      # The rule is in the file, so the next start says it too.
+      l.stop()
+      must l.start()
+      check l.noted.len == 1
 
     test "[G1394] a policy replace made from a policy that has changed since is refused":
       var l = newLive("lr13", [])

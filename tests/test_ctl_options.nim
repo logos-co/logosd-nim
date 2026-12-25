@@ -511,6 +511,74 @@ suite "ctl_options.rules: the rule holds what was typed":
     check w.ruleOf(@["--contract", "@iface_mod.lcnbd"] & by) ==
       w.ruleOf(@["--contract", "@iface.cddl"] & by)
 
+  test "[IMPL-DECISION G1425] what a contract declares itself is not refused, beside an interface with the same name":
+    let head =
+      """
+_module = "acme_mod"
+_implements = [h'""" & w.root("iface.cddl") & """']
+
+acme_mod.info_request = {}
+acme_mod.info_response = { height: uint64 }
+"""
+    let given = @["--contract", "@own.cddl", "--interface", "iface.cddl"]
+    # Two events may have one short name, which means the contract's own then.
+    writeFile(w / "own.cddl", head & "acme_mod.pinged_event = { seq: uint64 }\n")
+    let who = @["--subject-instance", "ui", "--action", "subscribe-event"] & given
+    check w.ruleOf(who & @["--subscribe-event", "pinged"]) ==
+      w.ruleOf(who & @["--subscribe-event", "acme_mod.pinged_event"])
+    let p = w.newPolicy()
+    let add = @["policy", "add-rule", "--file", p]
+    check w.refuses(
+      "belongs to an interface",
+      add & who & @["--subscribe-event", "acme.iface.pinged_event"],
+    )
+    # A method of the interface is never the contract's own too: no such contract
+    # is accepted, under either name [SPEC INTERFACE §1.4].
+    for (name, why) in [
+      ("acme_mod", "two exposed methods have the bare name ping"),
+      ("acme.iface", "declarations share no namespace"),
+    ]:
+      writeFile(
+        w / "own.cddl",
+        head & name & ".ping_request = {}\n" & name & ".ping_response = { ok: bool }\n",
+      )
+      check w.refuses(
+        why,
+        add & @["--subject-instance", "ui", "--action", "call", "--method", "ping"] &
+          given,
+      )
+
+  test "[IMPL-DECISION G1425] --include-extends: an earlier version of an interface does not make its name one of the contract's":
+    # The rule would hold for that version alone, and not for the interface.
+    writeFile(
+      w / "own.cddl",
+      """
+_module = "acme_mod"
+_implements = [h'""" & w.root("iface.cddl") & """']
+
+acme_mod.info_request = {}
+acme_mod.info_response = { height: uint64 }
+""",
+    )
+    writeFile(
+      w / "iface_v1.cddl",
+      """
+_interface = "acme.iface"
+
+acme.iface.ping_request = {}
+acme.iface.ping_response = { ok: bool }
+""",
+    )
+    let p = w.newPolicy()
+    for kind in ["allow", "deny"]:
+      check w.refuses(
+        "--contract " & w.root("iface.cddl") & ", and ",
+        @["policy", "add-rule", "--file", p, "--kind", kind, "--subject-instance", "ui"] &
+          @["--contract", "@own.cddl", "--interface", "iface.cddl"] &
+          @["--extends", "iface_v1.cddl", "--include-extends"] &
+          @["--action", "call", "--method", "ping"],
+      )
+
   test "[G1386] a Runtime Control pattern refuses or allows what its words say":
     let p = w.newPolicy()
     let add =
@@ -1482,6 +1550,33 @@ suite "ctl_options.daemon_config: a merge says what it leaves out, a check what 
         @["--contract", "@acme_mod.lcnbd", "--implements", iface]
     )
     check added["notes"].getElems.countIt(it.getStr == "policy.rules[0]" & want) == 1
+
+  test "[IMPL-DECISION G1425] a deny that leaves an interface out is named by the command that gives it to somebody":
+    let dc = w.config("dc.cbor", "extra")
+    let (own, iface) = (w.root("acme_mod.lcnbd"), w.root("iface.cddl"))
+    dc.edit(
+      proc(dc: var LcnDaemonConfig) =
+        dc.modules.get[0].implements =
+          Opt.some(@[SchemaCommitment(schema_root: hex.fromHex(iface).expect("hex"))])
+    )
+    proc change(command, kind, who, root: string): seq[string] =
+      let r = w.ok(
+        "policy", command, "--file", dc, "--kind", kind, "--subject-instance", who,
+        "--contract", root, "--action", "call",
+      )
+      checkpoint $r
+      # Without logosctl's own note on what the permission alone does not give.
+      r{"notes"}.getElems.mapIt(it.getStr).filterIt(it.startsWith("policy.rules["))
+
+    # Nobody has the interface: the deny is complete.
+    check change("add-rule", "deny", "ui", own).len == 0
+    let notes = change("add-rule", "allow", "cron", iface)
+    check notes.len == 1
+    check notes[^1].endsWith(
+      " denies call on a contract of acme_mod, which does not hold for the interface " &
+        iface & ": an interface needs a deny of its own"
+    )
+    check change("add-rule", "deny", "ui", iface).len == 0
 
   when defined(posix): # Windows gets an archive, which has every program in one place
     test "[G1396] without a daemon, the Module Host is the one of the logosd that would start":

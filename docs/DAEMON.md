@@ -987,7 +987,7 @@ also implement interfaces, contracts that several modules share, such as `lcn.st
   daemon-config file from 0.
 - **Commands that change the file** (`policy add-rule|remove-rule --file` on a daemon-config, and the `daemon config`
   commands for the runtime, a module or a group) print the notes that their change brings. A change of the live
-  policy prints none.
+  policy prints none: logosd logs them, as `interface-rules:`.
 
 **What the notes go by.** They are about modules whose `modules` or `declarations` entry states `implements`.
 
@@ -999,8 +999,14 @@ also implement interfaces, contracts that several modules share, such as `lcn.st
   with `establish-route` if it has that on the module's own contract. Such a rule was written for the interface,
   which may have no events. So nothing is said of a subject that has `call` alone there and got the interface's
   events before. A deny of the interface for the same subject ends an allow rule's note too.
-- **A deny rule** gets no note for an interface where its subject also has a deny of `call`, `subscribe-event` or
-  `establish-route`.
+- **One action alone** can leave a note where there is nothing to allow: a subject that only subscribes on the
+  module's own contract, and an interface without events, or one that only calls, and an interface without methods.
+  The roots do not tell this, so the note stands. A deny on the interface ends it.
+- **A deny rule** gets no note as long as nobody may use the interface, since it leaves nothing out then. It gets one
+  as soon as an allow or issue rule gives the interface to anybody, until the subject of the deny has a deny of
+  `call`, `subscribe-event` or `establish-route` there. logosd's own rules and grants count too: with a
+  `package_manager` section every interface counts as given, and with `ui_views` the contracts that `intents` and
+  `builtin_apps` name. Grants that an earlier rule let somebody issue are not looked at.
 - **`publish-event`** is compared by itself, and in an allow or issue rule only when a rule lets somebody subscribe
   to that interface.
 - **Subjects** are compared as they are written, and a rule for everybody (`{}`) counts for each subject of this
