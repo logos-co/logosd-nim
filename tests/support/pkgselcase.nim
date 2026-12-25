@@ -176,14 +176,31 @@ let pkgTree =
   ## [kitbuild] the tests directory's tree, as an including suite's own:
   ## `buildKitLibrary` would look its sources up beside this file
 
+proc packedLibrary(source, name: string): string =
+  ## A kit library that a case packs. [IMPL] Under a sanitizer on Linux its debug info is
+  ## compressed, as this repository's config.nims has it for its own libraries: a kit
+  ## library built from the installed SDK reads the SDK's config.nims, so the switch goes
+  ## through the kit's LCN_KIT_SWITCHES. It is whole; only the deflating of it, once for
+  ## each package and in instrumented code, gets shorter.
+  const compress = kitSanitizer.len > 0 and defined(linux)
+  let given = getEnv("LCN_KIT_SWITCHES")
+  if compress:
+    putEnv("LCN_KIT_SWITCHES", given & " --passL:-Wl,--compress-debug-sections=zlib")
+  result = buildKitLibraryIn(pkgTree, source, name)
+  if compress:
+    if given.len > 0:
+      putEnv("LCN_KIT_SWITCHES", given)
+    else:
+      delEnv("LCN_KIT_SWITCHES")
+
 let
   dExe = logosdProgram()
   ctlExe = logosctlProgram()
   hostExe = moduleHostProgram()
   cliArt = cliArtifact()
-  fakeLib = buildKitLibraryIn(pkgTree, "fetch_fake_impl.nim", "lpsfake")
-  meterLib = buildKitLibraryIn(pkgTree, "meter_impl.nim", "lpsmeter")
-  watchLib = buildKitLibraryIn(pkgTree, "watch_impl.nim", "lpswatch")
+  fakeLib = packedLibrary("fetch_fake_impl.nim", "lpsfake")
+  meterLib = packedLibrary("meter_impl.nim", "lpsmeter")
+  watchLib = packedLibrary("watch_impl.nim", "lpswatch")
   pmLib = pmLibrary()
   fakeRoot = @(
     acceptContractSet(

@@ -49,7 +49,9 @@ when defined(asan) or defined(tsan) or defined(msan):
         "-fsanitize=thread"
       else:
         "-fsanitize=memory -fsanitize-memory-track-origins=2"
-    let flags = sanitizer & " -fno-sanitize-recover=all -fno-omit-frame-pointer -O1"
+    let flags =
+      sanitizer &
+      " -fno-sanitize-recover=all -fno-omit-frame-pointer -fno-optimize-sibling-calls -O1"
     let kind =
       if defined(asan):
         "asan"
@@ -65,6 +67,15 @@ when defined(asan) or defined(tsan) or defined(msan):
     switch("nimcache", cache)
     switch("define", "useMalloc")
     switch("debugger", "native")
+    # [IMPL] What costs time and finds nothing. Nim's own stack trace writes to memory at every
+    # line, and the sanitizer checks each write; its reports have their frames from the frame
+    # pointers and debug info (and all of them, with no last call turned into a jump).
+    # Compressed, that debug info is whole, and the suites that pack a library into a dozen
+    # packages no longer deflate all of it in instrumented code.
+    switch("stackTrace", "off")
+    switch("lineTrace", "off")
+    when defined(linux):
+      switch("passL", "-Wl,--compress-debug-sections=zlib")
     switch("compile", thisDir() & "/tests/support/sanitizers.c")
     switch("passC", flags)
     switch("passL", flags)
