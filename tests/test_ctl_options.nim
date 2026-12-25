@@ -492,6 +492,25 @@ suite "ctl_options.rules: the rule holds what was typed":
     )
     check rules(old).len == 0
 
+  test "[IMPL-DECISION G1425] a module with one interface and no contract of its own: the names are the interface's":
+    let b = acceptBinding(
+        "iface_mod",
+        Opt.none(string),
+        @[readFile(w / "iface.cddl")],
+        @[],
+        AcceptOptions(byOwnName: true),
+        @[],
+      )
+      .expect("acceptBinding")
+    writeRawFile(
+      w / "iface_mod.lcnbd",
+      describe(Described(interfaces: b.interfaces, module: Opt.some("iface_mod")))
+        .expect("describe"),
+    )
+    let by = @["--subject-instance", "ui", "--action", "call", "--method", "ping"]
+    check w.ruleOf(@["--contract", "@iface_mod.lcnbd"] & by) ==
+      w.ruleOf(@["--contract", "@iface.cddl"] & by)
+
   test "[G1386] a Runtime Control pattern refuses or allows what its words say":
     let p = w.newPolicy()
     let add =
