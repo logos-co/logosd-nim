@@ -856,6 +856,8 @@ when defined(posix) or defined(windows):
       # `logosctl` takes to start does not count: 4 s of it on a slow machine.
       check c.socketGone()
       let answered = getMonoTime()
+      # It did not give up before the reply: `ended` below is its own end.
+      check waitExit(stop, 0) < 0
       let code = waitExit(stop, StopMs)
       let ended = getMonoTime()
       let took = (ended - t0).inMilliseconds

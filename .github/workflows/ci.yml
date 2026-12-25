@@ -91,7 +91,10 @@ jobs:
     # [DECISIONS G951] 240 minutes for a sanitizer group, 120 for the others. The shards are planned
     # a third below that (flake.nix), since the runners differ that much. In run 51734671500
     # (2857cba) thirteen jobs of this workflow stopped at their limits while still building.
-    timeout-minutes: ${{ contains(fromJSON('["asan", "tsan", "msan"]'), matrix.group) && 240 || 120 }}
+    # msan alone has 330 (GitHub ends a job at 360): by weights from before config.nims made these
+    # builds faster, its two UI package suites take 253 and 249 minutes. The first complete run's
+    # times decide whether a suite is cut again; then this goes back to 240.
+    timeout-minutes: ${{ matrix.group == 'msan' && 330 || contains(fromJSON('["asan", "tsan"]'), matrix.group) && 240 || 120 }}
     continue-on-error: ${{ contains(fromJSON('["asan", "tsan", "msan"]'), matrix.group) && vars.SANITIZERS_BLOCKING != 'true' }}
     env:
       GROUP: ${{ matrix.group }}
