@@ -2400,6 +2400,17 @@ startup-only / offline-only settings (require logosd restart):
       return err(usage("--index names the rule: give it or " & c.args[2]))
     ok()
 
+  proc withNotes(
+      j: JsonNode, text: string, notes: openArray[string]
+  ): (JsonNode, string) =
+    ## An answer with its notes, when there are any: `notes` in JSON, and a line
+    ## `note: ` for each as text.
+    result = (j, text)
+    if notes.len > 0:
+      j["notes"] = %notes
+      for n in notes:
+        result[1].add("\nnote: " & n)
+
   proc ruleShown(rule: RuleTyped, merged = Opt.none(seq[byte])): (JsonNode, string) =
     ## [IMPL-DECISION G1387] The rule a command wrote, for its JSON result and as
     ## text; `merged`: the rule it was joined to, as it is now.
@@ -2408,11 +2419,7 @@ startup-only / offline-only settings (require logosd restart):
     if merged.isSome:
       j["merged_rule"] = jsonOfBytes(merged.get)
       text.add("\nnow one rule: " & diagOf(merged.get))
-    if rule.notes.len > 0:
-      j["notes"] = %rule.notes
-      for n in rule.notes:
-        text.add("\nnote: " & n)
-    (j, text)
+    withNotes(j, text, rule.notes)
 
   proc parsePolicyFileForReplace(
       spec: string
@@ -5336,27 +5343,25 @@ startup-only / offline-only settings (require logosd restart):
             )
           )[1]
       if s.dir.len == 0 or not dirExists(s.dir):
-        discard validateDaemonConfigStandalone(bytes).valueOr:
+        let prepared = validateDaemonConfigStandalone(bytes).valueOr:
           return err(fail(ExitUsage, error))
         let dc = decodeDaemonConfig(bytes).valueOr:
           return err(fail(ExitUsage, error))
         let open = notCheckedStandalone(dc)
-        return ok(
-          standaloneDone(
-            "daemon config check",
-            %*{"valid": true, "not_checked": open},
-            "the daemon-config passes the checks that need no session; not checked:\n- " &
-              open.join("\n- "),
-          )
+        let (j, text) = withNotes(
+          %*{"valid": true, "not_checked": open},
+          "the daemon-config passes the checks that need no session; not checked:\n- " &
+            open.join("\n- "),
+          prepared.interfaceNotes,
         )
-      discard ?check(s, bytes)
-      ok(
-        s.offline(
-          "daemon config check",
-          %*{"valid": true},
-          "the daemon-config passes logosd's checks",
-        )
+        return ok(standaloneDone("daemon config check", j, text))
+      let prepared = ?check(s, bytes)
+      let (j, text) = withNotes(
+        %*{"valid": true},
+        "the daemon-config passes logosd's checks",
+        prepared.interfaceNotes,
       )
+      ok(s.offline("daemon config check", j, text))
     of "set":
       let bytes = ?readValue(?c.arg(3, "@FILE"))
       var lock = ?locked(s)
@@ -5374,16 +5379,15 @@ startup-only / offline-only settings (require logosd restart):
               cur.runtime.runtime_instance_id & "); a new id needs a new session",
           )
         )
-      discard ?check(s, bytes)
+      let prepared = ?check(s, bytes)
       writeAtomic(s.dir, DaemonConfigName, bytes).isOkOr:
         return err(fail(ExitUsage, error))
-      ok(
-        s.offline(
-          "daemon config set",
-          %*{"written": true},
-          "written; it applies at the next start",
-        )
+      let (j, text) = withNotes(
+        %*{"written": true},
+        "written; it applies at the next start",
+        prepared.interfaceNotes,
       )
+      ok(s.offline("daemon config set", j, text))
     of "module-config":
       let instance = ?c.arg(3, "INSTANCE")
       let removeFlag = c.flag("remove")

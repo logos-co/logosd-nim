@@ -1327,6 +1327,46 @@ suite "ctl_options.daemon_config: a merge says what it leaves out, a check what 
     check "development switch" in w.open(dc)
     check "module_host" in w.open(dc)
 
+  test "[IMPL-DECISION G1425] a check and a set name the rules that do not cover a module's interfaces":
+    let dc = w.config("dc.cbor", "extra")
+    let iface = w.root("iface.cddl")
+    let check0 = @["daemon", "config", "check", "@" & dc]
+    check "notes" notin w.ok(check0)
+    dc.edit(
+      proc(dc: var LcnDaemonConfig) =
+        dc.modules.get[0].implements =
+          Opt.some(@[SchemaCommitment(schema_root: hex.fromHex(iface).expect("hex"))])
+    )
+    dc.addRule(
+      """{"kind": "allow", "subject": {"instances": ["ui"]}, "scopes": [
+          {"kind": "provider-access", "contract": """ &
+        commitment(w.root("acme_mod.lcnbd")) & """, "actions": ["call"]}]}"""
+    )
+    let want =
+      "policy.rules[0] allows call on a contract of acme_mod, which does not cover " &
+      "the interface " & iface & ": an interface needs a scope of its own"
+    check w.ok(check0)["notes"] == %*[want]
+    let text = w.run(@["--text"] & check0)
+    checkpoint text.said
+    check ("\nnote: " & want) in text.stdout
+    # In a session, the check, and the set that writes it.
+    proc inSession(args: varargs[string]): Ran =
+      runOnce(logosctlProgram(), @["--session-dir", w / "s1"] & @args, w.dir)
+
+    check inSession("init").code == 0
+    dc.edit(
+      proc(dc: var LcnDaemonConfig) =
+        dc.runtime.runtime_instance_id = decodeDaemonConfig(
+            bytesOf(w / "s1" / "daemon-config.cbor")
+          )
+          .expect("the session's").runtime.runtime_instance_id
+    )
+    for sub in ["check", "set"]:
+      let r = inSession("--json", "daemon", "config", sub, "@" & dc)
+      checkpoint r.said
+      check r.code == 0
+      check parseJson(r.stdout)["result"]["notes"] == %*[want]
+
   when defined(posix): # Windows gets an archive, which has every program in one place
     test "[G1396] without a daemon, the Module Host is the one of the logosd that would start":
       # As the Nix packages lie: beside logosctl only a link to logosd, whose own

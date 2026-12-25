@@ -71,7 +71,8 @@ from ./ui_views/pairs import viewSocketPath
 from logos_core/pm/contractset import pmContractSet
 import
   ./[
-    config, host_groups_types, module_install_types, remoteexposure, session, trustfile
+    config, host_groups_types, interfacenotes, module_install_types, remoteexposure,
+    session, trustfile,
   ]
 
 when defined(posix):
@@ -168,6 +169,8 @@ type
     composition*: Composition
     policyReport*: seq[string]
       ## [G415] the authority policy's load report, which logosd logs
+    interfaceNotes*: seq[string]
+      ## [G1425] the operator's rules that do not cover a module's interfaces
 
 # CBOR helpers for the policy -------------------------------------------------------
 
@@ -2293,6 +2296,13 @@ proc prepareDaemon*(
   )
   let hc = parseHostConfig(AppConfigFormat, comp.bytes).valueOr:
     return err("the derived host configuration is refused: " & error.message)
-  ok(Prepared(config: c, composition: comp, policyReport: hc.policyReport))
+  ok(
+    Prepared(
+      config: c,
+      composition: comp,
+      policyReport: hc.policyReport,
+      interfaceNotes: interfaceNotes(dc),
+    )
+  )
 
 {.pop.}

@@ -566,7 +566,8 @@ them ([PACKAGE-MANAGER.md](https://github.com/logos-co/logos-core-nim/blob/maste
 ### The checks
 
 logosd and `logosctl daemon config check|set` run the same checks, in order; the first failure is
-reported with the field it concerns, and logosd exits 1.
+reported with the field it concerns, and logosd exits 1. A configuration that passes can still get notes: the
+rules that cover a module's own contract and not the interfaces it implements (§5, "Interfaces").
 
 1. The bytes decode as one deterministic-CBOR `lcn.daemon_config`.
 2. Names and strategies: no operator instance uses a reserved id (`orchestrator`, `authority`,
@@ -752,7 +753,8 @@ When logosd composes the CLI module `lcn_call` (§7a), it adds five more:
   backend alone as provider; and Runtime Control's `describe_provider`, the backend alone as target. It
   is S17's counterpart for a view: a composition rule instead of a grant, as the pair is stated by
   protected input instead of made by `module create --package`. S16 covers the view's other Runtime
-  Control methods.
+  Control methods. An interface that the backend implements needs an operator rule for the view's instance
+  on that interface's root (G1425); the same holds for an installed app's view.
 - **S21** (with `ui_views.intents` naming a `modules` entry; DECISIONS G985; Fable's built-in-backends
   ruling, the intents settings, condition 1): as S12 and S18, `logosctl` may not reconfigure, apply the
   configuration of or change the permission settings of that entry's module (`target-denied`). The
@@ -962,6 +964,25 @@ Runtime, this one asks its authority for remote use of that Runtime at one addre
 
 The authority's report on rules that load and allow nothing (`authority-policy-report:`) is in logosd's log
 at the start only. The answer to a live policy change does not have it.
+
+**Interfaces** (DECISIONS G1425). A scope of kind `provider-access` holds for its contract alone. A module can
+also implement interfaces, contracts that several modules share, such as `lcn.storage_fetch` and
+`lcn.metrics_source`. Each has a root of its own, and a rule on the module's own contract gives nothing of it.
+
+- **To allow an interface's methods or events,** add a scope with the interface's root, for the same subject,
+  actions and provider. `logosctl describe MODULE` prints the roots.
+- **For an interface's events** the provider also needs `publish-event` on the interface's root. Without it
+  nothing is delivered, and nobody gets an error.
+- **A deny rule on an interface** holds whichever contract a caller names. Before version 0.7.0 a route to the
+  module's own contract carried its interfaces too, decided by the rules on the module's own contract alone.
+- **After an update** a rule from before loads as it did, and a call of an interface's method under it is
+  refused. `logosctl daemon config check` and `daemon config set` name such rules in a note (`notes` in JSON),
+  and logosd logs the same at its start as `interface-rules:`. For example: `policy.rules[3] allows call,
+  subscribe-event on a contract of storage_module, which does not cover the interfaces ROOT, ROOT: an interface
+  needs a scope of its own`. `N` in `policy.rules[N]` counts the rules of the daemon-config file from 0.
+- **What the note goes by.** It is about modules whose `modules` or `declarations` entry states `implements`,
+  and about scopes that list no method or event. A subject that already has the same action on the interface
+  gets no note. `publish-event` is named only when a rule lets somebody subscribe to that interface.
 
 **A stored rule that the authority refuses** stops the start. The Capability Authority's loader refuses
 rules that would not do what they say, for example a deny pattern that lists a Runtime Control method and an

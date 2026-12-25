@@ -3,12 +3,15 @@
 ## "Rules for `logosctl` itself"; G1369, G1373): the rule an Open Admission
 ## listener or export needs, each near miss refused, the live policy changes
 ## that would give `logosctl` more control authority, and those that would give
-## any module one of three control methods (G1393).
+## any module one of three control methods (G1393). And the rules on a module's own
+## contract that do not cover its interfaces (`logos_daemon/interfacenotes.nim`; G1425).
 
-import std/[sequtils, strutils]
+import std/[json, sequtils, strutils]
 import unittest2
 import logos_sdk_common/cbor
-import ../logos_daemon/[daemon_config_types, operatorrules]
+import logos_sdk_common/base/hex
+import logos_sdk_common/contracts/generated/lcn_storage_fetch_root
+import ../logos_daemon/[daemon_config_types, interfacenotes, operatorrules]
 
 const
   Ctl = """{"instances": ["logosctl"]}"""
@@ -702,3 +705,123 @@ suite "operator rules: a live change that gives any module one of three control 
     check c.widens.isSome
     check c.opens.isNone
     check "logosctl itself" in c.refusal.get
+
+suite "operator rules: a rule on a module's own contract does not cover its interfaces [IMPL-DECISION G1425]":
+  const
+    Own = 1'u8
+    Earlier = 2'u8
+    Metrics = 3'u8
+    Links = 4'u8
+    Call = "call"
+    Subscribe = "subscribe-event"
+    Publish = "publish-event"
+    Discover = "discover"
+    Ui = """{"instances": ["ui"]}"""
+    Cron = """{"instances": ["cron"]}"""
+    Cli = """{"instances": ["lcn_call"]}"""
+    Storage = """{"instances": ["s-1"]}"""
+    Any = "{}"
+    Named = """, "access": {"methods": [h'""" & repeat("09", 32) & """']}"""
+
+  func root(b: byte): SchemaCommitment =
+    SchemaCommitment(schema_root: newSeqWith(32, b))
+
+  func text(b: byte): string =
+    toHex(newSeqWith(32, b)).toLowerAscii
+
+  proc scope(contract: byte, actions: openArray[string], access = ""): string =
+    """{"kind": "provider-access", "contract": """ & toDiag(root(contract).toCbor) &
+      """, "actions": """ & $(%actions) & access & "}"
+
+  func module(interfaces: varargs[byte]): LcnAppModule =
+    LcnAppModule(
+      instance: "s-1",
+      module: "storage",
+      primary_contract: Opt.some(root(Own)),
+      extends: Opt.some(@[root(Earlier)]),
+      implements: Opt.some(interfaces.mapIt(root(it))),
+    )
+
+  proc policy(texts: openArray[string]): LcnDcPolicy =
+    LcnDcPolicy(
+      kind: LcnDcPolicyKind.Capability_authority,
+      arm_Capability_authority: LcnDcPolicyARCapabilityAuthorityMap(rules: rules(texts)),
+    )
+
+  proc notes(m: LcnAppModule, texts: varargs[string]): seq[string] =
+    interfaceNotes(LcnDaemonConfig(modules: Opt.some(@[m]), policy: policy(texts)))
+
+  func said(rule: int, what: string, interfaces: varargs[byte]): string =
+    "policy.rules[" & $rule & "] " & what &
+      " on a contract of storage, which does not cover the interface" &
+      (if interfaces.len > 1: "s " else: " ") & interfaces.mapIt(text(it)).join(", ") &
+      ": an interface needs a scope of its own"
+
+  test "what a rule leaves open on the module's own contract is said once for each interface without it":
+    let m = module(Metrics, Links)
+    check m.notes(allow(Ui, scope(Own, [Discover, Call, Subscribe]))) ==
+      @[said(0, "allows call, subscribe-event", Metrics, Links)]
+    # An earlier contract carries no interface either.
+    check m.notes(allow(Ui, scope(Earlier, [Call]))) ==
+      @[said(0, "allows call", Metrics, Links)]
+    # One of the two has its scope: in the same rule, or in another of the subject.
+    for texts in [
+      @[allow(Ui, scope(Own, [Call]), scope(Links, [Call]))],
+      @[allow(Ui, scope(Own, [Call])), allow(Ui, scope(Links, [Call]))],
+    ]:
+      check m.notes(texts) == @[said(0, "allows call", Metrics)]
+    # `discover` there is not the call, and another's rule is not this one's.
+    check m.notes(
+      allow(Ui, scope(Own, [Call]), scope(Metrics, [Discover]), scope(Links, [Call])),
+      allow(Cron, scope(Metrics, [Call])),
+    ) == @[said(0, "allows call", Metrics)]
+    check m.notes(
+      allow(Ui, scope(Own, [Call]), scope(Metrics, [Call]), scope(Links, [Call]))
+    ).len == 0
+    # The interface's name, where logosd knows it.
+    var known = module(Metrics)
+    known.implements = Opt.some(@[SchemaCommitment(schema_root: @LcnStorageFetchRoot)])
+    check (toHex(LcnStorageFetchRoot).toLowerAscii & " (lcn.storage_fetch): ") in
+      known.notes(allow(Ui, scope(Own, [Call])))[0]
+
+  test "nothing is said of a rule that names its methods, a deny, discover alone, or a module without an interface":
+    let m = module(Metrics)
+    check m.notes(allow(Ui, scope(Own, [Call], Named))).len == 0
+    # The list is for the calls; the events stay open.
+    check m.notes(allow(Ui, scope(Own, [Call, Subscribe], Named))) ==
+      @[said(0, "allows subscribe-event", Metrics)]
+    check m.notes(deny(Ui, scope(Own, [Call]))).len == 0
+    check m.notes(allow(Ui, scope(Own, [Discover]))).len == 0
+    check module().notes(allow(Ui, scope(Own, [Call]))).len == 0
+    check m.notes(allow(Ui, scope(7, [Call]))).len == 0
+
+  test "an issue rule is held against issue rules, and a declared module counts as a configured one":
+    let m = module(Metrics)
+    check m.notes(
+      allow(Cli, scope(Metrics, [Call])), issue(Cli, Any, scope(Own, [Call]))
+    ) == @[said(1, "lets grants be issued for call", Metrics)]
+    check m.notes(issue(Cli, Any, scope(Own, [Call]), scope(Metrics, [Call]))).len == 0
+    var dc = LcnDaemonConfig(policy: policy([allow(Ui, scope(Own, [Call]))]))
+    dc.declarations = Opt.some(
+      @[
+        LcnAppDeclaration(
+          module: "storage",
+          primary_contract: Opt.some(root(Own)),
+          implements: Opt.some(@[root(Metrics)]),
+        )
+      ]
+    )
+    check interfaceNotes(dc) == @[said(0, "allows call", Metrics)]
+    dc.policy = LcnDcPolicy(kind: LcnDcPolicyKind.Allow_all)
+    check interfaceNotes(dc).len == 0
+
+  test "a provider's own publish-event is asked for on an interface that a rule lets somebody subscribe to":
+    # Without it no event of the interface is delivered, and nothing reports it.
+    let m = module(Metrics)
+    let publishes = allow(Storage, scope(Own, [Publish]))
+    check m.notes(publishes).len == 0
+    check m.notes(publishes, allow(Ui, scope(Metrics, [Call]))).len == 0
+    let subscribed = allow(Ui, scope(Metrics, [Subscribe]))
+    check m.notes(publishes, subscribed) == @[said(0, "allows publish-event", Metrics)]
+    check m.notes(publishes, subscribed, allow(Storage, scope(Metrics, [Publish]))).len ==
+      0

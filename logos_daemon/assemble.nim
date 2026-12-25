@@ -390,6 +390,8 @@ proc assembleDaemon*(
   for line in prepared.policyReport:
     # [G415] A Runtime the policy names without an active enrollment.
     logWarn("authority-policy-report: " & line)
+  for line in prepared.interfaceNotes:
+    logWarn("interface-rules: " & line)
   let c = prepared.config
   let path = prepareRunDir(s, c.ctl.socketDir).valueOr:
     return err(startError(ExitRefused, error))
