@@ -355,9 +355,11 @@ The Nim SDK (`github:logos-co/logos-sdk-nim`) generates both provider kits (`lcn
        return err(failed("no route to counter_module", error.code))
      if opened.routes.len == 0:
        return err(failure(ecModule, "no route to counter_module"))
-     r.counter = opened.routes[0].handle.valueOr:
-       return err(failed("no route to counter_module", error.code))
      r.route = opened.routes[0].record.route
+     r.counter = opened.routes[0].handle.valueOr:
+       # The route is open, but has no handle here. Unclosed, each further call would leave one more behind.
+       discard r.set.closeRoute(r.route)
+       return err(failed("no route to counter_module", error.code))
      ok()
 
    proc increment(
