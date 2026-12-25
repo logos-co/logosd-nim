@@ -994,6 +994,7 @@ also implement interfaces, contracts that several modules share, such as `lcn.st
 - **Lists are not looked at.** The configuration has a contract's root and not its names, so a scope that lists
   methods or events gets no note, even where a name in it is an interface's. Such a name allows nothing there and
   denies nothing. `logosctl schema roots FILE.lcnbd` prints each contract's methods and events with their roots.
+  `policy add-rule` and `grant issue` refuse such a name when `--contract` is the module's file.
 - **An allow or issue rule** gets no note for an interface where its subject also has `call` or `subscribe-event`,
   with `establish-route` if it has that on the module's own contract. Such a rule was written for the interface,
   which may have no events. So nothing is said of a subject that has `call` alone there and got the interface's
@@ -3769,7 +3770,7 @@ A command writes exactly what was typed, or refuses (DECISIONS G1382 to G1392):
   - **`discover`** names no provider and no method (`[I148]`): beside them the command writes it as a scope of its own, for every provider, and says so. In a deny rule it is refused beside them.
   - **`--include-extends`** writes the same scope for each contract that the module extends, with each method and event looked up in that contract; it refuses when one of them lacks a name (G1385).
   - **`runtime-control`**: `--method` in an allow or an issue rule also allows every Runtime Control event, so `--event` beside it is refused there; a deny with both writes a pattern for each (G1386). `--remote-runtime` is for a deny rule alone; an allow, an issue rule or a grant for another Runtime is `--scope remote-use` (§5).
-  - `--contract @FILE.lcnbd --method <name>` / `--event <name>` resolves subtree roots directly in both `policy add-rule` and `grant issue`.
+  - `--contract @FILE.lcnbd --method <name>` / `--event <name>` resolves subtree roots directly in both `policy add-rule` and `grant issue`. A name of an interface that the contract implements is refused, since a scope on the contract does not cover it; the refusal has the interface's root and the name's, for a scope on the interface (§5, "Interfaces"; G1425). `policy remove-rule` still finds such a rule from before.
 - **Permissions constraint builder (`logosctl permissions encode …`):**
   - `permissions encode NAME [--paths … | --protocols … --scope … --tcp-ports … | --max-processes N | --max-memory N … | --features … | --spec SPEC | --spec any] [--out FILE.cbor] [--diag]` — encodes and validates all v1/v2/v3 permission constraint schemas (`host-ambient`, `fs-read`, `fs-write`, `net-listen`, `net-outbound`, `process-spawn`, `resources`, `display`) against `logos_core/permissions` (`profileV3`).
 - **Standalone trust & remote trust builders:**

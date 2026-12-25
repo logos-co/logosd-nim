@@ -439,6 +439,59 @@ suite "ctl_options.rules: the rule holds what was typed":
       @["policy", "add-rule", "--file", p] & args & @["--method", "acme_mod.transfer"],
     )
 
+  test "[IMPL-DECISION G1425] a name of an interface is refused in a scope on the contract that implements it":
+    let iface = inspectSchemaRoots(w / "iface.cddl").expect("roots").primary.get
+    let root = toHex(iface.root).toLowerAscii
+    let ping = toHex(iface.methods[0].subtree).toLowerAscii
+    let pinged = toHex(iface.events[0].subtree).toLowerAscii
+    let p = w.newPolicy()
+    let what = @["--contract", "@acme_mod.lcnbd", "--action"]
+    let advice = "--contract " & root & ", and "
+    for kind in ["allow", "deny"]:
+      let add =
+        @["policy", "add-rule", "--file", p, "--kind", kind] &
+        @["--subject-instance", "ui"] & what
+      for name in ["ping", "acme.iface.ping", ping]:
+        check w.refuses(advice & ping, add & @["call", "--method", name])
+      check w.refuses(
+        advice & pinged, add & @["subscribe-event", "--subscribe-event", "pinged"]
+      )
+      # One of its own beside it does not help.
+      check w.refuses(
+        advice & ping, add & @["call", "--method", "balance", "--method", "ping"]
+      )
+    check w.refuses(
+      advice & ping,
+      @["grant", "issue", "--target", "b", "--provider", "acme"] & what &
+        @["call", "--method", "ping"],
+    )
+    # What the refusal says to write.
+    check w.ruleOf(
+      "--subject-instance", "ui", "--contract", root, "--action", "call", "--method",
+      ping,
+    ) ==
+      diag(
+        """{"kind": "allow", "subject": {"instances": ["ui"]}, "scopes": [
+            {"kind": "provider-access", "contract": """ &
+          commitment(root) & """, "actions": ["call"], "access": {"methods": [h'""" &
+          ping & """']}}]}"""
+      )
+    # A rule from before is found by the same options, to take it away.
+    let old = w.newPolicy("old.cbor")
+    writeFile(
+      w / "old.diag",
+      """{"kind": "allow", "subject": {"instances": ["ui"]}, "scopes": [
+          {"kind": "provider-access", "contract": """ &
+        commitment(w.root("acme_mod.lcnbd")) &
+        """, "actions": ["call"], "access": {"methods": [h'""" & ping & """']}}]}""",
+    )
+    discard w.ok("policy", "add-rule", "--file", old, "@old.diag")
+    discard w.ok(
+      @["policy", "remove-rule", "--file", old, "--subject-instance", "ui"] & what &
+        @["call", "--method", "ping"]
+    )
+    check rules(old).len == 0
+
   test "[G1386] a Runtime Control pattern refuses or allows what its words say":
     let p = w.newPolicy()
     let add =

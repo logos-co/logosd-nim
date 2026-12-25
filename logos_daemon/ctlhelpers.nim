@@ -34,6 +34,9 @@ type ResolvedContract* = object
     ## bare and qualified name -> 32-byte subtree root; empty where two documents
     ## of one kind declare the bare name
   events*: Table[string, seq[byte]] ## the same for events
+  inInterface*: Table[seq[byte], seq[byte]]
+    ## [G1425] by the root of a method or event of an interface that the contract
+    ## implements: the interface's root
   extended*: seq[ResolvedContract]
     ## the earlier contracts the module still provides, each with its own names
 
@@ -137,6 +140,11 @@ proc resolvedOf(
       path & " has no contract of its own and " & $interfaces.len &
         " interfaces: give the one you mean, as its own file or its 64-hex root"
     )
+  if primary.isSome:
+    for i in interfaces:
+      for d in i.model.declarations:
+        if d.kind in {dkMethod, dkEvent}:
+          res.inInterface[@(declarationRoot(i.model, d))] = @(i.root)
   for docs in [interfaces, extends]:
     let (methods, events) = namesOf(docs)
     res.methods.addNames(methods)
@@ -755,10 +763,15 @@ func textArray(xs: openArray[string]): CborValue =
     items.add(cbor(x))
   cborArray(sortDedupCbor(items))
 
-proc accessOf(spec: ScopeBuildSpec, byName: bool): Result[seq[CborEntry], string] =
+proc accessOf(
+    spec: ScopeBuildSpec, byName: bool, toRemove = false
+): Result[seq[CborEntry], string] =
   ## The method and event lists of a provider-access scope. `byName`: the
   ## Runtime's own contracts, whose policy patterns name their methods. An option
-  ## for which the scope has no action is refused: it would limit nothing.
+  ## for which the scope has no action is refused: it would limit nothing. So is a
+  ## name that only an interface of the contract declares [IMPL-DECISION G1425]: no
+  ## route to the contract carries it, so an allow would give nothing and a deny
+  ## stop nothing. `toRemove`: such a rule may be there from before.
   template needs(option: string, given: bool, action: string) =
     if given and action notin spec.actions and "establish-route" notin spec.actions and
         "renew-route" notin spec.actions:
@@ -789,12 +802,19 @@ proc accessOf(spec: ScopeBuildSpec, byName: bool): Result[seq[CborEntry], string
     if names.len > 0:
       var xs: seq[CborValue]
       for name in names:
-        xs.add(
-          if byName:
-            cbor(name)
-          else:
-            cbor(?resolve(name, spec.contract))
-        )
+        if byName:
+          xs.add(cbor(name))
+          continue
+        let root = ?resolve(name, spec.contract)
+        let its = spec.contract.get(ResolvedContract()).inInterface.getOrDefault(root)
+        if its.len > 0 and not toRemove:
+          return err(
+            name & " belongs to an interface that --contract implements, and a scope " &
+              "on the contract does not cover it: write one on the interface, with " &
+              "--contract " & hex.toHex(its) & ", and " & hex.toHex(root) &
+              " in place of the name"
+          )
+        xs.add(cbor(root))
       entries.add((cbor(key), cborArray(sortDedupCbor(xs))))
 
   add("methods", spec.methods, resolveMethodRoot)
@@ -916,8 +936,9 @@ proc buildPolicyScopesCbor*(
         Opt.some(buildSelectorCbor(spec.providers))
       else:
         Opt.none(CborValue)
-    var scopes =
-      providerScopes(spec, contract, providers, ?accessOf(spec, named.len > 0))
+    var scopes = providerScopes(
+      spec, contract, providers, ?accessOf(spec, named.len > 0, toRemove)
+    )
     if spec.includeExtends:
       for own in ?extendedSpecs(spec):
         scopes.add(?buildPolicyScopesCbor(own, deny))
