@@ -75,6 +75,12 @@ when defined(posix) or defined(windows):
     HelloTries = when Slow > 1: 3 else: 1
       ## [IMPL] a `call --node b`'s tries in all (`callNodeB`: step 2's first call and
       ## step 7's call after the restart)
+    ValidityMs = 8_000 * Slow * Load
+      ## [IMPL] How long B's decision on A's route lasts in the renewal case, and
+      ## so the route and its session. Inside one of them the first call's route
+      ## must be established and its handle connected. With 1,500 ms in every
+      ## build the decision ended in between: a TSan run on a loaded host
+      ## answered NOT_AUTHORISED, "the Hello exchange failed or timed out".
     MeterInstance = "meter-1"
     VaultInstance = "vault-1"
     HopId = "3c4d5e6f-7a8b-4c9d-9e0f-1a2b3c4d5e6f"
@@ -867,6 +873,36 @@ when defined(posix) or defined(windows):
     let count = $tries & (if tries == 1: " try" else: " tries")
     echo "  ", what, ": ", count, ", ", took.join(" + "), " ms"
 
+  type RouteSeen = object
+    route, decision: string
+    expiresAt: int64 ## wall clock, ms
+
+  proc nowWallMs(): int64 =
+    int64(epochTime() * 1000)
+
+  proc routeFromA(p: Pair): RouteSeen =
+    ## The route to `meter_module` that A's `lcn_call` made last: of the ready ones
+    ## that B's `route ls` shows, the one that ends last. A first call that was tried
+    ## again (`callNodeB`) leaves the route of the failed try until its decision ends.
+    let (code, j, raw) =
+      ctlJson(p.sB, p.base, "route", "ls", "--module", "meter_module")
+    checkpoint raw
+    check code == 0
+    for r in j{"result", "routes"}.getElems:
+      let ends = r{"expires_at"}.getBiggestInt
+      if r{"state"}.getStr == "ready" and ends > result.expiresAt:
+        result = RouteSeen(
+          route: r{"route"}.getStr, decision: $r{"decision_id"}, expiresAt: ends
+        )
+    check result.route.len > 0
+
+  proc sessionLines(b: Child, route, what: string): int =
+    ## How often B's log says `what` ("admitted" or "ended") of a remote session of
+    ## `route`.
+    for line in b.errText.splitLines:
+      if "remote session rs-" in line and " of route " & route & " " & what in line:
+        inc result
+
   suite "remote.e2e: two logosd sessions, lcn_call --node, rc op, hops, crash recovery, payload path":
     teardown:
       killAll()
@@ -1304,18 +1340,20 @@ when defined(posix) or defined(windows):
       var p = buildPair(withVault = false, withHop = false)
       defer:
         cleanupPair(p)
-      # Tighten decision_validity_ms on B (1500 ms) and remote_use_decision_ttl_ms on A (2000 ms)
-      # so a second call after 1.8s forces live SessionRenewal over PQ TLS 1.3.
+      # B's decision lasts `ValidityMs`. A's `remote_use_scope` decision lasts a third more,
+      # so it is B's that ends first. A call before that end renews the route over its live
+      # session (SessionRenewal), and a call after it still goes over the same session.
       block tunePolicy:
         var (curA, _) = readDaemonConfig(p.sA).expect("dc A")
         curA.policy.arm_Capability_authority.remote_use_decision_ttl_ms =
-          Opt.some(2_000'u64)
+          Opt.some(uint64(ValidityMs * 4 div 3))
         let setA = p.base / "set-a-renew.cbor"
         writeFile(setA, textOf(curA.encode.expect("enc A")))
         check ctl(p.sA, p.base, "daemon", "config", "set", "@" & setA).code == 0
 
         var (curB, _) = readDaemonConfig(p.sB).expect("dc B")
-        curB.policy.arm_Capability_authority.decision_validity_ms = Opt.some(1_500'u64)
+        curB.policy.arm_Capability_authority.decision_validity_ms =
+          Opt.some(uint64(ValidityMs))
         let setB = p.base / "set-b-renew.cbor"
         writeFile(setB, textOf(curB.encode.expect("enc B")))
         check ctl(p.sB, p.base, "daemon", "config", "set", "@" & setB).code == 0
@@ -1329,19 +1367,39 @@ when defined(posix) or defined(windows):
       # 1. First call succeeds over Mutual Enrollment PQ TLS 1.3.
       let (c1, j1, r1) = p.callNodeB(11, "first call --node b (renewal)")
       checkpoint r1
+      if c1 != 0:
+        checkpoint dB.errText # why B refused or ended it
       check c1 == 0
       check j1{"result", "label"}.getStr == "ch11"
 
-      # 2. Wait past B's decision_validity_ms (1500 ms) -> triggers live SessionRenewal.
-      sleep(1800)
+      # 2. A call in the middle of B's decision renews the route: logosctl's deadline
+      #    (65 s) outlasts what is left of the decision (G348 R5), 40 s at most here. The
+      #    successor ends half a validity later, which is the room the third call has.
+      let first = p.routeFromA()
+      sleep(int(max(first.expiresAt - ValidityMs div 2 - nowWallMs(), 0)))
       let (c2, j2, r2) = ctlJson(
         p.sA, p.base, "call", "meter_module", "read", "channel=12", "--node", "b"
       )
       checkpoint r2
       check c2 == 0
       check j2{"result", "label"}.getStr == "ch12"
+      let renewed = p.routeFromA()
+      check renewed.route == first.route
+      check renewed.decision != first.decision
+      check renewed.expiresAt > first.expiresAt
 
-      # 3. Live remote trust update (`reload-remote-trust` -> `runtimeUpdateRemoteTrust`):
+      # 3. Past the end of the first decision, and so of the session as first opened.
+      sleep(int(max(first.expiresAt + 200 - nowWallMs(), 0)))
+      let (c3, j3, r3) = ctlJson(
+        p.sA, p.base, "call", "meter_module", "read", "channel=5", "--node", "b"
+      )
+      checkpoint r3
+      check c3 == 0
+      check j3{"result", "label"}.getStr == "ch5"
+      check p.routeFromA().route == first.route
+      check dB.sessionLines(first.route, "ended") == 0
+
+      # 4. Live remote trust update (`reload-remote-trust` -> `runtimeUpdateRemoteTrust`):
       #    revoke A on running B without restarting B; A's next call must fail.
       let curTrustB = readRemoteTrust(p.sB).expect("trust B").get.file
       let revokedTrust =
@@ -1356,16 +1414,23 @@ when defined(posix) or defined(windows):
       check relCode == 0
       check relJson{"result", "revision"}.getBiggestInt == int64(bumped.revision)
 
-      # Give the live listener sweep a moment to drop A's connection.
-      sleep(300)
-      let (c3, j3, r3) = ctlJson(
+      # The revocation ends A's session. It was the route's only one: all three calls went
+      # over it, the third past the end it was opened with, so it was renewed while live.
+      let until = getMonoTime() + initDuration(seconds = Patience)
+      while first.route.len > 0 and dB.sessionLines(first.route, "ended") == 0 and
+          getMonoTime() < until:
+        sleep(20)
+      checkpoint dB.errText
+      check dB.sessionLines(first.route, "ended") == 1
+      check dB.sessionLines(first.route, "admitted") == 1
+      let (c4, j4, r4) = ctlJson(
         p.sA, p.base, "call", "meter_module", "read", "channel=3", "--node", "b"
       )
-      checkpoint r3
-      check c3 != 0
-      check j3{"code"}.getStr in ["TRANSPORT_ERROR", "NOT_AUTHORISED", "NOT_READY"]
+      checkpoint r4
+      check c4 != 0
+      check j4{"code"}.getStr in ["TRANSPORT_ERROR", "NOT_AUTHORISED", "NOT_READY"]
 
-      # 4. Negative control: A without a `remote-use` policy rule for B is refused NOT_AUTHORISED.
+      # 5. Negative control: A without a `remote-use` policy rule for B is refused NOT_AUTHORISED.
       check stopChild(dA, StopMs) == 0
       block dropRemoteUse:
         var (curA, _) = readDaemonConfig(p.sA).expect("dc A drop")
