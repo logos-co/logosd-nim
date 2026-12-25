@@ -310,7 +310,9 @@ when defined(posix) or defined(windows):
         checkpoint key & ": " & result[2]
 
       proc retire(instance: string) =
+        # The stop of a started one may answer `stopping`.
         discard c.ctl("module", "stop", "meter_module", "--instance", instance)
+        check c.reaches(d, instance, "unloaded")
         let r = c.ctl("module", "retire", instance)
         checkpoint r.stdout & r.stderr
         check r.code == 0

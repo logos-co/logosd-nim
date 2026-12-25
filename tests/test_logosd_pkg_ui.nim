@@ -1124,7 +1124,9 @@ when defined(posix) or defined(windows):
         backends.add(m{"instance"}.getStr)
       check backend3 in backends
       for i in backends:
+        # The kept one runs again since the restart: its stop answers `stopping`.
         discard c.ctl("module", "stop", "meter_module", "--instance", i)
+        check c.reaches(d, i, "unloaded")
         let rb = c.ctl("module", "retire", i)
         checkpoint rb.stdout & rb.stderr
         check rb.code == 0
@@ -1163,6 +1165,7 @@ when defined(posix) or defined(windows):
       )
       d = c.startDaemonProc()
       c.expectReady(d)
+      check c.reaches(d, PmInstance, "ready") # as above, before a create
       let (bc, _, braw) =
         c.ctlJson("module", "create", "meter_module", "--request-key", "s2-k5")
       checkpoint braw
