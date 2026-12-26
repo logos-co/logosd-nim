@@ -44,7 +44,8 @@
 ##     forwarded consumers.
 
 when defined(posix) or defined(windows):
-  import std/[atomics, json, locks, monotimes, net, os, sequtils, strutils, times]
+  import
+    std/[algorithm, atomics, json, locks, monotimes, net, os, sequtils, strutils, times]
   import unittest2
   import results
   import logos_sdk_common/abi/types
@@ -63,6 +64,7 @@ when defined(posix) or defined(windows):
   import logos_core/package/[lgx, manifest, signing, trustdoc]
   from logos_core/transport/tls/params import TlsTcpProfile
   from logos_core/authority/scopes import rcContract, sortSet
+  from logos_core/loader/contract import LoaderInstanceId
   import
     logos_core/testing/[
       kittree, modulehostbuild, pmbuild, pmfixture, remotebuild, sanitizerenv, shortdir,
@@ -1588,6 +1590,84 @@ when defined(posix) or defined(windows):
         check rc != 0 and "conflict" in said and "offline-sentinel-edit" notin said
       # What the Runtime says itself is in force.
       check show("policy", "revision")[0] == 0
+
+      # 7. `state show` [core's I245], with logosd stopped, says what the Runtime
+      #    said while it ran: the waiting value, who set it, the permission
+      #    settings and the provider id.
+      proc resultOf(args: varargs[string]): JsonNode =
+        let (rc, o, e) = runCtl(s.dir, args, root)
+        checkpoint args.join(" ") & ": " & o & e
+        must rc == 0
+        parseJson(o)["result"]
+
+      let live = resultOf("config", "get", "tuner-1")["state"]
+      # Taken away: an empty list at a new revision, which is not "none stored".
+      let settingsLive = resultOf("permissions", "set", "meter-1", "--clear")["state"]
+      var providerLive = ""
+      for m in resultOf("module", "ls")["modules"]:
+        if m{"instance"}.getStr == "tuner-1":
+          providerLive = m{"provider", "provider"}.getStr
+      let (runsRc, runsOut) = show("state", "show")
+      check runsRc == 1 and "holds this session" in runsOut
+      must runCtl(s.dir, ["daemon", "stop", "--wait"], root).code == 0
+      must waitExit(dChild, StopMs) == 0
+
+      let shownAll = resultOf("state", "show")["instances"]
+      var ids: seq[string]
+      for x in shownAll:
+        ids.add(x["instance"].getStr)
+        check x["source"].getStr == "host"
+        for record in ["current", "staged"]:
+          check x{"configuration", record, "value"}.isNil or
+            x{"configuration", record, "value"}.kind == JNull
+        if x["instance"].getStr in [OrchestratorInstance, CliInstance]:
+          check x{"provided", "status"}.getStr == "made-by-logosd"
+      checkpoint $ids
+      for id in [
+        "authority", CliInstance, CtlInstance, LoaderInstanceId, "meter-1",
+        OrchestratorInstance, "tuner-1",
+      ]:
+        check id in ids
+      check ids == sorted(ids)
+
+      let tunerShown = resultOf("state", "show", "tuner-1")["instances"]
+      must tunerShown.len == 1
+      let conf = tunerShown[0]["configuration"]
+      check conf["selected"].getStr == "staged"
+      check conf["state_revision"] == live["state_revision"]
+      for record in ["current", "staged"]:
+        for field in ["value", "value_root", "value_revision", "provenance"]:
+          check conf[record][field] == live[record][field]
+      check conf["staged"]["provenance"].getStr == "runtime-control-update"
+      check conf["current"]["provenance"].getStr == "protected-provisioning"
+      check conf["current"]["value"].getStr == toHex(initCfgBytes).toLowerAscii
+      # The configuration gives what it gave: the next start keeps what waits.
+      check tunerShown[0]["provided"]["status"].getStr == "accepted"
+      check tunerShown[0]["provided"]["value_root"] == conf["last_provisioned"]
+      check tunerShown[0]["provided"]["value_root"] == conf["current"]["value_root"]
+      check providerLive.len > 0
+      check tunerShown[0]["providers"][0]["provider"].getStr == providerLive
+      check tunerShown[0]["providers"][0]["primary"].getStr ==
+        toHex(tunerRoot).toLowerAscii
+      let meterShown = resultOf("state", "show", "meter-1")["instances"][0]
+      check meterShown["configuration"].kind == JNull
+      check meterShown["provided"].kind == JNull
+      let settingsShown = meterShown["permission_settings"]
+      for field in ["revision", "permissions"]:
+        check settingsShown[field] == settingsLive[field]
+      check settingsShown["revision"].getInt == 2
+      check settingsShown["permissions"].kind == JArray
+      check settingsShown["permissions"].len == 0
+      check settingsShown["application"].getStr in ["pending", "applied"]
+      let (textRc, textOut, _) =
+        runCtl(s.dir, ["--text", "state", "show", "tuner-1"], root, jsonOut = false)
+      checkpoint textOut
+      check textRc == 0 and "waiting: set while logosd ran" in textOut
+      check "in force: given by the session's configuration" in textOut
+      check "\"fm1\"" in textOut and "may be secret" in textOut
+      let (noneRc, noneOut) = show("state", "show", "nobody")
+      check noneRc == 1 and "\"code\":\"INVALID_PARAMS\"" in noneOut
+      check "no instance nobody" in noneOut
 
   # ---------------------------------------------------------------------------
   # Suite 3: Online Package Trust Withdrawal (RDC-F3 / NC-P2-4)

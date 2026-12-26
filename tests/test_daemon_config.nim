@@ -11,7 +11,7 @@
 ## (G343-G346). No logosd process and no Runtime: those are `test_logosd`
 ## (6b) and `test_lcn_call`.
 
-import std/[algorithm, os, sequtils, sets, strutils, tables]
+import std/[algorithm, json, os, sequtils, sets, strutils, tables]
 import unittest2
 import logos_sdk_common/cbor
 import logos_sdk_common/base/hex
@@ -19,9 +19,12 @@ import logos_sdk_common/crypto/blake3
 import
   ../logos_daemon/[
     compose, daemon_config_types, evkey, host_groups_types, moduleinstall, packagepins,
-    session, sessioninit, trust_types, trustfile,
+    session, sessioninit, stateshow, trust_types, trustfile,
   ]
 import logos_core/runtime/authz
+import logos_core/runtime/stateadmin
+from logos_core/runtime/config as core_config import SchemaRoots, Provenance, Selection
+from logos_core/runtime/settings import SettingsApplication
 from logos_core/runtime/store import openStore, close
 from logos_core/runtime/authscopes import evaluateRequest, AuthorityModule
 from logos_core/authority/scopes import
@@ -3823,6 +3826,258 @@ suite "dc.docs: docs/DAEMON.md carries the schemas and the system rules verbatim
     check preset in doc
     check "`package_manager: <instance> gets resolver limits partial_closure_names N, dependency_depth N, candidates_per_name N, assignment_attempts N (logosd's preset)`" in
       doc
+
+suite "dc.stateshow: what `logosctl state show` prints (core's I245)":
+  func root(b: byte): Digest =
+    for x in result.mitems:
+      x = b
+
+  let
+    record = ShownRecord(
+      valueRoot: root(1),
+      valueRevision: 3,
+      provenance: pvRuntimeControlUpdate,
+      commitment: SchemaRoots(schemaRoot: root(2), subtreeRoot: root(3)),
+      eligible: true,
+      bytes: 2,
+      value: Opt.some(@[0x18'u8, 0x2a]),
+    )
+    whole = ShownInstance(
+      instance: "tuner",
+      module: "tuner_module",
+      created: true,
+      stateAssignment: Opt.some("tuner-state"),
+      package: Opt.some(PackagePin(package: "example.tuner", version: "1.2.3")),
+      packageResolved: true,
+      provider: Opt.some(
+        ShownProvider(
+          id: "p-1",
+          primaryContract: Opt.some(root(4)),
+          implements: @[root(5)],
+          extends: @[root(6)],
+        )
+      ),
+      settings: Opt.some(
+        SettingsState(
+          revision: 2,
+          permissions:
+            @[PermissionSetting(permission: HostAmbient, constraints: @[0xa0'u8])],
+          application: saFailed,
+        )
+      ),
+      configuration: Opt.some(
+        ShownConfiguration(
+          root: "tuner.config",
+          commitment: SchemaRoots(schemaRoot: root(2), subtreeRoot: root(3)),
+          stateRevision: 9_007_199_254_740_993'u64,
+          current: Opt.some(record),
+          staged: Opt.some(record),
+          selected: selStaged,
+          lastProvisioned: Opt.some(root(7)),
+        )
+      ),
+      provided: Opt.some(ProvidedValue(kind: pkAccepted, valueRoot: Opt.some(root(7)))),
+    )
+    bare = ShownInstance(instance: "bare", module: "bare_module")
+
+  test "[IMPL] docs/DAEMON.md names each field, and no other; each is there for an instance that has nothing":
+    var fields: seq[string]
+    proc walk(j: JsonNode, at: string) =
+      case j.kind
+      of JObject:
+        for name, x in j:
+          let path =
+            if at.endsWith(".current") or at.endsWith(".staged"):
+              "…." & name
+            elif at.len == 0:
+              name
+            else:
+              at & "." & name
+          if path notin fields:
+            fields.add(path)
+          walk(x, path)
+      of JArray:
+        for x in j:
+          walk(x, at & "[]")
+      else:
+        discard
+
+    walk(stateShowJson([whole], [whole]), "")
+    var named: seq[string]
+    let doc = readFile(daemonDir / "docs" / "DAEMON.md")
+    let start = doc.find("\n### What `state show` prints\n")
+    check start >= 0
+    let section = doc[start .. doc.find("\n## ", start)]
+    for line in section.splitLines:
+      if line.startsWith("| `"):
+        for part in line[2 .. line.find(" |", 2)].split('`'):
+          if part.len > 0 and part notin [", ", " "]:
+            named.add(part)
+    check named.len == named.deduplicate.len
+    check sorted(fields) == sorted(named)
+
+    let j = stateShowJson([bare]){"instances"}[0]
+    var names: seq[string]
+    for name, x in j:
+      names.add("instances[]." & name)
+      if name notin ["instance", "module", "source"]:
+        check x.kind == JNull
+    for path in fields:
+      if path.startsWith("instances[].") and path.count('.') == 1:
+        check path in names
+    check j{"source"}.getStr == "host"
+
+  test "[IMPL] absent is null and never empty; bytes are hex, a large number is text; logosd's own modules are named as such":
+    let x = stateShowJson([whole]){"instances"}[0]
+    check x{"source"}.getStr == "create_module"
+    check x{"configuration", "state_revision"}.getStr == "9007199254740993"
+    check x{"configuration", "staged", "value"}.getStr == "182a"
+    check x{"configuration", "staged", "provenance"}.getStr == "runtime-control-update"
+    check x{"permission_settings", "failure"}.getStr == "enforcement-failed"
+    check x{"permission_settings", "permissions"}[0]{"constraints"}.getStr == "a0"
+    check x{"provided", "value_root"}.getStr == "07".repeat(32)
+    var none = whole
+    none.settings.get.permissions = @[]
+    none.settings.get.application = saApplied
+    none.provider.get.primaryContract = Opt.none(Digest)
+    none.provider.get.implements = @[]
+    none.configuration.get.staged.get.value = Opt.none(seq[byte])
+    none.configuration.get.current = Opt.none(ShownRecord)
+    none.provided = Opt.some(ProvidedValue(kind: pkOtherDeclaration))
+    let y = stateShowJson([none]){"instances"}[0]
+    let settings = y{"permission_settings"}
+    check settings{"permissions"}.kind == JArray and settings{"permissions"}.len == 0
+    check settings{"failure"}.kind == JNull
+    check y{"providers"}[0]{"primary"}.kind == JNull
+    check y{"providers"}[0]{"implements"}.kind == JArray
+    check y{"configuration", "current"}.kind == JNull
+    check y{"configuration", "staged", "value"}.kind == JNull
+    check y{"provided", "status"}.getStr == "other-declaration"
+    check y{"provided", "value_root"}.kind == JNull
+    check y{"provided", "refusal"}.kind == JNull
+    none.provided = Opt.some(ProvidedValue(kind: pkRefused, refusal: "tuner: no"))
+    let refused = stateShowJson([none]){"instances"}[0]{"provided"}
+    check refused{"status"}.getStr == "refused"
+    check refused{"value_root"}.kind == JNull
+    check refused{"refusal"}.getStr == "tuner: no"
+    var own = whole
+    own.instance = OrchestratorInstance
+    own.provided = Opt.none(ProvidedValue)
+    let z = stateShowJson([own]){"instances"}[0]
+    check z{"provided", "status"}.getStr == "made-by-logosd"
+    check z{"provided", "value_root"}.kind == JNull
+    check z{"provided", "refusal"}.kind == JNull
+
+  test "[IMPL] a file beside the session's own: its value, under its own field, and null without one":
+    var filed = whole
+    filed.provided.get.valueRoot = Opt.some(root(8))
+    proc inFile(xs: seq[ShownInstance]): JsonNode =
+      stateShowJson([bare, whole], xs){"instances"}[1]
+
+    let x = inFile(@[bare, filed])
+    check x{"in_file", "status"}.getStr == "accepted"
+    check x{"in_file", "value_root"}.getStr == "08".repeat(32)
+    # The session's own stands beside it, unchanged.
+    check x{"provided", "value_root"}.getStr == "07".repeat(32)
+    check inFile(@[]){"in_file"}.kind == JNull
+    filed.provided = Opt.none(ProvidedValue)
+    check inFile(@[filed]){"in_file"}.kind == JNull
+
+    proc text(x: ShownInstance): string =
+      stateShowText([whole], named = false, [x])
+
+    check "--config" notin stateShowText([whole], named = false)
+    check "has no value for it" in text(filed)
+    check "has the value that a configuration gave last, root " & "07".repeat(32) in
+      text(whole)
+    filed.provided =
+      Opt.some(ProvidedValue(kind: pkAccepted, valueRoot: Opt.some(root(8))))
+    check "has another value than a configuration gave last, root 08" in text(filed)
+    filed.provided = Opt.some(ProvidedValue(kind: pkOtherDeclaration))
+    check "--config declares another configuration" in text(filed)
+    # A value that a start refuses, also for a module that has no configuration.
+    filed.provided = Opt.some(ProvidedValue(kind: pkRefused, refusal: "tuner: no"))
+    check "--config gives a value that no start takes: tuner: no" in text(filed)
+    check inFile(@[filed]){"in_file", "refusal"}.getStr == "tuner: no"
+    var plain = bare
+    plain.provided = filed.provided
+    for x in [filed, plain]:
+      let said = stateShowText([x], named = false)
+      check "the session's configuration gives a value that no start takes: tuner: no" in
+        said
+
+  test "[IMPL] the text says who set a value and prints it in diagnostic notation, for a named instance only":
+    let named = stateShowText([whole], named = true)
+    check named.startsWith(
+      "The values are printed in full. A value or a limit may be secret"
+    )
+    check "waiting: set while logosd ran, revision 3" in named
+    check "\n      42" in named
+    check HostAmbient & " {}" in named
+    check "the next start uses the waiting value" in named
+    check "gives the same value as before" in named
+    var other = whole
+    other.provided.get.valueRoot = Opt.some(root(8))
+    check "gives a new value: the next start uses it" in
+      stateShowText([other], named = true)
+    other.configuration.get.staged.get.value = Opt.none(seq[byte])
+    other.configuration.get.current.get.value = Opt.none(seq[byte])
+    let all = stateShowText([bare, other], named = false)
+    check "secret" notin all and
+      "waiting: set while logosd ran, revision 3, 2 bytes" in all
+    check "prints one module's" in all
+    # logosd's own: neither the module nor its value is the operator's.
+    var own = whole
+    own.created = false
+    own.instance = OrchestratorInstance
+    own.configuration.get.current.get.provenance = pvProtectedProvisioning
+    let its = stateShowText([own], named = true)
+    check "tuner_module  logosd's own" in its
+    check "in force: given by logosd, revision 3" in its
+    check "logosd makes this value itself" in its and "session's configuration" notin its
+    # Absent is said as such.
+    check "permission settings: none stored" in all
+    check "configuration: its module has none" in all
+    check "every permission is denied" notin all
+
+  test "[IMPL] [G141] the values that the session's configuration gives: under the entry's own declaration, and none of it for a package":
+    let artifact = LcnAppArtifact(id: "x", local_path: "/x", hash: newSeq[byte](32))
+    var dc = defaultDaemonConfig("x")
+    check heldValues(dc).len == 0
+    dc.modules = Opt.some(
+      @[
+        LcnAppModule(
+          instance: "a",
+          module: "a_module",
+          implementation: LcnAppImplementation(
+            kind: LcnAppImplementationKind.Process_hosted_dynamic,
+            arm_Process_hosted_dynamic:
+              LcnAppImplementationARProcessHostedDynamicMap(artifact: artifact),
+          ),
+          configuration: Opt.some(@[0x01'u8]),
+          provisioned_configuration: Opt.some(@[0x02'u8]),
+        ),
+        LcnAppModule(
+          instance: "b",
+          module: "b_module",
+          implementation: LcnAppImplementation(
+            kind: LcnAppImplementationKind.Process_package,
+            arm_Process_package: LcnAppImplementationARProcessPackageMap(
+              package: LcnAppPackagePin(package: "example.b", version: "1.0.0")
+            ),
+          ),
+          provisioned_configuration: Opt.some(@[0x03'u8]),
+        ),
+        LcnAppModule(instance: "c", module: "c_module"),
+      ]
+    )
+    let held = heldValues(dc)
+    check held.mapIt(it.instance) == @["a", "b"]
+    check held[0].declaration == Opt.some(@[0x01'u8]) and held[0].value == @[0x02'u8]
+    check held[1].declaration.isNone and held[1].value == @[0x03'u8]
+    check payloadDepth(dc) == DefaultMaxDepth
+    dc.runtime.max_payload_depth = Opt.some(64'u16)
+    check payloadDepth(dc) == 64
 
 suite "dc.d1: host_programs, require_host_assignment, ProfileV3, S19, and pure compose install merge (D1-C2, D1-C3)":
   test "runtime.host_programs defaults require_host_assignment to true and omits default_package_permissions":

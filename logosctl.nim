@@ -14,10 +14,11 @@
 ## Policy, grants and trust change through no online command (BOOTSTRAP
 ## l.385-387): only the owner's files, offline. `audit evidence` reads the
 ## call-evidence store and exports a record as call evidence, offline and
-## read-only, while logosd runs or not (G301; DAEMON.md §9). `state list` and
-## `state purge` read the Runtime's store under the session's lock and then
-## the store's; a purge removes a retired instance's preserved state (G143,
-## I96 part 7c; DAEMON.md §11).
+## read-only, while logosd runs or not (G301; DAEMON.md §9). `state list`,
+## `state show` and `state purge` read the Runtime's store under the session's
+## lock and then the store's; `show` prints what it holds of the live instances,
+## and a purge removes a retired instance's preserved state (G143, I96 part 7c,
+## core's I245; DAEMON.md §11).
 ##
 ## `call` and `describe` are not logosctl instance commands: the shell is the
 ## CLI module's launcher (Tier 5 step N-2b; G344, G349; DAEMON.md §7a). It
@@ -85,7 +86,8 @@ when defined(posix) or defined(windows):
     ./logos_daemon/[
       builders, compose, credential, ctlhelpers, ctloptions, ctlwire, evexport, evkey,
       evstore, hostgroups, interfacenotes, moduleinstall, packagepins, remoteexposure,
-      remotetrust, render, scopenotes, session, sessioninit, signsvc, trustfile,
+      remotetrust, render, scopenotes, session, sessioninit, signsvc, stateshow,
+      trustfile,
     ]
   import ./logos_daemon/cli/[cli_types, daemonstart, launcher, startwait]
   from ./logos_daemon/config import longestExitMs
@@ -314,6 +316,7 @@ offline (the session's files; writers hold its lock):
   audit evidence ls
   audit evidence export --seq N [--out FILE]
   state list
+  state show [INSTANCE] [--config @FILE]
   state purge INSTANCE [--yes]
   state purge --assignment A [--yes]
   pin list
@@ -7231,7 +7234,7 @@ startup-only / offline-only settings (require logosd restart):
 
   proc cmdState(c: Cli, s: Session): Result[Done, Fail] =
     ## [G143; I96 part 7c] Offline: the session's lock, then the store's.
-    let sub = ?c.arg(1, "list or purge")
+    let sub = ?c.arg(1, "list, show or purge")
     case sub
     of "list":
       var lock = ?locked(s)
@@ -7241,6 +7244,45 @@ startup-only / offline-only settings (require logosd restart):
         return err(stateFail(error))
       let (j, text) = entriesJson(xs)
       ok(s.offline("state list", %*{"entries": j}, text))
+    of "show":
+      # Core's offline reader (its I245), with the values that the session's
+      # configuration gives now. Whoever holds the session's files may read
+      # them: no policy is asked.
+      let instance =
+        if c.args.len > 2:
+          Opt.some(c.args[2])
+        else:
+          Opt.none(string)
+      # `--config`: the values of another file too. A program compares the one
+      # that the Runtime accepted last with the file that gave it.
+      var file = Opt.none(LcnDaemonConfig)
+      if c.opt("config").isSome:
+        let bytes = ?readValue(c.opt("config").get)
+        file = Opt.some(
+          decodeDaemonConfig(bytes).valueOr do:
+            return err(fail(ExitUsage, error))
+        )
+      var lock = ?locked(s)
+      defer:
+        lock.release()
+      proc read(dc: LcnDaemonConfig): Result[seq[ShownInstance], Fail] =
+        showState(s.storeDir, instance, heldValues(dc), payloadDepth(dc)).mapErr(
+          stateFail
+        )
+
+      let (dc, _) = readDaemonConfig(s).valueOr:
+        return err(fail(ExitUsage, error))
+      let xs = ?read(dc)
+      var inFile: seq[ShownInstance]
+      if file.isSome:
+        inFile = ?read(file.get)
+      ok(
+        s.offline(
+          "state show",
+          stateShowJson(xs, inFile),
+          stateShowText(xs, named = instance.isSome, inFile),
+        )
+      )
     of "purge":
       let assignment = c.opt("assignment")
       let instance =

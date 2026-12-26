@@ -608,6 +608,7 @@ const Rows* = block:
     row("audit evidence ls"),
     row("audit evidence export", one = "seq out"),
     row("state list"),
+    row("state show", 1, one = "config"),
     row("state purge", 1, one = "assignment", flags = "yes"),
     row("pin list"),
     row("pin remove", 1),

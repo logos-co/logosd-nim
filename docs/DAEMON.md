@@ -92,7 +92,7 @@ marked field, as the library does (G277).
   command that writes (`init`, `daemon config set`, `trust anchor …`, `trust development`,
   `trust reestablish`, `trust evidence-keys rotate`, `remote trust …` and `remote credential …` except
   `show`, `remote exposure reset`, `state purge`, `pin remove`), and
-  `state list` and `pin list`, which read the
+  `state list`, `state show` and `pin list`, which read the
   Runtime's store under the store's own lock, takes it, and is refused while logosd runs: "another logosd
   or an offline logosctl command holds this session" (exit 1). Other offline reads take no lock. Each
   holder writes `<pid> <program>` into `lock` once it has it, through the lock's own descriptor (the
@@ -3800,6 +3800,8 @@ A command writes exactly what was typed, or refuses (DECISIONS G1382 to G1392):
   instance's preserved state directory, the separately authorized deletion of BCP l.400;
   `logosctl state list` shows what is kept and where it came from (§11). No socket command and no
   Runtime Control method deletes module state.
+- **Reading the store** (`state list`, `state show`) is offline and asks no policy: the session's files
+  are enough (§11). `state show` prints a named module's configuration values and permission settings.
 
 ## 9. Call evidence
 
@@ -3993,9 +3995,13 @@ only that it is held: the holder opens the file for itself alone, so the pid can
 - **Replacing an instance** (an upgrade under a new instance id; DECISIONS G92 as re-decided
   2026-11-15, I96). An operator instance's state stays with its state assignment, and a new instance
   starts empty. To carry `a`'s state over to a new instance `b`:
-  1. While logosd runs, read `a`'s configuration (`logosctl config get a`) if `b` should keep it, and
+  1. Read `a`'s configuration if `b` should keep it, and
      turn it into `b`'s `provisioned_configuration` outside Core: the transfer discards `a`'s
-     ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "Keeping a configuration across an upgrade"). Then stop
+     ([HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "Keeping a configuration across an upgrade"). It discards
+     `a`'s permission settings and its provider id too: set `b`'s after its start (`logosctl permissions
+     set`), and name `b` in a grant that named `a`. All three are read while logosd runs (`logosctl
+     config get a`, `permissions get a`) or, with logosd stopped, with `logosctl state show a`, below:
+     before the start of step 3, since afterwards nobody can read them. Then stop
      logosd, and back up `state/` (`state/store` and `state/modules` together). `move` takes no
      snapshot: the backup is the rollback.
   2. With `daemon config get`, edit the configuration: add `b` to `modules` with its own
@@ -4022,12 +4028,14 @@ only that it is held: the holder opens the file for itself alone, so the pid can
   must have ended: a hosted `a` whose Module Host of an earlier run still holds its restart lock is
   refused until that process is gone; find it with `lsof <file>` or `fuser <file>` on the file the
   message names, end it, and start again. A `move` reads nothing: the files are renamed in place.
-- **Listing and purging state** (DECISIONS G143 as re-decided 2026-11-15, I96). Offline, with logosd
-  stopped; each takes the session's lock, then the store's, and neither writes the Runtime's store.
+- **Listing, showing and purging state** (DECISIONS G143 as re-decided 2026-11-15, I96, I245). Offline, with logosd
+  stopped; each takes the session's lock, then the store's, and none writes the Runtime's store.
   - `logosctl state list`: one line per state assignment the store names and per directory in
     `state/modules`: its holder (`live <id>`, `retired <id>`, `none`, or `unfinished` for a
     `+transfer-…` or `+purge-…` name the next start removes), its size, and its transfer history
     ("from a (a-state), move" on the replacement, "to b, move" on the source).
+  - `logosctl state show [INSTANCE] [--config @FILE]`: what the store holds of each live instance, or of one: its
+    configuration records, permission settings and provider id ("What `state show` prints", below).
   - `logosctl state purge INSTANCE` removes a retired instance's preserved state directory, for
     good (the separately authorized disposal of RUNTIME l.3452-3453; BCP l.399-400). The
     tombstone keeps the assignment reserved: it is never reused. `--assignment A` removes a
@@ -4037,6 +4045,81 @@ only that it is held: the holder opens the file for itself alone, so the pid can
     `LOGOS_ERR_NOT_READY`, an assignment a state transfer still owes to its replacement (start
     logosd once to complete it). The directory is renamed to `+purge-<random>` first, so an
     interrupted purge leaves only a name the next start removes. No link inside is followed.
+
+### What `state show` prints
+
+`logosctl state show [INSTANCE] [--config @FILE]` says what a start would find in the store: the value that each module's
+next start uses, who set it, the saved permission settings, and the provider id that a grant names. These
+end with their instance, so a program that replaces an instance reads them first.
+
+- **Who may.** Whoever can read the session's files. The Runtime does not run, so its policy is not asked,
+  as for `state list`. Reading `a` gives no right to configure `b`: that is an act of its own, done in the
+  session's configuration or through `config stage`, which the policy decides (CONFIG l.268).
+- **Values.** They are printed for a named instance only, in full, also to a terminal. **A value or a
+  permission's limit may be secret.**
+- **As stored.** Permission settings are not checked against a profile here, and a `pending` status is
+  given as it is: the next start settles both.
+- **`--config @FILE`** compares with another daemon configuration as well, one that the session held
+  before for example. Its values are only accepted and hashed, as those of the session's own; nothing is
+  taken from the file.
+- **A failure is not an answer.** Where the next start would refuse an instance's records, the command
+  fails too (exit 1) and names the instance. A program that starts logosd after reading stops there. An
+  instance that is retired, or that was never there, has the code `INVALID_PARAMS`.
+- **A value that a start refuses is an answer,** with the reason: `"refused"`, in the session's
+  configuration or in `--config`'s file. A start that was refused leaves its configuration in the session,
+  and a program that is about to replace it reads the store first.
+
+The text says these things in words and has values in diagnostic notation. With `--json` the result has
+these fields. **Each is always there; what an instance does not have is `null`, and `null` never stands for
+something empty.** Bytes and roots are lowercase hex.
+
+| Field | |
+|---|---|
+| `instances` | one entry for each live instance, by name, logosd's own modules and the Module Loader (`logos_module_loader`) included |
+| `instances[].instance`, `instances[].module` | |
+| `instances[].source` | `"host"`: from the configuration; `"create_module"` |
+| `instances[].state_assignment` | `null`: it keeps no state |
+| `instances[].package` | `null`: not from a package |
+| `instances[].package.package`, `instances[].package.version` | |
+| `instances[].package.resolved` | whether its first start supplied its contracts and configuration declaration |
+| `instances[].providers` | a list; `null`: it provides no contract, or its package was never started |
+| `instances[].providers[].provider` | the provider id |
+| `instances[].providers[].primary` | its contract's root; `null` for a module of interfaces only |
+| `instances[].providers[].implements`, `instances[].providers[].extends` | lists of roots |
+| `instances[].permission_settings` | `null`: none stored, since no permission profile was selected or it was not started since. That does not mean that every permission is denied |
+| `instances[].permission_settings.revision` | 1: nobody has changed them |
+| `instances[].permission_settings.application` | `"pending"`, `"applied"` or `"failed"` |
+| `instances[].permission_settings.failure` | `"enforcement-failed"` with `"failed"`; else `null` |
+| `instances[].permission_settings.permissions` | the complete list; an empty one denies everything |
+| `instances[].permission_settings.permissions[].permission`, `instances[].permission_settings.permissions[].constraints` | the constraints are deterministic CBOR in hex |
+| `instances[].configuration` | `null`: its module declares none, or its package was never started |
+| `instances[].configuration.root`, `instances[].configuration.schema_root`, `instances[].configuration.schema_subtree_root` | the declaration that the instance has |
+| `instances[].configuration.state_revision` | |
+| `instances[].configuration.selected` | what the store gives the next start: `"staged"`, `"current"`, `"none"`, or `"ineligible"` when the record is under another declaration, with which no start can go on |
+| `instances[].configuration.last_provisioned` | the root of the value that the session's configuration gave last; `null`: it never gave one |
+| `instances[].configuration.current`, `instances[].configuration.staged` | a record, or `null`. `staged` waits for the next start |
+| `….value_root`, `….value_revision` | |
+| `….provenance` | who set it: `"package-default"`, `"protected-provisioning"` (the session's configuration) or `"runtime-control-update"` (`config stage`) |
+| `….schema_root`, `….schema_subtree_root`, `….eligible` | the declaration that it was accepted under, and whether that is the instance's |
+| `….bytes` | the value's size |
+| `….value` | deterministic CBOR in hex; `null` when no instance was named |
+| `instances[].provided` | what the session's configuration gives now; `null`: no value |
+| `instances[].provided.status` | `"accepted"`; `"other-declaration"`: it declares another configuration than the instance has; `"no-declaration"`: the package was never started; `"refused"`: a start is refused for this value; `"made-by-logosd"`: one of logosd's own modules, whose value logosd makes at each start |
+| `instances[].provided.value_root` | with `"accepted"`; else `null` |
+| `instances[].provided.refusal` | with `"refused"`: why, in words; else `null` |
+| `instances[].in_file` | what `--config`'s file gives; `null`: no value, or no `--config` |
+| `instances[].in_file.status`, `instances[].in_file.value_root`, `instances[].in_file.refusal` | as in `provided`. A file with a `"refused"` value gave the instance nothing |
+
+- **Did a person set the value?** The record that `selected` names has `"runtime-control-update"`. If its
+  root is `last_provisioned` all the same, it holds what the configuration gave.
+  A program that writes a person's change into the configuration has to keep that change in a place of
+  its own as well: from the next start on, the store has it as the configuration's.
+- **What did that person change?** Compare the record's value with the one that a configuration gave last.
+  That is the session's own while `provided.value_root` is `last_provisioned`. When it is not, a newer
+  configuration was set that no start has taken: look for the file whose `in_file.value_root` is
+  `last_provisioned`.
+- **Will the next start put the configuration's value over it?** It does when `provided.value_root` is not
+  `last_provisioned` (CONFIG l.142; DECISIONS G141).
 
 ## 12. Diagnostics
 

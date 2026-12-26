@@ -1238,7 +1238,8 @@ logosctl daemon config set   @cfg/session.diag
 4. **Replace the instance in `cfg/session.diag` with a `state_transfers` move** ([DAEMON.md §11](DAEMON.md#11-state-protection), "Replacing an instance"):
    - Replace `"instance": "delivery"` (`version: "0.4.0"`) with `"instance": "delivery_041"` (`version: "0.4.1"`, `"state_assignment": "delivery_041"`), and name the new instance wherever the old one was: `ordering`, `orchestration.start`, `orchestration.preparations`, and the subjects and `providers` of the policy's rules. A rule or grant that names the old instance does not cover the new one.
    - A static entry is replaced the same way when its library, contract roots or configuration declaration changed. That is the bootstrap `storage` above all (its contract v2 does not extend v1): name its new instance in `package_manager.storage` too.
-   - Keep a complete `provisioned_configuration` in the new entry: the transfer discards the old instance's value. If the value was staged with `logosctl config stage` since `init`, read it before the stop (`logosctl config get delivery`) and write that one.
+   - Keep a complete `provisioned_configuration` in the new entry: the transfer discards the old instance's value. If the value was staged with `logosctl config stage` since `init`, read it and write that one: `logosctl config get delivery` before the stop, or `logosctl state show delivery` now, while `logosd` is stopped. After the start of step 5 nobody can read it any more.
+   - The transfer discards the old instance's permission settings too, and a grant that names its provider id ends with it. `logosctl state show delivery` prints both: after the start, set the new instance's with `logosctl permissions set` and issue the grant again.
    - Add a `state_transfers` entry moving persistent state atomically from the retired instance to the replacement:
 
      ```json
@@ -1557,9 +1558,10 @@ Both units use a 90 s stop timeout, which comfortably exceeds the node's `shutdo
 - Persistent state lives under `$LOGOSCTL_SESSION_DIR/state/modules/{storage,pm-state,lez_rln,rln,membership_alloc,delivery,blockchain,openmetrics}/` (directories `0700`, key files `0600`).
 - **Always stop `logosd` before backing up `$LOGOSCTL_SESSION_DIR/state/`.**
 - Sensitive key material lives in `blockchain/keystore.yaml`, `lez_rln/wallet-home/`, `rln/` (keystore + `rln_autounlock.secret`), `membership_alloc/allocation_node.key`, `delivery/node.key`, and `storage/key`; keep the session on an encrypted volume if disk-level confidentiality is required.
-- Inspect or purge state of retired instances offline:
+- Inspect or purge state of retired instances offline, and see what the store holds of the live ones (configuration values, permission settings, provider ids):
 
   ```sh
+  logosctl state show [instance]
   logosctl state list
   logosctl state purge <retired-instance> --yes
   ```

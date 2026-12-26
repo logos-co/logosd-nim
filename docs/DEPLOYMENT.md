@@ -1257,7 +1257,8 @@ Item 21.
   made with logosd stopped, is the rollback; a `copy` leaves the source in place.
 - **Retention and deletion:** retirement keeps the state directory and is not deletion. The separately
   authorized deletion is `logosctl state purge`, offline; `logosctl state list` shows what is kept and
-  where it came from ([DAEMON.md](DAEMON.md) §11). Physical erasure from storage media, snapshots or
+  where it came from ([DAEMON.md](DAEMON.md) §11). An instance's configuration, permission settings and
+  provider id end with it: `logosctl state show` reads them offline before that. Physical erasure from storage media, snapshots or
   backups is not claimed (BCP l.401).
 - **The storage failure model** (PM l.1725-1728; DECISIONS G445). A write is complete when it is synced
   and renamed into place, and a crash leaves either the old state or the new one. For the installation
