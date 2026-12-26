@@ -108,6 +108,7 @@
       # 47365409037's, which had none for ten later suites. Each system has its own counts: the
       # same check takes longer on x86_64, and aarch64 has no -msan check for a suite in
       # nix/msan-dlopen-suites.json.
+      # x86_64's orc-spec has five since the third of four stopped at the limit (2492110).
       # No count makes a job shorter than its longest suite. By these weights that is 175 minutes
       # under asan and tsan, and 250 for the two UI package suites under msan; they are from before
       # config.nims made the sanitizer builds faster. Measure again after the next complete run,
@@ -125,7 +126,7 @@
             group:
             {
               x86_64-linux = {
-                orc-spec = 4;
+                orc-spec = 5;
                 refc = 4;
                 orc-release = 4;
                 asan = 6;

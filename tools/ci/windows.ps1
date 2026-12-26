@@ -131,6 +131,17 @@ function Assert-NimPin {
   Write-Host "Nim on PATH matches the pin: $have"
 }
 
+function Invoke-Again([string]$What, [scriptblock]$Do) {
+  # [IMPL] The hosts of Nim's package list and of the packages answer 503 or 404 at times.
+  foreach ($pause in 30, 60, 120, 0) {
+    try { & $Do; return } catch {
+      if ($pause -eq 0) { throw }
+      Write-Host "::warning::$What failed: $_; again in $pause s"
+      Start-Sleep -Seconds $pause
+    }
+  }
+}
+
 function Step-Setup {
   Use-Toolchain
   Set-Location $Repo
@@ -138,9 +149,13 @@ function Step-Setup {
   New-Item -ItemType Directory -Force (Join-Path $Repo 'nimbledeps') | Out-Null
   $list = Join-Path $Repo 'nimbledeps\packages_official.json'
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-  Invoke-WebRequest -UseBasicParsing -OutFile $list `
-    -Uri 'https://raw.githubusercontent.com/nim-lang/packages/master/packages.json'
-  Invoke-Native 'nimble setup -l' { nimble --useSystemNim -y setup -l }
+  Invoke-Again 'the package list' {
+    Invoke-WebRequest -UseBasicParsing -OutFile $list `
+      -Uri 'https://raw.githubusercontent.com/nim-lang/packages/master/packages.json'
+  }
+  Invoke-Again 'nimble setup' {
+    Invoke-Native 'nimble setup -l' { nimble --useSystemNim -y setup -l }
+  }
   Get-Content (Join-Path $Repo 'nimble.paths')
   Invoke-Native 'check_installs' { nim r --hints:off tools/check_installs.nim }
 }

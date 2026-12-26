@@ -27,10 +27,11 @@ jobs:
         # [DECISIONS G951] `of`: `shardCount` in flake.nix's `legacyPackages`, which each job
         # compares with it.
         include:
-          - { os: ubuntu-latest, group: orc-spec, shard: 1, of: 4 }
-          - { os: ubuntu-latest, group: orc-spec, shard: 2, of: 4 }
-          - { os: ubuntu-latest, group: orc-spec, shard: 3, of: 4 }
-          - { os: ubuntu-latest, group: orc-spec, shard: 4, of: 4 }
+          - { os: ubuntu-latest, group: orc-spec, shard: 1, of: 5 }
+          - { os: ubuntu-latest, group: orc-spec, shard: 2, of: 5 }
+          - { os: ubuntu-latest, group: orc-spec, shard: 3, of: 5 }
+          - { os: ubuntu-latest, group: orc-spec, shard: 4, of: 5 }
+          - { os: ubuntu-latest, group: orc-spec, shard: 5, of: 5 }
           - { os: ubuntu-latest, group: refc, shard: 1, of: 4 }
           - { os: ubuntu-latest, group: refc, shard: 2, of: 4 }
           - { os: ubuntu-latest, group: refc, shard: 3, of: 4 }
@@ -207,8 +208,17 @@ jobs:
           nix develop -c python3 -I tools/ci/lock_check.py --self-test
           nix develop -c python3 -I tools/ci/lock_check.py
 
+      # [IMPL] The hosts of Nim's package list and of the packages answer 503 or 404 at times.
       - name: nimble setup
-        run: nix develop -c nimble --useSystemNim setup -l
+        run: |
+          for pause in 30 60 120 0; do
+            if nix develop -c nimble --useSystemNim setup -l; then exit 0; fi
+            if [ "$pause" != 0 ]; then
+              echo "::warning::this step failed; again in $pause s"
+              sleep "$pause"
+            fi
+          done
+          exit 1
 
       - name: Each install carries the checksum nimble.lock records
         run: nix develop -c nim r --hints:off tools/check_installs.nim
