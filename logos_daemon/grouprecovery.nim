@@ -32,6 +32,13 @@
 ##   calls, which the Runtime refuses from then on: a host's end counts only when a
 ##   member's readiness, asked for after it was seen, was answered. The orchestrator
 ##   goes on leaving the members alone until the Runtime has ended.
+## - Two counts use a group up at `max_group_restarts`, and both outlive logosd [SPEC
+##   RUNTIME l.3960; IMPL-DECISION G1462]: the crashes of a group that had settled, within
+##   `crash_window_ms`, and the starts of `bootstrap_member` in a row that did not settle.
+##   The second has no window within a run, since a member that takes long to fail would
+##   be started for ever. What a start of logosd does with the members is a resumption and
+##   no retry [SPEC RUNTIME l.3941]: `atStart` drops what is older than the window, and
+##   the `bootstrap_member` of a group that is still used up gets one start.
 ## - One worker serves all groups, one after the other. A group's wait ends with
 ##   its member's start, so at the Runtime's startup deadline at the latest, or
 ##   as soon as the group is stopped or logosd stops.
@@ -130,7 +137,9 @@ type
     lastSeenGen: uint64
     crashAccounted: bool
     coPresent: seq[(string, string)] ## (instance, module) last observed settled/ready
-    manualWatch: Table[string, tuple[module: string, readySinceMs: int64, gen: uint64]]
+    readyWatch: Table[string, tuple[readySinceMs: int64, gen, execRevision: uint64]]
+      ## instance -> since when it has been ready in one start; for a quarantined
+      ## member and for one whose settled start clears the episode [G1462]
     timedOut: Table[string, uint64]
       ## instance -> the last `startup-timeout` revision whose host's end was
       ## awaited, or had come
@@ -139,6 +148,12 @@ type
     nonCrashLogged: Table[string, uint64]
       ## [D2-R2] instance -> last NonCrashFailureKinds execRevision already logged
     usedUpSaid: bool ## [G1462] the log has the line for an `exhausted` group
+    firstDue, cleanDue: bool
+      ## [G1462] The first look of this run, or the one after `clear-group-quarantine`,
+      ## is still to come: a stop may end the pass that was to take it.
+    oneStart: bool
+      ## [G1462] The group came used up from an earlier run, and its
+      ## `bootstrap_member` has not had this run's one start yet.
 
 # Pure backoff & sorting helpers ----------------------------------------------
 
@@ -549,17 +564,63 @@ proc removeQuarantineIn(doc: var LcnHostGroupsStore, group, instance: string): b
   else:
     doc.quarantined = Opt.none(seq[LcnHostGroupQuarantine])
 
-proc pruneWindow(ts: var seq[uint64], nowMs: uint64, windowMs: uint32) =
-  let cutoff =
-    if nowMs > uint64(windowMs):
-      nowMs - uint64(windowMs)
-    else:
-      0'u64
+func inWindow(t, nowMs: uint64, windowMs: uint32): bool =
+  ## [G1462] A time after `nowMs` is from before the clock was set back. It counts as
+  ## past, or it would hold the group up until the clock is there again.
+  t <= nowMs and nowMs - t <= uint64(windowMs)
+
+func pruneWindow(ts: var seq[uint64], nowMs: uint64, windowMs: uint32) =
   var kept: seq[uint64]
   for t in ts:
-    if t >= cutoff:
+    if t.inWindow(nowMs, windowMs):
       kept.add(t)
   ts = kept
+
+func atStart*(
+    ep: LcnHostGroupEpisode, nowMs: uint64, windowMs: uint32
+): LcnHostGroupEpisode =
+  ## [IMPL-DECISION G1462] The stored accounting as a start of logosd takes it over:
+  ## without what is older than `crash_window_ms`, each count by its own times, and used
+  ## up only while one of them has something left. The suspects stay as they are.
+  result = ep
+  result.crash_timestamps_ms.pruneWindow(nowMs, windowMs)
+  # An older logosd wrote no time of these. Each came after a recovery.
+  let last = ep.bootstrap_crashed_at_ms.get(ep.last_recover_at_ms.get(0'u64))
+  if ep.bootstrap_crashes == 0'u32 or not last.inWindow(nowMs, windowMs):
+    result.bootstrap_crashes = 0'u32
+    result.bootstrap_crashed_at_ms = Opt.none(uint64)
+    if result.crash_timestamps_ms.len == 0:
+      result.consecutive_crashes = 0'u32
+      result.exhausted = false
+
+func charge(ep: var LcnHostGroupEpisode, nowMs: uint64, limit: uint32) =
+  ## [G1462] One more start of the `bootstrap_member` in a row that did not settle. It
+  ## is no crash of the group: the window of those has no time of it.
+  inc ep.bootstrap_crashes
+  ep.bootstrap_crashed_at_ms = Opt.some(nowMs)
+  if ep.bootstrap_crashes >= limit:
+    ep.exhausted = true
+
+func chargeAlone(ep: var LcnHostGroupEpisode, nowMs: uint64, windowMs, limit: uint32) =
+  ## [G1462] The `bootstrap_member` failed while its host lives on. With no failed start
+  ## before it, that is the crash of a member that had settled, so it has a time in the
+  ## window too: a settled start ends the row, and such crashes would never reach `limit`.
+  if ep.bootstrap_crashes == 0'u32:
+    ep.crash_timestamps_ms.pruneWindow(nowMs, windowMs)
+    ep.crash_timestamps_ms.add(nowMs)
+    if uint32(ep.crash_timestamps_ms.len) >= limit:
+      ep.exhausted = true
+  ep.charge(nowMs, limit)
+
+func credit(ep: var LcnHostGroupEpisode) =
+  ## [G1462] A start settled that ends the row, whoever started the member. A group that
+  ## was used up begins anew with it.
+  ep.bootstrap_crashes = 0'u32
+  ep.bootstrap_crashed_at_ms = Opt.none(uint64)
+  if ep.exhausted:
+    ep.exhausted = false
+    ep.crash_timestamps_ms = @[]
+    ep.consecutive_crashes = 0'u32
 
 proc readStoreLocked(mgr: HostGroupManager): Result[LcnHostGroupsStore, string] =
   mgr.lockGroup()
@@ -726,9 +787,81 @@ proc sayUsedUp(track: var GroupRuntimeTrack, cfg: HostGroupSettings, why: string
     return
   track.usedUpSaid = true
   logWarn(
-    "host-group " & cfg.name & ": " & why & "; nothing of it is started again until " &
-      "`logosctl group clear-quarantine " & cfg.name & "`"
+    "host-group " & cfg.name & ": " & why & "; nothing of it is started again while " &
+      "logosd runs, until `logosctl group clear-quarantine " & cfg.name & "`"
   )
+
+proc sayCleared(
+    track: var GroupRuntimeTrack, cfg: HostGroupSettings, instance: string
+) =
+  track.usedUpSaid = false
+  track.oneStart = false
+  track.crashAccounted = false
+  logInfo(
+    "host-group " & cfg.name & ": " & instance &
+      " settled; the group is not used up any more, and its counts are 0"
+  )
+
+proc settleBootstrap(
+    c: GroupRecoveryCoordinator,
+    cfg: HostGroupSettings,
+    track: var GroupRuntimeTrack,
+    startGen: uint64,
+    b: MemberSnapshot,
+    genBefore: uint64,
+    expectNewHost: bool,
+): SettleOutcome =
+  ## [G1462] How a start of the `bootstrap_member` ended, and what that does to its count:
+  ## a failure is one more in a row, a settled start sets it to 0.
+  if track.oneStart:
+    track.oneStart = false
+    logInfo(
+      "host-group " & cfg.name & ": its automatic recovery was used up earlier; " &
+        "bootstrap_member " & b.instance & " was started once more, as in each run"
+    )
+  result = c.waitMemberSettle(
+    cfg, track, startGen, b.module, b.instance, genBefore, expectNewHost
+  )
+  var wasUsedUp = false
+  var usedUp = false
+  let atMs = nowMsHostGroups()
+  case result
+  of soSettled:
+    discard updateStoreLocked(
+      c.groupMgr,
+      proc(d: var LcnHostGroupsStore) =
+        var ep = d.getOrCreateEpisode(cfg.name)
+        wasUsedUp = ep.exhausted
+        ep.credit()
+        if cfg.recovery.mode == grmBootstrapOnly:
+          ep.consecutive_crashes = 0'u32
+        d.putEpisode(ep),
+    )
+    if wasUsedUp:
+      track.sayCleared(cfg, b.instance)
+  of soHostCrashed, soMemberFailed:
+    track.crashAccounted = true
+    discard updateStoreLocked(
+      c.groupMgr,
+      proc(d: var LcnHostGroupsStore) =
+        var ep = d.getOrCreateEpisode(cfg.name)
+        wasUsedUp = ep.exhausted
+        ep.charge(atMs, cfg.recovery.maxGroupRestarts)
+        usedUp = ep.exhausted
+        d.putEpisode(ep),
+    )
+    if usedUp:
+      track.sayUsedUp(
+        cfg,
+        "bootstrap_member " & b.instance & (
+          if wasUsedUp: " did not settle in the one start of this run"
+          else: " used up max_group_restarts"
+        ),
+      )
+    else:
+      c.bell.ring()
+  of soNonCrashRefusal, soCancelled:
+    discard
 
 proc processGroup(
     c: GroupRecoveryCoordinator,
@@ -739,6 +872,8 @@ proc processGroup(
     initialResync: bool,
     cleanResync: bool,
 ) =
+  track.firstDue = track.firstDue or initialResync
+  track.cleanDue = track.cleanDue or cleanResync
   let (_, startGen) = c.quiesceState(cfg.name)
   if c.isCancelled(cfg.name, startGen):
     return
@@ -750,14 +885,44 @@ proc processGroup(
   let mgr = c.groupMgr
   let rec = cfg.recovery
 
+  var doc = readStoreLocked(mgr).valueOr:
+    return
+  let atFirst = track.firstDue
+  let atClean = track.cleanDue
+  track.firstDue = false
+  track.cleanDue = false
+
   # [D2-R2] On explicit operator `clear-group-quarantine` resync, mark all
   # pre-existing Error revisions as accounted and clear pending crashAccounted
   # so recovery begins cleanly without burning a phantom crash slot.
-  if cleanResync:
+  # [G1462] So at the first look of a run: a member that comes back in `error` failed in
+  # an earlier one, and no host of it is still to end.
+  if atClean or atFirst:
     track.crashAccounted = false
     for s in snaps:
       if s.state == LogosNSRuntimeControlStateKind.Error:
         track.accountedErrors[s.instance] = s.execRevision
+        if atFirst:
+          track.timedOut[s.instance] = s.execRevision
+
+  if atFirst:
+    let stored = doc.getOrCreateEpisode(cfg.name)
+    let atMs = nowMsHostGroups()
+    let kept = stored.atStart(atMs, rec.crashWindowMs)
+    track.oneStart = kept.exhausted
+    if kept != stored:
+      let upd = updateStoreLocked(
+        mgr,
+        proc(d: var LcnHostGroupsStore) =
+          d.putEpisode(d.getOrCreateEpisode(cfg.name).atStart(atMs, rec.crashWindowMs)),
+      )
+      if upd.isOk:
+        doc = upd.get
+      if stored.exhausted and not kept.exhausted:
+        logInfo(
+          "host-group " & cfg.name & ": it was used up, and its last crash is longer " &
+            "ago than crash_window_ms: its counts begin anew"
+        )
 
   # The members are read after the host, one by one, so an error among them may be
   # the end of the host since then. The next pass, which has that event, counts it
@@ -783,9 +948,9 @@ proc processGroup(
       c.bell.ring()
       return
 
-  # Check manual-start exoneration for quarantined members (plan §5.3 item 3)
-  var doc = readStoreLocked(mgr).valueOr:
-    return
+  # A member that stays ready for `settle_ms`, whoever started it, is exonerated (plan
+  # §5.3 item 3); the `bootstrap_member`, or any member of a group without one, also
+  # clears the episode [G1462].
   if st.hostAlive:
     var readyPeers: seq[(string, string)]
     let nowMono = monoMsNow()
@@ -793,30 +958,42 @@ proc processGroup(
       if s.state == LogosNSRuntimeControlStateKind.Ready:
         if cfg.bootstrapMember.isNone or s.instance != cfg.bootstrapMember.get:
           readyPeers.add((s.instance, s.module))
-        if doc.isQuarantinedIn(cfg.name, s.instance):
-          if s.instance notin track.manualWatch or
-              track.manualWatch.getOrDefault(s.instance).gen != st.hostGeneration:
-            track.manualWatch[s.instance] = (s.module, nowMono, st.hostGeneration)
-          elif nowMono - track.manualWatch.getOrDefault(s.instance).readySinceMs >=
-              int64(rec.settleMs):
+        let quarantined = doc.isQuarantinedIn(cfg.name, s.instance)
+        let ep = doc.getOrCreateEpisode(cfg.name)
+        let clears =
+          (ep.exhausted or ep.bootstrap_crashes > 0'u32) and
+          cfg.bootstrapMember.get(s.instance) == s.instance
+        if quarantined or clears:
+          let seen = track.readyWatch.getOrDefault(s.instance)
+          if s.instance notin track.readyWatch or seen.gen != st.hostGeneration or
+              seen.execRevision != s.execRevision:
+            track.readyWatch[s.instance] = (nowMono, st.hostGeneration, s.execRevision)
+          elif nowMono - seen.readySinceMs >= int64(rec.settleMs):
             let instToClear = s.instance
             let clearRes = updateStoreLocked(
               mgr,
               proc(d: var LcnHostGroupsStore) =
-                discard d.removeQuarantineIn(cfg.name, instToClear)
+                if quarantined:
+                  discard d.removeQuarantineIn(cfg.name, instToClear)
                 var ep = d.getOrCreateEpisode(cfg.name)
-                let idx = findSuspectIdx(ep, instToClear)
-                if idx >= 0:
-                  ep.suspects[idx].attributed_crashes = 0'u32
+                if quarantined:
+                  let idx = findSuspectIdx(ep, instToClear)
+                  if idx >= 0:
+                    ep.suspects[idx].attributed_crashes = 0'u32
+                if clears:
+                  ep.credit()
                 d.putEpisode(ep),
             )
             if clearRes.isOk:
               doc = clearRes.get
-              track.manualWatch.del(instToClear)
-              logInfo(
-                "host-group " & cfg.name & ": exonerated manually-started " & instToClear &
-                  " after surviving settle_ms"
-              )
+              track.readyWatch.del(instToClear)
+              if quarantined:
+                logInfo(
+                  "host-group " & cfg.name & ": exonerated manually-started " &
+                    instToClear & " after surviving settle_ms"
+                )
+              if clears and ep.exhausted:
+                track.sayCleared(cfg, instToClear)
     if readyPeers.len > 0 or st.hostGeneration != track.lastSeenGen:
       track.lastSeenGen = st.hostGeneration
       if readyPeers.len > 0:
@@ -860,15 +1037,22 @@ proc processGroup(
   if needBootstrap.isNone and needPeers.len == 0:
     return
 
-  let epCheck = doc.getOrCreateEpisode(cfg.name)
-  if epCheck.exhausted:
-    track.sayUsedUp(cfg, "its automatic recovery was used up earlier")
-    return
-  track.usedUpSaid = false
+  # [G1462] A used-up group stays down, but for one start of its `bootstrap_member` in
+  # each run of logosd, whatever state it comes back in.
+  let usedUp = doc.getOrCreateEpisode(cfg.name).exhausted
+  if usedUp:
+    if not track.oneStart or needBootstrap.isNone:
+      track.sayUsedUp(cfg, "its automatic recovery was used up earlier")
+      return
+  else:
+    track.usedUpSaid = false
+    track.oneStart = false
 
   # Case 1: Host is STILL ALIVE — single-member failure / carrier loss
   if st.hostAlive and not hostEndedUnexpected:
     for p in needPeers:
+      if usedUp:
+        break
       if c.isCancelled(cfg.name, startGen):
         return
       if p.state == LogosNSRuntimeControlStateKind.Error and
@@ -938,10 +1122,8 @@ proc processGroup(
           proc(d: var LcnHostGroupsStore) =
             var ep = d.getOrCreateEpisode(cfg.name)
             if crashed:
-              inc ep.bootstrap_crashes
-              if ep.bootstrap_crashes >= rec.maxGroupRestarts:
-                ep.exhausted = true
-                exhaustedNow = true
+              ep.chargeAlone(tsNow, rec.crashWindowMs, rec.maxGroupRestarts)
+              exhaustedNow = ep.exhausted
             ep.last_recover_at_ms = Opt.some(tsNow)
             d.putEpisode(ep),
         )
@@ -952,14 +1134,16 @@ proc processGroup(
             cfg, "bootstrap_member " & b.instance & " used up max_group_restarts"
           )
         else:
-          discard c.rcRecoverModule(cfg.name, startGen, b.module, b.instance)
+          let rr = c.rcRecoverModule(cfg.name, startGen, b.module, b.instance)
+          if usedUp and rr.isOk:
+            discard c.settleBootstrap(cfg, track, startGen, b, st.hostGeneration, false)
     return
 
   # Case 2: Shared Host Crash (`hostAlive == false`) OR Initial/Clean Resync
   # [D2-R2] Count a crash ONLY on a genuine unexpected host end or a new
-  # unaccounted crash Error revision (never on `initialResync` or `cleanResync`).
+  # unaccounted crash Error revision (never on the first look or a clean one).
   let isCrash =
-    (not initialResync and not cleanResync) and
+    (not atFirst and not atClean) and
     (hostEndedUnexpected or hasNewCrashError or track.crashAccounted)
   let tsNow = nowMsHostGroups()
   var backoffDelayMs = 0'u64
@@ -1079,41 +1263,8 @@ proc processGroup(
       if rr.isErr:
         logWarn("host-group " & cfg.name & ": bootstrap recover failed: " & rr.error)
         return
-      let outcome =
-        c.waitMemberSettle(cfg, track, startGen, b.module, b.instance, genBefore, true)
-      case outcome
-      of soSettled:
+      if c.settleBootstrap(cfg, track, startGen, b, genBefore, true) == soSettled:
         track.coPresent = @[]
-        discard updateStoreLocked(
-          mgr,
-          proc(d: var LcnHostGroupsStore) =
-            var ep = d.getOrCreateEpisode(cfg.name)
-            ep.consecutive_crashes = 0'u32
-            d.putEpisode(ep),
-        )
-      of soHostCrashed, soMemberFailed:
-        track.crashAccounted = true
-        let crashTs = nowMsHostGroups()
-        discard updateStoreLocked(
-          mgr,
-          proc(d: var LcnHostGroupsStore) =
-            var ep = d.getOrCreateEpisode(cfg.name)
-            pruneWindow(ep.crash_timestamps_ms, crashTs, rec.crashWindowMs)
-            ep.crash_timestamps_ms.add(crashTs)
-            inc ep.bootstrap_crashes
-            if ep.bootstrap_crashes >= rec.maxGroupRestarts:
-              ep.exhausted = true
-              exhaustedNow = true
-            d.putEpisode(ep),
-        )
-        if exhaustedNow:
-          track.sayUsedUp(
-            cfg, "bootstrap_member " & b.instance & " used up max_group_restarts"
-          )
-        else:
-          c.bell.ring()
-      of soNonCrashRefusal, soCancelled:
-        discard
     return
 
   # `bootstrap-then-serial` and `bootstrap-then-all`:
@@ -1135,36 +1286,13 @@ proc processGroup(
     if rr.isErr:
       logWarn("host-group " & cfg.name & ": bootstrap recover failed: " & rr.error)
       return
-    let outcome =
-      c.waitMemberSettle(cfg, track, startGen, b.module, b.instance, genBefore, true)
-    case outcome
+    case c.settleBootstrap(cfg, track, startGen, b, genBefore, true)
     of soSettled:
       let stAfter = runtimeHostGroupStatus(mgr.rtOf, cfg.name)
       if stAfter.isOk:
         waveGen = stAfter.get.hostGeneration
     of soHostCrashed, soMemberFailed:
       # Case A: bootstrap_member crashed ALONE -> attribute strictly to bootstrap!
-      track.crashAccounted = true
-      let crashTs = nowMsHostGroups()
-      var bExhausted = false
-      discard updateStoreLocked(
-        mgr,
-        proc(d: var LcnHostGroupsStore) =
-          var ep = d.getOrCreateEpisode(cfg.name)
-          pruneWindow(ep.crash_timestamps_ms, crashTs, rec.crashWindowMs)
-          ep.crash_timestamps_ms.add(crashTs)
-          inc ep.bootstrap_crashes
-          if ep.bootstrap_crashes >= rec.maxGroupRestarts:
-            ep.exhausted = true
-            bExhausted = true
-          d.putEpisode(ep),
-      )
-      if bExhausted:
-        track.sayUsedUp(
-          cfg, "bootstrap_member " & b.instance & " used up max_group_restarts"
-        )
-      else:
-        c.bell.ring()
       return
     of soNonCrashRefusal:
       logWarn(
@@ -1338,7 +1466,6 @@ proc processGroup(
 
 proc workerMain(c: GroupRecoveryCoordinator) {.thread.} =
   var tracks = initTable[string, GroupRuntimeTrack]()
-  var initialPass = true
   # Wait briefly if `logosctl` binding is still finishing startup before initial resync.
   for _ in 0 ..< 100:
     if c.quit.load:
@@ -1380,15 +1507,15 @@ proc workerMain(c: GroupRecoveryCoordinator) {.thread.} =
             break
           let unexp = g.name in pendingUnexpected
           let isClean = g.name in pendingCleanResync
+          let first = g.name notin tracks
           c.processGroup(
             g,
             modByInst,
             tracks.mgetOrPut(g.name, GroupRuntimeTrack()),
             unexp,
-            initialPass,
+            first,
             isClean,
           )
-    initialPass = false
     if c.quit.load:
       break
     # Check if new events or clean-resync flags arrived during processing before sleeping

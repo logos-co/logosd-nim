@@ -3390,11 +3390,15 @@ lcn.host_group_peer = {
 }
 
 ; Durable shared-failure retry accounting (survives daemon/orchestrator restart, RUN-0686).
+; Two counts reach max_group_restarts (G1462): the crashes of a group that had settled, by
+; their times within crash_window_ms, and the starts of the bootstrap_member in a row that
+; did not settle, with the time of the last one.
 lcn.host_group_episode = {
   group: tstr .size (1..128),
   crash_timestamps_ms: [* uint64],
   consecutive_crashes: uint32,
   bootstrap_crashes: uint32,
+  ? bootstrap_crashed_at_ms: uint64,
   ? last_recover_at_ms: uint64,
   exhausted: bool,
   suspects: [* lcn.host_group_suspect],
@@ -3728,9 +3732,10 @@ and `recovery` policy (`G1245`).
     recovers each non-quarantined member one at a time waiting `settle_ms` per canary. After
     `quarantine_after` attributed crashes, the crashing member is durably quarantined in
     `state/host-groups.cbor` without penalizing healthy siblings or the bootstrap member; reaching
-    `max_group_restarts` (enforced `>= quarantine_after + 1`) within `crash_window_ms` marks the
-    episode `exhausted` and degrades to bootstrap-only. Clear with `logosctl group clear-quarantine`
-    or a clean manual start past `settle_ms`.
+    `max_group_restarts` (enforced `>= quarantine_after + 1`) crashes within `crash_window_ms` isolates
+    the members that ran beside the `bootstrap_member` and starts that one alone, or, with none to
+    isolate, marks the episode `exhausted`. A quarantine is cleared with `logosctl group clear-quarantine`
+    or by a manual start that lasts past `settle_ms`.
   - `bootstrap-then-all`: recovers `bootstrap_member` first, then starts all remaining members once
     bootstrap settles.
   - `disabled`: no automatic recovery; operator restarts explicitly.
@@ -3748,11 +3753,26 @@ and `recovery` policy (`G1245`).
   that the group's host has ended. The deadline is the operator's (120 s is only the default). Stopping
   the group or logosd ends each wait.
 
+  What uses a group up (`G1462`). Two counts end its automatic recovery at `max_group_restarts`. Both
+  are in `state/host-groups.cbor`, so they outlive logosd:
+  - the crashes of a group that had settled, or of its `bootstrap_member` alone, within `crash_window_ms`;
+  - the starts of the `bootstrap_member` in a row that did not settle (`bootstrap_crashes`). These have no
+    window while logosd runs: a member that takes long to fail would otherwise be started again for ever.
+    Whoever started the member, a start that lasts past `settle_ms` sets this count to 0, and clears a
+    group that was used up.
+
+  Bringing the members back at a start of logosd is a resumption and no retry: it is not counted, and a
+  failure from before it is not counted again. The counts are kept, but what is older than
+  `crash_window_ms` is dropped there, and with the last of it the mark `exhausted`. (A time in the future
+  is dropped too: the clock was set back.) If the group is still used up, its `bootstrap_member` alone is
+  started once, since without it an app may have nothing to act with. When that start settles, all counts
+  are 0. When it fails, it counts, and nothing more is tried in this run.
+
   A stop is not a crash either (`G1462`). From the first SIGTERM, SIGINT or `logosctl daemon stop` on, the
   preparation phase included, nothing of a group is counted or started again; a shutdown that the Runtime
   refuses lifts that. The same holds for a group from its `group stop` on, and for a member that was told to
   stop. When a group is used up, the log says so once, in every mode, with the command that clears it:
-  "nothing of it is started again until `logosctl group clear-quarantine GROUP`".
+  "nothing of it is started again while logosd runs, until `logosctl group clear-quarantine GROUP`".
 
 ## 8. Administration
 

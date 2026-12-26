@@ -10,7 +10,7 @@ import logos_sdk_common/codegen/common_types
 export nimrt, common_types
 
 const
-  primaryDocument = "; logos-core-nim.host-groups.v1: logosd\'s durable runtime host-group admissions,\x0A; shared-failure recovery accounting, and quarantine records (G1241, G1246;\x0A; RUNTIME \xC2\xA710.1 l.3648; AMEND BCP \xC2\xA75.4). Mode 0600, atomic write + fsync.\x0A\x0Alcn.host_groups_store = {\x0A  format: \"logos-core-nim.host-groups.v1\",\x0A  revision: uint64,\x0A  admissions: [* lcn.host_group_admission],\x0A  ? recovery_episodes: [* lcn.host_group_episode],\x0A  ? quarantined: [* lcn.host_group_quarantine],\x0A}\x0A\x0A; Strictly ascending by (group, module, signer).\x0A; Runtime admission admits ONLY verified package-backed modules by SLH-DSA-SHA2-192s\x0A; 48-byte signer key \xE2\x80\x94 never bootstrap_digest (offline-only in daemon-config).\x0Alcn.host_group_admission = {\x0A  group: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  signer: bstr .size 48,\x0A  ? package: lcn.host_group_package,\x0A  requested_by: lcn.host_group_peer,\x0A  admitted_at_ms: uint64,\x0A}\x0A\x0Alcn.host_group_package = {\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A}\x0A\x0Alcn.host_group_peer = {\x0A  uid: uint32,\x0A  pid: int32,\x0A}\x0A\x0A; Durable shared-failure retry accounting (survives daemon/orchestrator restart, RUN-0686).\x0Alcn.host_group_episode = {\x0A  group: tstr .size (1..128),\x0A  crash_timestamps_ms: [* uint64],\x0A  consecutive_crashes: uint32,\x0A  bootstrap_crashes: uint32,\x0A  ? last_recover_at_ms: uint64,\x0A  exhausted: bool,\x0A  suspects: [* lcn.host_group_suspect],\x0A}\x0A\x0Alcn.host_group_suspect = {\x0A  instance: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  attributed_crashes: uint32,\x0A  co_present_crashes: uint32,\x0A}\x0A\x0A; Durable quarantine record (G1246): suppresses automatic recovery of a repeatedly\x0A; crashing non-bootstrap member until operator clears quarantine or manually starts\x0A; it cleanly past settle_ms.\x0Alcn.host_group_quarantine = {\x0A  group: tstr .size (1..128),\x0A  instance: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  crashes_attributed: uint32,\x0A  quarantined_at_ms: uint64,\x0A  reason: tstr .size (1..512),\x0A}\x0A"
+  primaryDocument = "; logos-core-nim.host-groups.v1: logosd\'s durable runtime host-group admissions,\x0A; shared-failure recovery accounting, and quarantine records (G1241, G1246;\x0A; RUNTIME \xC2\xA710.1 l.3648; AMEND BCP \xC2\xA75.4). Mode 0600, atomic write + fsync.\x0A\x0Alcn.host_groups_store = {\x0A  format: \"logos-core-nim.host-groups.v1\",\x0A  revision: uint64,\x0A  admissions: [* lcn.host_group_admission],\x0A  ? recovery_episodes: [* lcn.host_group_episode],\x0A  ? quarantined: [* lcn.host_group_quarantine],\x0A}\x0A\x0A; Strictly ascending by (group, module, signer).\x0A; Runtime admission admits ONLY verified package-backed modules by SLH-DSA-SHA2-192s\x0A; 48-byte signer key \xE2\x80\x94 never bootstrap_digest (offline-only in daemon-config).\x0Alcn.host_group_admission = {\x0A  group: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  signer: bstr .size 48,\x0A  ? package: lcn.host_group_package,\x0A  requested_by: lcn.host_group_peer,\x0A  admitted_at_ms: uint64,\x0A}\x0A\x0Alcn.host_group_package = {\x0A  package: tstr .size (1..128),\x0A  version: tstr .size (1..128),\x0A}\x0A\x0Alcn.host_group_peer = {\x0A  uid: uint32,\x0A  pid: int32,\x0A}\x0A\x0A; Durable shared-failure retry accounting (survives daemon/orchestrator restart, RUN-0686).\x0A; Two counts reach max_group_restarts (G1462): the crashes of a group that had settled, by\x0A; their times within crash_window_ms, and the starts of the bootstrap_member in a row that\x0A; did not settle, with the time of the last one.\x0Alcn.host_group_episode = {\x0A  group: tstr .size (1..128),\x0A  crash_timestamps_ms: [* uint64],\x0A  consecutive_crashes: uint32,\x0A  bootstrap_crashes: uint32,\x0A  ? bootstrap_crashed_at_ms: uint64,\x0A  ? last_recover_at_ms: uint64,\x0A  exhausted: bool,\x0A  suspects: [* lcn.host_group_suspect],\x0A}\x0A\x0Alcn.host_group_suspect = {\x0A  instance: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  attributed_crashes: uint32,\x0A  co_present_crashes: uint32,\x0A}\x0A\x0A; Durable quarantine record (G1246): suppresses automatic recovery of a repeatedly\x0A; crashing non-bootstrap member until operator clears quarantine or manually starts\x0A; it cleanly past settle_ms.\x0Alcn.host_group_quarantine = {\x0A  group: tstr .size (1..128),\x0A  instance: tstr .size (1..128),\x0A  module: tstr .size (1..64),\x0A  crashes_attributed: uint32,\x0A  quarantined_at_ms: uint64,\x0A  reason: tstr .size (1..512),\x0A}\x0A"
   interfaceDocuments: array[0, string] = []
   supportingDocuments: array[0, string] = []
 
@@ -35,6 +35,7 @@ type
     signer*: seq[byte]
 
   LcnHostGroupEpisode* = object
+    bootstrap_crashed_at_ms*: Opt[uint64]
     bootstrap_crashes*: uint32
     consecutive_crashes*: uint32
     crash_timestamps_ms*: seq[uint64]
@@ -154,11 +155,17 @@ proc fromChecked*(T: type LcnHostGroupAdmission, v: CborValue): LcnHostGroupAdmi
 proc stepEncLcnHostGroupEpisode*(w: var EncWork, src: pointer, dst: ptr CborValue) =
   let x {.used.} = cast[ptr LcnHostGroupEpisode](src)
   var n = 6
+  if x.bootstrap_crashed_at_ms.isSome:
+    inc n
   if x.last_recover_at_ms.isSome:
     inc n
   let node = CborValue(kind: ckMap, entries: newSeq[CborEntry](n))
   dst[] = node
   var k = 0
+  if x.bootstrap_crashed_at_ms.isSome:
+    node.entries[k].key = cbor("bootstrap_crashed_at_ms")
+    node.entries[k].value = cbor(uint64(x.bootstrap_crashed_at_ms.get))
+    inc k
   node.entries[k].key = cbor("bootstrap_crashes")
   node.entries[k].value = cbor(uint64(x.bootstrap_crashes))
   inc k
@@ -166,10 +173,10 @@ proc stepEncLcnHostGroupEpisode*(w: var EncWork, src: pointer, dst: ptr CborValu
   node.entries[k].value = cbor(uint64(x.consecutive_crashes))
   inc k
   node.entries[k].key = cbor("crash_timestamps_ms")
-  let a3 = newCborArray(x.crash_timestamps_ms.len)
-  node.entries[k].value = a3
-  for i4 in 0 ..< x.crash_timestamps_ms.len:
-    a3.items[i4] = cbor(uint64(x.crash_timestamps_ms[i4]))
+  let a4 = newCborArray(x.crash_timestamps_ms.len)
+  node.entries[k].value = a4
+  for i5 in 0 ..< x.crash_timestamps_ms.len:
+    a4.items[i5] = cbor(uint64(x.crash_timestamps_ms[i5]))
   inc k
   node.entries[k].key = cbor("exhausted")
   node.entries[k].value = cbor(x.exhausted)
@@ -182,30 +189,33 @@ proc stepEncLcnHostGroupEpisode*(w: var EncWork, src: pointer, dst: ptr CborValu
     node.entries[k].value = cbor(uint64(x.last_recover_at_ms.get))
     inc k
   node.entries[k].key = cbor("suspects")
-  let a8 = newCborArray(x.suspects.len)
-  node.entries[k].value = a8
-  for i9 in 0 ..< x.suspects.len:
-    w.later(stepEncLcnHostGroupSuspect, addr x.suspects[i9], addr a8.items[i9])
+  let a9 = newCborArray(x.suspects.len)
+  node.entries[k].value = a9
+  for i10 in 0 ..< x.suspects.len:
+    w.later(stepEncLcnHostGroupSuspect, addr x.suspects[i10], addr a9.items[i10])
   inc k
 
 proc stepDecLcnHostGroupEpisode*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnHostGroupEpisode](dst)
   r[] = LcnHostGroupEpisode()
+  let f3 = v.lookup("bootstrap_crashed_at_ms")
+  if f3.isSome:
+    r.bootstrap_crashed_at_ms = Opt.some(uint64(f3.get.uint))
   r.bootstrap_crashes = uint32(v.lookup("bootstrap_crashes").get.uint)
   r.consecutive_crashes = uint32(v.lookup("consecutive_crashes").get.uint)
-  let f5 = v.lookup("crash_timestamps_ms").get
-  r.crash_timestamps_ms.setLen(f5.items.len)
-  for i6 in 0 ..< f5.items.len:
-    r.crash_timestamps_ms[i6] = uint64(f5.items[i6].uint)
+  let f6 = v.lookup("crash_timestamps_ms").get
+  r.crash_timestamps_ms.setLen(f6.items.len)
+  for i7 in 0 ..< f6.items.len:
+    r.crash_timestamps_ms[i7] = uint64(f6.items[i7].uint)
   r.exhausted = asBool(v.lookup("exhausted").get)
   r.group = v.lookup("group").get.text
-  let f7 = v.lookup("last_recover_at_ms")
-  if f7.isSome:
-    r.last_recover_at_ms = Opt.some(uint64(f7.get.uint))
-  let f10 = v.lookup("suspects").get
-  r.suspects.setLen(f10.items.len)
-  for i11 in 0 ..< f10.items.len:
-    w.later(stepDecLcnHostGroupSuspect, f10.items[i11], addr r.suspects[i11])
+  let f8 = v.lookup("last_recover_at_ms")
+  if f8.isSome:
+    r.last_recover_at_ms = Opt.some(uint64(f8.get.uint))
+  let f11 = v.lookup("suspects").get
+  r.suspects.setLen(f11.items.len)
+  for i12 in 0 ..< f11.items.len:
+    w.later(stepDecLcnHostGroupSuspect, f11.items[i12], addr r.suspects[i12])
 
 proc toCbor*(x: LcnHostGroupEpisode): CborValue =
   runEnc(stepEncLcnHostGroupEpisode, addr x)
@@ -354,27 +364,27 @@ proc stepEncLcnHostGroupsStore*(w: var EncWork, src: pointer, dst: ptr CborValue
   dst[] = node
   var k = 0
   node.entries[k].key = cbor("admissions")
-  let a12 = newCborArray(x.admissions.len)
-  node.entries[k].value = a12
-  for i13 in 0 ..< x.admissions.len:
-    w.later(stepEncLcnHostGroupAdmission, addr x.admissions[i13], addr a12.items[i13])
+  let a13 = newCborArray(x.admissions.len)
+  node.entries[k].value = a13
+  for i14 in 0 ..< x.admissions.len:
+    w.later(stepEncLcnHostGroupAdmission, addr x.admissions[i14], addr a13.items[i14])
   inc k
   node.entries[k].key = cbor("format")
   node.entries[k].value = cbor("logos-core-nim.host-groups.v1")
   inc k
   if x.quarantined.isSome:
     node.entries[k].key = cbor("quarantined")
-    let a16 = newCborArray(x.quarantined.get.len)
-    node.entries[k].value = a16
-    for i17 in 0 ..< x.quarantined.get.len:
-      w.later(stepEncLcnHostGroupQuarantine, addr x.quarantined.get[i17], addr a16.items[i17])
+    let a17 = newCborArray(x.quarantined.get.len)
+    node.entries[k].value = a17
+    for i18 in 0 ..< x.quarantined.get.len:
+      w.later(stepEncLcnHostGroupQuarantine, addr x.quarantined.get[i18], addr a17.items[i18])
     inc k
   if x.recovery_episodes.isSome:
     node.entries[k].key = cbor("recovery_episodes")
-    let a20 = newCborArray(x.recovery_episodes.get.len)
-    node.entries[k].value = a20
-    for i21 in 0 ..< x.recovery_episodes.get.len:
-      w.later(stepEncLcnHostGroupEpisode, addr x.recovery_episodes.get[i21], addr a20.items[i21])
+    let a21 = newCborArray(x.recovery_episodes.get.len)
+    node.entries[k].value = a21
+    for i22 in 0 ..< x.recovery_episodes.get.len:
+      w.later(stepEncLcnHostGroupEpisode, addr x.recovery_episodes.get[i22], addr a21.items[i22])
     inc k
   node.entries[k].key = cbor("revision")
   node.entries[k].value = cbor(uint64(x.revision))
@@ -383,22 +393,22 @@ proc stepEncLcnHostGroupsStore*(w: var EncWork, src: pointer, dst: ptr CborValue
 proc stepDecLcnHostGroupsStore*(w: var DecWork, v: CborValue, dst: pointer) =
   let r = cast[ptr LcnHostGroupsStore](dst)
   r[] = LcnHostGroupsStore()
-  let f14 = v.lookup("admissions").get
-  r.admissions.setLen(f14.items.len)
-  for i15 in 0 ..< f14.items.len:
-    w.later(stepDecLcnHostGroupAdmission, f14.items[i15], addr r.admissions[i15])
-  let f18 = v.lookup("quarantined")
-  if f18.isSome:
+  let f15 = v.lookup("admissions").get
+  r.admissions.setLen(f15.items.len)
+  for i16 in 0 ..< f15.items.len:
+    w.later(stepDecLcnHostGroupAdmission, f15.items[i16], addr r.admissions[i16])
+  let f19 = v.lookup("quarantined")
+  if f19.isSome:
     r.quarantined = Opt.some(default(seq[LcnHostGroupQuarantine]))
-    r.quarantined.get.setLen(f18.get.items.len)
-    for i19 in 0 ..< f18.get.items.len:
-      w.later(stepDecLcnHostGroupQuarantine, f18.get.items[i19], addr r.quarantined.get[i19])
-  let f22 = v.lookup("recovery_episodes")
-  if f22.isSome:
+    r.quarantined.get.setLen(f19.get.items.len)
+    for i20 in 0 ..< f19.get.items.len:
+      w.later(stepDecLcnHostGroupQuarantine, f19.get.items[i20], addr r.quarantined.get[i20])
+  let f23 = v.lookup("recovery_episodes")
+  if f23.isSome:
     r.recovery_episodes = Opt.some(default(seq[LcnHostGroupEpisode]))
-    r.recovery_episodes.get.setLen(f22.get.items.len)
-    for i23 in 0 ..< f22.get.items.len:
-      w.later(stepDecLcnHostGroupEpisode, f22.get.items[i23], addr r.recovery_episodes.get[i23])
+    r.recovery_episodes.get.setLen(f23.get.items.len)
+    for i24 in 0 ..< f23.get.items.len:
+      w.later(stepDecLcnHostGroupEpisode, f23.get.items[i24], addr r.recovery_episodes.get[i24])
   r.revision = uint64(v.lookup("revision").get.uint)
 
 proc toCbor*(x: LcnHostGroupsStore): CborValue =

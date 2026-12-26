@@ -1259,7 +1259,7 @@ when defined(posix) or defined(windows):
         sleep(100)
       check sawExhausted
       const UsedUp =
-        "nothing of it is started again until `logosctl group clear-quarantine exh_grp`"
+        "nothing of it is started again while logosd runs, until `logosctl group clear-quarantine exh_grp`"
       check eventually(
         "the line that says what clears it",
         d3,
@@ -1644,6 +1644,333 @@ when defined(posix) or defined(windows):
           check uncharged()
           check "clear-quarantine" notin d.errText
 
+    test "[IMPL-DECISION G1462] what a start of logosd keeps of the counts, by their own times":
+      const
+        Window = 60_000'u32
+        Now = 1_000_000'u64
+        Inside = Now - 60_000
+        Past = Now - 60_001
+        Future = Now + 1
+      type Stored = LcnHostGroupEpisode
+      let
+        suspects = @[
+          LcnHostGroupSuspect(
+            instance: "peer", module: "beacon_module", attributed_crashes: 1
+          )
+        ]
+        fresh = Stored(group: "g", suspects: suspects)
+
+      proc usedUp(
+          crashes = 0'u32,
+          crashedAt = 0'u64,
+          recoveredAt = 0'u64,
+          times: seq[uint64] = @[],
+      ): Stored =
+        result = Stored(
+          group: "g",
+          suspects: suspects,
+          exhausted: true,
+          bootstrap_crashes: crashes,
+          crash_timestamps_ms: times,
+          consecutive_crashes: 1,
+        )
+        if crashedAt > 0:
+          result.bootstrap_crashed_at_ms = Opt.some(crashedAt)
+        if recoveredAt > 0:
+          result.last_recover_at_ms = Opt.some(recoveredAt)
+
+      template begins(ep: Stored): Stored =
+        atStart(ep, Now, Window)
+
+      # The member's own time decides, and in a store of an older logosd, which has
+      # none, the time of the last recovery.
+      for ep in [
+        usedUp(5, crashedAt = Inside, recoveredAt = Past),
+        usedUp(5, recoveredAt = Inside),
+        usedUp(times = @[Inside]),
+      ]:
+        check ep.begins == ep
+      for ep in [
+        usedUp(5, crashedAt = Past, recoveredAt = Now),
+        usedUp(5, recoveredAt = Past),
+        usedUp(5, crashedAt = Future),
+        usedUp(5, recoveredAt = Future),
+        usedUp(5),
+        usedUp(times = @[Past, Future]),
+      ]:
+        checkpoint $ep
+        var want = fresh
+        want.last_recover_at_ms = ep.last_recover_at_ms
+        check ep.begins == want
+      # Each count by its own times, and used up while one of them has something left.
+      let both = usedUp(5, crashedAt = Past, times = @[Past, Inside]).begins
+      check both.exhausted and both.bootstrap_crashes == 0 and
+        both.crash_timestamps_ms == @[Inside]
+      let member = usedUp(5, crashedAt = Inside, times = @[Past, Future]).begins
+      check member.exhausted and member.bootstrap_crashes == 5 and
+        member.crash_timestamps_ms.len == 0
+      # A row that has not reached the limit goes on.
+      var row = usedUp(3, crashedAt = Inside)
+      row.exhausted = false
+      check row.begins == row
+      check fresh.begins == fresh
+
+    test "[IMPL-DECISION G1462] a member that settles between its crashes is counted by the window, one that never settles in a row":
+      const
+        Window = 60_000'u32
+        Limit = 5'u32
+      # Alone, with its host alive: settled each time, once every 10 s and every 20 s.
+      for (every, usedUpAfter) in [(10_000'u64, 5), (20_000'u64, 0)]:
+        var ep = LcnHostGroupEpisode(group: "g")
+        var ended = 0
+        for i in 1 .. 50:
+          ep.chargeAlone(1_000_000 + uint64(i) * every, Window, Limit)
+          if ep.exhausted:
+            ended = i
+            break
+          ep.credit()
+        check ended == usedUpAfter
+      # Never settled: the limit, however long each start takes.
+      for alone in [false, true]:
+        var ep = LcnHostGroupEpisode(group: "g")
+        for i in 1 .. 5:
+          check not ep.exhausted
+          let now = 1_000_000 + uint64(i) * 10 * Window
+          if alone:
+            ep.chargeAlone(now, Window, Limit)
+          else:
+            ep.charge(now, Limit)
+        check ep.exhausted and ep.bootstrap_crashes == Limit
+        ep.credit()
+        check ep == LcnHostGroupEpisode(group: "g")
+
+    proc soloCase(
+        mode: LcnDcGroupRecoveryModeChoiceKind, settleMs: int, windowMs, limit: uint32
+    ): Case =
+      ## `solo_grp`: `grp_boot`, whose sentinels are not set, and `grp_peer`.
+      result = newCase()
+      let cfg = grpConfig(
+        groups = @[
+          makeHostGroup(
+            "solo_grp",
+            members = @[
+              memberByDigest("beacon_module", probeDigest),
+              memberByDigest("meter_module", meterDigest),
+            ],
+            bootstrapMember = Opt.some("grp_boot"),
+            recovery = Opt.some(
+              LcnDcGroupRecovery(
+                mode: LcnDcGroupRecoveryModeChoice(kind: mode),
+                settle_ms: Opt.some(uint32(settleMs * Slow)),
+                crash_window_ms: Opt.some(windowMs),
+                max_group_restarts: Opt.some(limit),
+                quarantine_after: Opt.some(1'u32),
+                backoff_initial_ms: Opt.some(100'u32),
+                backoff_max_ms: Opt.some(200'u32),
+              )
+            ),
+          )
+        ],
+        extraModules = @[
+          hostedEntry("grp_boot", "beacon_module", probeLib, beaconRoot, "grp_boot"),
+          hostedEntry("grp_peer", "meter_module", meterLib, meterRoot, "grp_peer"),
+        ],
+      )
+      let made = result.initWith(cfg)
+      checkpoint made.stdout & made.stderr
+      check made.code == 0
+      result.stock(grpCatalog, grpObjects)
+      let dir = result.probeStateDir("grp_boot")
+      createDir(dir)
+      writeFile(dir / "trace_target", result.s.modulesDir / "solo-trace")
+
+    proc inits(c: Case): int =
+      ## How often `grp_boot` was started.
+      let trace = c.s.modulesDir / "solo-trace"
+      if fileExists(trace):
+        result = readFile(trace).count("init:")
+
+    proc soloStarts(c: Case, inst = "grp_boot"): int =
+      let module = if inst == "grp_boot": "beacon_module" else: "meter_module"
+      c.ctlJson("module", "start", module, "--instance", inst)[0]
+
+    proc soloEpisode(c: Case): LcnHostGroupEpisode =
+      for ep in readHostGroupsStore(c.s).expect("store reads").recovery_episodes.get(
+        @[]
+      ):
+        if ep.group == "solo_grp":
+          return ep
+
+    proc becomes(
+        c: Case, what: string, holds: proc(ep: LcnHostGroupEpisode): bool
+    ): bool =
+      let until = getMonoTime() + initDuration(milliseconds = ReadyMs)
+      while getMonoTime() < until:
+        if holds(c.soloEpisode):
+          return true
+        sleep(50)
+      checkpoint "waited for " & what & "; the store has " & $c.soloEpisode
+      false
+
+    proc isUsedUp(ep: LcnHostGroupEpisode): bool =
+      ep.exhausted
+
+    proc isClear(ep: LcnHostGroupEpisode): bool =
+      not ep.exhausted and ep.bootstrap_crashes == 0 and ep.consecutive_crashes == 0 and
+        ep.crash_timestamps_ms.len == 0 and ep.bootstrap_crashed_at_ms.isNone
+
+    test "[IMPL-DECISION G1462] a group used up in an earlier run: its bootstrap member is started once in each run, and past the window the counts begin anew":
+      const
+        Limit = 2'u32
+        Window = 3_600_000'u32
+        OnceMore = "bootstrap_member grp_boot was started once more, as in each run"
+        Anew = "its counts begin anew"
+        Settled = "grp_boot settled; the group is not used up any more"
+        Cure =
+          "nothing of it is started again while logosd runs, until `logosctl group clear-quarantine solo_grp`"
+      for mode in [
+        LcnDcGroupRecoveryModeChoiceKind.Bootstrap_only,
+        LcnDcGroupRecoveryModeChoiceKind.Bootstrap_then_serial,
+      ]:
+        let c = soloCase(mode, 500, Window, Limit)
+        let crash = c.probeStateDir("grp_boot") / "crash_on_init"
+        var d = c.startFast()
+        check c.soloStarts() == 0
+        check c.waitState("grp_boot", "ready")
+        c.stop(d)
+
+        proc storeOfOlderLogosd(recoveredAt: uint64) =
+          ## Used up, as a logosd wrote it that counted stops and no time of the member.
+          var doc = readHostGroupsStore(c.s).expect("store reads")
+          inc doc.revision
+          doc.recovery_episodes = Opt.some(
+            @[
+              LcnHostGroupEpisode(
+                group: "solo_grp",
+                bootstrap_crashes: Limit,
+                last_recover_at_ms: Opt.some(recoveredAt),
+                exhausted: true,
+              )
+            ]
+          )
+          check writeHostGroupsStore(c.s, doc).isOk
+
+        for (when0, crashes) in [
+          ("inside", true),
+          ("inside", false),
+          ("past", true),
+          ("past", false),
+          ("future", true),
+        ]:
+          checkpoint $mode & ", " & when0 & ", crashes: " & $crashes
+          let now = nowMsHostGroups()
+          storeOfOlderLogosd(
+            case when0
+            of "inside":
+              now - 1_000
+            of "past":
+              now - uint64(Window) - 1_000
+            else:
+              now + uint64(Window)
+          )
+          if crashes:
+            writeFile(crash, "")
+          else:
+            removeFile(crash)
+          let before = c.inits
+          d = c.startFast()
+          if not crashes:
+            check c.waitState("grp_boot", "ready")
+            check c.becomes("counts of 0", isClear)
+            check c.inits - before == 1
+          elif when0 == "inside":
+            check c.becomes(
+              "the failure of the one start",
+              proc(ep: LcnHostGroupEpisode): bool =
+                ep.bootstrap_crashes == Limit + 1,
+            )
+            sleep(6_000) # past the next pass, which comes after 5 s
+            check c.inits - before == 1
+          else:
+            check c.becomes("a group used up anew", isUsedUp)
+            sleep(500 * Slow)
+            check c.inits - before == int(Limit)
+          let ep = c.soloEpisode
+          check ep.exhausted == crashes
+          check ep.bootstrap_crashed_at_ms.isSome == crashes
+          c.stop(d)
+          let log = d.errText
+          checkpoint log
+          check log.count(OnceMore) == ord(when0 == "inside")
+          check log.count(Settled) == ord(when0 == "inside" and not crashes)
+          check log.count(Anew) == ord(when0 != "inside")
+          check log.count(Cure) == ord(crashes)
+
+    test "[IMPL-DECISION G1462] a crash loop slower than the window ends at the limit in one run, and an operator's start that settles clears the group":
+      const Limit = 5
+      for mode in [
+        LcnDcGroupRecoveryModeChoiceKind.Bootstrap_only,
+        LcnDcGroupRecoveryModeChoiceKind.Bootstrap_then_serial,
+      ]:
+        checkpoint $mode
+        let c = soloCase(mode, 2_000, 1_000'u32, uint32(Limit))
+        let crash = c.probeStateDir("grp_boot") / "crash_after_ms"
+        writeFile(crash, "700")
+        var d = c.startFast()
+        let since = getMonoTime()
+        # The operator's start is the first crash, seen by its answer or not. The limit
+        # counts what follows it.
+        discard c.soloStarts()
+        check c.becomes("a group that is used up", isUsedUp)
+        check inMilliseconds(getMonoTime() - since) > 3_000
+        sleep(500 * Slow)
+        check c.inits == 1 + Limit
+        check c.soloEpisode.bootstrap_crashes == uint32(Limit)
+
+        removeFile(crash)
+        check c.soloStarts() == 0
+        check c.waitState("grp_boot", "ready")
+        check c.becomes("counts of 0", isClear)
+        # And it recovers by itself again.
+        let before = c.inits
+        c.killHost("solo_grp")
+        let until = getMonoTime() + initDuration(milliseconds = ReadyMs)
+        while c.inits == before and getMonoTime() < until:
+          sleep(50)
+        check c.waitState("grp_boot", "ready")
+        check c.inits == before + 1
+        c.stop(d)
+
+    test "[IMPL-DECISION G1462] a bootstrap member that fails beside its peer: each start counted once up to the limit, and 0 again when one settles":
+      const Limit = 3
+      let c = soloCase(
+        LcnDcGroupRecoveryModeChoiceKind.Bootstrap_then_serial, 500, 60_000'u32, Limit
+      )
+      let fail = c.probeStateDir("grp_boot") / "fail_on_init"
+      var d = c.startFast()
+      for inst in ["grp_boot", "grp_peer"]:
+        check c.soloStarts(inst) == 0
+        check c.waitState(inst, "ready")
+      let pid = c.groupInfoOf("solo_grp"){"host_pid"}.getInt
+      check c.ctl("module", "stop", "beacon_module", "--instance", "grp_boot").code == 0
+      check c.waitState("grp_boot", "unloaded")
+      writeFile(fail, "")
+      let before = c.inits
+      discard c.soloStarts()
+      check c.becomes("a group that is used up", isUsedUp)
+      sleep(500 * Slow)
+      check c.inits - before == Limit
+      check c.soloEpisode.bootstrap_crashes == uint32(Limit)
+      check c.stateOf("grp_peer") == "ready"
+
+      removeFile(fail)
+      check c.soloStarts() == 0
+      check c.waitState("grp_boot", "ready")
+      check c.becomes("counts of 0", isClear)
+      check c.groupInfoOf("solo_grp"){"host_pid"}.getInt == pid
+      check c.stateOf("grp_peer") == "ready"
+      c.stop(d)
+
     test "[IMPL-DECISION G1462] a host's end counts when the readiness asked for after it was answered, and not while a shutdown holds the recovery":
       let c = slowCase(quarantineAfter = 1)
       var sl = lockSession(c.s).expect("lock session")
@@ -1697,6 +2024,25 @@ when defined(posix) or defined(windows):
       # No hold came before this shutdown: the Runtime answers nothing any more.
       fakeSilent.store(true)
       check settle() == soCancelled
+      fakeSilent.store(false)
+
+      # A stop that ends the first pass, or the one after `clear-quarantine`, leaves it to
+      # the next one: a failure from before is still not counted.
+      track = GroupRuntimeTrack()
+      for clean in [false, true]:
+        fakeRecovers.store(0) # the member reads as failed
+        holdGroupRecovery(co)
+        processGroup(co, cfg, modules, track, false, not clean, clean)
+        check fakeRecovers.load == 0
+        releaseGroupRecovery(co)
+        processGroup(co, cfg, modules, track, false, false, false)
+        check fakeRecovers.load == 1
+        for ep in readHostGroupsStore(c.s).expect("store reads").recovery_episodes.get(
+          @[]
+        ):
+          check ep.consecutive_crashes == 0'u32 and ep.crash_timestamps_ms.len == 0 and
+            ep.bootstrap_crashes == 0'u32
+        processGroup(co, cfg, modules, track, false, false, false) # it reads as ready
 
     test "GRP-08 [Q-E Option 1]: clean-start refusal on synthetic pre-overlay v0.6.x CA meta.cbor and offline daemon config set fail-closed on stale admissions":
       let c = newCase()

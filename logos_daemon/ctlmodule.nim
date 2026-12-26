@@ -3497,6 +3497,7 @@ proc clearGroupQuarantine(
           eps[i].crash_timestamps_ms = @[]
           eps[i].consecutive_crashes = 0'u32
           eps[i].bootstrap_crashes = 0'u32
+          eps[i].bootstrap_crashed_at_ms = Opt.none(uint64)
           for j in 0 ..< eps[i].suspects.len:
             if cmd.instance.isNone or eps[i].suspects[j].instance == cmd.instance.get:
               if eps[i].suspects[j].attributed_crashes > 0'u32:
@@ -4879,8 +4880,15 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
           )
         finally:
           leaveCreate(s, inFlight)
-      if kind == LcnCtlMethodKind.Shutdown_runtime and shutdownRefused(o):
-        releaseGroupRecovery(currentGroupRecoveryCoordinator())
+      if kind == LcnCtlMethodKind.Shutdown_runtime:
+        if shutdownRefused(o):
+          releaseGroupRecovery(currentGroupRecoveryCoordinator())
+        elif o.code != ecOk:
+          logWarn(
+            "logosctl: shutdown_runtime has no answer (" & $o.code &
+              "): the shutdown may still come, so no member of a host group is started " &
+              "again until logosd is"
+          )
       var refusedCreate = Opt.none(string)
       var pairFailed = Opt.none(string)
       if kind == LcnCtlMethodKind.Create_module and o.code == ecOk:

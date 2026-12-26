@@ -33,11 +33,15 @@ lcn.host_group_peer = {
 }
 
 ; Durable shared-failure retry accounting (survives daemon/orchestrator restart, RUN-0686).
+; Two counts reach max_group_restarts (G1462): the crashes of a group that had settled, by
+; their times within crash_window_ms, and the starts of the bootstrap_member in a row that
+; did not settle, with the time of the last one.
 lcn.host_group_episode = {
   group: tstr .size (1..128),
   crash_timestamps_ms: [* uint64],
   consecutive_crashes: uint32,
   bootstrap_crashes: uint32,
+  ? bootstrap_crashed_at_ms: uint64,
   ? last_recover_at_ms: uint64,
   exhausted: bool,
   suspects: [* lcn.host_group_suspect],
