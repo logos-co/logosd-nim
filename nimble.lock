@@ -99,7 +99,7 @@
     },
     "logos_sdk_common": {
       "version": "0.2.0",
-      "vcsRevision": "acbae8c170d7485008c27a725edd342b4a0fde24",
+      "vcsRevision": "84caacca556b7c3c7e0728796b6e78b8103cf553",
       "url": "https://github.com/logos-co/logos-sdk-common",
       "downloadMethod": "git",
       "dependencies": [
@@ -108,12 +108,12 @@
         "unittest2"
       ],
       "checksums": {
-        "sha1": "1eefc69fcc706e2c8eb79a616c94bc8696bead6a"
+        "sha1": "c9c6d3b44afdfcc964d90122a0613d307fbac737"
       }
     },
     "logos_sdk": {
       "version": "0.3.0",
-      "vcsRevision": "93bb892ffd04d2389d912c24069659ac9a1c6eb1",
+      "vcsRevision": "f817819f9958d60aefd76e57da3ff51fffc0cf2b",
       "url": "https://github.com/logos-co/logos-sdk-nim",
       "downloadMethod": "git",
       "dependencies": [
@@ -123,7 +123,7 @@
         "logos_sdk_common"
       ],
       "checksums": {
-        "sha1": "af805a19285d6c6862d01fcad640ccfe66231c94"
+        "sha1": "36cbccb6fbe380014391a49236733932fd1f74c9"
       }
     },
     "boringssl": {
@@ -140,7 +140,7 @@
     },
     "logos_core": {
       "version": "0.7.0",
-      "vcsRevision": "e35ac5bf049ae93f2849d9071311e5ae782f1665",
+      "vcsRevision": "743810af7a56c50796643c5e0cfd223fcb0ca0b5",
       "url": "https://github.com/logos-co/logos-core-nim",
       "downloadMethod": "git",
       "dependencies": [
@@ -157,7 +157,7 @@
         "logos_sdk"
       ],
       "checksums": {
-        "sha1": "a1a02253d83df902589dcf68261d3018943181f9"
+        "sha1": "6b4c40d84751b6da39955578209821c9a3333f04"
       }
     }
   },
