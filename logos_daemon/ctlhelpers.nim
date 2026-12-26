@@ -859,6 +859,45 @@ proc providerScopes(
       entries.add((cbor("access"), cborMap(access)))
     result.add(cborMap(entries))
 
+proc lacking(names: seq[string], table: Table[string, seq[byte]]): seq[string] =
+  ## Of `names`, bare, qualified or as roots, those that `table` does not have.
+  for name in names:
+    let r = hex.fromHex(name)
+    var found = table.getOrDefault(name).len > 0
+    if r.isOk:
+      for x in table.values:
+        found = found or x == r.get
+    if not found:
+      result.add(name)
+
+proc earlierNote*(spec: ScopeBuildSpec): Opt[string] =
+  ## [IMPL] What a deny rule on a module's contract leaves out: the earlier
+  ## contracts that the module still provides. A caller that names one of them is
+  ## not refused by it. Known where the contract's file says what it extends.
+  if spec.scopeKind != "provider-access" or spec.includeExtends or spec.contract.isNone:
+    return Opt.none(string)
+  let events = spec.events & spec.publishEvents & spec.subscribeEvents
+  var open, missing: seq[string]
+  for e in spec.contract.get.extended:
+    let no = lacking(spec.methods, e.methods) & lacking(events, e.events)
+    if spec.methods.len + events.len == 0 or no.len < spec.methods.len + events.len:
+      open.add(hex.toHex(e.root))
+    for name in no:
+      if name notin missing:
+        missing.add(name)
+  if open.len == 0:
+    return Opt.none(string)
+  let s = if open.len > 1: "s" else: ""
+  var text =
+    "the rule refuses nothing on the earlier contract" & s & " " & open.join(", ") &
+    ", which the module still provides: with --include-extends it holds there too"
+  if missing.len > 0:
+    text.add(
+      ", but not every earlier contract has " & missing.join(", ") &
+        ": deny that by a rule for each contract that has it, without --include-extends"
+    )
+  Opt.some(text)
+
 proc extendedSpecs(spec: ScopeBuildSpec): Result[seq[ScopeBuildSpec], string] =
   ## [IMPL-DECISION G1385] `--include-extends`: the same scope for each earlier
   ## contract, each method and event looked up in that contract. One that lacks
@@ -869,28 +908,19 @@ proc extendedSpecs(spec: ScopeBuildSpec): Result[seq[ScopeBuildSpec], string] =
   var specs: seq[ScopeBuildSpec]
   for e in c.extended:
     let root = hex.toHex(e.root)
-    proc has(names: seq[string], table: Table[string, seq[byte]]): Opt[string] =
-      for name in names:
-        let r = hex.fromHex(name)
-        var found = table.getOrDefault(name).len > 0
-        if r.isOk:
-          for x in table.values:
-            found = found or x == r.get
-        if not found:
-          return Opt.some(name)
-      Opt.none(string)
-
-    let noMethod = has(spec.methods, e.methods)
-    if noMethod.isSome:
+    let noMethod = lacking(spec.methods, e.methods)
+    if noMethod.len > 0:
       return err(
         "--include-extends: the earlier contract " & root & " has no method " &
-          noMethod.get & ": write a rule for it alone, without --include-extends"
+          noMethod[0] & ": write a rule for it alone, without --include-extends"
       )
-    let noEvent = has(spec.events & spec.publishEvents & spec.subscribeEvents, e.events)
-    if noEvent.isSome:
+    let noEvent =
+      lacking(spec.events & spec.publishEvents & spec.subscribeEvents, e.events)
+    if noEvent.len > 0:
       return err(
-        "--include-extends: the earlier contract " & root & " has no event " &
-          noEvent.get & ": write a rule for it alone, without --include-extends"
+        "--include-extends: the earlier contract " & root & " has no event " & noEvent[
+          0
+        ] & ": write a rule for it alone, without --include-extends"
       )
     var own = spec
     own.contract = Opt.some(e)

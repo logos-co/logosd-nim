@@ -2389,6 +2389,10 @@ startup-only / offline-only settings (require logosd restart):
       let rule = decodeCbor(bytes).valueOr:
         return err(fail(ExitUsage, error.msg))
       notes = leftOpen(rule.lookup("scopes").get(cborArray(@[])), "the rule")
+    elif kind == "deny" and c.args[1] == "add-rule":
+      let note = earlierNote(spec)
+      if note.isSome:
+        notes.add(note.get)
     if notes.len == 0 or c.args[1] == "remove-rule":
       c.notes[].setLen(0) # nothing new is allowed
     ok(RuleTyped(bytes: bytes, notes: notes))

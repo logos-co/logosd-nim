@@ -443,6 +443,46 @@ suite "ctl_options.rules: the rule holds what was typed":
       @["policy", "add-rule", "--file", p] & args & @["--method", "acme_mod.transfer"],
     )
 
+  test "[IMPL] a deny on a module's contract names the earlier contracts that it leaves open, and what closes them":
+    let earlier = toHex(
+      inspectSchemaRoots(w / "acme_mod.lcnbd").expect("roots").extends[0].root
+    ).toLowerAscii
+    let who = @["--subject-instance", "wallet"]
+    let calls = who & @["--provider", "acme", "--action", "call"]
+    let own = @["--contract", "@acme_mod.lcnbd"]
+    proc notes(command: string, p: string, args: seq[string]): seq[string] =
+      w.ok(@["policy", command, "--file", p] & args){"notes"}.getElems.mapIt(it.getStr)
+
+    proc said(kind: string, args: seq[string]): seq[string] =
+      notes("add-rule", w.newPolicy(), @["--kind", kind] & args)
+
+    let open =
+      "the rule refuses nothing on the earlier contract " & earlier &
+      ", which the module still provides: with --include-extends it holds there too"
+    let balance = @["--method", "acme_mod.balance"]
+    let transfer = @["--method", "acme_mod.transfer"]
+    check said("deny", calls & own & balance) == @[open]
+    check said("deny", calls & own) == @[open]
+    check said("deny", who & own & @["--action", "discover"]) == @[open]
+    # The earlier contract lacks the one method, so the option refuses the two.
+    check said("deny", calls & own & balance & transfer) ==
+      @[
+        open & ", but not every earlier contract has acme_mod.transfer: deny that by a " &
+          "rule for each contract that has it, without --include-extends"
+      ]
+    # Nothing is left open: a method that no earlier contract has, the option
+    # itself, and a contract that extends none, or whose file does not say it.
+    check said("deny", calls & own & transfer).len == 0
+    check said("deny", calls & own & balance & @["--include-extends"]).len == 0
+    check said("deny", calls & @["--contract", "@iface.cddl"]).len == 0
+    check said("deny", calls & @["--contract", w.root("acme_mod.lcnbd")]).len == 0
+    # An allow that leaves the earlier contract out gives less, not more.
+    check open notin said("allow", calls & own & balance)
+    # Taking the rule away needs no advice about it.
+    let p = w.newPolicy()
+    check notes("add-rule", p, @["--kind", "deny"] & calls & own & balance) == @[open]
+    check notes("remove-rule", p, @["--kind", "deny"] & calls & own & balance).len == 0
+
   test "[IMPL-DECISION G1425] a name of an interface is refused in a scope on the contract that implements it":
     let iface = inspectSchemaRoots(w / "iface.cddl").expect("roots").primary.get
     let root = toHex(iface.root).toLowerAscii
