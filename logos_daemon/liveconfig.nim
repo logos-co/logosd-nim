@@ -41,8 +41,8 @@ import logos_core/runtime/[host, host_config, plumbing]
 import
   ./[
     compose, config, ctl_types, daemon_config_types, grouprecovery, hostgroups,
-    interfacenotes, logging, livefaults, moduleinstall, operatorrules, pmreload,
-    preparing, remoteexposure, remoteside, remotetrust, session, trustfile,
+    interfacenotes, logging, livefaults, moduleinstall, operatorrules, packagepins,
+    pmreload, preparing, remoteexposure, remoteside, remotetrust, session, trustfile,
   ]
 import ./cli/[cli_types, lcn_call_configuration_types, wire as cliwire]
 
@@ -79,6 +79,7 @@ type
     groupMgr: HostGroupManager
     groupRec: GroupRecoveryCoordinator
     remoteRel: RemoteTrustReloader
+    pinMgr: PinManager ## its lock is taken under `lock`, never the other way round
 
   LiveConfigManager* = ptr LiveConfigManagerObj
 
@@ -132,6 +133,7 @@ proc newLiveConfigManager*(
     groupMgr: HostGroupManager,
     groupRec: GroupRecoveryCoordinator,
     remoteRel: RemoteTrustReloader,
+    pinMgr: PinManager,
 ): LiveConfigManager =
   let mgr = cast[LiveConfigManager](allocShared0(sizeof(LiveConfigManagerObj)))
   initLock(mgr.lock)
@@ -146,6 +148,7 @@ proc newLiveConfigManager*(
   mgr.groupMgr = groupMgr
   mgr.groupRec = groupRec
   mgr.remoteRel = remoteRel
+  mgr.pinMgr = pinMgr
   mgr
 
 proc freeLiveConfigManager*(mgr: LiveConfigManager) =
@@ -494,6 +497,7 @@ proc applyOperatorPolicy(
   ?mgr.persistConfigAtomic(nextBytes)
   let newRev = mgr.replacePolicy(hc.authorityPolicy).valueOr:
     return err(mgr.refusedChange(prevBytes, error))
+  mgr.pinMgr.updateContext(nextDc)
   # [IMPL-DECISION G1425] The answer has no field for them. A rule that gives
   # somebody an interface opens it past a deny on the module's own contract.
   for line in newInterfaceNotes(prevDc, nextDc):
@@ -1818,6 +1822,7 @@ proc registerDeclaration*(
     return err(mgr.refusedChange(prevBytes, (error.code, error.message)))
   if mgr.groupMgr != nil:
     mgr.groupMgr.updateConfiguredModules(configuredModuleNames(nextDc))
+  mgr.pinMgr.updateContext(nextDc)
   ok(uint32(ds.len))
 
 {.pop.}

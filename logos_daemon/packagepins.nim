@@ -640,6 +640,18 @@ proc freePinManager*(mgr: PinManager) =
   deinitLock(mgr.lock)
   deallocShared(mgr)
 
+proc updateContext*(mgr: PinManager, dc: LcnDaemonConfig) =
+  ## [IMPL-DECISION G1461] A live change of the rules or the declarations stands in
+  ## the configuration and is in force: the next pin and the next provider grant are
+  ## held to it. A pin that is there stays until the next start, as a start decides
+  ## about the stored ones.
+  if mgr == nil:
+    return
+  let bytes = encodeContext(pinContext(dc))
+  withLock mgr.lock:
+    freeBuf(mgr.ctxCbor)
+    mgr.ctxCbor = allocBuf(bytes)
+
 proc ensureReplayed*(mgr: PinManager) =
   ## Replays valid durable pins into the running engine via
   ## `runtimeSetPackagePin` (idempotent; enforces all safety rules on replay).

@@ -744,6 +744,92 @@ when defined(posix) or defined(windows):
       check noPin.code != 0
       check stopDaemonProc(d) == 0
 
+    test "[IMPL-DECISION G1461] a rule set while logosd runs decides the next pin: add-rule, remove-rule, replace; a stored pin waits for the next start":
+      let c = newCase()
+      check c.initWith(baseConfig(allowPins = true)).code == 0
+      c.stock()
+      c.addAnchor("org1", orgPub1, "logos.meter")
+      var d = c.readyWithCatalog()
+      c.installPackage(d, "logos.meter", "1.0.0")
+
+      proc rules(): seq[seq[byte]] =
+        let (dc, _) = readDaemonConfig(c.s).expect("daemon-config")
+        dc.policy.arm_Capability_authority.rules.mapIt(encodeCbor(it.toCbor))
+
+      proc must(args: varargs[string]) =
+        let r = c.ctl(@args)
+        checkpoint r.stdout & r.stderr
+        check r.code == 0
+
+      proc create(): (int, string, string) =
+        ## Exit code, instance and message of a create from the package.
+        let (code, j, raw) = c.ctlJson(
+          "module", "create", "meter_module", "--package", "logos.meter@1.0.0"
+        )
+        checkpoint raw
+        (code, j{"result"}{"instance"}.getStr, raw)
+
+      proc refused() =
+        let (code, _, said) = create()
+        check code != 0
+        check "module meter_module is named without a signer in policy.rules[" in said
+
+      proc created(): string =
+        let (code, instance, _) = create()
+        check code == 0 and instance.len > 0
+        instance
+
+      proc unpin(instance: string) =
+        must("module", "retire", instance)
+        must("clear-package-pin", "meter_module")
+
+      proc replaceWith(rs: seq[seq[byte]]) =
+        let list = cborArray(rs.mapIt(decodeCbor(it).expect("a rule")))
+        writeFile(c.dir / "rules.cbor", textOf(encodeCbor(list)))
+        must("policy", "replace", "@" & (c.dir / "rules.cbor"))
+
+      const ByName = [
+        "--kind", "allow", "--subject-module", "meter_module", "--scope",
+        "runtime-control", "--method", "list_modules",
+      ]
+      let before = rules()
+      must(@["policy", "add-rule"] & @ByName)
+      let named = rules()
+      check named.len == before.len + 1
+      refused()
+      let at = (0 ..< named.len).toSeq.filterIt(named[it] notin before)
+      check at.len == 1
+      must("policy", "remove-rule", "--index", $at[0])
+      check rules() == before
+      unpin(created())
+
+      replaceWith(named)
+      refused()
+      replaceWith(before)
+      let one = created()
+
+      # The pin that is there stays for this run; the next start leaves it out, and
+      # the start after the rule is gone takes it back.
+      must(@["policy", "add-rule"] & @ByName)
+      must("module", "start", "meter_module", "--instance", one)
+      check c.reaches(d, one, "ready")
+      check stopDaemonProc(d) == 0
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      check "skipping stored pin for meter_module (logos.meter@1.0.0): module " &
+        "meter_module is named without a signer in policy.rules[" in d.errText
+      check stopDaemonProc(d) == 0
+      must(
+        "policy", "remove-rule", "--file", c.s.dir / DaemonConfigName, "--index", $at[0]
+      )
+      d = c.startDaemonProc()
+      c.expectReady(d)
+      check c.reaches(d, PmInstance, "ready")
+      check "replayed pin meter_module -> logos.meter@1.0.0" in d.errText
+      must("module", "start", "meter_module", "--instance", one)
+      check c.reaches(d, one, "ready")
+      check stopDaemonProc(d) == 0
+
     test "signer rotation recovery, removal refusal, and upgrade via replacement instance + state_transfers":
       let c = newCase()
       check c.initWith(baseConfig(extraRules = @[callerRule(meterRoot)])).code == 0

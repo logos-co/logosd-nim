@@ -1632,6 +1632,9 @@ package-backed entries or `package_manager.allow_runtime_pins = true` are config
   - **A `deny`** only takes away, and holds for whoever has the name. It can also shield: a `runtime-control`
     deny with targets, or a `module-execution` deny of `stop`, keeps its subject from stopping or
     observing the module it names, a package that takes the name later included.
+
+  A rule set while logosd runs (`policy add-rule`, `replace`, `remove-rule`) counts from then on for the next
+  pin and the next `grant-provider`. A pin that is already there stays until logosd starts again.
 - **The approved commitment (`--expect-commitment HEX`, G967 on).** With `--package`, the shell may name
   the `value_root` of the manifest commitment the owner approved (64 hex digits, from `package inspect`).
   `set-package-pin` carries it as `expected_manifest_root` and logosd keeps it with the pin. After each

@@ -645,6 +645,7 @@ proc assembleDaemon*(
     groupMgr,
     groupRec,
     remoteRel,
+    pinMgr,
   )
   setLiveConfigManager(liveCfgMgr)
   let started = uint64(toUnix(getTime()) * 1000 + getTime().nanosecond div 1_000_000)

@@ -1226,6 +1226,8 @@ when defined(posix) or defined(windows):
       proc drives(instance: string, what: int): bool =
         let dir = findConsumerStateDir(c.s.modulesDir)
         check dir.len > 0
+        if dir.len == 0:
+          return false
         writeFile(dir / "target.txt", providerIdOf(c, meter))
         let (code, _, raw) = driveConsumer(c, instance, what)
         checkpoint raw
