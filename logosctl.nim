@@ -359,6 +359,9 @@ which stay off across restarts until the configuration entry changes, Runtime
 Control enables them, or reset removes them (at the next start). ADDR is the
 address as list prints it, quoted (\"tls-tcp HOST:PORT\" and its optional
 fields); --provider names an export of that listener.
+state show: without INSTANCE the text leaves out configuration values and
+permission limits. The JSON (--json) leaves out the values only: it always has
+the permissions' limits, and a limit may be secret.
 startup-only / offline-only settings (require logosd restart):
   storage_dir, runtime_id, process_host/sandbox_host/module_host binaries,
   remote.enabled, remote.tls_key/tls_cert (credential rotate), remote trust init/reestablish,

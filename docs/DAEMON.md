@@ -3801,7 +3801,8 @@ A command writes exactly what was typed, or refuses (DECISIONS G1382 to G1392):
   `logosctl state list` shows what is kept and where it came from (§11). No socket command and no
   Runtime Control method deletes module state.
 - **Reading the store** (`state list`, `state show`) is offline and asks no policy: the session's files
-  are enough (§11). `state show` prints a named module's configuration values and permission settings.
+  are enough (§11). `state show INSTANCE` prints that module's configuration values and permission limits
+  in full. For all modules its text leaves both out, and its JSON has the limits.
 
 ## 9. Call evidence
 
@@ -4029,7 +4030,9 @@ only that it is held: the holder opens the file for itself alone, so the pid can
   refused until that process is gone; find it with `lsof <file>` or `fuser <file>` on the file the
   message names, end it, and start again. A `move` reads nothing: the files are renamed in place.
 - **Listing, showing and purging state** (DECISIONS G143 as re-decided 2026-11-15, I96, I245). Offline, with logosd
-  stopped; each takes the session's lock, then the store's, and none writes the Runtime's store.
+  stopped; each takes the session's lock, then the store's, and none writes a record of the Runtime's store.
+  In the session's folder each does what a start does too: it writes who holds the session into the lock file,
+  makes the store's lock file if there is none, and removes temporary files that an interrupted write left.
   - `logosctl state list`: one line per state assignment the store names and per directory in
     `state/modules`: its holder (`live <id>`, `retired <id>`, `none`, or `unfinished` for a
     `+transfer-…` or `+purge-…` name the next start removes), its size, and its transfer history
@@ -4055,8 +4058,12 @@ end with their instance, so a program that replaces an instance reads them first
 - **Who may.** Whoever can read the session's files. The Runtime does not run, so its policy is not asked,
   as for `state list`. Reading `a` gives no right to configure `b`: that is an act of its own, done in the
   session's configuration or through `config stage`, which the policy decides (CONFIG l.268).
-- **Values.** They are printed for a named instance only, in full, also to a terminal. **A value or a
-  permission's limit may be secret.**
+- **Values and limits. Either may be secret.** For a named instance both are printed in full, also to a
+  terminal. Without a name:
+  - no configuration value is given, only its size;
+  - the text gives the size of a permission's limit, not the limit;
+  - **the JSON always has the permissions' limits,** those of every instance. Keep it as you keep the
+    session's files.
 - **As stored.** Permission settings are not checked against a profile here, and a `pending` status is
   given as it is: the next start settles both.
 - **`--config @FILE`** compares with another daemon configuration as well, one that the session held
@@ -4091,7 +4098,7 @@ something empty.** Bytes and roots are lowercase hex.
 | `instances[].permission_settings.application` | `"pending"`, `"applied"` or `"failed"` |
 | `instances[].permission_settings.failure` | `"enforcement-failed"` with `"failed"`; else `null` |
 | `instances[].permission_settings.permissions` | the complete list; an empty one denies everything |
-| `instances[].permission_settings.permissions[].permission`, `instances[].permission_settings.permissions[].constraints` | the constraints are deterministic CBOR in hex |
+| `instances[].permission_settings.permissions[].permission`, `instances[].permission_settings.permissions[].constraints` | the constraints (the permission's limit) are deterministic CBOR in hex. **They are always given,** also when no instance was named |
 | `instances[].configuration` | `null`: its module declares none, or its package was never started |
 | `instances[].configuration.root`, `instances[].configuration.schema_root`, `instances[].configuration.schema_subtree_root` | the declaration that the instance has |
 | `instances[].configuration.state_revision` | |

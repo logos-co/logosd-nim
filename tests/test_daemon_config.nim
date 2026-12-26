@@ -4023,7 +4023,7 @@ suite "dc.stateshow: what `logosctl state show` prints (core's I245)":
     other.configuration.get.staged.get.value = Opt.none(seq[byte])
     other.configuration.get.current.get.value = Opt.none(seq[byte])
     let all = stateShowText([bare, other], named = false)
-    check "secret" notin all and
+    check "printed in full" notin all and
       "waiting: set while logosd ran, revision 3, 2 bytes" in all
     check "prints one module's" in all
     # logosd's own: neither the module nor its value is the operator's.
@@ -4039,6 +4039,50 @@ suite "dc.stateshow: what `logosctl state show` prints (core's I245)":
     check "permission settings: none stored" in all
     check "configuration: its module has none" in all
     check "every permission is denied" notin all
+
+  test "[IMPL] a permission's limit, which may be secret: in the text for a named instance only, in the JSON always":
+    const Marked = "marked-limit"
+    # CBOR: a list of one text of 12 bytes.
+    let limit = @[0x81'u8, 0x6c] & @(Marked.toOpenArrayByte(0, Marked.high))
+    var x = whole
+    x.settings.get.permissions = @[
+      PermissionSetting(permission: "fs.read", constraints: limit),
+      PermissionSetting(permission: HostAmbient, constraints: @[0xa0'u8]),
+    ]
+    let hex = toHex(limit).toLowerAscii
+    let all = stateShowText([bare, x], named = false)
+    check Marked notin all and hex notin all.toLowerAscii
+    check "\n    fs.read, its limit has " & $limit.len & " bytes\n" in all
+    check "\n    " & HostAmbient & ", its limit has 1 byte\n" in all
+    # The last line says what is not there, and that the JSON has more.
+    let last = all.splitLines[^1]
+    check "Values and permission limits are left out" in last
+    check "JSON" in last and "limit may be secret" in last
+    check "fs.read [\"" & Marked & "\"]" in stateShowText([x], named = true)
+    # The JSON is made in the same way for one instance and for all.
+    let settings = stateShowJson([bare, x])["instances"][1]["permission_settings"]
+    check settings["permissions"][0]["constraints"].getStr == hex
+
+  test "[IMPL] a line break in a name begins no line of its own in the text":
+    const Forged = "x\nother  other_module  from the configuration"
+    var x = whole
+    x.instance = "i" & Forged
+    x.module = "m" & Forged
+    x.stateAssignment = Opt.some("s" & Forged)
+    x.package.get.package = "p" & Forged
+    x.package.get.version = "v" & Forged
+    x.provider.get.id = "o" & Forged
+    x.settings.get.permissions[0].permission = "f" & Forged
+    x.configuration.get.root = "r" & Forged
+    var refused = x
+    refused.provided = Opt.some(ProvidedValue(kind: pkRefused, refusal: "w" & Forged))
+    for y in [x, refused]:
+      for named in [false, true]:
+        let its = stateShowText([y], named, [y])
+        check its.countLines == stateShowText([whole], named, [whole]).countLines
+        check "\nother" notin its and "ix\\u000aother  other_module" in its
+    # The JSON has the name as it is.
+    check stateShowJson([x])["instances"][0]["instance"].getStr == "i" & Forged
 
   test "[IMPL] [G141] the values that the session's configuration gives: under the entry's own declaration, and none of it for a package":
     let artifact = LcnAppArtifact(id: "x", local_path: "/x", hash: newSeq[byte](32))

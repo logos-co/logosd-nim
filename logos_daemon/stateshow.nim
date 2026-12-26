@@ -5,7 +5,9 @@
 ## In the JSON every field is there. What an instance does not have is null, and
 ## null never stands for something empty: an instance without a settings record is
 ## not one whose permissions are all denied. A value is hex; the text has it in
-## diagnostic notation.
+## diagnostic notation. The JSON has each permission's limit also when no instance
+## was named, since a program that replaces instances takes them from there. The
+## text for all instances is what a person shows to others: it has sizes only.
 
 {.push raises: [].}
 
@@ -24,6 +26,10 @@ const
     ## each start, so the session's configuration has none to compare
   SecretNote* =
     "The values are printed in full. A value or a limit may be secret: mind who sees this."
+  LeftOutNote* =
+    "Values and permission limits are left out here, only their sizes are given. " &
+    "`state show INSTANCE` prints one module's. The JSON (--json) has the limits of " &
+    "every module, and a limit may be secret."
 
 func heldValues*(dc: LcnDaemonConfig): seq[HeldValue] =
   ## The provisioned value of each configured module that has one.
@@ -184,6 +190,14 @@ func who(p: Provenance, own: bool): string =
   of pvRuntimeControlUpdate:
     "set while logosd ran"
 
+func oneLine(s: string): string =
+  ## A name as the store has it. One with a line break must not begin a line that
+  ## reads like another instance's.
+  textSafe(s, newlines = false)
+
+func sizeOf(n: int): string =
+  $n & (if n == 1: " byte" else: " bytes")
+
 func rootsText(ds: seq[Digest]): string =
   var xs: seq[string]
   for d in ds:
@@ -213,7 +227,8 @@ func selectedText(s: Selection): string =
 func refusalText(x: ShownInstance, whose: string): Opt[string] =
   if x.provided.isSome and x.provided.get.kind == pkRefused:
     return Opt.some(
-      "    " & whose & " gives a value that no start takes: " & x.provided.get.refusal
+      "    " & whose & " gives a value that no start takes: " &
+        x.provided.get.refusal.oneLine
     )
 
 proc inFileText(x: ShownInstance): seq[string] =
@@ -257,7 +272,7 @@ proc configurationText(x: ShownInstance): seq[string] =
     return
   let c = x.configuration.get
   result.add(
-    "  configuration (" & c.root & "), state revision " & $c.stateRevision &
+    "  configuration (" & c.root.oneLine & "), state revision " & $c.stateRevision &
       "; the next start uses " & c.selected.selectedText
   )
   if c.current.isSome:
@@ -286,7 +301,7 @@ proc configurationText(x: ShownInstance): seq[string] =
         ""
     )
 
-proc settingsText(x: ShownInstance): seq[string] =
+proc settingsText(x: ShownInstance, named: bool): seq[string] =
   if x.settings.isNone:
     return @[
       "  permission settings: none stored (no permission profile, or not started yet)"
@@ -302,17 +317,23 @@ proc settingsText(x: ShownInstance): seq[string] =
     line.add(": every permission is denied")
   result.add(line)
   for p in s.permissions:
-    result.add("    " & p.permission & " " & diagOf(p.constraints))
+    result.add(
+      "    " & p.permission.oneLine & (
+        if named: " " & diagOf(p.constraints)
+        else: ", its limit has " & sizeOf(p.constraints.len)
+      )
+    )
 
 proc stateShowText*(
     xs: openArray[ShownInstance], named: bool, inFile: openArray[ShownInstance] = []
 ): string =
   ## For people: who set a value in words, and the value in diagnostic notation.
+  ## Without a named instance neither a value nor a permission's limit.
   var lines: seq[string]
   if named:
     lines.add(SecretNote)
   for x in xs:
-    var head = x.instance & "  " & x.module
+    var head = x.instance.oneLine & "  " & x.module.oneLine
     head.add(
       if x.instance in ReservedInstances:
         "  logosd's own"
@@ -322,17 +343,17 @@ proc stateShowText*(
         "  from the configuration"
     )
     if x.stateAssignment.isSome:
-      head.add("  state " & x.stateAssignment.get)
+      head.add("  state " & x.stateAssignment.get.oneLine)
     lines.add(head)
     if x.package.isSome:
       let p = x.package.get
       lines.add(
-        "  package " & p.package & " " & p.version &
+        "  package " & p.package.oneLine & " " & p.version.oneLine &
           (if x.packageResolved: "" else: ", never started")
       )
     if x.provider.isSome:
       let p = x.provider.get
-      var line = "  provider " & p.id
+      var line = "  provider " & p.id.oneLine
       if named:
         if p.primaryContract.isSome:
           line.add(", contract " & hexOf(p.primaryContract.get))
@@ -341,11 +362,11 @@ proc stateShowText*(
         if p.extends.len > 0:
           line.add(", extends " & rootsText(p.extends))
       lines.add(line)
-    lines.add(settingsText(x))
+    lines.add(settingsText(x, named))
     lines.add(configurationText(x))
     let f = inFile.shown(x.instance)
     if f.isSome:
       lines.add(inFileText(f.get))
   if not named:
-    lines.add("The values are left out. `state show INSTANCE` prints one module's.")
+    lines.add(LeftOutNote)
   lines.join("\n")
