@@ -190,7 +190,7 @@ func who(p: Provenance, own: bool): string =
   of pvRuntimeControlUpdate:
     "set while logosd ran"
 
-func oneLine(s: string): string =
+func oneLine*(s: string): string =
   ## A name as the store has it. One with a line break must not begin a line that
   ## reads like another instance's.
   textSafe(s, newlines = false)

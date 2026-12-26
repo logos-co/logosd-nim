@@ -837,6 +837,8 @@ when defined(posix) or defined(windows):
       let early = c.ctl("state", "list")
       check early.code == 1
       check SessionBusy in early.stdout & early.stderr
+      let (_, answer) = c.ctlJson("state", "list")
+      check answer{"code"}.getStr == "session-locked" # [G560]
       h.letGo()
       check waitExit(stop, StopMs) == 0
       check c.ctl("state", "list").code == 0
@@ -1835,8 +1837,12 @@ when defined(posix) or defined(windows):
           check e{"moved"}.getStr == "to chatter-2, move"
           inc seen
       check seen == 2
+      when defined(posix):
+        # A directory's name is somebody's text: it begins no line of its own.
+        createDir(c.s.modulesDir / "left\nchatter-9-state  live chatter-9")
       let text = c.ctl("state", "list")
       check text.code == 0
+      check text.stdout.splitLines.filterIt(it.startsWith("chatter-9")).len == 0
       check "chatter-2-state  live chatter-2" in text.stdout
       check "from chatter-1 (chatter-1-state), move" in text.stdout
       # Not a terminal and no `--yes`: nothing is purged.

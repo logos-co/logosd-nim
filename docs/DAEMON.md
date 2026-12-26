@@ -3777,7 +3777,8 @@ A command writes exactly what was typed, or refuses (DECISIONS G1382 to G1392):
 - **One, not the first of several.** A grant names one `--remote-runtime`, and a merge puts the
   overlay's modules into one `--host-program`; two are refused.
 - **The session's lock.** A target file inside a session directory, `daemon-config.cbor` above all, is
-  edited under that session's lock, so not while logosd runs (G1389).
+  edited under that session's lock, so not while logosd runs (G1389). Each offline command that finds the
+  lock held exits 1 with the code `session-locked` in its `--json` answer, as `daemon start` does (G560).
 - **`init` makes a file and never replaces one** (G1390).
 
 - **Schema & root introspection (`logosctl schema …`):**

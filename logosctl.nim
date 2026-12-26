@@ -415,6 +415,11 @@ startup-only / offline-only settings (require logosd restart):
   func fail(exit: int, message: string, code = ""): Fail =
     Fail(exit: exit, message: message, code: code)
 
+  func offlineFail(message: string): Fail =
+    ## [IMPL-DECISION G560] An offline command's failure. When somebody holds the session
+    ## it has the `code` that `daemon start` gives: a program does not read the words.
+    fail(ExitUsage, message, (if SessionBusy in message: "session-locked" else: ""))
+
   func usage(message: string): Fail =
     fail(ExitUsage, message & "\n" & Usage)
 
@@ -4389,10 +4394,7 @@ startup-only / offline-only settings (require logosd restart):
   proc locked(s: Session): Result[DurableLock, Fail] =
     checkSession(s).isOkOr:
       return err(fail(ExitUsage, error))
-    lockSession(s).mapErr(
-      proc(e: string): Fail =
-        fail(ExitUsage, e)
-    )
+    lockSession(s).mapErr(offlineFail)
 
   proc lockTarget(path: string): Result[DurableLock, Fail] =
     ## [IMPL-DECISION G1389] A file in a session's directory belongs to who holds
@@ -4403,11 +4405,10 @@ startup-only / offline-only settings (require logosd restart):
       return ok(DurableLock())
     lockSession(held.get).mapErr(
       proc(e: string): Fail =
-        fail(
-          ExitUsage,
+        offlineFail(
           path & " belongs to the session " & held.get.dir & ": " & e &
             "; the same command without --file changes a session that runs, where " &
-            "it can",
+            "it can"
         )
     )
 
@@ -4546,7 +4547,7 @@ startup-only / offline-only settings (require logosd restart):
       let value = ?readValue(spec[i + 1 .. ^1])
       o.moduleConfigs.add((spec[0 ..< i], value))
     let r = initSession(s, o).valueOr:
-      return err(fail(ExitUsage, error))
+      return err(offlineFail(error))
     let kid = toHex(r.key.binding.kid).toLowerAscii
     let j = %*{
       "session": s.dir,
@@ -7226,9 +7227,9 @@ startup-only / offline-only settings (require logosd restart):
           "moved": x.moved,
         }
       )
-      var line = x.name & "  " & $x.holder
+      var line = x.name.oneLine & "  " & $x.holder
       if x.instance.len > 0:
-        line.add(" " & x.instance)
+        line.add(" " & x.instance.oneLine)
       if x.present:
         line.add("  " & $x.bytes & " bytes in " & $x.files & " files")
         if x.link:
@@ -7236,9 +7237,9 @@ startup-only / offline-only settings (require logosd restart):
       else:
         line.add("  no directory")
       if x.origin.len > 0:
-        line.add("  " & x.origin)
+        line.add("  " & x.origin.oneLine)
       if x.moved.len > 0:
-        line.add("  " & x.moved)
+        line.add("  " & x.moved.oneLine)
       lines.add(line)
     (j, (if lines.len == 0: "no module state" else: lines.join("\n")))
 

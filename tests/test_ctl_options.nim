@@ -1110,6 +1110,8 @@ suite "ctl_options.files: a session's file is under its lock, and no file is los
         lock.release()
       for c in commands:
         check w.refuses("holds this session", c)
+        # [IMPL-DECISION G560] The `code` of `daemon start`, for a program.
+        check w.refuses("\"code\":\"session-locked\"", @["--json"] & c)
       when defined(posix):
         # The same directory by another name.
         createSymlink(dir, w / "alias")
