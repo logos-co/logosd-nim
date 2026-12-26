@@ -2478,3 +2478,129 @@ when defined(posix) or defined(windows):
         )
         checkpoint outFail & errFail
         check rcFail != 0
+
+      test "[IMPL-DECISION G1461] a facade added or removed while logosd runs counts for the next package pin":
+        let root = makeShortBase(
+          "la-e4",
+          deepest = "/s/run/ep/12345678/logos_logos_package_manager.sock",
+          perCase = true,
+        )
+        defer:
+          try:
+            removeDir(root)
+          except CatchableError:
+            discard
+        let pmLib = pmLibrary()
+        let fakeLib = buildKitLibrary("fetch_fake_impl.nim", "lafetchfake")
+        let fakeRoot = @(
+          acceptContractSet(
+            readFile(fixtureDir / "fetch_fake_module.cddl"),
+            [readFile(sdkContractDir / "lcn_storage_fetch.cddl")],
+          )
+          .expect("fake contract").primary.root
+        )
+        # A catalog without the package: what a pin may name is asked before it is read.
+        let catalog = catalogBytes(
+          [entryOf("logos.watch", "1.0.0", locator = "fetch-fake/state/watch-1.0.0")]
+        )
+        let s = Session(dir: root / "s")
+        var dc = defaultDaemonConfig("assigned-by-init")
+        dc.runtime.module_host = Opt.some(hostExe)
+        dc.runtime.module_host_env = Opt.some(@SanitizerEnv)
+        dc.runtime.remote_program = Opt.some(remoteProgram())
+        dc.runtime.stop_deadline_ms = Opt.some(uint32(10_000 * Slow))
+        dc.runtime.shutdown_grace_ms = Opt.some(uint32(10_000 * Slow))
+        dc.withTestBounds()
+        dc.modules = Opt.some(
+          @[
+            hostedEntry(
+              "fetch-1",
+              "fetch_fake_module",
+              fakeLib,
+              fakeRoot,
+              "fetch-1",
+              implements = @[@LcnStorageFetchRoot],
+            )
+          ]
+        )
+        dc.cli = Opt.some(LcnDcCli(artifact: Opt.some(cliArt)))
+        dc.remote = Opt.some(LcnDcRemote(enabled: true))
+        var orch = dc.orchestration.get(LcnDcOrchestration())
+        orch.start = Opt.some(@["fetch-1"])
+        dc.orchestration = Opt.some(orch)
+        dc.package_manager = Opt.some(
+          LcnDcPackageManager(
+            state: "pm",
+            artifact: Opt.some(
+              LcnAppArtifact(
+                id: PmArtifactId, local_path: pmLib, hash: digestOfFile(pmLib)
+              )
+            ),
+            storage:
+              @[daemon_config_types.LcnPmBinding(binding: "main", instance: "fetch-1")],
+            catalog: daemon_config_types.LcnPmCatalogRef(
+              storage: "main",
+              `object`: bytesOf("fetch-fake/state/catalog-v1"),
+              digest: @(blake3(catalog)),
+            ),
+            allow_runtime_pins: Opt.some(true),
+          )
+        )
+        must initSession(s, InitOptions(config: Opt.some(dc), exe: dExe)).isOk
+        let objects = s.modulesDir / "fetch-1" / "objects"
+        for dir in [s.stateDir, s.modulesDir, s.modulesDir / "fetch-1", objects]:
+          ensurePrivateDir(dir).expect("fetch dirs")
+        writeFile(objects / "catalog-v1", catalog)
+        for args in [@["remote", "credential", "new"], @["remote", "trust", "init"]]:
+          let (rc, o, e) = runCtl(s.dir, args, root)
+          checkpoint o & e
+          must rc == 0
+        let d = spawnChild(dExe, ["--session-dir", s.dir], root, "logosd-la-e4")
+        defer:
+          if d.alive:
+            discard runCtl(s.dir, ["daemon", "stop", "--wait"], root)
+            if waitExit(d, StopMs) < 0:
+              killChild(d)
+        must waitDaemonUp(s.dir, root, d)
+        must runCtl(s.dir, ["module", "wait", "logos_package_manager"], root).code == 0
+
+        proc pinRefused(): bool =
+          ## Whether a pin of `meter_module` is refused for the facade.
+          let (rc, o, e) = runCtl(
+            s.dir,
+            ["module", "create", "meter_module", "--package", "logos.meter@1.0.0"],
+            root,
+          )
+          checkpoint o & e
+          check rc != 0
+          "module meter_module is already configured in daemon-config" in o & e
+
+        let meterFile = root / "meter.cddl"
+        writeFile(meterFile, mirror("IFC/3.9.1.module.cddl"))
+        check not pinRefused()
+        let (addRc, addOut, addErr) = runCtl(
+          s.dir,
+          [
+            "remote",
+            "facade",
+            "add",
+            "facade-meter",
+            "--module",
+            "meter_module",
+            "--contract",
+            "@" & meterFile,
+            "--runtime",
+            "0f5e6e1c-6f0b-4b7e-9d57-3c1f0a9b2d44",
+            "--address",
+            "127.0.0.1:7001",
+            "--remote-provider",
+            "meter-there",
+          ],
+          root,
+        )
+        checkpoint addOut & addErr
+        must addRc == 0
+        check pinRefused()
+        must runCtl(s.dir, ["remote", "facade", "remove", "facade-meter"], root).code ==
+          0
+        check not pinRefused()

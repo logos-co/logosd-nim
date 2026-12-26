@@ -1613,9 +1613,9 @@ package-backed entries or `package_manager.allow_runtime_pins = true` are config
   over `logosctl.sock`, then sends standard `create_module` (no package selector crosses the Runtime
   Control wire). logosd validates every pin both online and on startup replay: (1) `allow_runtime_pins`
   enabled; (2) `module` is a valid flat name, not reserved, not `logos_*`, and not in `daemon-config`
-  `modules` or `declarations`; (3) no rule of `policy.rules` names `module` without a signer
-  (R l.1381; see below); (4) an existing pin for `module` must name the same `package` (another exact SemVer 2.0.0
-  `version` is allowed); (5) atomic durable write (`fsync` + rename, mode `0600`, revision incremented)
+  `modules`, `declarations` or `remote.facades`; (3) no rule of `policy.rules` names `module` without a
+  signer (R l.1381; see below); (4) an existing pin for `module` must name the same `package` (another exact
+  SemVer 2.0.0 `version` is allowed); (5) atomic durable write (`fsync` + rename, mode `0600`, revision incremented)
   to `<session>/state/package-pins.cbor` with requester `uid`/`pid` provenance (BCP l.387) before
   `create_module`. After `create_module` succeeds, `logosctl` queries `get_execution_summary` and prints
   verified `package`, `version`, and `signer` key id/fingerprint clearly apart from manifest metadata
@@ -1634,7 +1634,8 @@ package-backed entries or `package_manager.allow_runtime_pins = true` are config
     observing the module it names, a package that takes the name later included.
 
   A rule set while logosd runs (`policy add-rule`, `replace`, `remove-rule`) counts from then on for the next
-  pin and the next `grant-provider`. A pin that is already there stays until logosd starts again.
+  pin and the next `grant-provider`; so do a declaration that is registered and a facade that is added or
+  removed. A pin that is already there stays until logosd starts again.
 - **The approved commitment (`--expect-commitment HEX`, G967 on).** With `--package`, the shell may name
   the `value_root` of the manifest commitment the owner approved (64 hex digits, from `package inspect`).
   `set-package-pin` carries it as `expected_manifest_root` and logosd keeps it with the pin. After each

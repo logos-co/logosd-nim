@@ -201,7 +201,7 @@ proc checkPinSafety*(
   if module in ctx.configuredModules:
     return err(
       "module " & module &
-        " is already configured in daemon-config (modules or declarations)"
+        " is already configured in daemon-config (modules, declarations or remote.facades)"
     )
   if module in ctx.policyModules:
     return err(nameAloneText(module, ctx.policyModules.getOrDefault(module)))

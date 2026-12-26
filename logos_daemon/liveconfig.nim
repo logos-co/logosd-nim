@@ -1048,6 +1048,7 @@ proc facadeAdd*(
     return err(mgr.refusedChange(prevBytes, (error.code, error.message)))
   if mgr.groupMgr != nil:
     mgr.groupMgr.updateConfiguredModules(configuredModuleNames(nextDc))
+  mgr.pinMgr.updateContext(nextDc)
   ok((fac.provider, uint32(fs.len)))
 
 proc facadeRemove*(
@@ -1083,6 +1084,7 @@ proc facadeRemove*(
     return err(mgr.refusedChange(prevBytes, (error.code, error.message)))
   if mgr.groupMgr != nil:
     mgr.groupMgr.updateConfiguredModules(configuredModuleNames(nextDc))
+  mgr.pinMgr.updateContext(nextDc)
   ok((provider, uint32(fs.len)))
 
 # Live lcn_call remote client nodes -------------------------------------------
