@@ -1564,6 +1564,21 @@ when defined(posix) or defined(windows):
         runCtl(s.dir, ["config", "stage", "tuner-1", "--set", "volume=9"], root)
       checkpoint cs2Out & cs2Err
       must cs2Rc == 0
+      # [IMPL-DECISION G1428] The same from a file, over what is staged.
+      let patchFile = root / "patch.json"
+      writeFile(patchFile, """{"volume": 8}""")
+      let (cs3Rc, cs3Out, cs3Err) = runCtl(
+        s.dir, ["config", "stage", "tuner-1", "--patch-json", "@" & patchFile], root
+      )
+      checkpoint cs3Out & cs3Err
+      must cs3Rc == 0
+      let (getRc, getOut, _) = runCtl(s.dir, ["config", "get", "tuner-1"], root)
+      checkpoint getOut
+      let both = encodeCbor(
+        cborMap((cbor("volume"), cbor(8'u64)), (cbor("station"), cbor("fm1")))
+      )
+      check getRc == 0 and
+        "\"staged\":{\"value\":\"" & toHex(both).toLowerAscii in getOut
 
       # Inline permissions set (--host-ambient), which the operator's rule allows
       let (psetRc, psetOut, psetErr) =

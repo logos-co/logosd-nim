@@ -1345,6 +1345,105 @@ suite "ctl_options.daemon_config: a merge says what it leaves out, a check what 
       """{"name": 18446744073709551616}""",
     )
 
+  test "[IMPL-DECISION G1428] a patch comes from a file or the standard input, and no message repeats a value":
+    const Mark = "zq7secret"
+    let dc = w.config("dc.cbor", "acme")
+    let declared = buildConfigDecl(w / "config.cddl", "acme_mod.configuration")
+      .expect("declaration").bytes
+    dc.edit(
+      proc(d: var LcnDaemonConfig) =
+        d.modules.get[0].configuration = Opt.some(declared)
+    )
+    let set = @["daemon", "config", "module-config", "--file", dc, "acme"]
+    let encode = @[
+      "schema",
+      "encode-config",
+      "--cddl",
+      w / "config.cddl",
+      "--root",
+      "acme_mod.configuration",
+      "--out",
+      w / "patched.cbor",
+    ]
+    proc value(): string =
+      let its = decodeDaemonConfig(bytesOf(dc)).expect("decode").modules.get
+      let bytes = its.filterIt(it.instance == "acme")[0].provisioned_configuration.get
+      toDiag(decodeCbor(bytes).expect("cbor"))
+
+    writeFile(w / "patch.json", """{"port": 7}""" & "\n")
+    discard w.ok(set & @["--json", """{"log_level": "info", "port": 6}"""])
+    discard w.ok(set & @["--patch-json", """{"port": 7}"""])
+    let typed = value()
+    check "7" in typed and "info" in typed
+    discard w.ok(set & @["--set", "port=6"])
+    discard w.ok(set & @["--patch-json", "@" & w / "patch.json"])
+    check value() == typed
+    discard w.ok(
+      encode & @["--patch-json", "@" & w / "patch.json", "--set", "log_level=info"]
+    )
+    check "7" in
+      toDiag(
+        decodeCbor(readBytesFile(w / "patched.cbor").expect("file")).expect("cbor")
+      )
+    when defined(posix):
+      discard w.ok(set & @["--set", "port=5"])
+      let piped = runOnce(
+        "/bin/sh",
+        @[
+          "-c",
+          "exec \"$0\" \"$@\" < " & quoteShell(w / "patch.json"),
+          logosctlAlone(),
+          "--session-dir",
+          w / "session",
+        ] & set & @["--patch-json", "@-"],
+        w.dir,
+        timeoutMs = 120_000,
+      )
+      checkpoint(piped.said)
+      check piped.code == 0
+      check value() == typed
+
+    check w.refuses("needs a FILE", set & @["--patch-json", "@"])
+    check w.refuses(
+      "--patch-json: " & w / "none.json", set & @["--patch-json", "@" & w / "none.json"]
+    )
+    writeFile(w / "large.json", '"' & 'x'.repeat(16 * 1024 * 1024) & '"')
+    check w.refuses(
+      "larger than 16 MiB", set & @["--patch-json", "@" & w / "large.json"]
+    )
+    removeFile(w / "large.json")
+
+    # What a message names is the option, the place or the key.
+    let big = "98765432109876543210"
+    for (what, secret, args) in [
+      ("number 2 has no key", Mark, @["--set", "port=1", "--set", Mark]),
+      ("a word that begins with --", Mark, @["--set", "--" & Mark & "=1"]),
+      (
+        "takes a value, and --patch-json follows it",
+        Mark,
+        @["--set", "--patch-json=" & Mark],
+      ),
+      (
+        "port: the number is past 64 bits",
+        big,
+        @["--patch-json", "{\"port\": " & big & "}"],
+      ),
+      (
+        "a.b[1]: the number is",
+        big,
+        @["--patch-json", "{\"a\": {\"b\": [1, " & big & "]}}"],
+      ),
+      ("--patch-json: ", Mark, @["--patch-json", "{\"port\": " & Mark & "}"]),
+      ("does not match schema", Mark, @["--patch-json", "{\"port\": \"" & Mark & "\"}"]),
+      ("does not match schema", Mark, @["--set", "port=" & Mark]),
+      ("does not match schema", Mark, @["--set", "log_level=" & Mark]),
+      ("does not match schema", Mark, @["--set", "nokey=" & Mark]),
+    ]:
+      check w.refuses(what, set & args)
+      let said = w.run(set & args).said
+      checkpoint(said.substr(0, 300))
+      check secret notin said
+
   test "[G1382] one source of a value, and a switch that is true or false":
     let dc = w.config("dc.cbor", "acme")
     check w.refuses(

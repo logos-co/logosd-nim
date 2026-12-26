@@ -302,7 +302,8 @@ proc makeListenerAddressCbor*(
 
 # Inline permissions encoder (validated against logos_core/permissions) -------
 
-proc jsonToCborGeneric*(j: JsonNode): Result[CborValue, string] =
+proc jsonToCborGeneric*(j: JsonNode, at = ""): Result[CborValue, string] =
+  ## `at`: the key of `j`. A refusal names it, never the value, which can be secret.
   case j.kind
   of JNull:
     ok(cborNull())
@@ -321,17 +322,19 @@ proc jsonToCborGeneric*(j: JsonNode): Result[CborValue, string] =
       try:
         return ok(cbor(uint64(parseBiggestUInt(j.str))))
       except ValueError:
-        return err("the number " & j.str & " is past 64 bits")
+        return err(
+          (if at.len > 0: at & ": the number" else: "the number") & " is past 64 bits"
+        )
     ok(cbor(j.str))
   of JArray:
     var items: seq[CborValue]
-    for el in j.elems:
-      items.add(?jsonToCborGeneric(el))
+    for i, el in j.elems:
+      items.add(?jsonToCborGeneric(el, at & "[" & $i & "]"))
     ok(cborArray(items))
   of JObject:
     var entries: seq[CborEntry]
     for k, val in j.fields:
-      let cv = ?jsonToCborGeneric(val)
+      let cv = ?jsonToCborGeneric(val, (if at.len > 0: at & "." else: "") & k)
       entries.add((cbor(k), cv))
     ok(cborMap(entries))
 
@@ -710,10 +713,11 @@ proc encodeInlineModuleConfig*(
         return err("--patch-json: " & e.msg)
       let patch = ?jsonToCborGeneric(j)
       val = mergeCborMaps(val, patch)
-    for kv in setArgs:
+    for i, kv in setArgs:
       let eq = kv.find('=')
       if eq <= 0:
-        return err("--set requires KEY=VALUE, got " & kv)
+        # The word can be a value whose key was forgotten.
+        return err("--set requires KEY=VALUE: number " & $(i + 1) & " has no key and =")
       let keyPath = kv[0 ..< eq].split('.')
       let v = parseSetValue(kv[eq + 1 .. ^1])
       val = applySetPath(val, keyPath, v)

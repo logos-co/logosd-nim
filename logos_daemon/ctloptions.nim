@@ -762,9 +762,14 @@ func parseLine*(args: openArray[string]): Result[Line, string] =
         value = args[i]
         inc i
         if value.startsWith("--"):
+          # The word can be the value itself, and secret: only an option's name is
+          # repeated.
+          let its = value[2 .. ^1].split({'=', ':'})[0]
           return err(
-            "--" & name & " takes a value, and " & value & " follows it; write --" & name &
-              "=" & value & " if that is the value"
+            "--" & name & " takes a value, and " & (
+              if Kinds.getOrDefault(its, okUnknown) != okUnknown: "--" & its
+              else: "a word that begins with --"
+            ) & " follows it; write --" & name & "=VALUE if that is the value"
           )
       if value.len == 0:
         return err("--" & name & " takes a value")

@@ -215,7 +215,7 @@ online (through logosd's socket):
         [--max-file-size N] [--max-cpu-seconds N] [--features F,...]
         [--spec SPEC | --spec any | --json STR] [--out FILE.cbor] [--diag]
   config schema|summary|get INSTANCE
-  config stage INSTANCE (@VALUE | --json JSON | --patch-json JSON | --set KEY=VAL...) [--revision N --schema HEX]
+  config stage INSTANCE (@VALUE | --json JSON | --patch-json (JSON|@FILE|@-) | --set KEY=VAL...) [--revision N --schema HEX]
   config discard INSTANCE [--revision N --schema HEX]
   config apply INSTANCE [--revision N]
   revoke-auto-grants [--instance I] [--package P]
@@ -262,7 +262,7 @@ offline (the session's files; writers hold its lock):
          [--extends FILE.cddl]... [--method NAME]... [--event NAME]... [--json]
   schema config-decl --cddl FILE.cddl --root RULE [--default-json JSON|@FILE] [--live] --out FILE.cbor
   schema encode-config (--decl @DECL.cbor | --cddl FILE.cddl --root RULE)
-         (--json STR | --json-file FILE | [--patch-json STR] [--set KEY=VAL]... [--base @CUR.cbor]) --out FILE.cbor
+         (--json STR | --json-file FILE | [--patch-json (STR|@FILE|@-)] [--set KEY=VAL]... [--base @CUR.cbor]) --out FILE.cbor
   daemon config init --out FILE.cbor [--runtime-id UUID] [--policy-source NAME] [--allow-all]
          [--permissions-profile v1|v2|v3] [--module-host PATH] [--startup-deadline-ms N]
   daemon config merge --base @A.cbor --overlay @B.cbor [--modules LIST] [--host-program NAME]
@@ -289,7 +289,7 @@ offline (the session's files; writers hold its lock):
   daemon config get [--format diag|cbor] [--out FILE]
   daemon config check [@FILE]
   daemon config set @FILE
-  daemon config module-config [--file F] INSTANCE (@FILE | --json STR | --json-file FILE | --patch-json STR | [--unset KEY]... [--set KEY=VAL]... | --remove)
+  daemon config module-config [--file F] INSTANCE (@FILE | --json STR | --json-file FILE | --patch-json (STR|@FILE|@-) | [--unset KEY]... [--set KEY=VAL]... | --remove)
   trust show [--offline]
   trust anchor add --kid KID --key HEX|@FILE [--development] [--offline] [--build-only --out FILE [--from FILE] [--revision N]] NAME...
   trust anchor remove --kid KID [--offline] [--build-only --out FILE [--from FILE] [--revision N]]
@@ -377,6 +377,7 @@ startup-only / offline-only settings (require logosd restart):
     ExitRc = 4
     ExitInterrupted = 130
     MaxFileArgs = 14 ## [G344] 16 descriptors, stdout and stderr included
+    MaxPatchBytes = 16_777_216 ## [IMPL] as for a file of `call`
 
   type
     Cli = object
@@ -614,6 +615,35 @@ startup-only / offline-only settings (require logosd restart):
         return err(fail(ExitUsage, path & " is not deterministic CBOR: " & error.msg))
       return ok(bytes)
     err(usage(path & ": a value file ends in .cbor or .diag"))
+
+  proc patchOf(c: Cli): Result[Opt[string], Fail] =
+    ## [IMPL-DECISION G1428] `--patch-json`: JSON, or `@FILE`, or `@-` for the standard
+    ## input. A value on the command line is in the shell's history, and every user of
+    ## the machine can read it while the command runs. JSON never begins with `@`.
+    let spec = c.opt("patch-json").valueOr:
+      return ok(Opt.none(string))
+    if not spec.startsWith("@"):
+      return ok(Opt.some(spec))
+    let path = spec[1 .. ^1]
+    if path.len == 0:
+      return err(usage("--patch-json @ needs a FILE, or - for the standard input"))
+    let what = if path == "-": "the standard input" else: path
+    var text = newString(MaxPatchBytes + 1)
+    try:
+      let f =
+        if path == "-":
+          stdin
+        else:
+          open(path)
+      defer:
+        if path != "-":
+          f.close()
+      text.setLen(f.readBuffer(addr text[0], text.len))
+    except IOError as e:
+      return err(fail(ExitUsage, "--patch-json: " & what & ": " & e.msg))
+    if text.len > MaxPatchBytes:
+      return err(fail(ExitUsage, "--patch-json: " & what & " is larger than 16 MiB"))
+    ok(Opt.some(text))
 
   proc permissionSpec(
       spec: string, pattern = false, hexToo = false
@@ -1597,12 +1627,18 @@ startup-only / offline-only settings (require logosd restart):
       )
       ok(cl.done("config get", jsonOfBytes(bytes), diagOf(bytes)))
     of "stage", "discard":
+      # Read before anything is asked of the Runtime.
+      let patch =
+        if sub == "stage":
+          ?c.patchOf()
+        else:
+          Opt.none(string)
       let (rev, schema) = ?cl.schemaGuard(c, t)
       var req: LogosNSRuntimeControlUpdateConfigurationRequest
       if sub == "stage":
         let jsonOpt = c.opt("value-json")
         let hasJson = jsonOpt.isSome
-        let hasPatch = c.opt("patch-json").isSome
+        let hasPatch = patch.isSome
         let setArgs = c.optAll("set")
         let hasInline = hasJson or hasPatch or setArgs.len > 0
         var value: seq[byte]
@@ -1633,12 +1669,7 @@ startup-only / offline-only settings (require logosd restart):
               elif curRes.get[0].state.current.isSome:
                 curCbor = Opt.some(curRes.get[0].state.current.get.value)
           value = encodeInlineModuleConfig(
-            scResp.schema.document,
-            scResp.schema.root,
-            curCbor,
-            jsonOpt,
-            c.opt("patch-json"),
-            setArgs,
+            scResp.schema.document, scResp.schema.root, curCbor, jsonOpt, patch, setArgs
           ).valueOr:
             return err(fail(ExitUsage, error))
         else:
@@ -4680,7 +4711,7 @@ startup-only / offline-only settings (require logosd restart):
         basePath = c.opt("base"),
         jsonStr = c.opt("value-json"),
         jsonFile = c.opt("json-file"),
-        patchJsonStr = c.opt("patch-json"),
+        patchJsonStr = ?c.patchOf(),
         setArgs = c.optAll("set"),
       ).valueOr:
         return err(fail(ExitUsage, error))
@@ -5419,7 +5450,7 @@ startup-only / offline-only settings (require logosd restart):
           )
         )
       let (json, jsonFile) = (c.opt("value-json"), c.opt("json-file"))
-      let (patch, sets) = (c.opt("patch-json"), c.optAll("set"))
+      let (patch, sets) = (?c.patchOf(), c.optAll("set"))
       let unsets = c.optAll("unset")
       c.editConfig(
         s,
