@@ -1640,9 +1640,12 @@ when defined(posix) or defined(windows):
       for x in shownAll:
         ids.add(x["instance"].getStr)
         check x["source"].getStr == "host"
+        let kept = x["configuration"]
         for record in ["current", "staged"]:
-          check x{"configuration", record, "value"}.isNil or
-            x{"configuration", record, "value"}.kind == JNull
+          # Not `kept{record, "value"}`: json's `{}` leaks a key before the last that
+          # is null (Nim before 2.2.16).
+          if kept.kind == JObject and kept[record].kind == JObject:
+            check "value" notin kept[record] or kept[record]["value"].kind == JNull
         if x["instance"].getStr in [OrchestratorInstance, CliInstance]:
           check x{"provided", "status"}.getStr == "made-by-logosd"
       checkpoint $ids
