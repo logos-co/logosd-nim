@@ -3426,7 +3426,7 @@ suite "dc.pkg: package-backed modules/declarations, PM-first ordering, allow_run
     check dp2.isSome
     check dp2.get.len == 1 and dp2.get[0].permission == HostAmbient
 
-  test "configuredModuleNames and policyNamedModules collect all module selectors":
+  test "[IMPL-DECISION G1461] configuredModuleNames, and the names that a rule gives something to, or over, by the name alone":
     let declArt =
       """{"id": "decl_m", "local_path": "/opt/libdecl.so", "hash": """ & Zero32 &
       """, "hash_suite": "logos.hash-suite.blake3-256"}"""
@@ -3445,8 +3445,83 @@ suite "dc.pkg: package-backed modules/declarations, PM-first ordering, allow_run
       declArt & """}}]}"""
     let dc = dcOf(text)
     check configuredModuleNames(dc) == toHashSet(["storesvc", "decl_m"])
-    check policyNamedModules(dc) ==
-      toHashSet(["sub_m", "prov_m", "rc_m", "exec_m", "iss_t", "rev_t", "gr_t", "au_t"])
+    check nameAloneModules(dc) == {
+      "sub_m": "policy.rules[0] (allow, subject)",
+      "prov_m": "policy.rules[0] (allow, provider-access providers)",
+      "rc_m": "policy.rules[0] (allow, runtime-control targets)",
+      "exec_m": "policy.rules[0] (allow, module-execution targets)",
+      "iss_t": "policy.rules[1] (issue, targets)",
+      "rev_t": "policy.rules[2] (revoke, targets)",
+      "gr_t": "policy.rules[3] (inspect, grants)",
+      "au_t": "policy.rules[3] (inspect, audit)",
+    }.toTable
+
+  test "[IMPL-DECISION G1461] a name in a deny, or beside a signer, does not refuse a pin; every other does":
+    let signer = ", \"signers\": [h'" & "ab".repeat(48) & "']"
+    const Scope =
+      """"scopes": [{"kind": "provider-access", "contract": "capability-authority", "actions": ["discover"]"""
+
+    proc config(rules: string): LcnDaemonConfig =
+      dcOf(
+        dcText(
+          """{"kind": "capability-authority", "source": "test", "rules": [""" & rules &
+            "]}"
+        )
+      )
+
+    proc pinned(rules: string): Result[void, string] =
+      ## The pin of `m` under these rules. The start's replay asks the same function.
+      var ctx = pinContext(config(rules))
+      ctx.allowRuntimePins = true
+      checkPinAllowed(ctx, [], "m", "logos.m", "1.0.0")
+
+    proc allow(subject: string, scopes = Scope & "}]"): string =
+      """{"kind": "allow", "subject": {""" & subject & "}, " & scopes & "}"
+
+    proc deny(subject, scopes: string): string =
+      """{"kind": "deny", "subject": {""" & subject & "}, " & scopes & "}"
+
+    const
+      Alone = """"modules": ["m"]"""
+      Other = """"modules": ["x"]"""
+      Package = """, "packages": ["logos.m"]"""
+    let toM = Scope & """, "providers": {""" & Alone & "}}]"
+    # 1. A deny, whatever it names and where.
+    for rule in [
+      deny(Alone, Scope & "}]"),
+      deny(Other, toM),
+      deny(
+        Other,
+        """"scopes": [{"kind": "runtime-control", "methods": ["stop_module"], "targets": {""" &
+          Alone & "}}]",
+      ),
+      deny(
+        Other,
+        """"scopes": [{"kind": "module-execution", "targets": {""" & Alone &
+          """}, "actions": ["stop"]}]""",
+      ),
+    ]:
+      checkpoint rule
+      check pinned(rule).isOk
+    # 2. A signer beside the name, with the package's name or without it.
+    check pinned(allow(Alone & signer)).isOk
+    check pinned(allow(Alone & Package & signer)).isOk
+    # 3. Everything else, and the refusal says where.
+    for (rule, place) in [
+      (allow(Alone), "policy.rules[0] (allow, subject)"),
+      (allow(Alone & Package), "policy.rules[0] (allow, subject)"),
+      (allow(Alone & """, "signers": []"""), "policy.rules[0] (allow, subject)"),
+      (allow(Other, toM), "policy.rules[0] (allow, provider-access providers)"),
+      (deny(Alone, toM) & ", " & allow(Alone), "policy.rules[1] (allow, subject)"),
+    ]:
+      checkpoint rule
+      let r = pinned(rule)
+      check r.isErr and place in r.error and "without a signer" in r.error
+    # By selector: a bound subject frees no name that stands alone beside it.
+    let bound = allow(Other & signer, toM)
+    check pinned(bound).isErr
+    let named = nameAloneModules(config(bound))
+    check "m" in named and "x" notin named
 
   test "the pin file: what was written can be read; a document over 4 MiB is refused and the file stays as it is":
     let s = freshSession()

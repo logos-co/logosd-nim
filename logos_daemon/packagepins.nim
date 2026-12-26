@@ -42,7 +42,7 @@ type
   PinValidationContext* = object
     allowRuntimePins*: bool
     configuredModules*: HashSet[string]
-    policyModules*: HashSet[string]
+    policyModules*: Table[string, string] ## `nameAloneModules`
 
   ProviderGrantRecord* = object
     ## [IMPL; SPEC CA §8.1 l.688; GPA-C4] Cross-package protected grant record
@@ -136,19 +136,19 @@ func pinContext*(dc: LcnDaemonConfig): PinValidationContext =
     allowRuntimePins:
       dc.package_manager.isSome and dc.package_manager.get.allow_runtime_pins.get(false),
     configuredModules: configuredModuleNames(dc),
-    policyModules: policyNamedModules(dc),
+    policyModules: nameAloneModules(dc),
   )
 
 proc encodeContext(ctx: PinValidationContext): seq[byte] =
   var conf = ctx.configuredModules.toSeq
   conf.sort()
-  var pol = ctx.policyModules.toSeq
+  var pol = ctx.policyModules.keys.toSeq
   pol.sort()
   var cItems, pItems: seq[CborValue]
   for x in conf:
     cItems.add(cbor(x))
   for x in pol:
-    pItems.add(cbor(x))
+    pItems.add(cborArray(@[cbor(x), cbor(ctx.policyModules.getOrDefault(x))]))
   encodeCbor(
     cborMap(
       (cbor("allow"), cbor(ctx.allowRuntimePins)),
@@ -171,9 +171,18 @@ proc decodeContext(bytes: openArray[byte]): Result[PinValidationContext, string]
     if item.kind == ckText:
       ctx.configuredModules.incl(item.text)
   for item in p.get.items:
-    if item.kind == ckText:
-      ctx.policyModules.incl(item.text)
+    if item.kind != ckArray or item.items.len != 2 or item.items[0].kind != ckText or
+        item.items[1].kind != ckText:
+      return err("malformed pin context")
+    ctx.policyModules[item.items[0].text] = item.items[1].text
   ok(ctx)
+
+func nameAloneText(module, place: string): string =
+  ## Why `module` is refused, and what makes it possible.
+  "module " & module & " is named without a signer in " & place &
+    ": the rule would hold for whatever package takes the name. The package can be " &
+    "installed when that rule is gone or names its signer too, or as a module that " &
+    "daemon-config names"
 
 proc checkPinSafety*(
     ctx: PinValidationContext, module, package, version: string
@@ -195,11 +204,7 @@ proc checkPinSafety*(
         " is already configured in daemon-config (modules or declarations)"
     )
   if module in ctx.policyModules:
-    return err(
-      "module " & module &
-        " is named by a modules selector in policy.rules; runtime package pins " &
-        "cannot bind policy-named modules"
-    )
+    return err(nameAloneText(module, ctx.policyModules.getOrDefault(module)))
   checkPackagePin(PackagePin(package: package, version: version)).isOkOr:
     return err(error)
   ok()
@@ -1384,12 +1389,21 @@ proc checkPackageBackedInstance(
         role & " module " & h.module & " uses a reserved module name or prefix",
       )
     )
-  if h.module in ctx.configuredModules or h.module in ctx.policyModules:
+  if h.module in ctx.configuredModules:
     return err(
       (
         ecNotAuthorised,
         role & " module " & h.module &
-          " is configured in daemon-config or policy.rules, not a runtime package module",
+          " is configured in daemon-config, not a runtime package module",
+      )
+    )
+  # [IMPL-DECISION G1461] The pin's own set: a package that could be pinned can get
+  # the grant. What a deny refuses stays refused, since it is decided first.
+  if h.module in ctx.policyModules:
+    return err(
+      (
+        ecNotAuthorised,
+        role & " " & nameAloneText(h.module, ctx.policyModules.getOrDefault(h.module)),
       )
     )
   ok(h)

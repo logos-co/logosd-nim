@@ -423,59 +423,72 @@ func configuredModuleNames*(dc: LcnDaemonConfig): HashSet[string] =
     for f in dc.remote.get.facades.get(@[]):
       result.incl(f.module)
 
-func addSubjectModules(s: LcnApSubject, dst: var HashSet[string]) =
-  for m in s.modules.get(@[]):
-    dst.incl(m)
+func nameAloneModules*(dc: LcnDaemonConfig): Table[string, string] =
+  ## [5-8; RUNTIME l.1381; IMPL-DECISION G1461] The modules that a rule of
+  ## `policy.rules` could give something to, or somebody something over, by their
+  ## name alone, each with the first such place, `policy.rules[N] (allow, subject)`.
+  ## Whatever package takes the name would have it. A `deny` only takes away, and
+  ## a selector with `signers` holds for a package of those signers only: neither
+  ## counts. `packages` without `signers` does: a package's name proves no publisher.
+  var found: Table[string, string]
+  var rule = ""
 
-func addSelectorModules(s: LcnApSelector, dst: var HashSet[string]) =
-  for m in s.modules.get(@[]):
-    dst.incl(m)
+  template named(sel: untyped, what: string) =
+    let s = sel
+    if s.signers.get(@[]).len == 0:
+      for m in s.modules.get(@[]):
+        if m notin found:
+          found[m] = rule & what & ")"
 
-func addTargetModules(t: LcnApTarget, dst: var HashSet[string]) =
-  if t.kind == LcnApTargetKind.lcn_Ap_subject:
-    addSubjectModules(t.arm_lcn_Ap_subject, dst)
+  template named(target: LcnApTarget, what: string) =
+    let t = target
+    if t.kind == LcnApTargetKind.lcn_Ap_subject:
+      named(t.arm_lcn_Ap_subject, what)
 
-func addScopesModules(scopes: openArray[LcnApScope], dst: var HashSet[string]) =
-  for sc in scopes:
-    case sc.kind
-    of LcnApScopeKind.lcn_Ap_provider_access:
-      if sc.arm_lcn_Ap_provider_access.providers.isSome:
-        addSelectorModules(sc.arm_lcn_Ap_provider_access.providers.get, dst)
-    of LcnApScopeKind.lcn_Ap_runtime_control:
-      if sc.arm_lcn_Ap_runtime_control.targets.isSome:
-        addSelectorModules(sc.arm_lcn_Ap_runtime_control.targets.get, dst)
-    of LcnApScopeKind.lcn_Ap_module_execution:
-      addSelectorModules(sc.arm_lcn_Ap_module_execution.targets, dst)
-    of LcnApScopeKind.lcn_Ap_permission, LcnApScopeKind.lcn_Ap_remote_trust,
-        LcnApScopeKind.lcn_Ap_remote_use, LcnApScopeKind.lcn_Ap_admission:
-      discard
+  template named(scopes: seq[LcnApScope]) =
+    for sc in scopes:
+      case sc.kind
+      of LcnApScopeKind.lcn_Ap_provider_access:
+        if sc.arm_lcn_Ap_provider_access.providers.isSome:
+          named(
+            sc.arm_lcn_Ap_provider_access.providers.get, "provider-access providers"
+          )
+      of LcnApScopeKind.lcn_Ap_runtime_control:
+        if sc.arm_lcn_Ap_runtime_control.targets.isSome:
+          named(sc.arm_lcn_Ap_runtime_control.targets.get, "runtime-control targets")
+      of LcnApScopeKind.lcn_Ap_module_execution:
+        named(sc.arm_lcn_Ap_module_execution.targets, "module-execution targets")
+      of LcnApScopeKind.lcn_Ap_permission, LcnApScopeKind.lcn_Ap_remote_trust,
+          LcnApScopeKind.lcn_Ap_remote_use, LcnApScopeKind.lcn_Ap_admission:
+        discard
 
-func policyNamedModules*(dc: LcnDaemonConfig): HashSet[string] =
-  ## [5-8; RUNTIME l.1367] Every module name referenced by any `modules` selector
-  ## in `policy.rules` (`subject`, `targets`, `providers`, `grants`, `audit`).
-  if dc.policy.kind != LcnDcPolicyKind.Capability_authority:
-    return
-  for r in dc.policy.arm_Capability_authority.rules:
-    case r.kind
-    of LcnApRuleKind.lcn_Ap_allow:
-      addSubjectModules(r.arm_lcn_Ap_allow.subject, result)
-      addScopesModules(r.arm_lcn_Ap_allow.scopes, result)
-    of LcnApRuleKind.lcn_Ap_deny:
-      addSubjectModules(r.arm_lcn_Ap_deny.subject, result)
-      addScopesModules(r.arm_lcn_Ap_deny.scopes, result)
-    of LcnApRuleKind.lcn_Ap_issue:
-      addSubjectModules(r.arm_lcn_Ap_issue.subject, result)
-      addTargetModules(r.arm_lcn_Ap_issue.targets, result)
-      addScopesModules(r.arm_lcn_Ap_issue.scopes, result)
-    of LcnApRuleKind.lcn_Ap_revoke:
-      addSubjectModules(r.arm_lcn_Ap_revoke.subject, result)
-      addTargetModules(r.arm_lcn_Ap_revoke.targets, result)
-    of LcnApRuleKind.lcn_Ap_inspect:
-      addSubjectModules(r.arm_lcn_Ap_inspect.subject, result)
-      if r.arm_lcn_Ap_inspect.grants.isSome:
-        addTargetModules(r.arm_lcn_Ap_inspect.grants.get, result)
-      if r.arm_lcn_Ap_inspect.audit.isSome:
-        addTargetModules(r.arm_lcn_Ap_inspect.audit.get, result)
+  if dc.policy.kind == LcnDcPolicyKind.Capability_authority:
+    for i, r in dc.policy.arm_Capability_authority.rules:
+      rule = "policy.rules[" & $i & "] ("
+      case r.kind
+      of LcnApRuleKind.lcn_Ap_allow:
+        rule.add("allow, ")
+        named(r.arm_lcn_Ap_allow.subject, "subject")
+        named(r.arm_lcn_Ap_allow.scopes)
+      of LcnApRuleKind.lcn_Ap_deny:
+        discard
+      of LcnApRuleKind.lcn_Ap_issue:
+        rule.add("issue, ")
+        named(r.arm_lcn_Ap_issue.subject, "subject")
+        named(r.arm_lcn_Ap_issue.targets, "targets")
+        named(r.arm_lcn_Ap_issue.scopes)
+      of LcnApRuleKind.lcn_Ap_revoke:
+        rule.add("revoke, ")
+        named(r.arm_lcn_Ap_revoke.subject, "subject")
+        named(r.arm_lcn_Ap_revoke.targets, "targets")
+      of LcnApRuleKind.lcn_Ap_inspect:
+        rule.add("inspect, ")
+        named(r.arm_lcn_Ap_inspect.subject, "subject")
+        if r.arm_lcn_Ap_inspect.grants.isSome:
+          named(r.arm_lcn_Ap_inspect.grants.get, "grants")
+        if r.arm_lcn_Ap_inspect.audit.isSome:
+          named(r.arm_lcn_Ap_inspect.audit.get, "audit")
+  found
 
 proc checkNames(dc: LcnDaemonConfig): Result[void, string] =
   ## Check 2: reserved names and strategies.

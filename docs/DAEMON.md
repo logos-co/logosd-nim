@@ -1613,13 +1613,25 @@ package-backed entries or `package_manager.allow_runtime_pins = true` are config
   over `logosctl.sock`, then sends standard `create_module` (no package selector crosses the Runtime
   Control wire). logosd validates every pin both online and on startup replay: (1) `allow_runtime_pins`
   enabled; (2) `module` is a valid flat name, not reserved, not `logos_*`, and not in `daemon-config`
-  `modules` or `declarations`; (3) `module` is not named by any `modules` selector in `policy.rules`
-  (R l.1367); (4) an existing pin for `module` must name the same `package` (another exact SemVer 2.0.0
+  `modules` or `declarations`; (3) no rule of `policy.rules` names `module` without a signer
+  (R l.1381; see below); (4) an existing pin for `module` must name the same `package` (another exact SemVer 2.0.0
   `version` is allowed); (5) atomic durable write (`fsync` + rename, mode `0600`, revision incremented)
   to `<session>/state/package-pins.cbor` with requester `uid`/`pid` provenance (BCP l.387) before
   `create_module`. After `create_module` succeeds, `logosctl` queries `get_execution_summary` and prints
   verified `package`, `version`, and `signer` key id/fingerprint clearly apart from manifest metadata
   (BCP l.386).
+- **Which rules refuse a pin (`G1461`).** A rule that names a module and no signer holds for whatever
+  package takes the name, so such a rule refuses the pin, a stored pin at the next start, and
+  `module grant-provider` for that module. It counts in the subject and in every target of an `allow`,
+  `issue`, `revoke` or `inspect` rule, each selector for itself, also with `packages` beside it: a package's
+  name proves no publisher. The refusal names the rule, as `policy.rules[N]`. The package can be installed when
+  that rule is gone or names the signer too, or as a module of the daemon configuration. Two kinds of
+  rule refuse no pin:
+  - **A selector with `signers`** gives nothing to another publisher's package. Without `packages` it holds for
+    every package of those signers that carries the module name, not for one app alone.
+  - **A `deny`** only takes away, and holds for whoever has the name. It can also shield: a `runtime-control`
+    deny with targets, or a `module-execution` deny of `stop`, keeps its subject from stopping or
+    observing the module it names, a package that takes the name later included.
 - **The approved commitment (`--expect-commitment HEX`, G967 on).** With `--package`, the shell may name
   the `value_root` of the manifest commitment the owner approved (64 hex digits, from `package inspect`).
   `set-package-pin` carries it as `expected_manifest_root` and logosd keeps it with the pin. After each
@@ -3178,8 +3190,8 @@ Besides one Runtime Control call per command (§7), the `logosctl` instance serv
   - `grant-provider-access` (`logosctl module grant-provider CONSUMER PROVIDER [--describe-provider] [--action ACT]... [--contract HEX]...`; `[IMPL]` under `[SPEC CA §8.1 l.688]`):
     owner-authenticated issuance of a protected grant (`Authority.issueProtected`) letting one local,
     non-reserved, package-backed instance (`consumer`) route to and call another (`provider`). Both
-    instances must hold verified (`resolved == true`) package handoffs and must not be reserved, system,
-    or `daemon-config`/`policy.rules`-configured modules, and `consumer != provider`; if `provider`'s
+    instances must hold verified (`resolved == true`) package handoffs and must not be reserved, system
+    or `daemon-config` modules, nor modules whose runtime pin a rule of `policy.rules` refuses (`G1461`, §7), and `consumer != provider`; if `provider`'s
     module pin carries `expected_manifest_root`, the provider's verified manifest commitment must match
     before any grant is issued. Contract commitments are derived strictly from `provider`'s verified
     handoff (optionally filtered by a non-empty `contracts` subset); `actions` defaults to

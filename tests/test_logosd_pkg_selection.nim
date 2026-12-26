@@ -680,10 +680,11 @@ when defined(posix) or defined(windows):
       check rConf.code != 0
       check "already configured" in (rConf.stdout & rConf.stderr)
 
-      # Refusal 4: policy-named module (R l.1367).
+      # Refusal 4: a module that a rule names without a signer (R l.1381; G1461).
       let rPol = c.ctl("module", "create", "pol_mod", "--package", "logos.meter@1.0.0")
       check rPol.code != 0
-      check "policy.rules" in (rPol.stdout & rPol.stderr)
+      check "module pol_mod is named without a signer in policy.rules[" in rPol.stderr
+      check "(allow, subject)" in rPol.stderr
 
       # Valid pin: logos.meter@1.0.0.
       let (ok1c, ok1j, ok1raw) =

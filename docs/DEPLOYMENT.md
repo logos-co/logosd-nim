@@ -655,7 +655,7 @@ Items 10a and 10b (DECISIONS G55, G311).
     When `runtime.host_programs` is configured, `runtime.require_host_assignment` defaults to `true`
     (`G1127`) and `default_package_permissions` is omitted.
     Runtime pins are refused for reserved/`logos_*` modules, configured `modules`/`declarations`, modules
-    named in `policy.rules` (R l.1367), or a different package for an already-pinned module.
+    that a rule of `policy.rules` other than a `deny` names without a signer (R l.1381; DAEMON.md §7), or a different package for an already-pinned module.
 
 ## 11. The attribute source
 

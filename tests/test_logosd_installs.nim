@@ -225,14 +225,36 @@ when defined(posix) or defined(windows):
       reqPerms = @[("logos-core-nim.host-ambient", emptyMapCbor)],
       implements = @[metricsRoot],
     )
+    pkgConsOther = buildConfigurableLgx( # the same module from another signer
+      "logos.pkgcons-other",
+      "1.0.0",
+      "sensor_module",
+      "pkgcons",
+      pkgConsBytes,
+      sensorRoot,
+      "org2",
+      orgKey2,
+      reqPerms = @[("logos-core-nim.host-ambient", emptyMapCbor)],
+      implements = @[metricsRoot],
+    )
     d1Objects =
-      baseObjects & @[("resprobe-1.0.0", resProbe100), ("pkgcons-1.0.0", pkgCons100)]
+      baseObjects &
+      @[
+        ("resprobe-1.0.0", resProbe100),
+        ("pkgcons-1.0.0", pkgCons100),
+        ("pkgcons-other-1.0.0", pkgConsOther),
+      ]
     d1Catalog = catalogBytes(
       [
         entryOf("logos.meter", "1.0.0", locator = "fetch-fake/state/meter-1.0.0"),
         entryOf("logos.meter", "2.0.0", locator = "fetch-fake/state/meter-2.0.0"),
         entryOf("logos.resprobe", "1.0.0", locator = "fetch-fake/state/resprobe-1.0.0"),
         entryOf("logos.pkgcons", "1.0.0", locator = "fetch-fake/state/pkgcons-1.0.0"),
+        entryOf(
+          "logos.pkgcons-other",
+          "1.0.0",
+          locator = "fetch-fake/state/pkgcons-other-1.0.0",
+        ),
       ]
     )
 
@@ -1136,4 +1158,119 @@ when defined(posix) or defined(windows):
       check rp2Code == 0
       check readAutoGrantsFull(c.s).expect("final").entries.len == 0
 
+      check stopDaemonProc(d) == 0
+
+    test "[IMPL-DECISION G1461] an app that rules allow and deny is removed and installed again; its name from another signer gets the deny alone":
+      func control(methods: varargs[string]): LcnApScope =
+        LcnApScope(
+          kind: LcnApScopeKind.lcn_Ap_runtime_control,
+          arm_lcn_Ap_runtime_control: LcnApRuntimeControl(
+            methods: Opt.some(
+              @methods.mapIt(LcnApDecl(kind: LcnApDeclKind.Tstr, arm_Tstr: it))
+            )
+          ),
+        )
+
+      # As a person allows an app, with its package and signer, and denies one, by
+      # the name alone.
+      var allowed = callerRule(meterRoot).arm_lcn_Ap_allow
+      allowed.subject = LcnApSubject(
+        modules: Opt.some(@["sensor_module"]),
+        packages: Opt.some(@["logos.pkgcons"]),
+        signers: Opt.some(@[@orgPub1]),
+      )
+      allowed.scopes.add(
+        control("close_route", "describe_provider", "establish_route", "renew_route")
+      )
+      sortSet(allowed.scopes)
+      let rules = @[
+        LcnApRule(kind: LcnApRuleKind.lcn_Ap_allow, arm_lcn_Ap_allow: allowed),
+        LcnApRule(
+          kind: LcnApRuleKind.lcn_Ap_deny,
+          arm_lcn_Ap_deny: LcnApDeny(
+            subject: LcnApSubject(modules: Opt.some(@["sensor_module"])),
+            scopes: @[control("describe_provider")],
+          ),
+        ),
+      ]
+      let c = newCase()
+      check c.initWith(
+        baseConfig(
+          allowPins = true,
+          catalogDoc = d1Catalog,
+          extraRules = @[permUpdateRule()] & rules,
+        )
+      ).code == 0
+      c.stock(d1Catalog, d1Objects)
+      c.addAnchor("org1", orgPub1, "logos.meter", "logos.pkgcons")
+      c.addAnchor("org2", orgPub2, "logos.pkgcons-other")
+      var d = c.readyWithCatalog("logos.pkgcons", "1.0.0")
+      c.installPackage(d, "logos.meter", "1.0.0")
+
+      proc make(module, package: string): string =
+        let (code, j, raw) =
+          c.ctlJson("module", "create", module, "--package", package & "@1.0.0")
+        checkpoint raw
+        check code == 0
+        result = j{"result"}{"instance"}.getStr
+        check c.ctl("module", "start", module, "--instance", result).code == 0
+        check c.reaches(d, result, "ready")
+
+      proc app(package: string): string =
+        ## The app from `package`, aimed at the meter.
+        c.installPackage(d, package, "1.0.0")
+        result = make("sensor_module", package)
+
+      let meter = make("meter_module", "logos.meter")
+
+      proc drives(instance: string, what: int): bool =
+        let dir = findConsumerStateDir(c.s.modulesDir)
+        check dir.len > 0
+        writeFile(dir / "target.txt", providerIdOf(c, meter))
+        let (code, _, raw) = driveConsumer(c, instance, what)
+        checkpoint raw
+        code == 0
+
+      proc remove(instance, package: string) =
+        check c.ctl("module", "stop", "sensor_module", "--instance", instance).code == 0
+        check c.ctl("module", "retire", instance).code == 0
+        discard c.ctl("revoke-auto-grants", "--instance", instance)
+        check c.ctl("clear-package-pin", "sensor_module").code == 0
+        let r = c.ctl("package", "remove", package, "1.0.0", "--even-if-held")
+        checkpoint r.stdout & r.stderr
+        check r.code == 0
+        removeDir(findConsumerStateDir(c.s.modulesDir))
+
+      const (Call, Describe) = (1, 2)
+      var one = app("logos.pkgcons")
+      for again in [false, true]:
+        # No grant: the allow gives the call, and the deny takes what it names.
+        checkpoint "again: " & $again
+        check one.drives(Call)
+        check not one.drives(Describe)
+        if not again:
+          one.remove("logos.pkgcons")
+          one = app("logos.pkgcons")
+
+      # A start takes the stored pins under the same rules.
+      check stopDaemonProc(d) == 0
+      d = c.readyWithCatalog("logos.pkgcons-other", "1.0.0")
+      check c.ctl("module", "start", "sensor_module", "--instance", one).code == 0
+      check c.reaches(d, one, "ready")
+      check "replayed pin sensor_module -> logos.pkgcons@1.0.0" in d.errText
+
+      # Another signer's package under the name: nothing from the allow. A grant of
+      # its own opens the call, and the deny still holds.
+      check c.ctl("module", "start", "meter_module", "--instance", meter).code == 0
+      check c.reaches(d, meter, "ready")
+      one.remove("logos.pkgcons")
+      let other = app("logos.pkgcons-other")
+      check not other.drives(Call)
+      check not other.drives(Describe)
+      let (gc, _, graw) =
+        c.ctlJson("module", "grant-provider", other, meter, "--describe-provider")
+      checkpoint graw
+      check gc == 0
+      check other.drives(Call)
+      check not other.drives(Describe)
       check stopDaemonProc(d) == 0
