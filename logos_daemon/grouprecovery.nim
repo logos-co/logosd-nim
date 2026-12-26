@@ -24,6 +24,14 @@
 ##   starts must end in quarantine like one that crashes.
 ##   One failure (one execution revision) counts once, and a start that nobody
 ##   accepted counts nothing.
+## - The end of a host that somebody asked for is no crash [SPEC RUNTIME l.3964;
+##   IMPL-DECISION G1462]. `holdGroupRecovery` comes with the first word of a
+##   shutdown, before anything is prepared for it, and `quiesceGroup` before
+##   `stop-group` stops a member: what is seen after that is neither counted nor
+##   recovered. A shutdown that no hold announced is seen by the Runtime Control
+##   calls, which the Runtime refuses from then on: a host's end counts only when a
+##   member's readiness, asked for after it was seen, was answered. The orchestrator
+##   goes on leaving the members alone until the Runtime has ended.
 ## - One worker serves all groups, one after the other. A group's wait ends with
 ##   its member's start, so at the Runtime's startup deadline at the latest, or
 ##   as soon as the group is stopped or logosd stops.
@@ -97,6 +105,7 @@ type
     eventLock: Lock ## Leaf lock for ring buffer & quiesce table only.
     bell: Bell
     quit: Atomic[bool]
+    holds: Atomic[int] ## [G1462] shutdowns asked for and not refused
     started: bool
     worker: Thread[GroupRecoveryCoordinator]
     groupMgr: HostGroupManager
@@ -129,6 +138,7 @@ type
       ## [D2-R2] instance -> last crash Error execRevision already accounted or cleared
     nonCrashLogged: Table[string, uint64]
       ## [D2-R2] instance -> last NonCrashFailureKinds execRevision already logged
+    usedUpSaid: bool ## [G1462] the log has the line for an `exhausted` group
 
 # Pure backoff & sorting helpers ----------------------------------------------
 
@@ -186,6 +196,22 @@ proc hostGroupEventCallback*(
 
 # Quiesce / cancel controls (called by `stop-group` under RUN-0687) -----------
 
+proc holdGroupRecovery*(c: GroupRecoveryCoordinator) =
+  ## [G1462] A shutdown is asked for, or is about to be: from here nothing is
+  ## counted and nothing started again. Does not wait for the worker.
+  if c == nil:
+    return
+  discard c.holds.fetchAdd(1)
+  c.bell.ring()
+
+proc releaseGroupRecovery*(c: GroupRecoveryCoordinator) =
+  ## The shutdown of one `holdGroupRecovery` was refused. What came meanwhile was
+  ## kept and is handled now.
+  if c == nil:
+    return
+  discard c.holds.fetchSub(1)
+  c.bell.ring()
+
 proc quiesceGroup*(c: GroupRecoveryCoordinator, groupName: string) =
   ## Cancels any active recovery wave or backoff sleep for `groupName` and
   ## prevents new waves until `resumeGroup`.
@@ -232,7 +258,7 @@ proc quiesceState(c: GroupRecoveryCoordinator, groupName: string): (bool, uint64
 proc isCancelled(
     c: GroupRecoveryCoordinator, groupName: string, startGen: uint64
 ): bool =
-  if c.quit.load:
+  if c.quit.load or c.holds.load > 0:
     return true
   let (q, g) = c.quiesceState(groupName)
   if q or g != startGen:
@@ -600,6 +626,15 @@ proc waitMemberSettle(
   ## hostAlive` or generation drop), single-member failures, and Case D
   ## non-crash refusals. A member still `loaded` is starting, whatever the time.
   let rt = c.groupMgr.rtOf
+
+  proc wasStopped(rd: MemberSnapshot): bool =
+    ## [G1462] Asked after a failure was seen, so a stop that caused it is seen too.
+    c.isCancelled(cfg.name, startGen) or
+      rd.intent != LogosNSRuntimeControlExecutionStateIntentChoiceKind.Requested
+
+  template crashed(rd: MemberSnapshot): SettleOutcome =
+    if rd.wasStopped: soCancelled else: soHostCrashed
+
   var lastRead = monoMsNow()
   var readySince = -1'i64
   var seenHostGen = if expectNewHost: 0'u64 else: genBefore
@@ -608,16 +643,16 @@ proc waitMemberSettle(
       return soCancelled
     let stRes = runtimeHostGroupStatus(rt, cfg.name)
     let rdRes = c.rcGetReadiness(module, instance)
-    if stRes.isOk:
+    if stRes.isOk and rdRes.isOk: # [G1462] in this order, and both
       let st = stRes.get
       if seenHostGen == 0'u64 and st.hostAlive and st.hostGeneration != genBefore:
         seenHostGen = st.hostGeneration
       elif seenHostGen != 0'u64:
         if not st.hostAlive or st.hostGeneration != seenHostGen:
-          return soHostCrashed
+          return crashed(rdRes.get)
       elif not expectNewHost and genBefore != 0'u64:
         if not st.hostAlive or st.hostGeneration != genBefore:
-          return soHostCrashed
+          return crashed(rdRes.get)
     if rdRes.isOk:
       let rd = rdRes.get
       let now = monoMsNow()
@@ -632,10 +667,12 @@ proc waitMemberSettle(
           return soNonCrashRefusal
         if stRes.isOk and stRes.get.hostAlive and
             (seenHostGen == 0'u64 or stRes.get.hostGeneration == seenHostGen):
+          if rd.wasStopped:
+            return soCancelled
           # Counted by the caller: not once more by the next pass.
           track.accountedErrors[instance] = rd.execRevision
           return soMemberFailed
-        return soHostCrashed
+        return crashed(rd)
       elif rd.state == LogosNSRuntimeControlStateKind.Loaded:
         readySince = -1'i64
       elif rd.intent != LogosNSRuntimeControlExecutionStateIntentChoiceKind.Requested:
@@ -682,6 +719,17 @@ proc collectGroupSnapshots(
       snaps.add(rd.get)
   ok((st, snaps))
 
+proc sayUsedUp(track: var GroupRuntimeTrack, cfg: HostGroupSettings, why: string) =
+  ## [G1462] The one line that says why a group stays down and what clears it, once
+  ## until it is cleared, in every mode.
+  if track.usedUpSaid:
+    return
+  track.usedUpSaid = true
+  logWarn(
+    "host-group " & cfg.name & ": " & why & "; nothing of it is started again until " &
+      "`logosctl group clear-quarantine " & cfg.name & "`"
+  )
+
 proc processGroup(
     c: GroupRecoveryCoordinator,
     cfg: HostGroupSettings,
@@ -696,6 +744,8 @@ proc processGroup(
     return
   let snapPair = c.collectGroupSnapshots(cfg, modByInst).valueOr:
     return
+  if c.isCancelled(cfg.name, startGen):
+    return # [G1462] what was read may be the work of that stop
   let (st, snaps) = snapPair
   let mgr = c.groupMgr
   let rec = cfg.recovery
@@ -812,7 +862,9 @@ proc processGroup(
 
   let epCheck = doc.getOrCreateEpisode(cfg.name)
   if epCheck.exhausted:
+    track.sayUsedUp(cfg, "its automatic recovery was used up earlier")
     return
+  track.usedUpSaid = false
 
   # Case 1: Host is STILL ALIVE — single-member failure / carrier loss
   if st.hostAlive and not hostEndedUnexpected:
@@ -895,7 +947,11 @@ proc processGroup(
         )
         if upd.isOk:
           doc = upd.get
-        if not exhaustedNow:
+        if exhaustedNow:
+          track.sayUsedUp(
+            cfg, "bootstrap_member " & b.instance & " used up max_group_restarts"
+          )
+        else:
           discard c.rcRecoverModule(cfg.name, startGen, b.module, b.instance)
     return
 
@@ -972,10 +1028,7 @@ proc processGroup(
     if upd.isOk:
       doc = upd.get
     if exhaustedNow:
-      logWarn(
-        "host-group " & cfg.name &
-          ": group restart budget exhausted; halting automatic recovery until clear-group-quarantine"
-      )
+      track.sayUsedUp(cfg, "its crashes used up max_group_restarts")
       return
     if degradedToBootstrapOnly:
       logWarn(
@@ -1050,9 +1103,15 @@ proc processGroup(
             inc ep.bootstrap_crashes
             if ep.bootstrap_crashes >= rec.maxGroupRestarts:
               ep.exhausted = true
+              exhaustedNow = true
             d.putEpisode(ep),
         )
-        c.bell.ring()
+        if exhaustedNow:
+          track.sayUsedUp(
+            cfg, "bootstrap_member " & b.instance & " used up max_group_restarts"
+          )
+        else:
+          c.bell.ring()
       of soNonCrashRefusal, soCancelled:
         discard
     return
@@ -1101,9 +1160,8 @@ proc processGroup(
           d.putEpisode(ep),
       )
       if bExhausted:
-        logWarn(
-          "host-group " & cfg.name & ": bootstrap_member " & b.instance &
-            " exhausted max_group_restarts; halting automatic recovery"
+        track.sayUsedUp(
+          cfg, "bootstrap_member " & b.instance & " used up max_group_restarts"
         )
       else:
         c.bell.ring()
@@ -1292,6 +1350,9 @@ proc workerMain(c: GroupRecoveryCoordinator) {.thread.} =
     c.bell.wait(Opt.some(getMonoTime() + initDuration(milliseconds = 50)))
 
   while not c.quit.load:
+    if c.holds.load > 0: # what comes stays in the ring for a refused shutdown
+      c.bell.wait(Opt.some(getMonoTime() + initDuration(milliseconds = SafetyResyncMs)))
+      continue
     var pendingUnexpected = initHashSet[string]()
     var pendingCleanResync = initHashSet[string]()
     withLock c.eventLock:

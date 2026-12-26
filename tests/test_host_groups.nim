@@ -238,6 +238,7 @@ when defined(posix) or defined(windows):
   # The Runtime Control of one coordinator that a test drives itself: the member it
   # asks for has a start that timed out, until `recover_module` starts it again.
   var
+    fakeSilent: Atomic[bool] ## it answers nothing, as after a shutdown was asked for
     fakeRecovers: Atomic[int]
     fakeReport: Thread[GroupRecoveryCoordinator]
 
@@ -245,7 +246,9 @@ when defined(posix) or defined(windows):
       methodName: string, params: seq[byte], deadlineMs: int
   ): RcCallOutcome {.nimcall, gcsafe, raises: [].} =
     result.code = ecModule
-    if methodName == "recover_module":
+    if fakeSilent.load:
+      result.code = ecNotReady
+    elif methodName == "recover_module":
       let req = LogosNSRuntimeControlRecoverModuleRequest.decode(params).valueOr:
         return
       let answer = LogosNSRuntimeControlRecoverModuleResponse(
@@ -1255,6 +1258,15 @@ when defined(posix) or defined(windows):
           break
         sleep(100)
       check sawExhausted
+      const UsedUp =
+        "nothing of it is started again until `logosctl group clear-quarantine exh_grp`"
+      check eventually(
+        "the line that says what clears it",
+        d3,
+        proc(): bool =
+          UsedUp in d3.errText,
+      )
+      check d3.errText.count(UsedUp) == 1
       # Fix the crash trigger and run `clear-quarantine` -> must recover cleanly with zero phantom crash!
       removeFile(c3.probeStateDir("grp_boot") / "crash_on_init")
       let (cq3, cq3J, cq3Raw) = c3.ctlJson("group", "clear-quarantine", "exh_grp")
@@ -1555,6 +1567,136 @@ when defined(posix) or defined(windows):
         readHostGroupsStore(c.s).expect("store reads").recovery_episodes.get(@[])
       check eps.len == 1 and eps[0].crash_timestamps_ms.len == 1 and
         eps[0].bootstrap_crashes == 0'u32
+
+    test "[IMPL-DECISION G1462] a group that is stopped while it settles is not charged, whoever stops it":
+      for mode in [
+        LcnDcGroupRecoveryModeChoiceKind.Bootstrap_only,
+        LcnDcGroupRecoveryModeChoiceKind.Bootstrap_then_serial,
+      ]:
+        let c = newCase()
+        let cfg = grpConfig(
+          groups = @[
+            makeHostGroup(
+              "quit_grp",
+              members = @[memberByDigest("meter_module", meterDigest)],
+              bootstrapMember = Opt.some("grp_boot"),
+              recovery = Opt.some(
+                LcnDcGroupRecovery(
+                  mode: LcnDcGroupRecoveryModeChoice(kind: mode),
+                  settle_ms: Opt.some(uint32(6_000 * Slow)),
+                  max_group_restarts: Opt.some(2'u32),
+                  quarantine_after: Opt.some(1'u32),
+                  backoff_initial_ms: Opt.some(100'u32),
+                  backoff_max_ms: Opt.some(200'u32),
+                )
+              ),
+            )
+          ],
+          extraModules =
+            @[hostedEntry("grp_boot", "meter_module", meterLib, meterRoot, "grp_boot")],
+        )
+        let made = c.initWith(cfg)
+        checkpoint made.stdout & made.stderr
+        require made.code == 0
+        c.stock(grpCatalog, grpObjects)
+
+        proc uncharged(): bool =
+          for ep in readHostGroupsStore(c.s).expect("store reads").recovery_episodes.get(
+            @[]
+          ):
+            checkpoint $ep
+            if ep.exhausted or ep.bootstrap_crashes > 0 or ep.consecutive_crashes > 0 or
+                ep.crash_timestamps_ms.len > 0:
+              return false
+          true
+
+        proc starts(): bool =
+          c.ctlJson("module", "start", "meter_module", "--instance", "grp_boot")[0] == 0
+
+        var d = c.startFast()
+        check starts()
+        check c.waitState("grp_boot", "ready")
+        c.stop(d)
+        # From here each start brings the member back by a wave of its own, and is
+        # stopped long before `settle_ms`.
+        for how in ["signal", "daemon stop", "group stop", "module stop", "signal"]:
+          checkpoint $mode & ", " & how
+          d = c.startFast()
+          check c.waitState("grp_boot", "ready")
+          case how
+          of "daemon stop":
+            check c.ctl("daemon", "stop").code == 0
+          of "group stop":
+            check c.ctl("group", "stop", "quit_grp").code == 0
+          of "module stop":
+            check c.ctl("module", "stop", "meter_module", "--instance", "grp_boot").code ==
+              0
+          else:
+            discard
+          if how in ["group stop", "module stop"]:
+            check c.waitState("grp_boot", "unloaded")
+            sleep(500 * Slow)
+            check c.stateOf("grp_boot") == "unloaded"
+            check uncharged()
+            check starts()
+            check c.waitState("grp_boot", "ready")
+          c.stop(d)
+          check uncharged()
+          check "clear-quarantine" notin d.errText
+
+    test "[IMPL-DECISION G1462] a host's end counts when the readiness asked for after it was answered, and not while a shutdown holds the recovery":
+      let c = slowCase(quarantineAfter = 1)
+      var sl = lockSession(c.s).expect("lock session")
+      var ad = assembleDaemon(c.s).expect("assemble in-process")
+      check startDaemon(ad).isOk
+      defer:
+        discard runtimeRequestShutdown(ad.rt)
+        discard runtimeWaitForShutdown(ad.rt)
+        discard destroyRuntime(ad)
+        ad.release()
+        sl.release()
+      let mgr = currentHostGroupManager()
+      let co = newGroupRecoveryCoordinator(mgr, fakeRc)
+      defer:
+        fakeSilent.store(false)
+        freeGroupRecoveryCoordinator(co)
+      let cfg = mgr.findGroupConfig("slow_grp").expect("group")
+      let modules = {"grp_boot": "meter_module"}.toTable
+      var track = GroupRuntimeTrack()
+      fakeRecovers.store(1) # the member reads as ready; its host reads as gone
+
+      template settle(): SettleOutcome =
+        waitMemberSettle(
+          co,
+          cfg,
+          track,
+          co.quiesceState("slow_grp")[1],
+          "meter_module",
+          "grp_boot",
+          1'u64,
+          false,
+        )
+
+      check settle() == soHostCrashed
+      holdGroupRecovery(co)
+      check settle() == soCancelled
+      processGroup(co, cfg, modules, track, true, false, false)
+      check readHostGroupsStore(c.s)
+        .expect("store reads").recovery_episodes
+        .get(@[]).len == 0
+      # Two shutdowns were asked for: one refused leaves the other.
+      holdGroupRecovery(co)
+      releaseGroupRecovery(co)
+      check settle() == soCancelled
+      releaseGroupRecovery(co)
+      check settle() == soHostCrashed
+      # A stop of the group is seen in the same way.
+      quiesceGroup(co, "slow_grp")
+      check settle() == soCancelled
+      resumeGroup(co, "slow_grp")
+      # No hold came before this shutdown: the Runtime answers nothing any more.
+      fakeSilent.store(true)
+      check settle() == soCancelled
 
     test "GRP-08 [Q-E Option 1]: clean-start refusal on synthetic pre-overlay v0.6.x CA meta.cbor and offline daemon config set fail-closed on stale admissions":
       let c = newCase()

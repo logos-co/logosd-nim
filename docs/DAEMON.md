@@ -3747,6 +3747,12 @@ and `recovery` policy (`G1245`).
   that the group's host has ended. The deadline is the operator's (120 s is only the default). Stopping
   the group or logosd ends each wait.
 
+  A stop is not a crash either (`G1462`). From the first SIGTERM, SIGINT or `logosctl daemon stop` on, the
+  preparation phase included, nothing of a group is counted or started again; a shutdown that the Runtime
+  refuses lifts that. The same holds for a group from its `group stop` on, and for a member that was told to
+  stop. When a group is used up, the log says so once, in every mode, with the command that clears it:
+  "nothing of it is started again until `logosctl group clear-quarantine GROUP`".
+
 ## 8. Administration
 
 The session owner administers `logosd` either **online** over the owner-only `logosctl.sock` (`policy`, `remote`, `trust`, `group`, `orchestration`, `daemon`, `permissions`, `config`, `reload-package-trust`, `reload-package-catalog`, `reload-remote-trust`; see §7b) or **offline / standalone** using `logosctl`'s first-class configuration builders (`logos_daemon/builders.nim`), without hand-crafting CBOR or external scripts. Every builder encodes deterministic RFC 8949 CBOR, computes all contract, subtree, and value roots from the CDDL text, or from the schema that a `.lcnbd` carries (a file whose stored root differs is refused; DECISIONS G1388), sorts and deduplicates canonical CA sets (`[SPEC CA §3]`), validates through `checkDaemonConfig` / `prepareDaemon` / `loadPolicy` / CDDL schemas before writing, and replaces the file whole (`0600` + fsync, through a temporary file of a random name; a target that is a symbolic link is refused; G1390). Outside a session the checks cannot see the session's files, so they run as for a development deployment; `daemon config check @FILE` then lists what it did not check (`not_checked`; G1392). The `ui_views` sockets administer nothing (§7c; [DEPLOYMENT.md](DEPLOYMENT.md) §17).

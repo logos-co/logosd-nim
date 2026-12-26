@@ -4837,6 +4837,8 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
         clamp(int(rc.deadline_ms.get(uint32(MaxDeadlineMs))), 1, MaxDeadlineMs)
       if kind == LcnCtlMethodKind.Create_module:
         ensureReplayed(currentPinManager())
+      if kind == LcnCtlMethodKind.Shutdown_runtime: # [G1462]
+        holdGroupRecovery(currentGroupRecoveryCoordinator())
       let prep = preparing()
       var target = Opt.none((string, string))
       var report = PreparationReport()
@@ -4877,6 +4879,8 @@ proc dispatch(s: ptr Server, m: LcnCtlMessage, c: Conn): LcnCtlReply =
           )
         finally:
           leaveCreate(s, inFlight)
+      if kind == LcnCtlMethodKind.Shutdown_runtime and shutdownRefused(o):
+        releaseGroupRecovery(currentGroupRecoveryCoordinator())
       var refusedCreate = Opt.none(string)
       var pairFailed = Opt.none(string)
       if kind == LcnCtlMethodKind.Create_module and o.code == ecOk:

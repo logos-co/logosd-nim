@@ -65,7 +65,9 @@ when defined(posix) or defined(windows):
   import logos_core/runtime/host
   from logos_core/orchestration import prepareForShutdown, cancelPreparation
   import ./logos_daemon/[assemble, evstore, logging, preparing, session]
-  from ./logos_daemon/ctlmodule import endStartChecks, ChecksEndMs
+  from ./logos_daemon/ctlmodule import
+    currentGroupRecoveryCoordinator, endStartChecks, ChecksEndMs
+  from ./logos_daemon/grouprecovery import holdGroupRecovery
 
   const Usage =
     "usage: logosd [--session-dir DIR] [--log-level error|warn|info] [--version]"
@@ -125,7 +127,8 @@ when defined(posix) or defined(windows):
   proc startPreparing(name: string): bool =
     ## Under `sig.lock`. False when nothing is to be prepared or the helper
     ## thread cannot start (Fable review §5.3): the shutdown is then requested
-    ## at once.
+    ## at once. [G1462] Either way no group's host is started again from here.
+    holdGroupRecovery(currentGroupRecoveryCoordinator())
     let p = preparing()
     if p.isNone:
       return false
@@ -395,6 +398,7 @@ when defined(posix) or defined(windows):
       sig.supervisor = d.supervisor
       early = sig.terms > 0
     if early:
+      holdGroupRecovery(d.groupRecovery)
       discard runtimeRequestShutdown(d.rt)
     # 10, 11.
     let started = startDaemon(d, startFailed)
