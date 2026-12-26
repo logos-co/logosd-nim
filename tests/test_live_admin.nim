@@ -573,6 +573,29 @@ when defined(posix) or defined(windows):
         )
         .expect("set config")
       check decodeCbor(c2).expect("dec").lookup("volume").get.uint == 9'u64
+      # `--unset`: the key goes, before what is set; the schema still decides.
+      proc without(
+          cur: seq[byte], unset, sets: seq[string]
+      ): Result[seq[byte], string] =
+        encodeInlineModuleConfig(
+          tunerSchema,
+          "tuner.config",
+          Opt.some(cur),
+          Opt.none(string),
+          Opt.none(string),
+          sets,
+          unset,
+        )
+
+      check without(c1, @["volume"], @["volume=9"]) == Result[seq[byte], string].ok(c2)
+      let dropped = without(c1, @["volume"], @[])
+      checkpoint $dropped
+      check dropped.isErr and "does not match schema" in dropped.error
+      let unknown = without(c1, @["volum"], @[])
+      check unknown.isErr and "--unset volum: the value has no such key" in unknown.error
+      check without(c1, @["station.name"], @[]).isErr
+      for bad in ["", "[]", "[1]", "[", "[\"volume\", 1]"]:
+        check without(c1, @[bad], @[]).isErr
       # Invalid schema field fails closed
       check encodeInlineModuleConfig(
         tunerSchema,
@@ -1665,6 +1688,52 @@ when defined(posix) or defined(windows):
       check textRc == 0 and "waiting: set while logosd ran" in textOut
       check "in force: given by the session's configuration" in textOut
       check "\"fm1\"" in textOut and "may be secret" in textOut
+      # A new configuration that no start has taken: its value is not the one
+      # that the Runtime accepted last. The file that was held before has that one.
+      let before = root / "before.cbor"
+      copyFile(s.dir / DaemonConfigName, before)
+      discard resultOf(
+        "daemon", "config", "module-config", "tuner-1", "--unset", "volume", "--set",
+        "volume=7",
+      )
+      let twoFiles =
+        resultOf("state", "show", "tuner-1", "--config", "@" & before)["instances"][0]
+      let last = twoFiles["configuration"]["last_provisioned"]
+      check twoFiles["provided"]["status"].getStr == "accepted"
+      check twoFiles["provided"]["value_root"] != last
+      check twoFiles["in_file"]["status"].getStr == "accepted"
+      check twoFiles["in_file"]["value_root"] == last
+      check twoFiles["configuration"] == conf
+      # A value that a start refuses, in the session's configuration as after such a
+      # start, or in the file: an answer for its instance, and the others stand.
+      let good = readFile(s.dir / DaemonConfigName)
+      var (refusedDc, _) = readDaemonConfig(s).expect("read the stopped session's dc")
+      for m in refusedDc.modules.get.mitems:
+        if m.instance == "tuner-1":
+          m.provisioned_configuration = Opt.some(@[0x01'u8])
+      let refusedBytes = refusedDc.encode.expect("encode the refused dc")
+      let refusedFile = root / "refused.cbor"
+      writeAtomic(root, "refused.cbor", refusedBytes).expect("write the refused file")
+      let refusedIn = resultOf("state", "show", "--config", "@" & refusedFile)
+      writeAtomic(s.dir, DaemonConfigName, refusedBytes).expect("write the refused dc")
+      let refusedHeld = resultOf("state", "show", "--config", "@" & before)
+      writeFile(s.dir / DaemonConfigName, good)
+      for (answer, refused, fine) in [
+        (refusedIn, "in_file", "provided"), (refusedHeld, "provided", "in_file")
+      ]:
+        check answer["instances"].len == ids.len
+        for x in answer["instances"]:
+          if x["instance"].getStr == "tuner-1":
+            check x[refused]["status"].getStr == "refused"
+            check x[refused]["value_root"].kind == JNull
+            check "instance tuner-1" in x[refused]["refusal"].getStr
+            check x[fine]["status"].getStr == "accepted"
+            check x["configuration"]["last_provisioned"] == last
+          elif x[refused].kind != JNull:
+            check x[refused]["refusal"].kind == JNull
+      let (fileRc, fileOut) =
+        show("state", "show", "--config", "@" & root / "no-such.cbor")
+      check fileRc != 0 and "no-such.cbor" in fileOut
       let (noneRc, noneOut) = show("state", "show", "nobody")
       check noneRc == 1 and "\"code\":\"INVALID_PARAMS\"" in noneOut
       check "no instance nobody" in noneOut

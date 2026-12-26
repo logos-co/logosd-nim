@@ -1349,6 +1349,12 @@ suite "ctl_options.daemon_config: a merge says what it leaves out, a check what 
       "exclude each other", "daemon", "config", "module-config", "--file", dc, "acme",
       "--json", """{"port": 1}""", "--set", "port=5",
     )
+    for other in [@["--remove"], @["--json", """{"port": 1}"""]]:
+      check w.refuses(
+        "exclude each other",
+        @["daemon", "config", "module-config", "--file", dc, "acme", "--unset", "port"] &
+          other,
+      )
     check w.refuses(
       "exclude each other",
       "schema",

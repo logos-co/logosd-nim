@@ -630,20 +630,64 @@ proc applySetPath(base: CborValue, path: seq[string], val: CborValue): CborValue
     nextVal = applySetPath(subBase, path[1 .. ^1], val)
   mergeCborMaps(base, cborMap((head, nextVal)))
 
+proc unsetPath(spec: string): Result[seq[string], string] =
+  ## `--unset`'s key: `a.b`, or a JSON list of the parts, `["a.b","c"]`, for a key
+  ## with a dot.
+  var path: seq[string]
+  if spec.startsWith("["):
+    var j: JsonNode
+    try:
+      j = parseJson(spec)
+    except CatchableError as e:
+      return err("--unset " & spec & ": " & e.msg)
+    for x in j:
+      if x.kind != JString:
+        return err("--unset " & spec & ": each part of a key is a text")
+      path.add(x.getStr)
+  else:
+    path = spec.split('.')
+  if path.len == 0 or spec.len == 0:
+    return err("--unset requires a KEY")
+  ok(path)
+
+proc unsetAt(base: CborValue, path: openArray[string]): Opt[CborValue] =
+  ## `base` without the key at `path`; none where there is no such key.
+  if base.kind != ckMap:
+    return
+  let head = encodeCbor(cbor(path[0]))
+  var entries: seq[CborEntry]
+  var found = false
+  for (k, v) in base.entries:
+    if encodeCbor(k) != head:
+      entries.add((k, v))
+      continue
+    found = true
+    if path.len > 1:
+      let rest = unsetAt(v, path.toOpenArray(1, path.high))
+      if rest.isNone:
+        return
+      entries.add((k, rest.get))
+  if found:
+    return Opt.some(cborMap(entries))
+
 proc encodeInlineModuleConfig*(
     schemaDoc, schemaRoot: string,
     curCbor: Opt[seq[byte]],
     jsonStr: Opt[string],
     patchJsonStr: Opt[string],
     setArgs: openArray[string],
+    unsetArgs: openArray[string] = [],
 ): Result[seq[byte], string] =
-  ## Builds a deterministic RFC 8949 CBOR configuration value from `--json`,
-  ## `--patch-json`, and/or repeatable `--set KEY=VAL`, and validates it
-  ## directly against the module's configuration schema before staging.
+  ## Builds a deterministic RFC 8949 CBOR configuration value from `--json`, or
+  ## from the current one by repeatable `--unset KEY`, then `--patch-json`, then
+  ## repeatable `--set KEY=VAL`, and validates it directly against the module's
+  ## configuration schema before staging. Keys are removed first, so a map can be
+  ## replaced whole: `--unset a --set a.b=1`.
   var val = cborMap()
   if jsonStr.isSome:
-    if patchJsonStr.isSome or setArgs.len > 0:
-      return err("a whole JSON value and --patch-json or --set exclude each other")
+    if patchJsonStr.isSome or setArgs.len > 0 or unsetArgs.len > 0:
+      return
+        err("a whole JSON value and --patch-json, --set or --unset exclude each other")
     var j: JsonNode
     try:
       j = parseJson(jsonStr.get)
@@ -654,6 +698,10 @@ proc encodeInlineModuleConfig*(
     if curCbor.isSome and curCbor.get.len > 0:
       val = decodeCbor(curCbor.get).valueOr:
         return err("current configuration does not decode: " & error.msg)
+    for spec in unsetArgs:
+      let path = ?unsetPath(spec)
+      val = unsetAt(val, path).valueOr:
+        return err("--unset " & spec & ": the value has no such key")
     if patchJsonStr.isSome:
       var j: JsonNode
       try:

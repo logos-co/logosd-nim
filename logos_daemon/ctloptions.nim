@@ -511,14 +511,14 @@ const Rows* = block:
       "daemon config module-config",
       2,
       one = "file value-json json-file patch-json",
-      many = "set",
+      many = "set unset",
       flags = "remove",
       file = 1,
       beside = "file",
       clash =
         "remove:value-json remove:json-file remove:patch-json remove:set " &
-        "value-json:json-file value-json:patch-json value-json:set " &
-        "json-file:patch-json json-file:set",
+        "remove:unset value-json:json-file value-json:patch-json value-json:set " &
+        "value-json:unset json-file:patch-json json-file:set json-file:unset",
     ),
     row("trust show", flags = "offline"),
     row(

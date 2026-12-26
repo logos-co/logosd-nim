@@ -1364,6 +1364,7 @@ proc editModuleConfig*(
     jsonFile: Opt[string],
     patchJsonStr: Opt[string],
     setArgs: openArray[string],
+    unsetArgs: openArray[string] = [],
 ): Result[(LcnDaemonConfig, seq[byte]), string] =
   ## Sets, patches, or removes `provisioned_configuration` for `instance`,
   ## validating directly against the module's embedded `configuration`
@@ -1433,7 +1434,7 @@ proc editModuleConfig*(
         return err("cannot read " & p & ": " & e.msg)
     newCfgBytes = ?encodeInlineModuleConfig(
       decl.schema.document, decl.schema.root, m.provisioned_configuration, effJson,
-      patchJsonStr, setArgs,
+      patchJsonStr, setArgs, unsetArgs,
     )
 
   next.modules.get[foundIdx].provisioned_configuration = Opt.some(newCfgBytes)

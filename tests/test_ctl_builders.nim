@@ -454,6 +454,32 @@ suite "ctl_builders.daemon_config: init, set-runtime, add-module, merge, diff, m
     check stCfg.lookup("port").get.getUint64.get == 4000'u64
     check stCfg.lookup("files").get.lookup("import_roots").get.items[0].text == "/tmp/f"
 
+    # `--unset` removes one key of a map and leaves its neighbours; `--set` comes
+    # after it. A key's parts may be given as JSON.
+    proc edited(unset, sets: seq[string]): Result[CborValue, string] =
+      let (dc, _) = ?editModuleConfig(
+        patched,
+        "storage",
+        removeFlag = false,
+        fileSpec = Opt.none(string),
+        jsonStr = Opt.none(string),
+        jsonFile = Opt.none(string),
+        patchJsonStr = Opt.none(string),
+        setArgs = sets,
+        unsetArgs = unset,
+      )
+      ok(decodeCbor(dc.modules.get[0].provisioned_configuration.get).expect("decodes"))
+
+    for key in ["files.import_roots", "[\"files\", \"import_roots\"]"]:
+      let left = edited(@[key], @[]).expect("unset " & key)
+      check left.lookup("files").get.lookup("import_roots").isNone
+      check left.lookup("files").get.lookup("export_roots").isSome
+      check left.lookup("port").get.getUint64.get == 4000'u64
+    let whole = edited(@["files"], @["files.import_roots=[\"/tmp/g\"]"]).expect("anew")
+    check whole.lookup("files").get.lookup("export_roots").isNone
+    check whole.lookup("files").get.lookup("import_roots").get.items[0].text == "/tmp/g"
+    check edited(@["files.import_root"], @[]).isErr
+
     # NC-P3-1: invalid patch (unknown key / wrong type) rejected BEFORE writing!
     check editModuleConfig(
       merged,

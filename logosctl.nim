@@ -289,7 +289,7 @@ offline (the session's files; writers hold its lock):
   daemon config get [--format diag|cbor] [--out FILE]
   daemon config check [@FILE]
   daemon config set @FILE
-  daemon config module-config [--file F] INSTANCE (@FILE | --json STR | --json-file FILE | --patch-json STR | --set KEY=VAL... | --remove)
+  daemon config module-config [--file F] INSTANCE (@FILE | --json STR | --json-file FILE | --patch-json STR | [--unset KEY]... [--set KEY=VAL]... | --remove)
   trust show [--offline]
   trust anchor add --kid KID --key HEX|@FILE [--development] [--offline] [--build-only --out FILE [--from FILE] [--revision N]] NAME...
   trust anchor remove --kid KID [--offline] [--build-only --out FILE [--from FILE] [--revision N]]
@@ -5400,7 +5400,9 @@ startup-only / offline-only settings (require logosd restart):
       let instance = ?c.arg(3, "INSTANCE")
       let removeFlag = c.flag("remove")
       let hasJson = c.opt("value-json").isSome or c.opt("json-file").isSome
-      let hasPatch = c.opt("patch-json").isSome or c.optAll("set").len > 0
+      let hasPatch =
+        c.opt("patch-json").isSome or c.optAll("set").len > 0 or
+        c.optAll("unset").len > 0
       let fileArg =
         if c.args.len > 4:
           Opt.some(c.args[4])
@@ -5409,11 +5411,12 @@ startup-only / offline-only settings (require logosd restart):
       if not removeFlag and fileArg.isNone and not hasJson and not hasPatch:
         return err(
           usage(
-            "daemon config module-config requires @FILE, --json, --json-file, --patch-json, --set KEY=VAL, or --remove"
+            "daemon config module-config requires @FILE, --json, --json-file, --patch-json, --set KEY=VAL, --unset KEY, or --remove"
           )
         )
       let (json, jsonFile) = (c.opt("value-json"), c.opt("json-file"))
       let (patch, sets) = (c.opt("patch-json"), c.optAll("set"))
+      let unsets = c.optAll("unset")
       c.editConfig(
         s,
         "daemon config module-config",
@@ -5423,7 +5426,7 @@ startup-only / offline-only settings (require logosd restart):
             dc: LcnDaemonConfig, standalone: bool
         ): Result[(LcnDaemonConfig, seq[byte]), string] =
           editModuleConfig(
-            dc, instance, removeFlag, fileArg, json, jsonFile, patch, sets
+            dc, instance, removeFlag, fileArg, json, jsonFile, patch, sets, unsets
           ),
       )
     else:
