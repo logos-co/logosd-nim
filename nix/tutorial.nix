@@ -43,10 +43,18 @@ let
 
   # `nix build ./<dir>`: the guide's flake with this flake's inputs. Its `src = ./.` is the directory the
   # guide's steps filled.
+  #
+  # It is read from its copy in ./tutorial, which must be what the guide shows: a store file made during the
+  # evaluation would not be there for `nix flake check --no-build` on a machine that never evaluated this.
   moduleOf =
     dir:
     let
-      flake = import (builtins.toFile "flake.nix" (fileOf "${dir}/flake.nix"));
+      copy = ./tutorial + "/${dir}.nix";
+      flake =
+        if builtins.readFile copy == fileOf "${dir}/flake.nix" then
+          import copy
+        else
+          throw "nix/tutorial/${dir}.nix is not the block ${dir}/flake.nix of docs/TUTORIAL.md: copy the block there";
       outputs = flake.outputs (
         builtins.intersectAttrs (builtins.functionArgs flake.outputs) {
           self = { };
