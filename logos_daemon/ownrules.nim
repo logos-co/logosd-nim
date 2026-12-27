@@ -24,6 +24,9 @@
 import std/[algorithm, json, os, sequtils, sets, strutils, tables]
 when defined(posix):
   import std/posix
+elif defined(windows):
+  from std/winlean import closeHandle
+  import ./winutil
 import results
 import logos_sdk_common/base/hex
 import logos_sdk_common/cbor
@@ -1457,6 +1460,12 @@ proc inVersion*(line: RuleLine, contract: string): string =
 
 # The file --------------------------------------------------------------------------------
 
+proc checkText(path, text: string): Result[void, string] =
+  let line = text.controlLine
+  if line > 0:
+    return err(path & ": line " & $line & " holds a control character")
+  ok()
+
 when defined(posix):
   var O_NOFOLLOW {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
     # `std/posix` does not have it.
@@ -1526,27 +1535,93 @@ when defined(posix):
       text.add(buf[0 ..< r])
       if text.len > MaxOwnBytes:
         return err(path & " is larger than " & $MaxOwnBytes & " bytes")
-    let line = text.controlLine
-    if line > 0:
-      return err(path & ": line " & $line & " holds a control character")
+    ?checkText(path, text)
     ok(Opt.some(text))
 
   proc writeOwn*(path, text: string): Result[void, string] =
     ## A new file with the same rights, renamed over the old one: a reader finds the
     ## old text or the new one.
+    ?checkPlace(path)
     writeAtomic(
       path.parentDir, path.extractFilename, text.toOpenArrayByte(0, text.high)
     )
 
-else:
-  const NotHere =
-    "this system has no check yet of who can change the file, so it is not read or written"
+elif defined(windows):
+  proc checkPlace(path: string): Result[void, string] =
+    ## [IMPL] The file's directory gives nobody else a right, and nothing that is made in
+    ## it does: core's check of a private directory. So a file that any program of the
+    ## user's makes there is private from its first moment, and `icacls /reset` gives
+    ## that back to one that was moved there with another list. Nobody else is whoever is
+    ## not this account, SYSTEM, Administrators or TrustedInstaller.
+    let dir = path.parentDir
+    if dir.len < 3 or dir[0] notin Letters or dir[1] != ':' or dir[2] notin {'\\', '/'}:
+      return err(path & " has to be on a drive of this computer, as in C:\\Users")
+    winCheckNoReparseDir(dir).isOkOr:
+      return err(error & ". It has to be a directory of yours")
+    if not winOwnerTrusted(dir):
+      return err(dir & " belongs to another user. It has to be yours")
+    ensurePrivateDir(dir).isOkOr:
+      var why = error
+      why.removePrefix(dir & " ")
+      let sid = ?winSelfSid()
+      return err(
+        dir & " can be read or changed by others, and with it " & path.extractFilename &
+          " (" & why & "). Run: icacls \"" & dir & "\" /reset and after it: icacls \"" &
+          dir & "\" /inheritance:r /grant:r \"*" & sid & ":(OI)(CI)F\""
+      )
+    ok()
+
+  proc checkRights(path, here: string): Result[void, string] =
+    const Look = ". Look at what it says. Then "
+    if not winOwnerTrusted(path):
+      return err(
+        path & " belongs to another user. It has to be yours: it gives rights on " & here &
+          Look & "make a copy of it in the same folder, delete the first and give the " &
+          "copy its name"
+      )
+    checkPrivateFile(path).isOkOr:
+      return err(
+        path & " can be read or changed by others (" & error & ")" & Look &
+          "run: icacls \"" & path & "\" /reset"
+      )
+    ok()
 
   proc readOwn*(path, here: string): Result[Opt[string], string] =
-    err(path & ": " & NotHere)
+    ## The file's text; none when there is no file.
+    ?checkPlace(path)
+    if not winEntryExists(path):
+      return ok(Opt.none(string))
+    let h = winOpenRegularNoReparse(path).valueOr:
+      if winHeldOpen(path):
+        return err(path & " is open in another program: close it there")
+      return err(error & ". It has to be a regular file of yours")
+    defer:
+      discard closeHandle(h)
+    # Nobody can replace the file while it is open here, so the path is still this one.
+    ?checkRights(path, here)
+    var text = ""
+    var buf = newString(65_536)
+    while true:
+      let r = winReadRaw(h, addr buf[0], buf.len).valueOr:
+        return err(path & " cannot be read: Windows error " & $error)
+      if r == 0:
+        break
+      text.add(buf[0 ..< r])
+      if text.len > MaxOwnBytes:
+        return err(path & " is larger than " & $MaxOwnBytes & " bytes")
+    ?checkText(path, text)
+    ok(Opt.some(text))
 
   proc writeOwn*(path, text: string): Result[void, string] =
-    err(path & ": " & NotHere)
+    ## A new file, renamed over the old one. It has the rights that its directory gives.
+    ?checkPlace(path)
+    writeAtomic(
+      path.parentDir, path.extractFilename, text.toOpenArrayByte(0, text.high)
+    ).isOkOr:
+      if winHeldOpen(path, replacing = true):
+        return err("it is open in another program. Close it there")
+      return err(error)
+    ok()
 
 proc appended*(before, added: string): string =
   ## `before` as it is, byte by byte, and `added` after it, between empty lines: a line

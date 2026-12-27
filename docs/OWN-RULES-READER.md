@@ -17,8 +17,7 @@ nothing of the caller's paths, or of packages that come and go: which fault stop
   [ownrules.nim](../logos_daemon/ownrules.nim) first.
 - [test_own_rules_reader.nim](../tests/test_own_rules_reader.nim) runs the cases of `own_rules_cases.json`. `LCN_OWN_RULES_READER` and
   `LCN_LOGOSCTL` may name built programs, for a package that ships both.
-- Systems: Linux and macOS. On Windows the check of who can change the file is not built yet: `read` and `add` refuse
-  and say so. `lines` and `contracts` need no such check.
+- Systems: Linux, macOS and Windows.
 
 ## Form
 
@@ -126,7 +125,26 @@ In: `form`, `caller`, `file`, `digest` (what `read` gave), `head`, `add`, `table
   name that a caller puts into a comment stays there.
 - **Only a deny can be added,** as a rule or as a kept one, and only a line without a fault: exit 2, with the place of
   the line. `read` gives the same as a fault of the line. So nothing that is added here can allow anything.
-- The file is replaced as a whole and has the rights 0600.
+- The file is replaced as a whole. It has the rights 0600, on Windows those that its folder gives.
+
+## Who can change the file
+
+The file gives rights, so `read` and `add` take it only when nobody else can write to it. They look at its folder first, before
+each read and each write: whoever may add a file there could be first with the new one. What they refuse is exit 3,
+with the command that cures it in `error`. The reader itself changes no rights.
+
+| | Linux and macOS | Windows |
+|---|---|---|
+| the folder | no link, this account's, nobody else writes to it | on a drive of this computer; no link or junction, nor above it; this account's; nobody else has a right on it or on what is made in it |
+| the file | regular, no link, this account's, rights 0600 | regular, no link, this account's, no right for anybody else, not even to read |
+
+**On Windows "anybody else" is whoever is not this account, SYSTEM, Administrators or TrustedInstaller.** A folder below the user's
+profile passes as Windows makes it, and so does each file that a program makes in it: a person needs no command. A
+caller that makes the folder elsewhere gives it such a list itself: `icacls DIR /inheritance:r /grant:r "*SID:(OI)(CI)F"`, where SID is the
+account's number.
+
+A file keeps its list when it is moved, so one that comes from a shared folder is refused. The message says to look at
+what it says, and then to run `icacls FILE /reset`, which gives it the folder's list.
 
 ## A kept rule
 

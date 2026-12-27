@@ -25,6 +25,7 @@ when defined(windows):
     WIN_FILE_BASIC_INFO_CLASS* = 0'i32
     WIN_FILE_READ_ATTRIBUTES* = 0x0080'u32
     WIN_FILE_TYPE_DISK* = 1'u32
+    WIN_DELETE* = 0x0001_0000'i32
     WIN_PROCESS_TERMINATE* = 0x0001'i32
     WIN_PROCESS_QUERY_LIMITED_INFORMATION* = 0x1000'i32
     WIN_TOKEN_QUERY* = 0x0008'i32
@@ -37,6 +38,7 @@ when defined(windows):
     WIN_ERROR_NO_DATA* = 232'u32
     WIN_ERROR_FILE_NOT_FOUND* = 2'u32
     WIN_ERROR_PATH_NOT_FOUND* = 3'u32
+    WIN_ERROR_SHARING_VIOLATION* = 32'u32
     WIN_WAIT_OBJECT_0* = 0'u32
     WIN_WAIT_TIMEOUT* = 0x0000_0102'u32
     WIN_WAIT_TWO_TIMEOUT* = -1 ## `winWaitTwoHandles`: neither handle was set in time
@@ -1046,6 +1048,26 @@ when defined(windows):
       discard closeHandle(h)
       return err(path & " is not a disk regular file")
     ok(h)
+
+  proc winHeldOpen*(path: string, replacing = false): bool =
+    ## [G1429] Whether another program has `path` open in a way that refuses a read of it,
+    ## or its replacement: for the words of an error that has come already.
+    let h = createFileW(
+      newWideCString(path),
+      if replacing: WIN_DELETE else: GENERIC_READ,
+      if replacing:
+        FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE
+      else:
+        FILE_SHARE_READ,
+      nil,
+      OPEN_EXISTING,
+      WIN_FILE_FLAG_OPEN_REPARSE_POINT,
+      0,
+    )
+    if h == INVALID_HANDLE_VALUE:
+      return uint32(getLastError()) == WIN_ERROR_SHARING_VIOLATION
+    discard closeHandle(h)
+    false
 
   proc winQuoteCmdLine*(args: openArray[string]): string =
     var parts: seq[string]
