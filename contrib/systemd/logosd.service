@@ -12,6 +12,10 @@ Description=Logos Core daemon (logosd)
 Type=simple
 ExecStart=%h/.nix-profile/bin/logosd
 KillSignal=SIGTERM
+# A stop signals logosd alone, which then stops its Module Hosts in order (DECISIONS G1463). With
+# systemd's default, control-group, each host gets the signal too and ends at once, so no module
+# gets its orderly stop. What is left when logosd has ended, or at TimeoutStopSec, gets SIGKILL.
+KillMode=mixed
 # Exit 4 (the Module Loader failed) needs a new process: on-failure restarts it, as it does
 # exits 2 and 3. Exit 1 is a refused configuration or trust file, which a restart repeats.
 Restart=on-failure

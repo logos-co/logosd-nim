@@ -1072,7 +1072,9 @@ Items 16b and 17.
 
 - **Operating-system integration material** (16b): `contrib/systemd/logosd.service` (a user unit) and
   `contrib/launchd/org.logos-core.logosd.plist` (a user agent), installed by the owner, never as root
-  (DECISIONS G146; [DAEMON.md](DAEMON.md) §13). Nothing installs or changes them at run time.
+  (DECISIONS G146; [DAEMON.md](DAEMON.md) §13). Nothing installs or changes them at run time. A systemd
+  unit of your own needs the `KillMode=mixed` of this one (`G1463`): with systemd's default a stop
+  signals the Module Hosts too, and they end before logosd can stop their modules in order.
 - **A facility or constraint that cannot be supplied** (17) fails the dependent realization: a strategy
   or placement the Loader does not advertise (`unsupported-strategy`), a missing `module_host`
   ("hosted_dynamic needs module_host"), a permission that cannot be enforced (the start refused), a

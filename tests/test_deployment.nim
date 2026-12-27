@@ -727,6 +727,8 @@ when defined(posix) or defined(windows):
       let launchd =
         unitSeconds(LaunchdAgent, "<key>ExitTimeOut</key>\n  <integer>", "</integer>")
       check systemd == st["unit_seconds"].getInt
+      # [IMPL-DECISION G1463] A stop signals logosd alone, or no module is stopped in order.
+      check "\nKillMode=mixed\n" in SystemdUnit
       check launchd == st["unit_seconds"].getInt
       func worst(prepareMs, graceMs: int64): int64 =
         ## The phase and P7's handoff (none without preparations), the grace,

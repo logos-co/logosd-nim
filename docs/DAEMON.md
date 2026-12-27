@@ -4336,7 +4336,9 @@ logs each as `CTRL_EVENT: …` where the lines above say `SIGTERM: …`:
 `contrib/` has a systemd user unit (`contrib/systemd/logosd.service`) and a launchd agent
 (`contrib/launchd/org.logos-core.logosd.plist`). Both run one logosd per user session, never as root, and
 restart it after a failure exit, exit 4 included; the systemd unit does not restart after exit 1, which a
-restart would repeat. Their stop timeouts (90 s) are above the shutdown logosd waits for with the default
+restart would repeat. A stop of the systemd unit signals logosd alone (`KillMode=mixed`, `G1463`), and logosd
+stops the modules in order; what is left of the unit when logosd has ended is killed, after a crash of
+logosd too. Their stop timeouts (90 s) are above the shutdown logosd waits for with the default
 deadlines. logosd's worst exit from the first signal is `prepare_grace_ms` + 1 s + 2 × `shutdown_grace_ms`
 + 5 s (the phase and P7's handoff, the grace, then the destroy retries), plus the Module Hosts' own exit:
 25 s with no preparation and the default grace (10 s), 76 s at the node's figures (`prepare_grace_ms`
