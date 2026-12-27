@@ -132,8 +132,9 @@ In: `form`, `caller`, `file`, `digest` (what `read` gave), `head`, `add`, `table
 ## Who can change the file
 
 The file gives rights, so `read` and `add` take it only when nobody else can write to it. They look at its folder first, before
-each read and each write: whoever may add a file there could be first with the new one. What they refuse is exit 3,
-with the command that cures it in `error`. The reader itself changes no rights.
+each read and each write: whoever may add a file there could be first with the new one. What they refuse is exit 3.
+`error` has the command that cures it; for a folder above there is none, and it has the reason alone. The reader itself
+changes no rights.
 
 | | Linux and macOS | Windows |
 |---|---|---|
@@ -149,7 +150,9 @@ caller that makes the folder elsewhere makes it below folders that nobody else c
 **A junction above the folder is refused, also a person's own,** since the owner and the list are asked by the path. The message
 names the junction and the real folder, which a caller can use in its place. Without a file nothing above the folder is looked at:
 somebody whose profile is on another drive by a junction, and who never wrote a rule, starts as before. The other side of that:
-whoever can change a folder above can also make the file vanish, and `read` then answers as without one.
+whoever can change a folder above can also make the file vanish. `read` then answers as without one, and the person's denies
+are not in force for a start that asked in that moment. In such a place every read that finds the file is refused, so
+nobody has rules there that work.
 
 A file keeps its list when it is moved, so one that comes from a shared folder is refused. The message says to look at
 what it says, and then to run `icacls FILE /reset`, which gives it the folder's list.

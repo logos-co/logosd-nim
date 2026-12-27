@@ -762,6 +762,15 @@ suite "own-rules-reader (G1429; docs/OWN-RULES-READER.md)":
       p.write(Good)
       check p.reads
 
+    test "Windows: a file that cannot be looked at is refused, and does not count as none":
+      let p = open()
+      defer:
+        p.close()
+      check p.read().code == 0 # no file here
+      discard Place(dir: p.dir, file: p.dir / "own?changes").refused(
+        "cannot be looked at: Windows error"
+      )
+
     test "Windows: a folder that is a junction, and a file that another program holds":
       let p = open()
       let around = open()

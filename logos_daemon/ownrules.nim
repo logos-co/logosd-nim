@@ -1612,7 +1612,8 @@ elif defined(windows):
             "be turned to another folder. Use the real folder in its place: " & real
         )
       return err(
-        "a folder above " & dir & " can be changed by others, and with it " &
+        "a folder above " & dir &
+          " can be changed by others, or cannot be checked, and with it " &
           path.extractFilename & " (" & $cast[cstring](addr why[0]) &
           "). It has to lie below folders that nobody else can change, as those of " &
           "your profile are"
