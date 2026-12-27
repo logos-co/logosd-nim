@@ -29,7 +29,7 @@ Hex is lower case in what it gives.
 |---|---|---|
 | 0 | there is an answer. **Faults of lines are an answer** | the answer |
 | 2 | the call or its table is wrong | `{"form":1,"error":"…"}` |
-| 3 | the file cannot be used: its rights, its owner, a link, its folder, its size, a control character, not UTF-8 | the same |
+| 3 | the file cannot be used: its rights, its owner, a link, its folder, its size, a control character, UTF-16 or anything else that is not UTF-8 | the same |
 | 4 | `add`: the file is another than the one that was read. Nothing is written | the same |
 | other | a failure | nothing to rely on |
 
@@ -72,6 +72,8 @@ text stands where two documents declare the name.
 
 In: `form`, `caller`, `file` (an absolute path), `add`, `table`, `settings`.
 
+- The file is UTF-8. A byte order mark at its very beginning is passed over; `digest` counts it, and `add` keeps it. UTF-16, which
+  Windows PowerShell 5 writes with `>` and `>>`, is exit 3, and `error` says so.
 - `add`: what the caller is about to `add`, read as if it stood in the file; else `null`. Where there is no file
   yet, `number` counts without the first text that `add` puts before it.
 - `settings`: whether the file takes `daemon config module-config` too. `commands` then has values, which can be

@@ -323,11 +323,18 @@ proc contractsFor(
 
 # A line ----------------------------------------------------------------------------------
 
+const Utf8Mark = "\xEF\xBB\xBF"
+  ## A byte order mark: some programs begin a text with it when they save it as UTF-8.
+
 proc ownLines*(text, takenMark: string): seq[OwnLine] =
-  ## The lines of the file. `takenMark` begins a block of the caller's own.
+  ## The lines of the file. `takenMark` begins a block of the caller's own. A byte order
+  ## mark is no part of the first line; anywhere else it stays in its line.
   var taken = false ## in such a block, which an empty line ends
   for i, raw in text.splitLines.toSeq:
-    let line = raw.strip
+    var line = raw
+    if i == 0:
+      line.removePrefix(Utf8Mark)
+    line = line.strip
     if line.len == 0:
       taken = false
       continue
@@ -1461,10 +1468,19 @@ proc inVersion*(line: RuleLine, contract: string): string =
 # The file --------------------------------------------------------------------------------
 
 proc checkText(path, text: string): Result[void, string] =
+  ## [IMPL] UTF-16 has words of its own: Windows PowerShell 5 writes it with `>`, and
+  ## appends it with `>>` to a file that is not.
+  if text.startsWith("\xFF\xFE") or text.startsWith("\xFE\xFF"):
+    return err(path & " is UTF-16: save it as UTF-8")
   let line = text.controlLine
-  if line > 0:
-    return err(path & ": line " & $line & " holds a control character")
-  ok()
+  if line == 0:
+    return ok()
+  if '\0' in text.split('\n')[line - 1]:
+    return err(
+      path & ": line " & $line &
+        " is UTF-16, which some programs append: write it again as UTF-8"
+    )
+  err(path & ": line " & $line & " holds a control character")
 
 when defined(posix):
   var O_NOFOLLOW {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint

@@ -129,6 +129,11 @@ proc open(name = "lcn-own-rules-", private = true): Place =
 proc close(p: Place) =
   removeDir(p.dir)
 
+proc utf16(line: string): string =
+  ## An ASCII line and its end as Windows PowerShell 5 writes them.
+  for c in line & "\r\n":
+    result.add(c & '\0')
+
 proc rulesOf(p: Place, what: string, command: JsonNode): seq[byte] =
   ## The one rule that `logosctl` writes into an empty policy. What stands around it in
   ## the file is known, so nothing here has to read CBOR.
@@ -406,6 +411,9 @@ suite "own-rules-reader (G1429; docs/OWN-RULES-READER.md)":
       Secret & "\n\x1b[2J\n": "line 2 holds a control character",
       Secret & "\n" & "\u0085\n": "line 2 holds a control character",
       Secret & "\n\xff\n": "line 2 is not UTF-8",
+      "\xff\xfe" & Secret.utf16: "is UTF-16: save it as UTF-8",
+      "\xfe\xff\0#": "is UTF-16: save it as UTF-8",
+      Good & "\n" & Secret.utf16: "line 3 is UTF-16, which some programs append",
       repeat(Secret, 262_145): "larger than 1048576 bytes",
     }:
       p.write(text)
@@ -434,6 +442,55 @@ suite "own-rules-reader (G1429; docs/OWN-RULES-READER.md)":
       check opened.code == 3
       check "chmod 700" in opened.its{"error"}.getStr
       check chmod(cstring(p.dir), Mode(0o700)) == 0
+
+  test "a byte order mark begins the file and is no part of it":
+    const Mark = "\xEF\xBB\xBF"
+    let p = open()
+    defer:
+      p.close()
+
+    proc numbers(): seq[(int, bool, int)] =
+      let (code, its) = p.read()
+      check code == 0
+      its{"lines"}.getElems.mapIt(
+        (it["number"].getInt, it["taken"].getBool, it["faults"].len)
+      )
+
+    p.write(Good)
+    let without = p.read().its{"lines"}
+    p.write(Mark & Good)
+    let its = p.read().its
+    check its{"lines"} == without
+    check its{"digest"}.getStr != GoodDigest # the digest is of the file as it is
+    for (text, wanted) in {
+      Mark: @[],
+      Mark & "\r\n" & Good: @[(2, false, 0)],
+      Mark & "# mine\n" & Good: @[(2, false, 0)],
+      Mark & "# taken over by x\n" & Good: @[(2, true, 0)],
+      # Anywhere else it is a part of its line, which is no rule then.
+      Mark & Mark & Good: @[(1, false, 1)],
+      Good & Mark & Good: @[(1, false, 0), (2, false, 1)],
+    }:
+      p.write(text)
+      let given = numbers()
+      want(given == wanted, escape(text) & ": " & $given)
+
+    # What is added comes after it, and the file keeps it.
+    p.write(Mark & Good)
+    let added = ask(
+      "add",
+      about(
+        {
+          "file": %p.file,
+          "head": %["mine"],
+          "digest": its{"digest"},
+          "add": %*[{"comment": ["taken over by x"], "lines": [Deny]}],
+        }
+      ),
+    )
+    check added.code == 0
+    check readFile(p.file) == Mark & Good & "\n# taken over by x\n" & Deny & "\n\n"
+    check numbers() == @[(1, false, 0), (4, true, 0)]
 
   test "adding a block":
     let p = open()
