@@ -405,9 +405,9 @@ suite "own-rules-reader (G1429; docs/OWN-RULES-READER.md)":
       removeDir(p.file)
       p.write(Good)
       check chmod(cstring(p.dir), Mode(0o777)) == 0
-      let open = p.read()
-      check open.code == 3
-      check "chmod 700" in open.its{"error"}.getStr
+      let opened = p.read()
+      check opened.code == 3
+      check "chmod 700" in opened.its{"error"}.getStr
       check chmod(cstring(p.dir), Mode(0o700)) == 0
 
     test "adding a block":

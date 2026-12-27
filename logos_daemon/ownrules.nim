@@ -35,8 +35,6 @@ from logos_core/orchestration/settings import OrchestratorModule
 from logos_core/runtime/authscopes import AuthorityModule
 
 const
-  Here = "this node"
-  OwnChangesName* = "own-changes"
   AddRule* = "policy add-rule"
   ModuleConfig* = "daemon config module-config"
   KeptRule* = "kept-rule" ## a line with a whole deny rule, for what no option says
@@ -121,8 +119,8 @@ type
     present*: string ## `base`, or its present generation `base_gN`
 
   NodeNames* = object ## What a line can name, in one build and one Runtime.
-    by* = "the launcher" ## what sets the configuration, as the messages call it
-    here* = Here ## what has the instances, as the messages call it
+    by* {.requiresInit.}: string ## what sets the configuration, as the messages call it
+    here* {.requiresInit.}: string ## what has the instances, as the messages call it
     unread*: seq[string]
       ## the modules whose package is gone: their contracts are another build's
     instances*: seq[NamedInstance]
@@ -157,7 +155,7 @@ type
     kind*: string ## the rule's kind; empty for a setting
     renamed*: seq[(string, string)] ## an instance as typed, and the present one
     notes*: seq[string]
-    unchecked*: seq[string] ## what nobody on this node can check
+    unchecked*: seq[string] ## what nobody can check there
     current*: string ## the module whose current contract an allow or an issue rule means
     keys*: seq[string] ## the keys that a setting changes
     named*: seq[Named] ## the packages, their modules and the contracts that it names
@@ -1258,7 +1256,7 @@ proc movedTo*(m: Meaning, before, now: NodeNames): Opt[string] =
   if new.len > 0 and m.current in before.unread:
     return Opt.some(
       "it allows " & new[0].called & ". Whether it allowed another version before is " &
-        "not known: the package that the node ran cannot be read any more"
+        "not known: the package that ran cannot be read any more"
     )
   if old.len == 0 or new.len == 0 or old[0].names.root == new[0].names.root:
     return
@@ -1385,7 +1383,7 @@ type RuleLine* = object ## A rule with one scope, as a line.
   module*, version*: string ## of its contract
 
 proc lineOf*(
-    r: CborValue, contracts: openArray[ModuleContract], here = Here, roots = false
+    r: CborValue, contracts: openArray[ModuleContract], here: string, roots = false
 ): Result[RuleLine, string] =
   ## The line that gives the rule `r`, which has one scope at most. The caller runs
   ## it and compares: what no option says is not seen here. With `roots` a deny on a
@@ -1478,8 +1476,9 @@ when defined(posix):
       )
     ok()
 
-  proc checkPlace(dir: string): Result[void, string] =
-    ## Who can write into the directory can replace the file.
+  proc checkPlace(path: string): Result[void, string] =
+    ## Who can write into the file's directory can replace it.
+    let dir = path.parentDir
     var st: Stat
     if lstat(cstring(dir), st) != 0:
       return err(dir & ": " & $strerror(errno))
@@ -1489,14 +1488,14 @@ when defined(posix):
       return err(dir & " is not a directory")
     if st.st_uid != geteuid() or (st.st_mode.int and 0o022) != 0:
       return err(
-        dir & " can be changed by others, and with it " & OwnChangesName &
+        dir & " can be changed by others, and with it " & path.extractFilename &
           ". Run: chmod 700 " & quoteShell(dir)
       )
     ok()
 
-  proc readOwn*(path: string, here = Here): Result[Opt[string], string] =
+  proc readOwn*(path, here: string): Result[Opt[string], string] =
     ## The file's text; none when there is no file.
-    ?checkPlace(path.parentDir)
+    ?checkPlace(path)
     let fd =
       posix.open(cstring(path), O_RDONLY or O_NOFOLLOW or O_NONBLOCK or O_CLOEXEC)
     if fd < 0:
@@ -1543,7 +1542,7 @@ else:
   const NotHere =
     "this system has no check yet of who can change the file, so it is not read or written"
 
-  proc readOwn*(path: string, here = Here): Result[Opt[string], string] =
+  proc readOwn*(path, here: string): Result[Opt[string], string] =
     err(path & ": " & NotHere)
 
   proc writeOwn*(path, text: string): Result[void, string] =
