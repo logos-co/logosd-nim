@@ -1730,7 +1730,8 @@ when defined(posix) or defined(windows):
             break
           ep.credit()
         check ended == usedUpAfter
-      # Never settled: the limit, however long each start takes.
+      # Never settled: the limit, however long each start takes. Alone, the failure that
+      # begins the row is its first, so the recovery makes `Limit` - 1 starts after it.
       for alone in [false, true]:
         var ep = LcnHostGroupEpisode(group: "g")
         for i in 1 .. 5:
@@ -1741,6 +1742,7 @@ when defined(posix) or defined(windows):
           else:
             ep.charge(now, Limit)
         check ep.exhausted and ep.bootstrap_crashes == Limit
+        check ep.crash_timestamps_ms.len == (if alone: 1 else: 0)
         ep.credit()
         check ep == LcnHostGroupEpisode(group: "g")
 

@@ -3761,6 +3761,15 @@ and `recovery` policy (`G1245`).
     Whoever started the member, a start that lasts past `settle_ms` sets this count to 0, and clears a
     group that was used up.
 
+  The `bootstrap_member` can fail alone, while its host lives on. The failure that begins such a row is the
+  first of the row, also when the member had settled before it, so `max_group_restarts` − 1 starts follow it;
+  where the host ends with the member, `max_group_restarts` starts follow the crash. A member beside a live
+  host is looked at every 5 s, so one that fails up to about 10 s after `settle_ms` can still count as not
+  settled.
+
+  `bootstrap_crashed_at_ms` is in the store only while such a row is open. A logosd from before `G1462`
+  refuses a store that has it: before you go back to one, `logosctl group clear-quarantine GROUP`.
+
   Bringing the members back at a start of logosd is a resumption and no retry: it is not counted, and a
   failure from before it is not counted again. The counts are kept, but what is older than
   `crash_window_ms` is dropped there, and with the last of it the mark `exhausted`. (A time in the future
