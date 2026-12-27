@@ -1817,6 +1817,11 @@ when defined(posix) or defined(windows):
     proc isUsedUp(ep: LcnHostGroupEpisode): bool =
       ep.exhausted
 
+    proc isUsedUpAnew(ep: LcnHostGroupEpisode): bool =
+      ## Used up by a crash that this logosd saw: the store of the older one, which is
+      ## used up from the beginning, has no time of the member.
+      ep.exhausted and ep.bootstrap_crashed_at_ms.isSome
+
     proc isClear(ep: LcnHostGroupEpisode): bool =
       not ep.exhausted and ep.bootstrap_crashes == 0 and ep.consecutive_crashes == 0 and
         ep.crash_timestamps_ms.len == 0 and ep.bootstrap_crashed_at_ms.isNone
@@ -1894,7 +1899,7 @@ when defined(posix) or defined(windows):
             sleep(6_000) # past the next pass, which comes after 5 s
             check c.inits - before == 1
           else:
-            check c.becomes("a group used up anew", isUsedUp)
+            check c.becomes("a group used up anew", isUsedUpAnew)
             sleep(500 * Slow)
             check c.inits - before == int(Limit)
           let ep = c.soloEpisode

@@ -1404,8 +1404,10 @@ suite "ctl_options.daemon_config: a merge says what it leaves out, a check what 
       check value() == typed
 
     check w.refuses("needs a FILE", set & @["--patch-json", "@"])
+    # The answer is JSON, which doubles each `\` of a path.
     check w.refuses(
-      "--patch-json: " & w / "none.json", set & @["--patch-json", "@" & w / "none.json"]
+      "--patch-json: " & escapeJsonUnquoted(w / "none.json"),
+      set & @["--patch-json", "@" & w / "none.json"],
     )
     writeFile(w / "large.json", '"' & 'x'.repeat(16 * 1024 * 1024) & '"')
     check w.refuses(
