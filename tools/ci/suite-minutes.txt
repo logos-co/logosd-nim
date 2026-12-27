@@ -5,6 +5,7 @@
 # (scaled from Linux), test_remote_facades_e2e, test_remote_lifecycle, test_remote_trust and
 # test_ui_views on Windows (run 50357944510, 58b295f). test_logosd_pkg_ui_pairs was part of
 # test_logosd_pkg_ui there: each has the whole suite's minutes less the other's cases.
+# test_own_rules_reader is an estimate, from runs on machines of our own.
 test_cli                    1.2   0.8   0.5
 test_ctl_builders           3.2   2.0   2.0
 test_ctl_extensions        15.9   9.0  11.2
@@ -30,6 +31,7 @@ test_logosd_pkg_ui         10.4   5.5  30.2
 test_logosd_pkg_ui_pairs    7.5   4.4  18.1
 test_logosd_pm              9.2   5.5  27.5
 test_operator_rules         0.8   0.5   0.4
+test_own_rules_reader       4.0   2.5  10.0
 test_remote_e2e             9.5   6.1  14.2
 test_remote_facades_e2e    10.3   7.0  23.6
 test_remote_lifecycle       4.5   4.3   8.6
