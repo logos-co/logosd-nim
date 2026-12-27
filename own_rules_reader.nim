@@ -23,19 +23,20 @@ const
   MostContracts = 256
   Taken = "taken over by " ## A block of the caller's begins with it, as a comment.
 
-type
-  Refused = object of CatchableError ## An answer with another exit code than 0.
-    code: int
+type Failure = enum ## The exit codes of an answer that is none.
+  WrongCall = 2
+  WrongFile = 3
+  OtherFile = 4
 
-  Failure = enum
-    WrongCall = 2
-    WrongFile = 3
-    OtherFile = 4
+proc say(its: JsonNode) =
+  stdout.write($its & "\n")
+  stdout.flushFile()
 
 proc refuse(why: Failure, text: string) {.noreturn.} =
-  let e = newException(Refused, text)
-  e.code = ord(why)
-  raise e
+  ## Ends the program with the answer that is none. It does not raise: Nim loses what a
+  ## proc has put into its result before a raise.
+  say(%*{"form": Form, "error": text})
+  quit(ord(why))
 
 # The input -------------------------------------------------------------------------------
 
@@ -437,22 +438,10 @@ proc answer(): JsonNode =
   else:
     refuse(WrongCall, "the one argument is contracts, read, lines or add")
 
-proc main(): int =
-  var its: JsonNode
-  try:
-    its = answer()
-  except Refused as e:
-    result = e.code
-    its = %*{"form": Form, "error": e.msg}
-  stdout.write($its & "\n")
-  stdout.flushFile()
-
 when isMainModule:
-  let code =
-    try:
-      main()
-    except Exception as e:
-      # Its message can have a part of the input.
-      stderr.writeLine("own-rules-reader: " & $e.name)
-      1
-  quit(code)
+  try:
+    say(answer())
+  except Exception as e:
+    # Its message can have a part of the input.
+    stderr.writeLine("own-rules-reader: " & $e.name)
+    quit(1)
