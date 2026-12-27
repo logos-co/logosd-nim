@@ -147,6 +147,18 @@ profile passes as Windows makes it, and so does each file that a program makes i
 caller that makes the folder elsewhere makes it below folders that nobody else can change, and gives it such a list itself:
 `icacls DIR /inheritance:r /grant:r "*SID:(OI)(CI)F"`, where SID is the account's number.
 
+**A profile on a second drive.** Windows formats such a drive so that every signed-in user may change what is made on it, and a
+folder `D:\Users` that somebody made there inherits that. Others could put another folder in the place of the profile, so the file
+is refused, and the message names `D:\Users`. An administrator cures it once, in PowerShell:
+
+1. Look at each profile in it: `icacls D:\Users\NAME`. Its user has to be in the list with `(F)` and without `(I)`, as Windows makes
+   it. In a profile that was copied by hand that is often not so, and step 2 would take it from its user. Give it a list first:
+   `icacls D:\Users\NAME /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "NAME:(OI)(CI)F"`
+2. Close the folder: `icacls D:\Users /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:RX"`
+
+The numbers are SYSTEM, Administrators and Users. Users may then look into `D:\Users`, as into `C:\Users`, and change nothing there.
+The root of the drive needs no change.
+
 **A junction above the folder is refused, also a person's own,** since the owner and the list are asked by the path. The message
 names the junction and the real folder, which a caller can use in its place. Without a file nothing above the folder is looked at:
 somebody whose profile is on another drive by a junction, and who never wrote a rule, starts as before. The other side of that:

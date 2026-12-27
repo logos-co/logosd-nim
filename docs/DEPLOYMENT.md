@@ -67,7 +67,8 @@ CONFORMANCE and `conformance/`.
   drive usually does not: its root gives Authenticated Users or Users *modify*, and every file made below
   inherits it. Put the files on such a drive in a directory of their own, and take the inherited entries
   away once, before anything is in it:
-  `icacls D:\logos /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" SYSTEM:(OI)(CI)F`.
+  `icacls D:\logos /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F" SYSTEM:(OI)(CI)F`. The root of the drive
+  stays as it is (core's G1466). A directory deeper on the drive needs each one above it closed in the same way.
 - **The item table** has one row per §5.4 item, split where one part is supported and another is not.
   *Verdict* says what this deployment does: `Supported` (it makes the choice and implements it), `None`
   (it has no subject for the item), `Not supported` (it offers nothing, and an operation that needs it
