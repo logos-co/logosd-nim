@@ -45,8 +45,8 @@ let
 
   # [DECISIONS G1314] Shared helper for caller-supplied nixpkgs (`mkDaemonWindows`):
   # mirrors `logos-core-nim/nix/core.nix`'s `mkCallerNimEnv` + `winCrossBuildPy` so
-  # `logosd.exe`, `logosctl.exe`, `logos_keyholder.exe`, `logos_remote.exe`, and the
-  # companion DLLs (`lcn_call.dll`, `basecamp_view.dll`, `logos_package_manager.dll`,
+  # `logosd.exe`, `logosctl.exe`, `own-rules-reader.exe`, `logos_keyholder.exe`,
+  # `logos_remote.exe`, and the companion DLLs (`lcn_call.dll`, `basecamp_view.dll`, `logos_package_manager.dll`,
   # `lcn_local_store.dll`) cross-compile onto one UCRT runtime (`api-ms-win-crt-*.dll`,
   # zero `msvcrt.dll`) on any caller-supplied `pkgsCross.ucrt64` / `mingw-ucrt-x86_64`.
   mkCallerNimEnv =
@@ -147,7 +147,7 @@ let
   '';
 
   # [DECISIONS G1314; Phase 6 WS6-2/WS6-4] UCRT Windows cross-build of `logosd.exe`,
-  # `logosctl.exe`, `logos-module-host.exe`, `logos_keyholder.exe`, `logos_remote.exe`,
+  # `logosctl.exe`, `own-rules-reader.exe`, `logos-module-host.exe`, `logos_keyholder.exe`, `logos_remote.exe`,
   # and all companion DLLs (`lcn_call.dll`, `basecamp_view.dll`,
   # `logos_package_manager.dll`, `lcn_local_store.dll` + metadata) in one tree matching
   # `compose.nim`'s `../libexec/logos-core` and `../lib/logos-core` layout.
@@ -327,6 +327,12 @@ let
         extraFlags = "-d:lcnVersion=${daemonVersion}";
         entry = "${tree.src}/logosctl.nim";
       };
+
+      ownRulesReaderWin = mkWinExe {
+        pname = "own-rules-reader-win";
+        exeName = "own-rules-reader.exe";
+        entry = "${tree.src}/own_rules_reader.nim";
+      };
     in
     assert lib.assertMsg isWindows "mkDaemonWindows requires a Windows cross pkgs (e.g. pkgsCross.ucrt64)";
     nimDerivation {
@@ -357,6 +363,7 @@ let
       installPhase = ''
         install -Dm755 build/bin/logosd.exe $out/bin/logosd.exe
         install -Dm755 ${logosctlWin}/bin/logosctl.exe $out/bin/logosctl.exe
+        install -Dm755 ${ownRulesReaderWin}/bin/own-rules-reader.exe $out/bin/own-rules-reader.exe
         install -Dm755 ${logosModuleHostWin}/bin/logos-module-host.exe $out/libexec/logos-core/logos-module-host.exe
         install -Dm755 ${logosKeyholderWin}/bin/logos_keyholder.exe $out/libexec/logos-core/logos_keyholder.exe
         install -Dm755 ${logosRemoteWin}/bin/logos_remote.exe $out/libexec/logos-core/logos_remote.exe
@@ -623,6 +630,23 @@ let
         meta.mainProgram = "logosctl";
       };
 
+      # The reader of a person's own rules, for a caller that is not written in Nim (G1429;
+      # docs/OWN-RULES-READER.md). It starts nothing, so it needs no program beside it.
+      ownRulesReader = nimDerivation {
+        pname = "own-rules-reader";
+        version = daemonVersion;
+        src = tree.nimSources;
+        buildPhase = ''
+          runHook preBuild
+          nim c --mm:orc -d:release -o:build/bin/own-rules-reader ${tree.src}/own_rules_reader.nim
+          runHook postBuild
+        '';
+        installPhase = ''
+          install -Dm755 build/bin/own-rules-reader $out/bin/own-rules-reader
+        '';
+        meta.mainProgram = "own-rules-reader";
+      };
+
       # The packaged daemon and shell, run (step 4b-6 plan §4.6): init, start, status,
       # module ls, stop; the same through `logosctl daemon start` (G560); then test_hooks
       # with the switch on, which this logosd refuses.
@@ -847,6 +871,7 @@ let
             bins=(
               "bin/logosd.exe"
               "bin/logosctl.exe"
+              "bin/own-rules-reader.exe"
               "libexec/logos-core/logos-module-host.exe"
               "libexec/logos-core/logos_keyholder.exe"
               "libexec/logos-core/logos_remote.exe"
@@ -928,6 +953,7 @@ let
       # repository needs only the SDK and the daemon as inputs.
       nativePackages = {
         logos-keyholder = logosKeyholder;
+        own-rules-reader = ownRulesReader;
         basecamp_view = basecampViewLib;
         inherit logosd logosctl;
         inherit (corePackages) logos-module-host;

@@ -13,7 +13,7 @@ Depends on `logos-sdk-nim` and `logos-core-nim`.
 
 ```bash
 nix flake check
-nix build .#logosd .#logosctl .#logos-keyholder
+nix build .#logosd .#logosctl .#logos-keyholder .#own-rules-reader
 ```
 
 ### With Nimble
@@ -47,5 +47,6 @@ nimble --useSystemNim regen
 - [docs/TUTORIAL.md](docs/TUTORIAL.md) — quickstart for `logosd` and `logosctl`, building example modules in Rust, Nim, C++, and Plain C with Nix, and a tour of `logosctl` capabilities.
 - [docs/RUN-A-NODE.md](docs/RUN-A-NODE.md) — building and running a Storage + Delivery + RLN + Blockchain node with Nix, `logosd`, and `logosctl`.
 - [docs/DAEMON.md](docs/DAEMON.md) — `logosd` and `logosctl` architecture, configuration, live administration (`policy`, `grant`, `audit`, `remote`, `trust`, `group`, `orchestration`, `daemon`, inline `config stage` / `permissions set`), standalone configuration builders (`schema`, `daemon config init|merge|diff|set-runtime|add-module|remove-module|add-group|remove-group|module-config`, `policy --file`, `permissions encode`, `remote trust build-record`, `--build-only`), and startup-only settings.
+- [docs/OWN-RULES-READER.md](docs/OWN-RULES-READER.md) — `own-rules-reader`, which reads a person's own rules for a Runtime from a file, for a program that starts `logosd`.
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — BCP §5.4 deployment profile.
 - [docs/SPEC-STATUS.md](docs/SPEC-STATUS.md) — spec revision, provisional `D32` overlay status, and daemon conformance claims.

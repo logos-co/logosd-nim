@@ -9,6 +9,7 @@ scanned = [
   "basecamp_view.nim",
   "lcn_local_store.nim",
   "logos_keyholder.nim",
+  "own_rules_reader.nim",
   "tests",
   "tools",
 ]
@@ -79,5 +80,6 @@ daemon_cli = [
   "basecamp_view.nim",
   "lcn_local_store.nim",
   "logos_keyholder.nim",
+  "own_rules_reader.nim",
 ]
 daemon_tests = ["tests/"]

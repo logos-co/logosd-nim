@@ -69,6 +69,7 @@
             "basecamp_view.nim"
             "lcn_local_store.nim"
             "logos_keyholder.nim"
+            "own_rules_reader.nim"
           ];
           tests = "tests";
           tools = "tools";

@@ -3789,6 +3789,9 @@ The session owner administers `logosd` either **online** over the owner-only `lo
 
 ### Standalone & Offline Configuration Builders (`Track B`)
 
+A program that starts logosd can keep a person's own rules as such commands in a file, one in each line, and set them
+anew at each start. [OWN-RULES-READER.md](OWN-RULES-READER.md) has the program that reads that file for it (G1429).
+
 A command writes exactly what was typed, or refuses (DECISIONS G1382 to G1392):
 
 - **Options.** Each command, and each kind of rule and of scope, reads its own options

@@ -23,7 +23,7 @@ when defined(posix):
 elif defined(windows):
   import ../../logos_daemon/winutil
 
-var builtD, builtCtl, linkedCtl, builtHolder, builtHookedHolder: string
+var builtD, builtCtl, linkedCtl, builtHolder, builtHookedHolder, builtReader: string
 
 proc logosdProgram*(): string =
   if builtD.len > 0:
@@ -89,6 +89,17 @@ proc logosctlProgram*(): string =
     if givenLogosctl().len == 0:
       linkedCtl = linkLogosd(linkedCtl)
   linkedCtl
+
+proc ownRulesReaderProgram*(): string =
+  ## [G1429] `own-rules-reader`, no hooks. `LCN_OWN_RULES_READER` may name a built one.
+  if builtReader.len == 0:
+    let given = getEnv("LCN_OWN_RULES_READER")
+    builtReader =
+      if given.len > 0 and fileExists(given):
+        absolutePath(given)
+      else:
+        buildChild("own_rules_reader.nim", "own-rules-reader", "own-rules-reader")
+  builtReader
 
 proc keyholderProgram*(): string =
   ## [G410, Tier 5 step 5-7a-1] `logos_keyholder`, a program logosd starts:
