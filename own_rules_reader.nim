@@ -439,6 +439,7 @@ proc answer(): JsonNode =
     refuse(WrongCall, "the one argument is contracts, read, lines or add")
 
 when isMainModule:
+  import logos_core/utf8codepage
   try:
     say(answer())
   except Exception as e:

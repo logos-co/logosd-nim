@@ -3,6 +3,7 @@
 ## it exits 2.
 
 import logos_core/coredumps
+import logos_core/utf8codepage
 
 when defined(windows) and defined(gcc):
   # libgcc inside the program, which then loads Windows' own libraries only: a

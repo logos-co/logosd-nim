@@ -42,6 +42,7 @@ elif defined(windows):
 import std/[os, parseopt]
 import results
 import logos_core/coredumps
+import logos_core/utf8codepage
 import ./logos_daemon/version
 
 proc say(text: string) =

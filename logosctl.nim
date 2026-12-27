@@ -50,6 +50,7 @@
 import std/[algorithm, json, os, sequtils, sets, strutils, sysrand, tables]
 import results
 import logos_core/coredumps
+import logos_core/utf8codepage
 import logos_sdk_common/base/entrymarks
 import ./logos_daemon/version
 

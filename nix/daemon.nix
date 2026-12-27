@@ -895,6 +895,11 @@ let
                 echo "FAIL: $rel does not import UCRT (api-ms-win-crt-*.dll)" >&2
                 exit 1
               fi
+              # [IMPL-DECISION G1464] Each program runs with UTF-8 as its code page.
+              if [ "''${rel%.exe}" != "$rel" ] && ! grep -aq '<activeCodePage .*>UTF-8</activeCodePage>' "$f"; then
+                echo "FAIL: $rel has no manifest with the code page" >&2
+                exit 1
+              fi
             done
 
             # Verify module DLL exports (consumer-only vs provider modules)
