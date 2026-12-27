@@ -26,6 +26,8 @@ when defined(posix):
   import std/posix
 elif defined(windows):
   from std/winlean import closeHandle
+  from logos_core/transport/io/sock import
+    winCheckAncestors, winCheckPrivateDir, winCheckVolume
   import ./winutil
 import results
 import logos_sdk_common/base/hex
@@ -1571,19 +1573,49 @@ elif defined(windows):
     ## not this account, SYSTEM, Administrators or TrustedInstaller.
     let dir = path.parentDir
     if dir.len < 3 or dir[0] notin Letters or dir[1] != ':' or dir[2] notin {'\\', '/'}:
-      return err(path & " has to be on a drive of this computer, as in C:\\Users")
+      return err(path & " has to begin with a drive, as in C:\\Users")
     winCheckNoReparseDir(dir).isOkOr:
       return err(error & ". It has to be a directory of yours")
     if not winOwnerTrusted(dir):
       return err(dir & " belongs to another user. It has to be yours")
-    ensurePrivateDir(dir).isOkOr:
-      var why = error
-      why.removePrefix(dir & " ")
+    var why: array[512, char]
+    if winCheckPrivateDir(cstring(dir), addr why[0], cint(why.len)) < 0:
       let sid = ?winSelfSid()
       return err(
         dir & " can be read or changed by others, and with it " & path.extractFilename &
-          " (" & why & "). Run: icacls \"" & dir & "\" /reset and after it: icacls \"" &
-          dir & "\" /inheritance:r /grant:r \"*" & sid & ":(OI)(CI)F\""
+          " (" & $cast[cstring](addr why[0]) & "). Run: icacls \"" & dir &
+          "\" /reset and after it: icacls \"" & dir & "\" /inheritance:r /grant:r \"*" &
+          sid & ":(OI)(CI)F\""
+      )
+    ok()
+
+  proc checkAbove(path: string): Result[void, string] =
+    ## [IMPL] Nobody else can change where the path leads, whatever list the directory
+    ## itself has: the owner and the list are asked by the path, and they have to be
+    ## those of the file that is read. Asked where there is a file to read or to write,
+    ## so a person without one starts also below a junction of their own.
+    let dir = path.parentDir
+    var why: array[512, char]
+    if winCheckVolume(cstring(dir), addr why[0], cint(why.len)) < 0:
+      return err(
+        dir & " has to be on a drive of this computer that keeps rights, as NTFS does (" &
+          $cast[cstring](addr why[0]) & ")"
+      )
+    if winCheckAncestors(cstring(dir), 1'i32, addr why[0], cint(why.len)) < 0:
+      let link = winLinkAbove(dir)
+      if link.isSome:
+        let real = winFinalPath(dir).valueOr:
+          return
+            err(dir & " lies below " & link.get & ", a junction or a symbolic link")
+        return err(
+          dir & " lies below " & link.get & ", a junction or a symbolic link, which can " &
+            "be turned to another folder. Use the real folder in its place: " & real
+        )
+      return err(
+        "a folder above " & dir & " can be changed by others, and with it " &
+          path.extractFilename & " (" & $cast[cstring](addr why[0]) &
+          "). It has to lie below folders that nobody else can change, as those of " &
+          "your profile are"
       )
     ok()
 
@@ -1605,15 +1637,19 @@ elif defined(windows):
   proc readOwn*(path, here: string): Result[Opt[string], string] =
     ## The file's text; none when there is no file.
     ?checkPlace(path)
-    if not winEntryExists(path):
+    let there = winEntry(path).valueOr:
+      return err(path & " cannot be looked at: Windows error " & $error)
+    if not there:
       return ok(Opt.none(string))
+    ?checkAbove(path)
     let h = winOpenRegularNoReparse(path).valueOr:
       if winHeldOpen(path):
         return err(path & " is open in another program: close it there")
       return err(error & ". It has to be a regular file of yours")
     defer:
       discard closeHandle(h)
-    # Nobody can replace the file while it is open here, so the path is still this one.
+    # Nobody can replace the file while it is open here, nor a folder above it, so the
+    # path is still this one.
     ?checkRights(path, here)
     var text = ""
     var buf = newString(65_536)
@@ -1631,6 +1667,7 @@ elif defined(windows):
   proc writeOwn*(path, text: string): Result[void, string] =
     ## A new file, renamed over the old one. It has the rights that its directory gives.
     ?checkPlace(path)
+    ?checkAbove(path)
     writeAtomic(
       path.parentDir, path.extractFilename, text.toOpenArrayByte(0, text.high)
     ).isOkOr:

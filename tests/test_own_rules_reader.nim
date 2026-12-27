@@ -427,11 +427,20 @@ suite "own-rules-reader (G1429; docs/OWN-RULES-READER.md)":
     let other = p.dir / "other"
     p.write(Good)
     moveFile(p.file, other)
-    createSymlink(other, p.file)
-    let link = p.read()
-    check link.code == 3
-    check "a regular file of yours" in link.its{"error"}.getStr
-    removeFile(p.file)
+    # On Windows a link takes a privilege, or the developer mode.
+    let linked =
+      try:
+        createSymlink(other, p.file)
+        true
+      except OSError as e:
+        want(defined(windows), "no link: " & e.msg)
+        echo "no right to make a link, so no file that is one: ", e.msg.strip
+        false
+    if linked:
+      let link = p.read()
+      check link.code == 3
+      check "a regular file of yours" in link.its{"error"}.getStr
+      removeFile(p.file)
     createDir(p.file)
     check p.read().code == 3
     removeDir(p.file)
@@ -645,6 +654,7 @@ suite "own-rules-reader (G1429; docs/OWN-RULES-READER.md)":
         shared.close()
       ran("icacls \"" & shared.dir & "\" /grant *S-1-1-0:(OI)(CI)R")
       shared.write(Good)
+      discard shared.refused("with it own-changes") # to read there is enough
       removeFile(p.file)
       moveFile(shared.file, p.file)
       let said = p.refused("can be read or changed by others")
@@ -697,6 +707,61 @@ suite "own-rules-reader (G1429; docs/OWN-RULES-READER.md)":
         ran("ren \"" & copied & "\" own-changes")
         check p.reads
 
+    test "Windows: a folder above that can be turned or changed: refused where there is a file to read or to write":
+      let around = open()
+      defer:
+        around.close()
+      let real = around.dir / "real"
+      createDir(real)
+      let p = Place(dir: real / "sub", file: real / "sub" / "own-changes")
+      createDir(p.dir)
+      winProtectPath(p.dir, isDir = true).expect("a private folder")
+      let joined = around.dir / "joined"
+      ran("mklink /J \"" & joined & "\" \"" & real & "\"")
+      let through = Place(dir: joined / "sub", file: joined / "sub" / "own-changes")
+
+      proc added(at: Place, digest: JsonNode): Answer =
+        ask(
+          "add",
+          about(
+            {
+              "file": %at.file,
+              "head": newJArray(),
+              "digest": digest,
+              "add": %*[{"comment": ["taken over by x"], "lines": [Deny]}],
+            }
+          ),
+        )
+
+      # Without a file it goes on, below the junction too. Nothing is written there.
+      let (code, its) = through.read()
+      want(code == 0 and its{"digest"}.kind == JNull, $its)
+      let adding = through.added(newJNull())
+      want(adding.code == 3 and joined in adding.its{"error"}.getStr, $adding.its)
+      check not fileExists(p.file)
+
+      p.write(Good)
+      check p.reads
+      let said = through.refused(joined & ", a junction or a symbolic link")
+      # The real folder that the message names is taken.
+      let named = said.split("in its place: ")[1]
+      check named.endsWith("real\\sub")
+      check Place(dir: named, file: named / "own-changes").reads
+      check through.added(%GoodDigest).code == 3
+      check readFile(p.file) == Good
+      ran("rmdir \"" & joined & "\"") # `removeDir` would empty the folder behind it
+
+      # A folder above that others may change: the same, and no command for it.
+      ran("icacls \"" & real & "\" /grant *S-1-1-0:M")
+      let above = p.refused("a folder above " & p.dir & " can be changed by others")
+      check "icacls" notin above
+      removeFile(p.file)
+      check p.read().code == 0
+      check p.added(newJNull()).code == 3
+      ran("icacls \"" & real & "\" /remove *S-1-1-0")
+      p.write(Good)
+      check p.reads
+
     test "Windows: a folder that is a junction, and a file that another program holds":
       let p = open()
       let around = open()
@@ -708,7 +773,7 @@ suite "own-rules-reader (G1429; docs/OWN-RULES-READER.md)":
       ran("mklink /J \"" & joined & "\" \"" & p.dir & "\"")
       discard Place(dir: joined, file: joined / "own-changes").refused("reparse point")
       for no in [r"\\localhost\c$\own-changes", r"\\?\" & p.file]:
-        discard Place(file: no).refused("has to be on a drive of this computer")
+        discard Place(file: no).refused("has to begin with a drive")
       ran("rmdir \"" & joined & "\"") # `removeDir` would empty the folder behind it
       check p.reads
 

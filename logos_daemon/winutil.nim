@@ -359,6 +359,25 @@ when defined(windows):
       return false
     getFileAttributesW(newWideCString(path)) != WIN_INVALID_FILE_ATTRIBUTES
 
+  proc winEntry*(path: string): Result[bool, uint32] =
+    ## [G1429] Whether `path` is there; the error where Windows says neither.
+    let wpath = newWideCString(path)
+    if getFileAttributesW(wpath) != WIN_INVALID_FILE_ATTRIBUTES:
+      return ok(true)
+    let e = uint32(getLastError())
+    if e == WIN_ERROR_FILE_NOT_FOUND:
+      ok(false)
+    else:
+      err(e)
+
+  proc winLinkAbove*(dir: string): Opt[string] =
+    ## [G1429] The first junction or symbolic link above `dir`, from the drive down.
+    for up in dir.parentDirs(fromRoot = true, inclusive = false):
+      let attrs = getFileAttributesW(newWideCString(up))
+      if attrs != WIN_INVALID_FILE_ATTRIBUTES and
+          (attrs and WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0:
+        return Opt.some(up.normalizePathEnd)
+
   proc winClearReadOnly(path: string, attrs: int32) =
     if (attrs and WIN_FILE_ATTRIBUTE_READONLY) != 0:
       discard setFileAttributesW(

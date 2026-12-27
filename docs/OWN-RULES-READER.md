@@ -137,13 +137,19 @@ with the command that cures it in `error`. The reader itself changes no rights.
 
 | | Linux and macOS | Windows |
 |---|---|---|
-| the folder | no link, this account's, nobody else writes to it | on a drive of this computer; no link or junction, nor above it; this account's; nobody else has a right on it or on what is made in it |
+| the folder | no link, this account's, nobody else writes to it | no link or junction; this account's; nobody else has a right on it or on what is made in it |
+| above the folder, where there is a file to read or to write | not looked at | a drive of this computer that keeps rights, as NTFS does; no link or junction; no folder that anybody else can change |
 | the file | regular, no link, this account's, rights 0600 | regular, no link, this account's, no right for anybody else, not even to read |
 
 **On Windows "anybody else" is whoever is not this account, SYSTEM, Administrators or TrustedInstaller.** A folder below the user's
 profile passes as Windows makes it, and so does each file that a program makes in it: a person needs no command. A
-caller that makes the folder elsewhere gives it such a list itself: `icacls DIR /inheritance:r /grant:r "*SID:(OI)(CI)F"`, where SID is the
-account's number.
+caller that makes the folder elsewhere makes it below folders that nobody else can change, and gives it such a list itself:
+`icacls DIR /inheritance:r /grant:r "*SID:(OI)(CI)F"`, where SID is the account's number.
+
+**A junction above the folder is refused, also a person's own,** since the owner and the list are asked by the path. The message
+names the junction and the real folder, which a caller can use in its place. Without a file nothing above the folder is looked at:
+somebody whose profile is on another drive by a junction, and who never wrote a rule, starts as before. The other side of that:
+whoever can change a folder above can also make the file vanish, and `read` then answers as without one.
 
 A file keeps its list when it is moved, so one that comes from a shared folder is refused. The message says to look at
 what it says, and then to run `icacls FILE /reset`, which gives it the folder's list.
