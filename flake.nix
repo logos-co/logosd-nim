@@ -103,7 +103,8 @@
       # A check of 25 minutes or more heads its shard on Linux, so it starts with the job, as in
       # core's flake. The counts are .github/workflows/ci.yml's, and each job there compares them.
       # [IMPL] A shard is planned a third below its job's limit: at 80 minutes of 120 at the most,
-      # and a sanitizer's at 160 of 240. The weights (nix/ci-weights.json) are run 51734671500's
+      # and a sanitizer's at 160 of 240. (orc-spec has 150 for the one check that `weights` names.)
+      # The weights (nix/ci-weights.json) are run 51734671500's
       # (2857cba), measured by the SDK's tools/ci_weights.py; that run was itself still cut by run
       # 47365409037's, which had none for ten later suites. Each system has its own counts: the
       # same check takes longer on x86_64, and aarch64 has no -msan check for a suite in
@@ -149,8 +150,24 @@
             }
             .${system}.${group} or 1;
           headMinutes = if isLinux then 25 else null;
+          # [IMPL] daemon-windows-ucrt needs a gcc for Windows, which this CI builds each time: five
+          # builds one after the other, and the tool that measures the weights does not count them
+          # as this check's. In both attempts of run 52001245379 (2492110) they were in a shard's
+          # tail: the first gcc took 51 and 54 minutes, then they waited about 25 for a build slot,
+          # and the second gcc was cut off after 28 and 26. So this is an estimate: 51, 7 for the C
+          # library, 62 for the second gcc (1.2 times the first on another machine) and 20 for our
+          # programs. The check heads its shard by it and has little beside it.
           weights =
-            if builtins.pathExists ./nix/ci-weights.json then lib.importJSON ./nix/ci-weights.json else { };
+            let
+              measured =
+                if builtins.pathExists ./nix/ci-weights.json then lib.importJSON ./nix/ci-weights.json else { };
+            in
+            measured
+            // {
+              minutes = (measured.minutes or { }) // {
+                daemon-windows-ucrt = 140.0;
+              };
+            };
         }
       );
 
