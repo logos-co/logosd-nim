@@ -3158,7 +3158,7 @@ proc stopGroup(
   ##    members, invokes `runtimeForceStopHostGroup` (`D2-C2`), and awaits
   ##    confirmed OS process-group exit (`hostAlive == false`).
   ## 6. [G1474] With `start_again`: starts `bootstrap_member`, as `module start` does,
-  ##    once the host has ended and no member of the group is left. A group in which there
+  ##    once the host has ended and it is no member of the group any more. A group in which there
   ##    is nothing to start is refused before anything is stopped, and so is a caller that
   ##    may not ask for the start, where the member is loaded or ready. Any other refusal
   ##    shows at the start alone. These two calls, unlike those of `D2-C3`, end when logosd
