@@ -3717,6 +3717,17 @@ and `recovery` policy (`G1245`).
   - `logosctl group remove <group> <module> [--signer <hex>] [--stop-removed]` allows live revocation
     (triggering Rule 8 `authority-revoked` enforcement stops on live removed members) and optionally
     clears retained intent with `stop_module`.
+  - **Without a restart of the group (`G1478`; core's `G1477`):** a module that is admitted while the group's
+    Module Host runs joins that host when it is started; the members go on. Capability Authority is asked about
+    each of them again first. One that it now denies stops with `authority-revoked`. While a member is stopping, or
+    while it gives no answer about one, the module's start is refused as `NOT_READY` and can be repeated.
+  - `restart_required` in the answers of `admit-group-member`, `group-set-controls` and `group-create` says that the
+    running host takes no newly admitted module until it has ended: a member that runs no more cannot leave it, or the
+    group was deleted and made again with another `program` while the host was still ending. `logosctl group stop` ends the
+    host. Until then the start of such a module is refused with "running Module Host for host group … predates the
+    group's current definition". The refused start stays requested: once the host is gone, `lcn_orchestrator` may
+    start the module by itself. `logosctl module stop` takes the request back. Before `G1478` the field said only that a
+    host was running.
 - **Coordinated stop (`G1244`, `D2-C3`):** `logosctl group stop <group> [--deadline-ms <ms>] [--force] [--start-again]`
   quiesces group recovery, stops non-bootstrap members first and `bootstrap_member` last (running
   preparations and `undoPreparation` on non-forced refusal, with `cancelAtClose = false` once drain

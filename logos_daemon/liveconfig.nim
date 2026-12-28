@@ -1386,7 +1386,13 @@ proc groupCreate*(
       undo.restoreConfig(mgr, prevBytes)
       return err(undo.after(error))
   mgr.groupMgr.updateGroupConfigs(prepared.config.hostGroups, groupDoc)
-  ok(GroupMutateInfo(group: g.name, runtimeGroupRevision: rev, restartRequired: false))
+  ok(
+    GroupMutateInfo(
+      group: g.name,
+      runtimeGroupRevision: rev,
+      restartRequired: runtimeHostGroupStatus(mgr.rt, g.name).needsRestart,
+    )
+  )
 
 proc groupDelete*(
     mgr: LiveConfigManager, groupName: string
@@ -1542,15 +1548,15 @@ proc groupSetControls*(
   defer:
     mgr.groupMgr.unlockGroup()
   let def = buildMergedHostGroupDef(cfg.get, groupDoc)
-  let stBefore = runtimeHostGroupStatus(mgr.rt, groupName)
-  let hostAlive = stBefore.isOk and stBefore.get.hostAlive
   ?mgr.persistConfigAtomic(nextBytes)
   let rev = runtimeUpdateHostGroup(mgr.rt, def).valueOr:
     return err(mgr.refusedChange(prevBytes, (error.code, error.message)))
   mgr.groupMgr.updateGroupConfigs(prepared.config.hostGroups, groupDoc)
   ok(
     GroupMutateInfo(
-      group: groupName, runtimeGroupRevision: rev, restartRequired: hostAlive
+      group: groupName,
+      runtimeGroupRevision: rev,
+      restartRequired: runtimeHostGroupStatus(mgr.rt, groupName).needsRestart,
     )
   )
 

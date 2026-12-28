@@ -9,7 +9,8 @@
 ##   `host_program` + cross-signer refusal, D2-C5 #2 `held-packages`, D2-C5 #3
 ##   `clear-module-install`/`clear-package-pin` guard, D2-C5 #4 live-instance
 ##   refusal, and `logosctl group` CLI text + `--json`
-## - GRP-04: live `restart_required: true`, atomic rollback on injected
+## - GRP-04: a module admitted while the group's host runs joins it, and
+##   `restart_required` says when it cannot (G1478); atomic rollback on injected
 ##   `runtimeUpdateHostGroup` failure, live `remove-group-member --stop-removed`
 ##   (Rule 8 `authority-revoked`), and `logosctl group remove --offline`
 ## - GRP-05 (D2-C3): `stop-group` graceful non-bootstrap-first /
@@ -37,6 +38,8 @@ when defined(posix) or defined(windows):
   import std/[atomics, tables]
   import logos_sdk_common/contracts/rc_types
   import logos_core/runtime/host
+  when defined(lcnTestHooks):
+    from logos_core/runtime/engine import forceReleaseForTests
   import ../logos_daemon/grouprecovery {.all.}
   import
     ../logos_daemon/[
@@ -781,7 +784,7 @@ when defined(posix) or defined(windows):
       check pb != 0 and "host_program" in prb
       c3.stop(d3)
 
-    test "GRP-04: live restart_required, live remove-group-member (Rule 8 authority-revoked + stop_removed), and offline remove":
+    test "GRP-04 [IMPL-DECISION G1478]: a module admitted while the host runs joins it, restart_required when it cannot, live remove-group-member (Rule 8 authority-revoked + stop_removed), and offline remove":
       let c = newCase()
       let bootMod =
         hostedEntry("grp_boot", "beacon_module", probeLib, beaconRoot, "grp_boot")
@@ -794,7 +797,10 @@ when defined(posix) or defined(windows):
             allowRuntimeAdmission = true,
           )
         ],
-        extraModules = @[bootMod],
+        extraModules = @[
+          bootMod,
+          hostedEntry("grp_work", "beacon_module", probeLib, beaconRoot, "grp_work"),
+        ],
       )
       check c.initWith(cfg).code == 0
       c.stock(grpCatalog, grpObjects)
@@ -825,42 +831,61 @@ when defined(posix) or defined(windows):
       checkpoint rmi4
       check mi4 == 0
 
-      # Admit meter_module while host is alive -> `restart_required: true`!
-      let (ad1, ad1J, ad1Raw) = c.ctlJson(
-        "group",
-        "admit",
-        "live_grp",
-        "meter_module",
-        "--signer",
-        hexOf(orgPub1),
-        "--instance",
-        meterInst,
-      )
-      checkpoint ad1Raw
-      check ad1 == 0
-      check ad1J{"result"}{"restart_required"}.getBool
-
-      # Start meter_module BEFORE restarting live_grp -> refused with NOT_READY (Rule 7)!
       let (p4, _, rp4) = c.ctlJson(
         "permissions", "set", meterInst, "--permission", "logos-core-nim.host-ambient"
       )
       checkpoint rp4
       check p4 == 0
-      let (staleStart, _, staleRaw) =
-        c.ctlJson("module", "start", "meter_module", "--instance", meterInst)
-      checkpoint staleRaw
-      check staleStart != 0 and "predates" in staleRaw
 
-      # Restart group via `stop-group`, then start both into the updated group revision
+      proc hostPid(): int =
+        c.waitGroupAlive("live_grp", true){"host_pid"}.getInt
+
+      proc admit(module, instance: string): JsonNode =
+        let (code, j, raw) = c.ctlJson(
+          "group",
+          "admit",
+          "live_grp",
+          module,
+          "--signer",
+          hexOf(orgPub1),
+          "--instance",
+          instance,
+        )
+        checkpoint raw
+        check code == 0
+        j{"result"}
+
+      proc start(module, instance: string): tuple[code: int, raw: string] =
+        let (code, _, raw) =
+          c.ctlJson("module", "start", module, "--instance", instance)
+        checkpoint raw
+        (code, raw)
+
+      # A module that is let in while the group's host runs joins that host.
+      let first = hostPid()
+      let one = admit("meter_module", meterInst)
+      check not one{"already_admitted"}.getBool and
+        not one{"restart_required"}.getBool(true)
+      let same = admit("meter_module", meterInst)
+      check same{"already_admitted"}.getBool and
+        not same{"restart_required"}.getBool(true)
+      check start("meter_module", meterInst).code == 0
+      check c.waitState(meterInst, "ready")
+      check hostPid() == first and c.stateOf("grp_boot") == "ready"
+
+      # The controls that logosd allows are those that every host has.
+      let (gc, gj, graw) =
+        c.ctlJson("group", "set-controls", "live_grp", "--host-ambient")
+      checkpoint graw
+      check gc == 0 and not gj{"result"}{"restart_required"}.getBool(true)
+
+      # A new host takes both.
       check c.ctlJson("group", "stop", "live_grp")[0] == 0
       check c.waitState("grp_boot", "unloaded")
-      check c.ctlJson("module", "start", "beacon_module", "--instance", "grp_boot")[0] ==
-        0
+      check pidGone(first)
+      check start("beacon_module", "grp_boot").code == 0
       check c.waitState("grp_boot", "ready")
-      let (sm4, _, rsm4) =
-        c.ctlJson("module", "start", "meter_module", "--instance", meterInst)
-      checkpoint rsm4
-      check sm4 == 0
+      check start("meter_module", meterInst).code == 0
       check c.waitState(meterInst, "ready")
 
       # Live remove with `--stop-removed` -> Rule 8 revokes membership + stops instance cleanly
@@ -882,16 +907,9 @@ when defined(posix) or defined(windows):
       check c.ctlJson(
         "module", "configure-install", "watch_module", "--host-program", "plain"
       )[0] == 0
-      check c.ctlJson(
-        "group",
-        "admit",
-        "live_grp",
-        "watch_module",
-        "--signer",
-        hexOf(orgPub1),
-        "--instance",
-        watchInst,
-      )[0] == 0
+      let two = admit("watch_module", watchInst)
+      check not two{"already_admitted"}.getBool and
+        not two{"restart_required"}.getBool(true)
       check c.ctlJson("group", "stop", "live_grp")[0] == 0
       check c.waitState("grp_boot", "unloaded")
       c.stop(d)
@@ -937,6 +955,75 @@ when defined(posix) or defined(windows):
         let afterRb = readHostGroupsStore(c.s).expect("store reads after rollback")
         check afterRb.admissions.len == 0
         check afterRb.revision == revBeforeRollback
+
+        # A member that runs no more and cannot leave its host (its release waits for the
+        # others): the host takes nobody new until it has ended.
+        for name in ["grp_boot", "grp_work"]:
+          check start("beacon_module", name).code == 0
+          check c.waitState(name, "ready")
+        let held = hostPid()
+        check engineOf(ad.rt).forceReleaseForTests("grp_work").isOk
+        let heldBy = getMonoTime() + initDuration(milliseconds = ReadyMs)
+        while getMonoTime() < heldBy and
+            not runtimeHostGroupStatus(ad.rt, "live_grp").get.members.anyIt(
+              it.pendingForce
+            )
+        :
+          sleep(20)
+        let three = admit("meter_module", meterInst)
+        check not three{"already_admitted"}.getBool and three{"restart_required"}.getBool
+        let refused = start("meter_module", meterInst)
+        check refused.code != 0 and
+          "predates the group's current definition" in refused.raw and
+          "grp_work cannot leave it" in refused.raw
+        check hostPid() == held and c.stateOf("grp_boot") == "ready"
+        check c.ctlJson("group", "stop", "live_grp")[0] == 0
+        check pidGone(held)
+        let again = admit("meter_module", meterInst)
+        check again{"already_admitted"}.getBool and
+          not again{"restart_required"}.getBool(true)
+        check start("beacon_module", "grp_boot").code == 0
+        check start("meter_module", meterInst).code == 0
+        check c.waitState(meterInst, "ready")
+
+        # The group deleted, and made again for another program while its host still ends:
+        # `grp_boot` hangs at its end. The module is stopped first, since the Runtime
+        # would go on with a requested one outside the group.
+        check c.ctlJson("module", "stop", "meter_module", "--instance", meterInst)[0] ==
+          0
+        check c.waitState(meterInst, "unloaded")
+        createDir(c.probeStateDir("grp_boot"))
+        writeFile(c.probeStateDir("grp_boot") / "hang_destroy", "1\n")
+        let old = hostPid()
+        check c.ctlJson("group", "delete", "live_grp")[0] == 0
+        let (rp, _, rpRaw) = c.ctlJson(
+          "module", "configure-install", "meter_module", "--host-program", "other"
+        )
+        checkpoint rpRaw
+        check rp == 0
+        let (mk, mkJ, mkRaw) = c.ctlJson(
+          "group",
+          "create",
+          "live_grp",
+          "--member",
+          "watch_module:" & hexOf(orgPub1),
+          "--program",
+          "other",
+          "--allow-runtime-admission",
+        )
+        checkpoint mkRaw
+        check mk == 0 and mkJ{"result"}{"restart_required"}.getBool
+        check admit("meter_module", meterInst){"restart_required"}.getBool
+        let other = start("meter_module", meterInst)
+        check other.code != 0 and "predates the group's current definition" in other.raw
+        check pidGone(old)
+        # A refused start stays requested, so the Runtime starts the module by itself now.
+        check c.waitState(meterInst, "ready")
+        check hostPid() != old
+        check c.ctlJson("module", "stop", "meter_module", "--instance", meterInst)[0] ==
+          0
+        check c.waitState(meterInst, "unloaded")
+        check not admit("meter_module", meterInst){"restart_required"}.getBool(true)
 
     test "GRP-05 [D2-C3]: stop-group stops non-bootstrap before bootstrap_member, and --force terminates hung destroy cleanly to unloaded with OS reap":
       let c = newCase()

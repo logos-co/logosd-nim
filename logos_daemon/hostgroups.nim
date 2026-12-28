@@ -23,7 +23,8 @@ import logos_core/durable
 import logos_core/package/manifest
 import logos_core/pm/[installed, store]
 from logos_core/permissions import PermissionSetting
-from logos_core/runtime/plumbing import InstanceHandoffInfo
+from logos_core/runtime/plumbing import
+  EngineError, HostGroupLiveStatus, InstanceHandoffInfo
 from logos_core/runtime/records import checkPackagePin, PackagePin
 import logos_core/runtime/host
 import ./[config, host_groups_types, session]
@@ -840,6 +841,12 @@ proc buildMergedHostGroupDef*(
       def.members.add(hm)
   def.allowSoloFallback = cfg.allowSoloFallback
   def
+
+func needsRestart*(status: Result[HostGroupLiveStatus, EngineError]): bool =
+  ## [IMPL-DECISION G1478] `restart_required`: the group's running host takes no newly
+  ## admitted module, so it has to end first. Any other host takes one at its start (core,
+  ## G1477), and without a host there is nothing to restart.
+  status.isOk and status.get.needsNewHost
 
 proc isManagedGroupInstance*(
     mgr: HostGroupManager, runtimeId, module, instance: string

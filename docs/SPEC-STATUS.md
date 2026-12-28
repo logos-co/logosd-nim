@@ -25,6 +25,7 @@ Under the provisional `D32` overlay (`G1249`, `D2-C6`), `logosd-nim` claims:
 - **`G1247`**: `v0.7.0` relock, `tests/facts/daemon.tsv` `daemon.authority` update (`G569`), `Q-E` Option 1 clean-start notice.
 - **`G1248`**: In-process `logos-core-nim` host-group helpers (`runtimeHostGroupStatus`, `runtimeForceStopHostGroup`, `runtimeSetHostGroupHook`, `setExternalRecoveryPredicate`).
 - **`G1249`**: `BCP-A001` conformance claim in `conformance/claims/BCP.toml`.
+- **`G1478`** (after `D2`): a module admitted while the group's host runs joins it at its start (core's `G1477`, on the overlay's Appendix E). `restart_required` of `admit-group-member`, `group-set-controls` and `group-create` is core's `needsNewHost`.
 
 ## Spec Upgrade `513c8faa` (`D33`, `Owner A1–A4`, `PLAN-C1..PLAN-C5`)
 

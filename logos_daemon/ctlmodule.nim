@@ -2918,7 +2918,7 @@ proc admitGroupMember(
           if og.name == cmd.group:
             let stNow = runtimeHostGroupStatus(rt, cmd.group)
             let defRev = if stNow.isOk: stNow.get.definitionRevision else: 0'u64
-            let restartReq = stNow.isOk and stNow.get.hostAlive
+            let restartReq = stNow.needsRestart
             return ok(
               LcnCtlAdmitGroupMemberResult(
                 group: cmd.group,
@@ -2942,7 +2942,7 @@ proc admitGroupMember(
         if a.group == cmd.group:
           let stNow = runtimeHostGroupStatus(rt, cmd.group)
           let defRev = if stNow.isOk: stNow.get.definitionRevision else: 0'u64
-          let restartReq = stNow.isOk and stNow.get.hostAlive
+          let restartReq = stNow.needsRestart
           return ok(
             LcnCtlAdmitGroupMemberResult(
               group: cmd.group,
@@ -2995,7 +2995,7 @@ proc admitGroupMember(
       return err((updRes.error.code, updRes.error.message))
     groupMgr.refreshSnapshot(curDoc)
     let stNow = runtimeHostGroupStatus(rt, cmd.group)
-    let restartReq = stNow.isOk and stNow.get.hostAlive
+    let restartReq = stNow.needsRestart
     logInfo(
       "host-group: admitted " & cmd.module & " to " & cmd.group & " (store rev " &
         $curDoc.revision & ", runtime rev " & $updRes.get & ", restart_required=" &
