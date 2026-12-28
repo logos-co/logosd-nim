@@ -3729,12 +3729,13 @@ and `recovery` policy (`G1245`).
   `bootstrap_member`; a rule against the request to start it, where the member is loaded or ready (one that is still
   starting is not asked about); and the option itself by an older `logosd`. Any other refusal shows at the start alone,
   when the old host has ended: a rule against the member's execution (`module-execution`) is the likely one. Nothing is
-  started where the host has not ended or a member of it is still being stopped, or where `logosd` was asked to end
-  meanwhile. The answer and the log say whether the member is ready again (`started_again`), and why not (`not_ready`);
-  `logosctl` then ends with 4 and prints the whole answer. The group's recovery waits until the Runtime has answered the
-  start, which it does once the member is ready or has failed, but at most 60 seconds: the end of the old host is no
-  crash, and with a member that failed the recovery goes on as after any other start of it. So a member that is not
-  ready in the answer can still come up.
+  started where the host has not ended, where this member is still being stopped or its cleanup failed, or where
+  `logosd` was asked to end meanwhile. The answer and the log say whether the member is ready again (`started_again`),
+  and why not (`not_ready`); `logosctl` then ends with 4 and prints the whole answer. It has a `result` then, which a
+  refusal does not have. The group's recovery waits until the Runtime has answered the start, which it does once the
+  member is ready or has failed, but at most 60 seconds: the end of the old host is no crash, and with a member that
+  failed the recovery goes on as after any other start of it. So a member that is not ready in the answer can still
+  come up.
 - **Shared-failure recovery (`[AMEND BCP §5.4]`, `G1245`, `G1246`, `D2-C4`):** `logosd` runs a
   single-owner `GroupRecoveryCoordinator` wired to `runtimeSetHostGroupHook` and
   `orchestration.setExternalRecoveryPredicate` (suppressing `lcn_orchestrator` retry on every
@@ -4275,7 +4276,7 @@ data puts it in logosd's log.
 | 0 | done |
 | 1 | usage, a refused value or frame, an offline check or export (§9); `daemon start`: no session, the session held, no usable logosd, or logosd ended with 1 (§13) |
 | 2 | no daemon, busy, or the outcome unknown; `daemon stop --wait`: logosd had not ended when the time was up (§13); `daemon start`: logosd ended otherwise, or did not answer in time and still runs (§13) |
-| 4 | the Runtime Control call failed (code and message on stderr); `daemon start --wait-ready`: an instance of the start list failed, logosd still runs (§13) |
+| 4 | the Runtime Control call failed (code and message on stderr); `daemon start --wait-ready`: an instance of the start list failed, logosd still runs (§13); `group stop --start-again`: the group is stopped and its `bootstrap_member` is not ready (§7d) |
 
 `--json` prints one envelope per command: `deployment`, `command`, `status` (`ok` or `error`), and
 `result`, or `code` and `message`. Bytes are hex; integers beyond 2^53 are strings. In every result and

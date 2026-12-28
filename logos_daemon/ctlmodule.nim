@@ -3396,11 +3396,14 @@ proc stopGroup(
     proc startIt(): Result[void, string] =
       if not hostEnded:
         return err("the host of the group has not ended")
-      if stFinal.get.members.len > 0:
-        return err(
-          "the host of the group has ended, and " & stFinal.get.members[0].instance &
-            " of it is still being stopped"
-        )
+      # The other members are nothing to this start: one whose cleanup failed stays in
+      # the list for as long as this logosd runs.
+      for m in stFinal.get.members:
+        if m.instance == instance:
+          return err(
+            "the host of the group has ended, and " & instance &
+              " still counts as its member: " & $m.state
+          )
       if s.isClosing or recCoord.shutdownIsAskedFor:
         return err("logosd is asked to end")
       let req = LogosNSRuntimeControlStartModuleRequest(
