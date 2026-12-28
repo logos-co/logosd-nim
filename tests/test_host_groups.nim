@@ -1134,8 +1134,10 @@ when defined(posix) or defined(windows):
         let (code, j, raw) =
           c.ctlJson(@["group", "stop", "again_grp", "--start-again"] & @more)
         checkpoint raw
-        check code == 0 and j{"result"}{"host_ended"}.getBool
-        j{"result"}
+        result = j{"result"}
+        check result{"host_ended"}.getBool
+        # A member that is not ready is a failure of the command, with the whole answer.
+        check code == (if result{"started_again"}.getBool: 0 else: 4)
 
       proc counted(): int =
         for ep in readHostGroupsStore(c.s).expect("store reads").recovery_episodes.get(
@@ -1156,12 +1158,19 @@ when defined(posix) or defined(windows):
       starts("beacon_module", "probe_work")
       let first = hostPid()
       let one = again()
-      check one{"started_again"}.getBool and one{"not_started"} == nil and
+      check one{"started_again"}.getBool and one{"not_ready"} == nil and
         one{"stopped"}.len == 2
       check pidGone(first)
       check c.waitState("probe_boot", "ready")
       let second = hostPid()
       check second != first and c.stateOf("probe_work") == "unloaded"
+      check counted() == 0
+      # The stop with `--force` has the same start, and counts as little.
+      starts("beacon_module", "probe_work")
+      let hard = again("--force")
+      check hard{"forced"}.getBool and hard{"started_again"}.getBool
+      check pidGone(second)
+      check hostPid() != second and c.stateOf("probe_work") == "unloaded"
       check counted() == 0
       # Without the option there is no word about a start.
       let (_, plain, plainRaw) = c.ctlJson("group", "stop", "again_grp")
@@ -1170,10 +1179,13 @@ when defined(posix) or defined(windows):
       check c.waitState("probe_boot", "unloaded")
       sleep(700 * Slow)
       check c.stateOf("probe_boot") == "unloaded"
+      # In a group that is stopped already it is a start.
+      let fresh = again()
+      check fresh{"started_again"}.getBool and fresh{"stopped"}.len == 0
+      check c.waitState("probe_boot", "ready")
 
       # A member of the group that asks for it ends with its host: here its caller is
       # killed while a member that never ends holds the stop up.
-      starts("beacon_module", "probe_boot")
       starts("beacon_module", "probe_work")
       writeFile(c.probeStateDir("probe_work") / "hang_destroy", "1\n")
       let third = hostPid()
@@ -1210,7 +1222,7 @@ when defined(posix) or defined(windows):
       let failed = again()
       checkpoint $failed
       check not failed{"started_again"}.getBool(true) and
-        "probe_boot was started and is not ready: error" in failed{"not_started"}.getStr
+        "probe_boot was started and is not ready: error" in failed{"not_ready"}.getStr
       let until = getMonoTime() + initDuration(milliseconds = ReadyMs)
       while counted() == 0 and getMonoTime() < until:
         sleep(50)
@@ -1231,16 +1243,16 @@ when defined(posix) or defined(windows):
         c.ctlJson("group", "stop", "held_grp", "--start-again")
       checkpoint heldRaw
       let held = heldJ{"result"}
-      check heldCode == 0 and held{"host_ended"}.getBool
+      check heldCode == 4 and held{"host_ended"}.getBool
       check not held{"started_again"}.getBool(true)
-      check "start_module of held" in held{"not_started"}.getStr
+      check "start_module of held" in held{"not_ready"}.getStr
       check c.waitState("held", "unloaded")
 
       # An end of logosd that is asked for meanwhile wins.
       starts("beacon_module", "probe_work")
       writeFile(c.probeStateDir("probe_work") / "hang_destroy", "1\n")
       let before = d.errText.count("started probe_boot again")
-      check before == 2 and "probe_boot is not ready again: " in d.errText
+      check before == 4 and "probe_boot is not ready again: " in d.errText
       askAndLeave(3_000 * Slow)
       c.stop(d)
       checkpoint d.errText

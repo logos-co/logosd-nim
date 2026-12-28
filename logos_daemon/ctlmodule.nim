@@ -3158,14 +3158,15 @@ proc stopGroup(
   ##    members, invokes `runtimeForceStopHostGroup` (`D2-C2`), and awaits
   ##    confirmed OS process-group exit (`hostAlive == false`).
   ## 6. [G1474] With `start_again`: starts `bootstrap_member`, as `module start` does,
-  ##    once the host has ended. A group in which there is nothing to start is refused
-  ##    before anything is stopped, and so is a caller that may not ask for the start.
-  ##    Whether the member may then run is known at the start alone. An end of logosd
-  ##    that is asked for meanwhile wins.
+  ##    once the host has ended and no member of the group is left. A group in which there
+  ##    is nothing to start is refused before anything is stopped, and so is a caller that
+  ##    may not ask for the start, where the member is loaded or ready. Any other refusal
+  ##    shows at the start alone. These two calls, unlike those of `D2-C3`, end when logosd
+  ##    closes: an end of logosd that is asked for meanwhile wins.
   ##    Recovery and other stops of the group wait until the Runtime has answered the
-  ##    start, which it does once the member is ready or has failed. So the old host's end
-  ##    counts nothing, and with a member that failed the recovery goes on as with any other
-  ##    start of it.
+  ##    start, which it does once the member is ready or has failed, or until
+  ##    `MaxDeadlineMs` have passed. So the old host's end counts nothing, and with a member
+  ##    that failed the recovery goes on as with any other start of it.
   when not (defined(posix) or defined(windows)):
     return err(
       (ecInvalidParams, "host_groups is only supported on POSIX and Windows platforms")
@@ -3208,17 +3209,17 @@ proc stopGroup(
       return err(
         (
           ecInvalidParams,
-          "host group " & cmd.group & " has no bootstrap_member, so nothing of it can " &
-            "be started again; nothing was stopped",
+          "nothing was stopped: host group " & cmd.group & " has no bootstrap_member, " &
+            "so nothing of it can be started again",
         )
       )
     if cfg.bootstrapMember.get notin modByInst:
       return err(
         (
           ecInvalidParams,
-          "the bootstrap_member " & cfg.bootstrapMember.get & " of host group " &
-            cmd.group & " is no instance, so it cannot be started again; nothing was " &
-            "stopped",
+          "nothing was stopped: the bootstrap_member " & cfg.bootstrapMember.get &
+            " of host group " & cmd.group &
+            " is no instance, so it cannot be started again",
         )
       )
 
@@ -3236,8 +3237,8 @@ proc stopGroup(
         return err(
           (
             o.code,
-            "start_module of " & m.instance & ": " & o.message.get($o.code) &
-              "; nothing was stopped",
+            "nothing was stopped: start_module of " & m.instance & ": " &
+              o.message.get($o.code),
           )
         )
 
@@ -3395,6 +3396,11 @@ proc stopGroup(
     proc startIt(): Result[void, string] =
       if not hostEnded:
         return err("the host of the group has not ended")
+      if stFinal.get.members.len > 0:
+        return err(
+          "the host of the group has ended, and " & stFinal.get.members[0].instance &
+            " of it is still being stopped"
+        )
       if s.isClosing or recCoord.shutdownIsAskedFor:
         return err("logosd is asked to end")
       let req = LogosNSRuntimeControlStartModuleRequest(
@@ -3419,7 +3425,7 @@ proc stopGroup(
     if started.isOk:
       logInfo("host-group: stop-group " & cmd.group & " started " & instance & " again")
     else:
-      res.not_started = Opt.some(clipped(started.error))
+      res.not_ready = Opt.some(clipped(started.error))
       logWarn(
         "host-group: stop-group " & cmd.group & ": " & instance & " is not ready again: " &
           oneLine(started.error)

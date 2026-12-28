@@ -576,7 +576,7 @@ lcn.ctl_stop_group_result = {
   forced: bool,
   host_ended: bool,
   ? started_again: bool, ; with start_again alone: the member is ready
-  ? not_started: tstr .size (1..512), ; why not
+  ? not_ready: tstr .size (1..512), ; why not: no start was made, or it failed
 }
 
 lcn.ctl_host_groups_result = {

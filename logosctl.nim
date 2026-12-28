@@ -3327,8 +3327,13 @@ startup-only / offline-only settings (require logosd restart):
         " host_ended=" & $res.host_ended
       if res.started_again.isSome:
         text.add " started_again=" & $res.started_again.get
-      if res.not_started.isSome:
-        text.add " (" & res.not_started.get & ")"
+      if res.not_ready.isSome:
+        text.add " (" & res.not_ready.get & ")"
+      if not res.started_again.get(true):
+        # [IMPL-DECISION G1474] A script that goes on needs the member. The answer is whole.
+        var f = fail(ExitRc, text, $ecNotReady)
+        f.result = jsonOfBytes(bytes)
+        return err(f)
       ok(cl.done("group stop", jsonOfBytes(bytes), text))
     of "clear-quarantine":
       let group = ?c.arg(2, "GROUP")
