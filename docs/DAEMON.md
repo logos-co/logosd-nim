@@ -1982,6 +1982,7 @@ lcn.ctl_stop_group_command = {
   group: tstr .size (1..128),
   ? force: bool,
   ? deadline_ms: uint32,
+  ? start_again: bool, ; then start the group's bootstrap_member (G1474)
 }
 
 lcn.ctl_host_groups_command = {
@@ -2343,6 +2344,8 @@ lcn.ctl_stop_group_result = {
   stopped: [* tstr .size (1..128)],
   forced: bool,
   host_ended: bool,
+  ? started_again: bool, ; with start_again alone: the member is ready
+  ? not_started: tstr .size (1..512), ; why not
 }
 
 lcn.ctl_host_groups_result = {
@@ -3714,11 +3717,22 @@ and `recovery` policy (`G1245`).
   - `logosctl group remove <group> <module> [--signer <hex>] [--stop-removed]` allows live revocation
     (triggering Rule 8 `authority-revoked` enforcement stops on live removed members) and optionally
     clears retained intent with `stop_module`.
-- **Coordinated stop (`G1244`, `D2-C3`):** `logosctl group stop <group> [--deadline-ms <ms>] [--force]`
+- **Coordinated stop (`G1244`, `D2-C3`):** `logosctl group stop <group> [--deadline-ms <ms>] [--force] [--start-again]`
   quiesces group recovery, stops non-bootstrap members first and `bootstrap_member` last (running
   preparations and `undoPreparation` on non-forced refusal, with `cancelAtClose = false` once drain
   begins), and on `--force` or deadline expiry invokes `runtimeForceStopHostGroup` so members end
   cleanly in `unloaded` with confirmed OS reap.
+- **A stop with a new start (`G1474`):** with `--start-again` (`start_again`), `logosd` starts the group's
+  `bootstrap_member` once the host has ended, also when the caller is gone: a member of the group can ask for the
+  restart of its own host. That is a new start of that member as `logosctl module start` makes it, with the same
+  rights, and the other members stay stopped. Refused before anything is stopped: a group without a
+  `bootstrap_member`, or whose one is no instance; a rule against the request to start it, where the member runs;
+  and the option itself by an older `logosd`. A rule against the member's execution (`module-execution`) shows only
+  at the start, when the old host has ended. Nothing is started where the host has not ended, or where `logosd` was
+  asked to end meanwhile. The answer and the log say whether the member is ready again (`started_again`), and why not
+  (`not_started`). The group's recovery waits until the Runtime has answered the start, which it does once the member is
+  ready or has failed: the end of the old host is no crash, and with a member that failed the recovery goes on as after any
+  other start of it. So a member that is not ready in the answer can still come up.
 - **Shared-failure recovery (`[AMEND BCP §5.4]`, `G1245`, `G1246`, `D2-C4`):** `logosd` runs a
   single-owner `GroupRecoveryCoordinator` wired to `runtimeSetHostGroupHook` and
   `orchestration.setExternalRecoveryPredicate` (suppressing `lcn_orchestrator` retry on every

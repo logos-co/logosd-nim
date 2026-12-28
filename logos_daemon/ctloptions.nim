@@ -283,7 +283,7 @@ const Rows* = block:
       flags = "stop-removed offline",
       clash = "stop-removed:offline",
     ),
-    row("group stop", 1, one = "deadline-ms", flags = "force"),
+    row("group stop", 1, one = "deadline-ms", flags = "force start-again"),
     row("group clear-quarantine", 2),
     row("policy show", one = "file"),
     row("policy revision"),

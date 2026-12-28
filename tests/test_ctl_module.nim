@@ -395,6 +395,23 @@ when defined(posix) or defined(windows):
           )
         )
       ) == "command"
+      # A key that a command does not have: how a logosd before G1474 answers
+      # `start_again`, so nothing is stopped then.
+      check refusedWith(
+        encodeCbor(
+          m(
+            ("protocol", cbor(CtlProtocol)),
+            (
+              "command",
+              m(
+                ("op", cbor("stop-group")),
+                ("group", cbor("ui")),
+                ("start_never", cbor(true)),
+              ),
+            ),
+          )
+        )
+      ) == "command"
       # A length beyond the bound: refused before the body is read.
       let fd = l.client
       defer:

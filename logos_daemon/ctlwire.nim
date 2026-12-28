@@ -687,15 +687,21 @@ func removeGroupMemberMessage*(
   )
 
 func stopGroupMessage*(
-    group: string, force = Opt.none(bool), deadlineMs = Opt.none(uint32)
+    group: string,
+    force = Opt.none(bool),
+    deadlineMs = Opt.none(uint32),
+    startAgain = Opt.none(bool),
 ): LcnCtlMessage =
   ## [D2; G1244] `stop-group`: ordered non-bootstrap-first teardown of a host group.
+  ## [G1474] With `startAgain` its `bootstrap_member` is started once the host has ended.
   var cmd: LcnCtlStopGroupCommand
   cmd.group = group
   if force.isSome:
     cmd.force = force
   if deadlineMs.isSome:
     cmd.deadline_ms = deadlineMs
+  if startAgain.isSome:
+    cmd.start_again = startAgain
   LcnCtlMessage(
     command: LcnCtlCommand(
       kind: LcnCtlCommandKind.lcn_Ctl_stop_group_command,

@@ -140,7 +140,7 @@ online (through logosd's socket):
         [--quarantine-after N] [--backoff-initial-ms N] [--backoff-max-ms N])
   group admit GROUP MODULE --signer HEX [--instance I] [--expect-commitment HEX]
   group remove GROUP MODULE [--signer HEX] [--stop-removed] [--offline]
-  group stop GROUP [--force] [--deadline-ms N]
+  group stop GROUP [--force] [--deadline-ms N] [--start-again]
   group clear-quarantine GROUP [INSTANCE]
   policy show [--file PATH]
   policy revision
@@ -3311,15 +3311,24 @@ startup-only / offline-only settings (require logosd restart):
         if dm.get > uint64(high(uint32)):
           return err(usage("--deadline-ms out of range"))
         deadlineOpt = Opt.some(uint32(dm.get))
-      let r = cl.exchange(stopGroupMessage(group, forceOpt, deadlineOpt)).valueOr:
+      let again =
+        if c.flag("start-again"):
+          Opt.some(true)
+        else:
+          Opt.none(bool)
+      let r = cl.exchange(stopGroupMessage(group, forceOpt, deadlineOpt, again)).valueOr:
         return err(error[0])
       let bytes = ?outcomeOf(r)
       let res = LcnCtlStopGroupResult.decode(bytes).valueOr:
         return
           err(fail(ExitRc, "stop-group response does not decode: " & error, $ecModule))
-      let text =
+      var text =
         res.group & ": stopped=" & $res.stopped.len & " forced=" & $res.forced &
         " host_ended=" & $res.host_ended
+      if res.started_again.isSome:
+        text.add " started_again=" & $res.started_again.get
+      if res.not_started.isSome:
+        text.add " (" & res.not_started.get & ")"
       ok(cl.done("group stop", jsonOfBytes(bytes), text))
     of "clear-quarantine":
       let group = ?c.arg(2, "GROUP")

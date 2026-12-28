@@ -3157,6 +3157,15 @@ proc stopGroup(
   ## 5. Escalation / `--force`: ensures `stop_module` issued on all remaining
   ##    members, invokes `runtimeForceStopHostGroup` (`D2-C2`), and awaits
   ##    confirmed OS process-group exit (`hostAlive == false`).
+  ## 6. [G1474] With `start_again`: starts `bootstrap_member`, as `module start` does,
+  ##    once the host has ended. A group in which there is nothing to start is refused
+  ##    before anything is stopped, and so is a caller that may not ask for the start.
+  ##    Whether the member may then run is known at the start alone. An end of logosd
+  ##    that is asked for meanwhile wins.
+  ##    Recovery and other stops of the group wait until the Runtime has answered the
+  ##    start, which it does once the member is ready or has failed. So the old host's end
+  ##    counts nothing, and with a member that failed the recovery goes on as with any other
+  ##    start of it.
   when not (defined(posix) or defined(windows)):
     return err(
       (ecInvalidParams, "host_groups is only supported on POSIX and Windows platforms")
@@ -3193,6 +3202,44 @@ proc stopGroup(
   var modByInst = initTable[string, string]()
   for (inst, md) in allPairs:
     modByInst[inst] = md
+  let startAgain = cmd.start_again.get(false)
+  if startAgain:
+    if cfg.bootstrapMember.isNone:
+      return err(
+        (
+          ecInvalidParams,
+          "host group " & cmd.group & " has no bootstrap_member, so nothing of it can " &
+            "be started again; nothing was stopped",
+        )
+      )
+    if cfg.bootstrapMember.get notin modByInst:
+      return err(
+        (
+          ecInvalidParams,
+          "the bootstrap_member " & cfg.bootstrapMember.get & " of host group " &
+            cmd.group & " is no instance, so it cannot be started again; nothing was " &
+            "stopped",
+        )
+      )
+
+    for m in stInit.members:
+      if m.instance != cfg.bootstrapMember.get or m.state notin {msLoaded, msReady}:
+        continue
+      # The Runtime starts nothing where the member runs, but it asks the authority
+      # whether it may be asked to.
+      let req = LogosNSRuntimeControlStartModuleRequest(
+        module: m.module, instance: Opt.some(m.instance)
+      ).encode.valueOr:
+        return err((ecModule, error))
+      let o = rcCall(s, "start_module", req, MaxDeadlineMs)
+      if o.code != ecOk:
+        return err(
+          (
+            o.code,
+            "start_module of " & m.instance & ": " & o.message.get($o.code) &
+              "; nothing was stopped",
+          )
+        )
 
   var nonBootstrap: seq[(string, string)]
   var bootstrapTarget = Opt.none((string, string))
@@ -3339,11 +3386,45 @@ proc stopGroup(
     "host-group: stop-group " & cmd.group & " stopped=" & $stoppedList.len & " forced=" &
       $forced & " host_ended=" & $hostEnded & " from uid " & $uid & " pid " & $pid
   )
-  ok(
-    LcnCtlStopGroupResult(
-      group: cmd.group, stopped: stoppedList, forced: forced, host_ended: hostEnded
-    )
+  var res = LcnCtlStopGroupResult(
+    group: cmd.group, stopped: stoppedList, forced: forced, host_ended: hostEnded
   )
+  if startAgain:
+    let instance = cfg.bootstrapMember.get
+
+    proc startIt(): Result[void, string] =
+      if not hostEnded:
+        return err("the host of the group has not ended")
+      if s.isClosing or recCoord.shutdownIsAskedFor:
+        return err("logosd is asked to end")
+      let req = LogosNSRuntimeControlStartModuleRequest(
+        module: modByInst.getOrDefault(instance), instance: Opt.some(instance)
+      ).encode.valueOr:
+        return err(error)
+      let o = rcCall(s, "start_module", req, MaxDeadlineMs)
+      if o.code != ecOk:
+        return err("start_module of " & instance & ": " & o.message.get($o.code))
+      let r = LogosNSRuntimeControlStartModuleResponse.decode(o.response).valueOr:
+        return err("start_module of " & instance & ": " & error)
+      # [G173] The answer comes with the member ready, or with its failure.
+      if r.kind != LogosNSRuntimeControlStartModuleResponseKind.Map_module_state:
+        return err("start_module of " & instance & " was refused")
+      let state = r.arm_Map_module_state.state.kind
+      if state != LogosNSRuntimeControlStateKind.Ready:
+        return err(instance & " was started and is not ready: " & toLowerAscii($state))
+      ok()
+
+    let started = startIt()
+    res.started_again = Opt.some(started.isOk)
+    if started.isOk:
+      logInfo("host-group: stop-group " & cmd.group & " started " & instance & " again")
+    else:
+      res.not_started = Opt.some(clipped(started.error))
+      logWarn(
+        "host-group: stop-group " & cmd.group & ": " & instance & " is not ready again: " &
+          oneLine(started.error)
+      )
+  ok(res)
 
 proc hostGroupsInfo(
     cmd: LcnCtlHostGroupsCommand

@@ -227,6 +227,10 @@ proc releaseGroupRecovery*(c: GroupRecoveryCoordinator) =
   discard c.holds.fetchSub(1)
   c.bell.ring()
 
+proc shutdownIsAskedFor*(c: GroupRecoveryCoordinator): bool =
+  ## [G1462, G1474] logosd ends, or was asked to and has not refused.
+  c != nil and (c.quit.load or c.holds.load > 0)
+
 proc quiesceGroup*(c: GroupRecoveryCoordinator, groupName: string) =
   ## Cancels any active recovery wave or backoff sleep for `groupName` and
   ## prevents new waves until `resumeGroup`.

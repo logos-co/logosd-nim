@@ -213,6 +213,7 @@ lcn.ctl_stop_group_command = {
   group: tstr .size (1..128),
   ? force: bool,
   ? deadline_ms: uint32,
+  ? start_again: bool, ; then start the group's bootstrap_member (G1474)
 }
 
 lcn.ctl_host_groups_command = {
@@ -574,6 +575,8 @@ lcn.ctl_stop_group_result = {
   stopped: [* tstr .size (1..128)],
   forced: bool,
   host_ended: bool,
+  ? started_again: bool, ; with start_again alone: the member is ready
+  ? not_started: tstr .size (1..512), ; why not
 }
 
 lcn.ctl_host_groups_result = {

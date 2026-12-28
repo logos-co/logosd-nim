@@ -1028,6 +1028,224 @@ when defined(posix) or defined(windows):
       check pidGone(hungPid)
       c.stop(d)
 
+    test "[IMPL-DECISION G1474] stop-group with start_again starts bootstrap_member in a new host, also when its caller is gone":
+      let c = newCase()
+      let recovery = LcnDcGroupRecovery(
+        mode: LcnDcGroupRecoveryModeChoice(
+          kind: LcnDcGroupRecoveryModeChoiceKind.Bootstrap_only
+        ),
+        settle_ms: Opt.some(uint32(300 * Slow)),
+        max_group_restarts: Opt.some(3'u32),
+        backoff_initial_ms: Opt.some(uint32(500 * Slow)),
+        backoff_max_ms: Opt.some(uint32(500 * Slow)),
+      )
+      let cfg = grpConfig(
+        groups = @[
+          makeHostGroup(
+            "again_grp",
+            members = @[memberByDigest("beacon_module", probeDigest)],
+            bootstrapMember = Opt.some("probe_boot"),
+            recovery = Opt.some(recovery),
+          ),
+          makeHostGroup(
+            "bare_grp",
+            members = @[memberByDigest("sensor_module", newSeqWith(32, 7'u8))],
+            bootstrapMember = Opt.none(string),
+            recovery = Opt.none(LcnDcGroupRecovery),
+          ),
+          makeHostGroup(
+            "held_grp",
+            members = @[memberByDigest("watch_module", watchDigest)],
+            bootstrapMember = Opt.some("held"),
+            recovery = Opt.none(LcnDcGroupRecovery),
+          ),
+          makeHostGroup(
+            "kept_grp",
+            members = @[memberByDigest("meter_module", meterDigest)],
+            bootstrapMember = Opt.some("kept"),
+            recovery = Opt.none(LcnDcGroupRecovery),
+          ),
+        ],
+        extraModules = @[
+          hostedEntry("probe_boot", "beacon_module", probeLib, beaconRoot, "probe_boot"),
+          hostedEntry("probe_work", "beacon_module", probeLib, beaconRoot, "probe_work"),
+          hostedEntry("held", "watch_module", watchLib, watchRoot, "held"),
+          hostedEntry("kept", "meter_module", meterLib, meterRoot, "kept"),
+        ],
+        startList = @["held", "kept"],
+        extraRules = @[
+          permUpdateRule(),
+          LcnApRule(
+            kind: LcnApRuleKind.lcn_Ap_deny,
+            arm_lcn_Ap_deny: LcnApDeny(
+              subject: LcnApSubject(instances: Opt.some(@[CtlInstance])),
+              scopes: @[
+                LcnApScope(
+                  kind: LcnApScopeKind.lcn_Ap_module_execution,
+                  arm_lcn_Ap_module_execution: LcnApModuleExecution(
+                    targets: LcnApSelector(instances: Opt.some(@["held"])),
+                    actions: @[
+                      LcnApModuleExecutionActionsLIChoice(
+                        kind: LcnApModuleExecutionActionsLIChoiceKind.Start
+                      )
+                    ],
+                  ),
+                ),
+                LcnApScope(
+                  kind: LcnApScopeKind.lcn_Ap_runtime_control,
+                  arm_lcn_Ap_runtime_control: LcnApRuntimeControl(
+                    methods: Opt.some(
+                      @[LcnApDecl(kind: LcnApDeclKind.Tstr, arm_Tstr: "start_module")]
+                    ),
+                    targets:
+                      Opt.some(LcnApSelector(modules: Opt.some(@["meter_module"]))),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      )
+      let made = c.initWith(cfg)
+      checkpoint made.stdout & made.stderr
+      require made.code == 0
+      c.stock(grpCatalog, grpObjects)
+      for name in ["probe_boot", "probe_work"]:
+        createDir(c.probeStateDir(name))
+      createDir(c.probeStateDir("held"))
+      writeFile(
+        c.probeStateDir("held") / "watch.cmd",
+        hexOf(meterRoot) & "\n" &
+          hexOf(
+            encodeCbor(
+              schemaResponse(meterSet, meterSet.primary.root).expect("meter schema")
+            )
+          ) & "\nnoopen\n",
+      )
+
+      proc starts(module, instance: string) =
+        check c.ctlJson("module", "start", module, "--instance", instance)[0] == 0
+        check c.waitState(instance, "ready")
+
+      proc hostPid(): int =
+        c.waitGroupAlive("again_grp", true){"host_pid"}.getInt
+
+      proc again(more: varargs[string]): JsonNode =
+        let (code, j, raw) =
+          c.ctlJson(@["group", "stop", "again_grp", "--start-again"] & @more)
+        checkpoint raw
+        check code == 0 and j{"result"}{"host_ended"}.getBool
+        j{"result"}
+
+      proc counted(): int =
+        for ep in readHostGroupsStore(c.s).expect("store reads").recovery_episodes.get(
+          @[]
+        ):
+          checkpoint $ep
+          if ep.group == "again_grp":
+            result += int(ep.bootstrap_crashes) + ep.crash_timestamps_ms.len
+
+      var d = c.startFast()
+      # Nothing says what to start again there, so nothing is stopped.
+      let refused = c.ctl("group", "stop", "bare_grp", "--start-again")
+      checkpoint refused.stdout & refused.stderr
+      check refused.code != 0 and "has no bootstrap_member" in refused.stderr and
+        "nothing was stopped" in refused.stderr
+
+      starts("beacon_module", "probe_boot")
+      starts("beacon_module", "probe_work")
+      let first = hostPid()
+      let one = again()
+      check one{"started_again"}.getBool and one{"not_started"} == nil and
+        one{"stopped"}.len == 2
+      check pidGone(first)
+      check c.waitState("probe_boot", "ready")
+      let second = hostPid()
+      check second != first and c.stateOf("probe_work") == "unloaded"
+      check counted() == 0
+      # Without the option there is no word about a start.
+      let (_, plain, plainRaw) = c.ctlJson("group", "stop", "again_grp")
+      checkpoint plainRaw
+      check plain{"result"}{"started_again"} == nil
+      check c.waitState("probe_boot", "unloaded")
+      sleep(700 * Slow)
+      check c.stateOf("probe_boot") == "unloaded"
+
+      # A member of the group that asks for it ends with its host: here its caller is
+      # killed while a member that never ends holds the stop up.
+      starts("beacon_module", "probe_boot")
+      starts("beacon_module", "probe_work")
+      writeFile(c.probeStateDir("probe_work") / "hang_destroy", "1\n")
+      let third = hostPid()
+      proc askAndLeave(deadlineMs: int) =
+        let asked = spawnChild(
+          ctlExe,
+          @[
+            "--session-dir",
+            c.s.dir,
+            "group",
+            "stop",
+            "again_grp",
+            "--start-again",
+            "--deadline-ms",
+            $deadlineMs,
+          ],
+          c.dir,
+          "asked",
+        )
+        sleep(700 * Slow)
+        check asked.alive and c.stateOf("probe_boot") == "ready"
+        killChild(asked)
+
+      askAndLeave(3_000 * Slow)
+      check pidGone(third)
+      removeFile(c.probeStateDir("probe_work") / "hang_destroy")
+      check c.waitState("probe_boot", "ready")
+      check hostPid() != third and c.stateOf("probe_work") == "unloaded"
+      check counted() == 0
+
+      # A start that fails is said, and is no crash of the old host: the recovery goes on
+      # with the member as after any other start of it.
+      writeFile(c.probeStateDir("probe_boot") / "fail_on_init", "1\n")
+      let failed = again()
+      checkpoint $failed
+      check not failed{"started_again"}.getBool(true) and
+        "probe_boot was started and is not ready: error" in failed{"not_started"}.getStr
+      let until = getMonoTime() + initDuration(milliseconds = ReadyMs)
+      while counted() == 0 and getMonoTime() < until:
+        sleep(50)
+      check counted() > 0
+      removeFile(c.probeStateDir("probe_boot") / "fail_on_init")
+      check c.waitState("probe_boot", "ready")
+
+      # The start is asked of the authority as any other one. Who may not ask for it stops
+      # nothing.
+      let kept = c.ctl("group", "stop", "kept_grp", "--start-again")
+      checkpoint kept.stdout & kept.stderr
+      check kept.code != 0 and "start_module of kept" in kept.stderr and
+        "nothing was stopped" in kept.stderr
+      check c.stateOf("kept") == "ready"
+      # Whether the member may run for this caller, the authority says at the start alone:
+      # the orchestrator started this one.
+      let (heldCode, heldJ, heldRaw) =
+        c.ctlJson("group", "stop", "held_grp", "--start-again")
+      checkpoint heldRaw
+      let held = heldJ{"result"}
+      check heldCode == 0 and held{"host_ended"}.getBool
+      check not held{"started_again"}.getBool(true)
+      check "start_module of held" in held{"not_started"}.getStr
+      check c.waitState("held", "unloaded")
+
+      # An end of logosd that is asked for meanwhile wins.
+      starts("beacon_module", "probe_work")
+      writeFile(c.probeStateDir("probe_work") / "hang_destroy", "1\n")
+      let before = d.errText.count("started probe_boot again")
+      check before == 2 and "probe_boot is not ready again: " in d.errText
+      askAndLeave(3_000 * Slow)
+      c.stop(d)
+      checkpoint d.errText
+      check d.errText.count("started probe_boot again") == before
+
     test "GRP-06a [D2-C4]: bootstrap-then-serial canary attribution quarantines crashing member persistently across restart with zero collateral penalty and clear-quarantine":
       let c = newCase()
       let bootMod =
@@ -2012,8 +2230,9 @@ when defined(posix) or defined(windows):
         )
 
       check settle() == soHostCrashed
+      check not co.shutdownIsAskedFor
       holdGroupRecovery(co)
-      check settle() == soCancelled
+      check settle() == soCancelled and co.shutdownIsAskedFor
       processGroup(co, cfg, modules, track, true, false, false)
       check readHostGroupsStore(c.s)
         .expect("store reads").recovery_episodes
@@ -2023,7 +2242,7 @@ when defined(posix) or defined(windows):
       releaseGroupRecovery(co)
       check settle() == soCancelled
       releaseGroupRecovery(co)
-      check settle() == soHostCrashed
+      check settle() == soHostCrashed and not co.shutdownIsAskedFor
       # A stop of the group is seen in the same way.
       quiesceGroup(co, "slow_grp")
       check settle() == soCancelled
