@@ -64,6 +64,7 @@ daemon_allowlist = [
   "transport/tls/signing",
   "transport/tls/trustsnap",
   "transport/tls/x509",
+  "utf8codepage",
 ]
 
 testing_importers = [
