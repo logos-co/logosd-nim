@@ -814,12 +814,13 @@ let
       '';
 
       # [DECISIONS I147, G765] Core's tools/lint/cimports.py over the daemon's tree beside its three
-      # upstreams': one `importc` of each function our C sources define, in whichever package.
+      # upstreams': one `importc` of each function our C sources define, in whichever package. Of
+      # logos-sdk-common and logos-sdk-nim the packages, not their own tests, as in core's check.
       coreLint = core.tree.root + "/tools/lint";
       lintCimports = pkgs.runCommand "lint-cimports" { nativeBuildInputs = [ pkgs.python3 ]; } ''
         cd ${tree.nimSources}
         python3 -I ${coreLint + "/cimports.py"} . \
-          ${common.tree.nimSources} ${sdk.tree.nimSources} \
+          ${common.tree.nimSources}/logos_sdk_common ${sdk.tree.nimSources}/logos_sdk \
           ${core.tree.nimSources}/${core.tree.src} ${core.tree.nimSources}/${core.tree.tests}
         touch $out
       '';
