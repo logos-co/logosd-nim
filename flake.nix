@@ -102,7 +102,7 @@
 
       # CI's groups (the SDK's nix/ci-layout.nix), split into shards across runners. [DECISIONS G951]
       # A check of 25 minutes or more heads its shard on Linux, so it starts with the job, as in
-      # core's flake. The counts are .github/workflows/ci.yml's, and each job there compares them.
+      # core's flake. The counts are .github/ci-matrix.json's, and each job there compares them.
       # [IMPL] A shard is planned a third below its job's limit: at 80 minutes of 120 at the most,
       # and a sanitizer's at 160 of 240. (orc-spec has 150 for the one check that `weights` names.)
       # The weights (nix/ci-weights.json) are run 51734671500's

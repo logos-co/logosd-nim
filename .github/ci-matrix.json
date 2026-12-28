@@ -1,0 +1,30 @@
+{
+  "nix": [
+    { "level": "push", "os": "ubuntu-latest", "group": "orc-spec", "of": 5, "minutes": 150, "first": ["evaluate"] },
+    { "level": "push", "os": "macos-latest", "group": "orc-spec", "of": 4, "minutes": 150, "first": ["evaluate"] },
+    { "level": "nightly", "os": "ubuntu-24.04-arm", "group": "orc-spec", "of": 5, "minutes": 150, "first": ["evaluate"] },
+    { "level": "nightly", "os": "ubuntu-latest", "group": "refc", "of": 4, "minutes": 120 },
+    { "level": "nightly", "os": "ubuntu-24.04-arm", "group": "refc", "of": 4, "minutes": 120 },
+    { "level": "nightly", "os": "macos-latest", "group": "refc", "of": 4, "minutes": 120 },
+    { "level": "nightly", "os": "ubuntu-latest", "group": "orc-release", "of": 4, "minutes": 120 },
+    { "level": "nightly", "os": "ubuntu-24.04-arm", "group": "orc-release", "of": 3, "minutes": 120 },
+    { "level": "nightly", "os": "macos-latest", "group": "orc-release", "of": 3, "minutes": 120 },
+    { "level": "nightly", "os": "ubuntu-latest", "group": "asan", "of": 6, "minutes": 240 },
+    { "level": "nightly", "os": "ubuntu-24.04-arm", "group": "asan", "of": 5, "minutes": 240 },
+    { "level": "nightly", "os": "ubuntu-latest", "group": "tsan", "of": 4, "minutes": 240 },
+    { "level": "nightly", "os": "ubuntu-24.04-arm", "group": "tsan", "of": 3, "minutes": 240 },
+    { "level": "nightly", "os": "ubuntu-latest", "group": "msan", "of": 6, "minutes": 330 },
+    { "level": "nightly", "os": "ubuntu-24.04-arm", "group": "msan", "of": 1, "minutes": 330 }
+  ],
+  "nimble": [
+    { "level": "push", "os": "ubuntu-latest", "group": "live", "of": 1, "minutes": 90, "first": ["lock", "live"] },
+    { "level": "push", "os": "macos-latest", "group": "live", "of": 1, "minutes": 90, "first": ["live"] },
+    { "level": "nightly", "os": "ubuntu-latest", "group": "test", "of": 4, "minutes": 120 },
+    { "level": "nightly", "os": "ubuntu-latest", "group": "test_refc", "of": 4, "minutes": 120 },
+    { "level": "nightly", "os": "macos-latest", "group": "test", "of": 3, "minutes": 120, "first": ["lock"] },
+    { "level": "nightly", "os": "macos-latest", "group": "test_refc", "of": 3, "minutes": 120 }
+  ],
+  "windows": [
+    { "level": "push", "os": "windows-2025", "group": "test", "of": 6, "minutes": 120, "first": ["build"] }
+  ]
+}

@@ -1,93 +1,76 @@
 name: CI
 
+# [DECISIONS G1475] The jobs come from .github/ci-matrix.json, where each kind of job has one level. A push and a pull
+# request run `push`: orc on Linux x86_64 and macOS with the lints and gates, Windows, and the short `live` jobs. The other
+# modes, the sanitizers and arm run at night, on master's newest commit. By hand: `full` is both, and a kind or a group
+# picks some. The last job, `complete (<level>)`, is the one to look at: a job that GitHub skipped is no success. The
+# night has its hour because a public repository has five macOS runners at once, and core's night starts at 05:17.
+
 on:
   pull_request:
     branches: [master]
   push:
     branches: [master]
+  schedule:
+    - cron: "17 8 * * *"
   workflow_dispatch:
     inputs:
-      nimble_only:
-        description: Run only the Nimble job
-        type: boolean
-        default: false
+      level:
+        description: Which jobs
+        type: choice
+        options: [push, nightly, full]
+        default: push
+      kind:
+        description: Only this kind of job
+        type: choice
+        options: [all, nix, nimble, windows]
+        default: all
+      group:
+        description: Only this group (orc-spec, refc, orc-release, asan, tsan, msan, live, test, test_refc)
+        type: string
+        default: ""
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref }}-${{ github.event_name }}-${{ inputs.level }}-${{ inputs.kind }}-${{ inputs.group }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      level: ${{ steps.plan.outputs.level }}
+      nix: ${{ steps.plan.outputs.nix }}
+      nimble: ${{ steps.plan.outputs.nimble }}
+      windows: ${{ steps.plan.outputs.windows }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pick the jobs
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          LEVEL: ${{ inputs.level }}
+          KIND: ${{ inputs.kind }}
+          GROUP: ${{ inputs.group }}
+        run: |
+          python3 -I tools/ci/plan.py --self-test
+          python3 -I tools/ci/plan.py choose
+
   nix:
-    if: ${{ !inputs.nimble_only }}
+    needs: plan
+    if: ${{ needs.plan.outputs.nix != '[]' }}
     name: nix (${{ matrix.os }}, ${{ matrix.group }} ${{ matrix.shard }}/${{ matrix.of }})
     environment: ${{ github.ref == 'refs/heads/master' && 'public-cache' || '' }}
     strategy:
       fail-fast: false
       matrix:
-        # [DECISIONS G951] `of`: `shardCount` in flake.nix's `legacyPackages`, which each job
-        # compares with it.
-        include:
-          - { os: ubuntu-latest, group: orc-spec, shard: 1, of: 5 }
-          - { os: ubuntu-latest, group: orc-spec, shard: 2, of: 5 }
-          - { os: ubuntu-latest, group: orc-spec, shard: 3, of: 5 }
-          - { os: ubuntu-latest, group: orc-spec, shard: 4, of: 5 }
-          - { os: ubuntu-latest, group: orc-spec, shard: 5, of: 5 }
-          - { os: ubuntu-latest, group: refc, shard: 1, of: 4 }
-          - { os: ubuntu-latest, group: refc, shard: 2, of: 4 }
-          - { os: ubuntu-latest, group: refc, shard: 3, of: 4 }
-          - { os: ubuntu-latest, group: refc, shard: 4, of: 4 }
-          - { os: ubuntu-latest, group: orc-release, shard: 1, of: 4 }
-          - { os: ubuntu-latest, group: orc-release, shard: 2, of: 4 }
-          - { os: ubuntu-latest, group: orc-release, shard: 3, of: 4 }
-          - { os: ubuntu-latest, group: orc-release, shard: 4, of: 4 }
-          - { os: ubuntu-latest, group: asan, shard: 1, of: 6 }
-          - { os: ubuntu-latest, group: asan, shard: 2, of: 6 }
-          - { os: ubuntu-latest, group: asan, shard: 3, of: 6 }
-          - { os: ubuntu-latest, group: asan, shard: 4, of: 6 }
-          - { os: ubuntu-latest, group: asan, shard: 5, of: 6 }
-          - { os: ubuntu-latest, group: asan, shard: 6, of: 6 }
-          - { os: ubuntu-latest, group: tsan, shard: 1, of: 4 }
-          - { os: ubuntu-latest, group: tsan, shard: 2, of: 4 }
-          - { os: ubuntu-latest, group: tsan, shard: 3, of: 4 }
-          - { os: ubuntu-latest, group: tsan, shard: 4, of: 4 }
-          - { os: ubuntu-latest, group: msan, shard: 1, of: 6 }
-          - { os: ubuntu-latest, group: msan, shard: 2, of: 6 }
-          - { os: ubuntu-latest, group: msan, shard: 3, of: 6 }
-          - { os: ubuntu-latest, group: msan, shard: 4, of: 6 }
-          - { os: ubuntu-latest, group: msan, shard: 5, of: 6 }
-          - { os: ubuntu-latest, group: msan, shard: 6, of: 6 }
-          - { os: ubuntu-24.04-arm, group: orc-spec, shard: 1, of: 5 }
-          - { os: ubuntu-24.04-arm, group: orc-spec, shard: 2, of: 5 }
-          - { os: ubuntu-24.04-arm, group: orc-spec, shard: 3, of: 5 }
-          - { os: ubuntu-24.04-arm, group: orc-spec, shard: 4, of: 5 }
-          - { os: ubuntu-24.04-arm, group: orc-spec, shard: 5, of: 5 }
-          - { os: ubuntu-24.04-arm, group: refc, shard: 1, of: 4 }
-          - { os: ubuntu-24.04-arm, group: refc, shard: 2, of: 4 }
-          - { os: ubuntu-24.04-arm, group: refc, shard: 3, of: 4 }
-          - { os: ubuntu-24.04-arm, group: refc, shard: 4, of: 4 }
-          - { os: ubuntu-24.04-arm, group: orc-release, shard: 1, of: 3 }
-          - { os: ubuntu-24.04-arm, group: orc-release, shard: 2, of: 3 }
-          - { os: ubuntu-24.04-arm, group: orc-release, shard: 3, of: 3 }
-          - { os: ubuntu-24.04-arm, group: asan, shard: 1, of: 5 }
-          - { os: ubuntu-24.04-arm, group: asan, shard: 2, of: 5 }
-          - { os: ubuntu-24.04-arm, group: asan, shard: 3, of: 5 }
-          - { os: ubuntu-24.04-arm, group: asan, shard: 4, of: 5 }
-          - { os: ubuntu-24.04-arm, group: asan, shard: 5, of: 5 }
-          - { os: ubuntu-24.04-arm, group: tsan, shard: 1, of: 3 }
-          - { os: ubuntu-24.04-arm, group: tsan, shard: 2, of: 3 }
-          - { os: ubuntu-24.04-arm, group: tsan, shard: 3, of: 3 }
-          - { os: ubuntu-24.04-arm, group: msan, shard: 1, of: 1 }
-          - { os: macos-latest, group: orc-spec, shard: 1, of: 4 }
-          - { os: macos-latest, group: orc-spec, shard: 2, of: 4 }
-          - { os: macos-latest, group: orc-spec, shard: 3, of: 4 }
-          - { os: macos-latest, group: orc-spec, shard: 4, of: 4 }
-          - { os: macos-latest, group: refc, shard: 1, of: 4 }
-          - { os: macos-latest, group: refc, shard: 2, of: 4 }
-          - { os: macos-latest, group: refc, shard: 3, of: 4 }
-          - { os: macos-latest, group: refc, shard: 4, of: 4 }
-          - { os: macos-latest, group: orc-release, shard: 1, of: 3 }
-          - { os: macos-latest, group: orc-release, shard: 2, of: 3 }
-          - { os: macos-latest, group: orc-release, shard: 3, of: 3 }
+        # [DECISIONS G951] `of` is `shardCount` in flake.nix's `legacyPackages`, which each job compares with it.
+        include: ${{ fromJSON(needs.plan.outputs.nix) }}
     runs-on: ${{ matrix.os }}
     # [DECISIONS G951] 240 minutes for a sanitizer group, 150 for orc-spec, whose x86_64 part
     # builds a compiler for Windows (flake.nix `weights`), 120 for the others. The shards are planned
@@ -96,8 +79,7 @@ jobs:
     # msan alone has 330 (GitHub ends a job at 360): by weights from before config.nims made these
     # builds faster, its two UI package suites take 253 and 249 minutes. The first complete run's
     # times decide whether a suite is cut again; then this goes back to 240.
-    timeout-minutes: ${{ matrix.group == 'msan' && 330 || contains(fromJSON('["asan", "tsan"]'), matrix.group) && 240 || matrix.group == 'orc-spec' && 150 || 120 }}
-    continue-on-error: ${{ contains(fromJSON('["asan", "tsan", "msan"]'), matrix.group) && vars.SANITIZERS_BLOCKING != 'true' }}
+    timeout-minutes: ${{ matrix.minutes }}
     env:
       GROUP: ${{ matrix.group }}
       SHARD: ${{ matrix.shard }}
@@ -122,7 +104,7 @@ jobs:
           fi
 
       - name: Evaluate every flake output
-        if: matrix.group == 'orc-spec' && matrix.shard == 1
+        if: contains(matrix.steps, 'evaluate')
         run: nix flake check --no-build
 
       # A shard with a head (flake.nix `ciLayout.<label>.head`, "" for none) builds it with one
@@ -135,7 +117,7 @@ jobs:
             toString (builtins.length (builtins.filter
               (n: builtins.match \"$GROUP-[0-9]+\" n != null) (builtins.attrNames l)))")
           if [ "$have" != "$OF" ]; then
-            echo "::error::flake.nix cuts $GROUP into $have shards, this matrix into $OF"
+            echo "::error::flake.nix cuts $GROUP into $have shards, .github/ci-matrix.json into $OF"
             exit 1
           fi
           label="$GROUP-$SHARD"
@@ -154,32 +136,22 @@ jobs:
           echo "head of $label: exit $headRc; tail: exit $tailRc"
           [ "$headRc" = 0 ] && [ "$tailRc" = 0 ]
 
+  # [DECISIONS G951] The suites in shards (`LCN_SHARD`), cut in logos_daemon.nimble by
+  # tools/ci/suite-minutes.txt. [DECISIONS G1475] They are the Nix jobs' suites, so they wait for the night. `live` runs
+  # for each push: the lock, the installs, and the suites whose cases depend on the sandbox. In run 52049142697 (35e39c47)
+  # Linux had the sandbox inside a Nix build too; macOS has it here alone, and skipped a case there.
   nimble:
-    # [DECISIONS G951] The suites in shards (`LCN_SHARD`), cut in logos_daemon.nimble by
-    # tools/ci/suite-minutes.txt.
-    name: nimble (${{ matrix.os }}, ${{ matrix.task }}, ${{ matrix.shard }}/${{ matrix.of }})
+    needs: plan
+    if: ${{ needs.plan.outputs.nimble != '[]' }}
+    name: nimble (${{ matrix.os }}, ${{ matrix.group }}, ${{ matrix.shard }}/${{ matrix.of }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-latest, task: test, shard: 1, of: 4 }
-          - { os: ubuntu-latest, task: test, shard: 2, of: 4 }
-          - { os: ubuntu-latest, task: test, shard: 3, of: 4 }
-          - { os: ubuntu-latest, task: test, shard: 4, of: 4 }
-          - { os: ubuntu-latest, task: test_refc, shard: 1, of: 4 }
-          - { os: ubuntu-latest, task: test_refc, shard: 2, of: 4 }
-          - { os: ubuntu-latest, task: test_refc, shard: 3, of: 4 }
-          - { os: ubuntu-latest, task: test_refc, shard: 4, of: 4 }
-          - { os: macos-latest, task: test, shard: 1, of: 3 }
-          - { os: macos-latest, task: test, shard: 2, of: 3 }
-          - { os: macos-latest, task: test, shard: 3, of: 3 }
-          - { os: macos-latest, task: test_refc, shard: 1, of: 3 }
-          - { os: macos-latest, task: test_refc, shard: 2, of: 3 }
-          - { os: macos-latest, task: test_refc, shard: 3, of: 3 }
+        include: ${{ fromJSON(needs.plan.outputs.nimble) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: ${{ matrix.minutes }}
     env:
-      TASK: ${{ matrix.task }}
+      TASK: ${{ matrix.group }}
       LCN_SHARD: ${{ matrix.shard }}/${{ matrix.of }}
     steps:
       - uses: actions/checkout@v4
@@ -204,7 +176,7 @@ jobs:
       # cache of ~/.nimble: a runner starts empty, so nothing an earlier run fetched or installed
       # decides this run's lock or packages.
       - name: nimble.lock matches logos_daemon.nimble
-        if: matrix.task == 'test' && matrix.shard == 1
+        if: contains(matrix.steps, 'lock')
         run: |
           nix develop -c python3 -I tools/ci/lock_check.py --self-test
           nix develop -c python3 -I tools/ci/lock_check.py
@@ -224,26 +196,35 @@ jobs:
       - name: Each install carries the checksum nimble.lock records
         run: nix develop -c nim r --hints:off tools/check_installs.nim
 
-      - name: nimble ${{ matrix.task }}
+      - name: The suites whose cases depend on the sandbox
+        if: contains(matrix.steps, 'live')
+        run: |
+          for suite in test_daemon_sandbox test_deployment; do
+            nix develop -c nim c -r --mm:orc --outdir:build/tests/orc "tests/$suite.nim"
+          done
+
+      - name: nimble ${{ matrix.group }}
+        if: matrix.group != 'live'
         run: nix develop -c nimble --useSystemNim "$TASK"
 
   windows:
-    name: windows (${{ matrix.os }}, ${{ matrix.shard }}/6)
+    needs: plan
+    if: ${{ needs.plan.outputs.windows != '[]' }}
+    name: windows (${{ matrix.os }}, ${{ matrix.shard }}/${{ matrix.of }})
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025]
-        shard: [1, 2, 3, 4, 5, 6]
+        include: ${{ fromJSON(needs.plan.outputs.windows) }}
     runs-on: ${{ matrix.os }}
     # [IMPL] The shards are cut as the nimble jobs', at about 66 minutes each. The limit leaves room
     # for a slow runner: test_logosd_pkg_selection took 70 minutes in run 50062228232 (fe6f649) and
     # 53 in run 49923899405 (585c90f).
-    timeout-minutes: 120
+    timeout-minutes: ${{ matrix.minutes }}
     defaults:
       run:
         shell: pwsh
     env:
-      LCN_SHARD: ${{ matrix.shard }}/6
+      LCN_SHARD: ${{ matrix.shard }}/${{ matrix.of }}
     steps:
       - uses: actions/checkout@v4
 
@@ -266,8 +247,26 @@ jobs:
         run: ./tools/ci/windows.ps1 setup
 
       - name: nimble build
-        if: matrix.shard == 1
+        if: contains(matrix.steps, 'build')
         run: ./tools/ci/windows.ps1 build
 
       - name: nimble test
         run: ./tools/ci/windows.ps1 test
+
+  # Green only when every kind of job that `plan` listed ended with success. Not `always()`: a run that a newer push or a
+  # person stops has no result, neither green nor red, and a nightly like that is run again.
+  complete:
+    name: complete (${{ needs.plan.outputs.level || 'no plan' }})
+    needs: [plan, nix, nimble, windows]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Everything that was planned ended well
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          printf '%s' "$NEEDS" > needs.json
+          python3 -I tools/ci/plan.py verdict needs.json
