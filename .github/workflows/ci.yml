@@ -196,12 +196,24 @@ jobs:
       - name: Each install carries the checksum nimble.lock records
         run: nix develop -c nim r --hints:off tools/check_installs.nim
 
+      # A runner without the sandbox makes these suites skip a case, or take their other branch, and stay green. So a
+      # skipped case is a failure here: on a system with the sandbox they skip none. test_logosd_installs has its case
+      # for Linux alone.
       - name: The suites whose cases depend on the sandbox
         if: contains(matrix.steps, 'live')
         run: |
-          for suite in test_daemon_sandbox test_deployment; do
-            nix develop -c nim c -r --mm:orc --outdir:build/tests/orc "tests/$suite.nim"
+          set -o pipefail
+          suites="test_daemon_sandbox test_deployment"
+          if [ "$RUNNER_OS" = Linux ]; then suites="$suites test_logosd_installs"; fi
+          bad=
+          for suite in $suites; do
+            if ! nix develop -c nim c -r --mm:orc --outdir:build/tests/orc "tests/$suite.nim" 2>&1 | tee "$suite.log"; then
+              bad="$bad $suite"
+            elif ! grep -qE '^\[Summary\] .* 0 FAILED, 0 SKIPPED' "$suite.log"; then
+              bad="$bad $suite(a case skipped)"
+            fi
           done
+          if [ -n "$bad" ]; then echo "::error::red, or without the sandbox:$bad"; exit 1; fi
 
       - name: nimble ${{ matrix.group }}
         if: matrix.group != 'live'
