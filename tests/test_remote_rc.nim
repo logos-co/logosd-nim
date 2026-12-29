@@ -369,6 +369,17 @@ when defined(posix) or defined(windows):
     result = c.start(env)
     check c.ready(result)
 
+  proc leaksUnchecked(): seq[(string, string)] =
+    ## [IMPL] For a daemon that a case kills while a listener of it ends in order. On
+    ## Linux that listener is killed with it (`PR_SET_PDEATHSIG`). If its leak check is
+    ## under way, the check's helper process outlives it for a moment and reports
+    ## "Unable to get registers from thread", which is no finding.
+    when defined(asan):
+      let given = getEnv("ASAN_OPTIONS")
+      @[("ASAN_OPTIONS", (if given.len > 0: given & ":" else: "") & "detect_leaks=0")]
+    else:
+      @[]
+
   proc down(c: Case, d: Child) =
     let code = stopChild(d, StopMs)
     if code != 0:
@@ -897,7 +908,7 @@ when defined(posix) or defined(windows):
 
     test "[IMPL-DECISION G412] turning Runtime Control off on a listener ends its Runtime Control sessions and refuses new ones; disabling it stops new connections; both stay off across a SIGKILL right after the answer and a restart; an enable through Runtime Control lifts them":
       let c = newCase(@[rcAllow(ListenerMethods)])
-      let d = c.up()
+      let d = c.up(leaksUnchecked())
       let p2 = c.ports[1]
       var r = c.rcOpen(c.ports[0])
       var r2 = c.rcOpen(p2)
