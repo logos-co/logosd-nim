@@ -26,7 +26,7 @@
 ##      exported module on B and never sees an unexported module on B.
 
 when defined(posix) or defined(windows):
-  import std/[json, locks, monotimes, net, os, strutils, times]
+  import std/[json, locks, monotimes, os, strutils, times]
   import unittest2
   import results
   import logos_sdk_common/base/hex
@@ -45,7 +45,7 @@ when defined(posix) or defined(windows):
     ../logos_daemon/
       [assemble, config, credential, daemon_config_types, logging, session, sessioninit]
   from ../logos_daemon/render import declaredText
-  import ./support/[clibuild, daemonbuild, daemonproc, testbounds]
+  import ./support/[clibuild, daemonbuild, daemonproc, freeports, testbounds]
 
   const
     Load = when compileOption("mm", "refc"): 4 else: 1
@@ -142,12 +142,6 @@ when defined(posix) or defined(windows):
     let bytes = readFile(path)
     h.update(bytes.toOpenArrayByte(0, bytes.high))
     @(h.finish())
-
-  proc freePort(): uint16 =
-    let s = newSocket()
-    s.bindAddr(Port(0), "127.0.0.1")
-    result = uint16(s.getLocalAddr()[1])
-    s.close()
 
   func dcTlsAddr(
       port: uint16, profile = "logos.remote.tls-tcp"

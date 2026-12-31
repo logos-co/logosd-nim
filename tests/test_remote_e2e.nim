@@ -25,7 +25,7 @@
 ##   payload bytes cross either `logosd`'s host carrier (`hostsup.traceMarkers`).
 
 when defined(posix) or defined(windows):
-  import std/[atomics, json, locks, monotimes, net, os, strutils, times]
+  import std/[atomics, json, locks, monotimes, os, strutils, times]
   when defined(posix):
     import std/posix
     import chronos/selectors2
@@ -62,7 +62,7 @@ when defined(posix) or defined(windows):
     ]
   from ../logos_daemon/compose import cliSocketPath
   import ../logos_daemon/cli/[cli_types, launcher]
-  import ./support/[clibuild, daemonbuild, daemonproc, testbounds]
+  import ./support/[clibuild, daemonbuild, daemonproc, freeports, testbounds]
 
   const
     Load = when compileOption("mm", "refc"): 4 else: 1
@@ -128,12 +128,6 @@ when defined(posix) or defined(windows):
     let bytes = readFile(path)
     h.update(bytes.toOpenArrayByte(0, bytes.high))
     @(h.finish())
-
-  proc freePort(): uint16 =
-    let s = newSocket()
-    s.bindAddr(Port(0), "127.0.0.1")
-    result = uint16(s.getLocalAddr()[1])
-    s.close()
 
   func dcTlsAddr(
       port: uint16, profile = params.TlsTcpProfile

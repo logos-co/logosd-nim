@@ -15,7 +15,7 @@
 ## commands cannot add one, which is the point.
 
 when defined(posix):
-  import std/[json, monotimes, net, os, posix, sequtils, strutils, times]
+  import std/[json, monotimes, os, posix, sequtils, strutils, times]
   import unittest2
   import results
   import logos_sdk_common/abi/types
@@ -34,7 +34,7 @@ when defined(posix):
       compose, config, ctlhelpers, ctlwire, daemon_config_types, liveconfig,
       remotetrust, session, sessioninit,
     ]
-  import ./support/[clibuild, daemonbuild, daemonproc, testbounds]
+  import ./support/[clibuild, daemonbuild, daemonproc, freeports, testbounds]
 
   const
     Load = when compileOption("mm", "refc"): 4 else: 1
@@ -60,13 +60,6 @@ when defined(posix):
       checkpoint "FAILED must: " & astToStr(cond)
       fail()
       raise newException(ValueError, "must failed: " & astToStr(cond))
-
-  proc freePort(): uint16 =
-    let s = newSocket()
-    defer:
-      s.close()
-    s.bindAddr(Port(0), "127.0.0.1")
-    uint16(s.getLocalAddr[1])
 
   func tlsAddr(port: uint16, profile: string): LcnRtRemoteListenerAddress =
     LcnRtRemoteListenerAddress(
@@ -215,8 +208,6 @@ when defined(posix):
     result.faults = result.root / "faults"
     result.mutual = freePort()
     result.open = freePort()
-    while result.open == result.mutual:
-      result.open = freePort()
     var dc = defaultDaemonConfig("assigned-by-init")
     dc.runtime.module_host = Opt.some(hostExe)
     dc.runtime.module_host_env = Opt.some(@SanitizerEnv)

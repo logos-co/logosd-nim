@@ -27,7 +27,7 @@
 ## across a SIGKILL, `remote exposure reset`, the offline listing).
 
 when defined(posix) or defined(windows):
-  import std/[json, net, os, strutils]
+  import std/[json, net, os, sequtils, strutils]
   import unittest2
   import logos_sdk_common/cbor
   import logos_sdk_common/crypto/blake3
@@ -44,7 +44,7 @@ when defined(posix) or defined(windows):
   import logos_core/runtime/host
   from logos_core/runtime/hostsup import nil # compiles hostspawn.c
   import
-    ./support/[daemonbuild, daemonproc, testbounds],
+    ./support/[daemonbuild, daemonproc, freeports, testbounds],
     logos_core/testing/[remotebuild, shortdir, slowdown, tls_fixtures],
     logos_sdk_common/testing/specdata
 
@@ -89,17 +89,6 @@ when defined(posix) or defined(windows):
 
   proc bytesOf(s: string): seq[byte] =
     @(s.toOpenArrayByte(0, s.high))
-
-  proc freePorts(n: int): seq[uint16] =
-    ## `n` distinct loopback ports nothing listens on now.
-    var socks: seq[Socket]
-    for _ in 0 ..< n:
-      let s = newSocket()
-      s.bindAddr(Port(0), "127.0.0.1")
-      result.add(uint16(s.getLocalAddr()[1]))
-      socks.add(s)
-    for s in socks:
-      s.close()
 
   proc boundListener(): (Socket, uint16) =
     ## A listening loopback socket and its port: what a bind at it then meets.
@@ -327,7 +316,7 @@ when defined(posix) or defined(windows):
     result.dir =
       makeShortBase("lrc" & $cases, deepest = "/s/run/logosctl.sock", perCase = true)
     result.s = Session(dir: result.dir / "s")
-    result.ports = freePorts(ls.len)
+    result.ports = newSeqWith(ls.len, freePort())
     let dc = result.configOf(rules, ls, meter)
     let path = result.dir / "config.cbor"
     writeFile(path, textOf(dc.encode.expect("an encoding")))

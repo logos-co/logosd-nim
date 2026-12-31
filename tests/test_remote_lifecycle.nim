@@ -13,7 +13,7 @@
 ## `test_remote_rc`'s.
 
 when defined(posix) or defined(windows):
-  import std/[net, os, strutils]
+  import std/[os, strutils]
   when defined(posix):
     import std/posix
     # [DECISIONS I147] hostspawn.c's spawn through hostsup's declaration, the only one: a copy here
@@ -42,7 +42,7 @@ when defined(posix) or defined(windows):
   from std/unicode import validateUtf8
   from logos_core/runtime/remotesup import cutMessage, ReplyMessageMax
   import
-    ./support/[daemonbuild, daemonproc, rchannel, testbounds],
+    ./support/[daemonbuild, daemonproc, freeports, rchannel, testbounds],
     logos_core/testing/[remotebuild, shortdir, signals, slowdown, tls_fixtures]
   when defined(linux):
     import logos_core/coredumps
@@ -69,13 +69,6 @@ when defined(posix) or defined(windows):
     result = newString(b.len)
     for i, x in b:
       result[i] = char(x)
-
-  proc freePort(): uint16 =
-    ## A loopback port nothing listens on now.
-    let s = newSocket()
-    s.bindAddr(Port(0), "127.0.0.1")
-    result = uint16(s.getLocalAddr()[1])
-    s.close()
 
   when defined(posix):
     proc boundListener(): (cint, uint16) =

@@ -44,8 +44,7 @@
 ##     forwarded consumers.
 
 when defined(posix) or defined(windows):
-  import
-    std/[algorithm, atomics, json, locks, monotimes, net, os, sequtils, strutils, times]
+  import std/[algorithm, atomics, json, locks, monotimes, os, sequtils, strutils, times]
   import unittest2
   import results
   import logos_sdk_common/abi/types
@@ -76,7 +75,7 @@ when defined(posix) or defined(windows):
       compose, config, ctlhelpers, daemon_config_types, session, sessioninit, trustfile
     ]
   import ../logos_daemon/cli/[lcn_call_configuration_types, nodes]
-  import ./support/[clibuild, daemonbuild, daemonproc, testbounds]
+  import ./support/[clibuild, daemonbuild, daemonproc, freeports, testbounds]
 
   const
     Load = when compileOption("mm", "refc"): 4 else: 1
@@ -137,13 +136,6 @@ when defined(posix) or defined(windows):
 
   proc digestOfFile(path: string): seq[byte] =
     @(blake3(fileBytes(path)))
-
-  proc freePort(): uint16 =
-    let s = newSocket()
-    defer:
-      s.close()
-    s.bindAddr(Port(0), "127.0.0.1")
-    uint16(s.getLocalAddr[1])
 
   func dcTlsAddr(port: uint16, profile = TlsTcpProfile): LcnRtRemoteListenerAddress =
     LcnRtRemoteListenerAddress(
