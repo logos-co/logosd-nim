@@ -3768,6 +3768,17 @@ and `recovery` policy (`G1245`).
     bootstrap settles.
   - `disabled`: no automatic recovery; operator restarts explicitly.
 
+  A member that the recovery leaves down, because of the mode, a quarantine or a group that is used up,
+  loses its request to run, so that nothing starts it later by itself. The log has a line for each
+  (`withdrew the request to run`), with the member, its module and the reason. It is a warning if the
+  change could not be written yet. The recovery never ends a
+  start that the Runtime has accepted (`G1499`): the Runtime withdraws the request only at the execution
+  revision that the recovery has read, and only while no start, stop or decision for that member is open.
+  logosd does this itself, without asking the policy, as `group stop --force` ends a host. So a policy
+  that refuses `logosctl` the `stop_module` of a member does not keep the recovery from withdrawing a
+  request that nobody works on. The recovery's own starts do ask the policy, as before. The mode
+  `disabled` turns this off, with the rest of the group's recovery; no mode turns off this alone.
+
   A slow start is not a crash (`G1378`). The coordinator waits for as long as the Runtime says that the
   member is starting (`loaded`), and counts a failure only when the Runtime reports `error` or the
   group's host ends. A start past `runtime.startup_deadline_ms` is such a failure (`startup-timeout`):

@@ -82,6 +82,9 @@ const
     ["authority-evaluation-failed", "authority-expired", "prerequisite-unavailable"]
     ## Recovered again, but no crash of the member: it did not run, or was
     ## stopped while its authority could not be decided.
+  OnlyBootstrap = "in the mode bootstrap-only, only the bootstrap_member is recovered"
+  OnlyBootstrapNow = "the group's restarts are used up"
+  Quarantined = "it is quarantined"
 
 type
   RcCallOutcome* = object
@@ -432,21 +435,46 @@ proc rcRecoverModule(
       return err("recover_module error: " & $ek)
     return ok()
 
-proc rcStopModule(
-    c: GroupRecoveryCoordinator, module, instance: string
-): Result[void, string] =
-  var req: LogosNSRuntimeControlStopModuleRequest
-  req.module = module
-  req.instance = Opt.some(instance)
-  let params = req.encode.valueOr:
-    return err("stop_module encode: " & error)
-  let o = c.rcInvoke("stop_module", params, RcCallTimeoutMs)
-  if o.code != ecOk:
-    return err(
-      "stop_module: " & $o.code & (if o.message.isSome: ": " & o.message.get
-      else: "")
+func withdrawalLine(
+    group: string, p: MemberSnapshot, why: string, r: Result[bool, EngineError]
+): tuple[text: string, warn: bool] =
+  ## [G1499] What the log says of an answer of `runtimeWithdrawRequest`; empty: nothing.
+  ## The line of a withdrawal is its only record of who ordered it and why.
+  let done =
+    "host-group " & group & ": logosd withdrew the request to run " & p.instance & " (" &
+    p.module & "): " & why
+  if r.isOk:
+    if r.get:
+      result = (done, false)
+  elif r.error.code == ecModule:
+    # The member is stopped, and the next write that succeeds holds it.
+    result = (done & " (not on the disk yet: " & r.error.message & ")", true)
+  elif r.error.code != ecNotReady: # the Runtime is shutting down
+    result = (
+      "host-group " & group & ": the request to run " & p.instance &
+        " was not withdrawn: " & r.error.message,
+      true,
     )
-  ok()
+
+proc withdraw(
+    c: GroupRecoveryCoordinator, group: string, p: MemberSnapshot, why: string
+) =
+  ## [G1499] The member that was read as `p` stays down: its request to run is withdrawn,
+  ## so that nothing starts it later by itself. Only while nobody works on it, which the
+  ## Runtime judges in one turn. A start that somebody asked for looks the same from here
+  ## until it is `loaded`, and is never ended: the next pass reads what became of it.
+  let r = runtimeWithdrawRequest(c.groupMgr.rtOf, p.instance, p.execRevision)
+  let line = withdrawalLine(group, p, why, r)
+  if line.warn:
+    logWarn(line.text)
+  elif line.text.len > 0:
+    logInfo(line.text)
+
+proc withdrawNow(c: GroupRecoveryCoordinator, group, module, instance, why: string) =
+  ## [G1499] As `withdraw`, for a member that has changed since the pass read it.
+  let rd = c.rcGetReadiness(module, instance).valueOr:
+    return # the next pass finds it quarantined
+  c.withdraw(group, rd, why)
 
 # Store episode & quarantine mutators (under groupLock briefly) ---------------
 
@@ -1067,10 +1095,10 @@ proc processGroup(
         )
         continue
       if rec.mode == grmBootstrapOnly:
-        discard c.rcStopModule(p.module, p.instance)
+        c.withdraw(cfg.name, p, OnlyBootstrap)
         continue
       if doc.isQuarantinedIn(cfg.name, p.instance):
-        discard c.rcStopModule(p.module, p.instance)
+        c.withdraw(cfg.name, p, Quarantined)
         continue
       if track.isNewCrash(p):
         track.accountedErrors[p.instance] = p.execRevision
@@ -1104,7 +1132,7 @@ proc processGroup(
             "host-group " & cfg.name & ": quarantining " & p.instance & " (" & p.module &
               ", attributed_crashes=" & $attrCount & ")"
           )
-          discard c.rcStopModule(p.module, p.instance)
+          c.withdraw(cfg.name, p, Quarantined)
           continue
       discard c.rcRecoverModule(cfg.name, startGen, p.module, p.instance)
     if needBootstrap.isSome:
@@ -1224,7 +1252,7 @@ proc processGroup(
           ": group restart budget exhausted; isolating co-present cohort and recovering bootstrap_member alone"
       )
       for p in needPeers:
-        discard c.rcStopModule(p.module, p.instance)
+        c.withdraw(cfg.name, p, OnlyBootstrapNow)
     if backoffDelayMs > 0'u64:
       if not c.sleepInterruptible(cfg.name, startGen, backoffDelayMs):
         return
@@ -1250,7 +1278,7 @@ proc processGroup(
     for p in needPeers:
       if c.isCancelled(cfg.name, startGen):
         return
-      discard c.rcStopModule(p.module, p.instance)
+      c.withdraw(cfg.name, p, OnlyBootstrap)
     if needBootstrap.isSome:
       let b = needBootstrap.get
       let recTs = nowMsHostGroups()
@@ -1314,7 +1342,7 @@ proc processGroup(
   var candidates: seq[MemberSnapshot]
   for p in needPeers:
     if doc.isQuarantinedIn(cfg.name, p.instance):
-      discard c.rcStopModule(p.module, p.instance)
+      c.withdraw(cfg.name, p, Quarantined)
     else:
       candidates.add(p)
 
@@ -1416,7 +1444,7 @@ proc processGroup(
             "host-group " & cfg.name & ": quarantining faulty member " & p.instance &
               " (module " & p.module & ", attributed_crashes=" & $attrCnt & ")"
           )
-          discard c.rcStopModule(p.module, p.instance)
+          c.withdrawNow(cfg.name, p.module, p.instance, Quarantined)
         else:
           logWarn(
             "host-group " & cfg.name & ": attributed crash to canary " & p.instance &
@@ -1467,6 +1495,28 @@ proc processGroup(
           )
 
 # Coordinator worker loop -----------------------------------------------------
+
+when defined(lcnTestHooks):
+  var
+    lookEvery: Atomic[int]
+    looks: Atomic[int]
+
+  proc lookEveryForTests*(ms: int) =
+    ## Test hook [G1499]: from the next look on, the recovery looks at its groups each
+    ## `ms`, not each `SafetyResyncMs`. 0 turns it off.
+    lookEvery.store(ms)
+
+  proc looksForTests*(): int =
+    ## The looks at all groups that have ended, in this process.
+    looks.load
+
+proc nextLook(): MonoTime =
+  ## When the recovery looks again, if nothing wakes it.
+  var ms = SafetyResyncMs
+  when defined(lcnTestHooks):
+    if lookEvery.load > 0:
+      ms = lookEvery.load
+  getMonoTime() + initDuration(milliseconds = ms)
 
 proc workerMain(c: GroupRecoveryCoordinator) {.thread.} =
   var tracks = initTable[string, GroupRuntimeTrack]()
@@ -1520,6 +1570,8 @@ proc workerMain(c: GroupRecoveryCoordinator) {.thread.} =
             first,
             isClean,
           )
+    when defined(lcnTestHooks):
+      looks += 1
     if c.quit.load:
       break
     # Check if new events or clean-resync flags arrived during processing before sleeping
@@ -1532,7 +1584,7 @@ proc workerMain(c: GroupRecoveryCoordinator) {.thread.} =
             hasEvents = true
             break
     if not hasEvents:
-      c.bell.wait(Opt.some(getMonoTime() + initDuration(milliseconds = SafetyResyncMs)))
+      c.bell.wait(Opt.some(nextLook()))
   releasePerThread()
 
 # Lifecycle -------------------------------------------------------------------

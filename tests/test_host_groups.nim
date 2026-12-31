@@ -35,11 +35,14 @@ when defined(posix) or defined(windows):
     import std/posix
   elif defined(windows):
     import ../logos_daemon/winutil
-  import std/[atomics, tables]
+  import std/[atomics, importutils, tables]
   import logos_sdk_common/contracts/rc_types
   import logos_core/runtime/host
+  from logos_core/runtime/plumbing import engineError
   when defined(lcnTestHooks):
     from logos_core/runtime/engine import forceReleaseForTests
+    from logos_core/runtime/authbinding import
+      heldExecutionsForTests, holdExecutionsForTests
   import ../logos_daemon/grouprecovery {.all.}
   import
     ../logos_daemon/[
@@ -1025,6 +1028,125 @@ when defined(posix) or defined(windows):
         check c.waitState(meterInst, "unloaded")
         check not admit("meter_module", meterInst){"restart_required"}.getBool(true)
 
+    when defined(lcnTestHooks):
+      proc held(n: int): bool =
+        ## `n` starts wait for their decision.
+        let until = getMonoTime() + initDuration(milliseconds = ReadyMs)
+        while heldExecutionsForTests() < n and getMonoTime() < until:
+          sleep(1)
+        heldExecutionsForTests() == n
+
+      test "GRP-04c [IMPL-DECISION G1499]: the group's recovery never ends a start that somebody asked for, in the mode bootstrap-only, and of a quarantined member":
+        for quarantined in [false, true]:
+          let c = newCase()
+          let cfg = grpConfig(
+            groups = @[
+              makeHostGroup(
+                "look_grp",
+                members = @[memberByDigest("beacon_module", probeDigest)],
+                bootstrapMember = Opt.some("grp_boot"),
+                recovery = Opt.some(
+                  LcnDcGroupRecovery(
+                    mode: LcnDcGroupRecoveryModeChoice(
+                      kind:
+                        if quarantined:
+                          LcnDcGroupRecoveryModeChoiceKind.Bootstrap_then_serial
+                        else:
+                          LcnDcGroupRecoveryModeChoiceKind.Bootstrap_only
+                    ),
+                    settle_ms: Opt.some(uint32(300 * Slow)),
+                  )
+                ),
+              )
+            ],
+            extraModules = @[
+              hostedEntry("grp_boot", "beacon_module", probeLib, beaconRoot, "grp_boot"),
+              hostedEntry("grp_work", "beacon_module", probeLib, beaconRoot, "grp_work"),
+            ],
+          )
+          check c.initWith(cfg).code == 0
+          var sl = lockSession(c.s).expect("lock session")
+          var ad = assembleDaemon(c.s).expect("assemble in-process")
+          lookEveryForTests(1)
+          check startDaemon(ad).isOk
+          defer:
+            holdExecutionsForTests(false)
+            lookEveryForTests(0)
+            discard runtimeRequestShutdown(ad.rt)
+            discard runtimeWaitForShutdown(ad.rt)
+            discard destroyRuntime(ad)
+            ad.release()
+            sl.release()
+          let served = getMonoTime() + initDuration(milliseconds = ReadyMs)
+          while getMonoTime() < served and c.ctlJson("group", "ls")[0] != 0:
+            sleep(50)
+          check c.ctlJson("module", "start", "beacon_module", "--instance", "grp_boot")[
+            0
+          ] == 0
+          check c.waitState("grp_boot", "ready")
+          # The recovery looks at the members that have run in the group.
+          let work = @["beacon_module", "--instance", "grp_work"]
+          check c.ctlJson(@["module", "start"] & work)[0] == 0
+          check c.ctlJson(@["module", "stop"] & work)[0] == 0
+          check c.waitState("grp_work", "unloaded")
+          if quarantined:
+            check updateStoreLocked(
+              ad.hostGroupManager,
+              proc(d: var LcnHostGroupsStore) =
+                d.addQuarantineIn(
+                  "look_grp", "grp_work", "beacon_module", 2'u32, 1'u64,
+                  "the case says so",
+                ),
+            ).isOk
+
+          proc heldStart(name: string): Child =
+            ## The start is accepted and waits for its decision: `requested` and `unloaded`.
+            holdExecutionsForTests(true)
+            result = spawnChild(
+              ctlExe,
+              @[
+                "--session-dir", c.s.dir, "--json", "--timeout", CtlTimeout, "module",
+                "start",
+              ] & work,
+              c.dir,
+              name,
+            )
+            check held(1)
+
+          proc looksTwice() =
+            ## The second look from here began after what came before.
+            let before = looksForTests()
+            let until = getMonoTime() + initDuration(milliseconds = ReadyMs)
+            while looksForTests() < before + 2 and getMonoTime() < until:
+              sleep(1)
+            check looksForTests() >= before + 2
+
+          proc getsReady(start: Child) =
+            holdExecutionsForTests(false)
+            check start.waitExit(CtlRunMs) == 0
+            let said = readFile(start.outPath)
+            checkpoint said & readFile(start.errPath)
+            check parseJson(said){"result"}{"state"}.getStr == "ready"
+            # Nor does a stop that was ordered before come later.
+            looksTwice()
+            check c.stateOf("grp_work") == "ready"
+
+          let start = heldStart("held-start")
+          looksTwice()
+          getsReady(start)
+          if not quarantined:
+            # The group's host ends meanwhile. The recovery leaves the members down before
+            # it recovers the `bootstrap_member`, whose own decision is then the second.
+            check c.ctlJson(@["module", "stop"] & work)[0] == 0
+            check c.waitState("grp_work", "unloaded")
+            let again = heldStart("held-start-2")
+            let pid = c.groupInfoOf("look_grp"){"host_pid"}.getInt
+            forceKillPid(pid)
+            check pidGone(pid)
+            check held(2)
+            getsReady(again)
+            check c.waitState("grp_boot", "ready")
+
     test "GRP-05 [D2-C3]: stop-group stops non-bootstrap before bootstrap_member, and --force terminates hung destroy cleanly to unloaded with OS reap":
       let c = newCase()
       let traceFile = c.dir / "stop-order.trace"
@@ -1402,6 +1524,15 @@ when defined(posix) or defined(windows):
       # Healthy bootstrap + sibling recovered cleanly with zero collateral quarantine
       check c.waitState("grp_boot", "ready")
       check c.waitState("grp_sib", "ready")
+      # [G1499] Its request is withdrawn in the same pass, though the recovery's own start
+      # has moved the revision since that pass read it.
+      const Withdrawn =
+        "logosd withdrew the request to run grp_canary (beacon_module): it is quarantined"
+      let told = getMonoTime() + initDuration(milliseconds = ReadyMs)
+      while Withdrawn notin readFile(d.errPath) and getMonoTime() < told:
+        sleep(50)
+      check readFile(d.errPath).count(Withdrawn) == 1
+      check c.waitState("grp_canary", "unloaded")
 
       # Restart daemon: quarantine persists AND D2-C4 #3 initial resync recovers grp_boot + grp_sib
       # while keeping grp_canary quarantined/unloaded!
@@ -1532,6 +1663,10 @@ when defined(posix) or defined(windows):
       check gBoAfter{"host_pid"}.getInt != int(killPid2)
       sleep(800 * Slow)
       check c2.stateOf("grp_sib") != "ready"
+      # [G1499] It says so.
+      check readFile(d2.errPath).count(
+        "logosd withdrew the request to run grp_sib (beacon_module): in the mode bootstrap-only"
+      ) == 1
       c2.stop(d2)
 
       # Subcase 3 [D2-R2]: max_group_restarts = 1 exhaustion + clear-quarantine recovers cleanly with zero phantom crash!
@@ -1964,6 +2099,30 @@ when defined(posix) or defined(windows):
           c.stop(d)
           check uncharged()
           check "clear-quarantine" notin d.errText
+
+    test "[IMPL-DECISION G1499] the log has a line for each withdrawal, also for one that is not on the disk yet, and none for a member that is left alone":
+      privateAccess(MemberSnapshot)
+      let p = MemberSnapshot(module: "beacon_module", instance: "grp_work")
+      const Done =
+        "host-group look_grp: logosd withdrew the request to run grp_work (beacon_module): it is quarantined"
+
+      func said(r: Result[bool, EngineError]): tuple[text: string, warn: bool] =
+        withdrawalLine("look_grp", p, "it is quarantined", r)
+
+      func refused(code: ErrorCode): Result[bool, EngineError] =
+        err(engineError(code, "the cause"))
+
+      check said(Result[bool, EngineError].ok(true)) == (Done, false)
+      check said(Result[bool, EngineError].ok(false)).text == ""
+      check said(refused(ecModule)) == (
+        Done & " (not on the disk yet: the cause)", true
+      )
+      # The Runtime is shutting down.
+      check said(refused(ecNotReady)).text == ""
+      check said(refused(ecInvalidParams)) == (
+        "host-group look_grp: the request to run grp_work was not withdrawn: the cause",
+        true,
+      )
 
     test "[IMPL-DECISION G1462] what a start of logosd keeps of the counts, by their own times":
       const
