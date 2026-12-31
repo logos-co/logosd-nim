@@ -1547,6 +1547,7 @@ The socket is external application activation, documented by the five items BCP 
 | A listener of another uid | nothing sent; exit 2 |
 | A frame the instance refuses | `refused` with its reason; exit 1 |
 | A Runtime Control failure | exit 4, with the code and message |
+| `module start` or `module recover` was answered, and the module does not run: the start failed, or a stop that somebody else ordered ended it (`G1500`) | exit 4, with which of the two, and the whole answer |
 | The reply lost after the command was sent | exit 2; the outcome is unknown (`module create` prints its request key) |
 
 **Same user, same authority.** The peer check admits every process of logosd's user. Each of them can
@@ -4298,7 +4299,7 @@ data puts it in logosd's log.
 | 0 | done |
 | 1 | usage, a refused value or frame, an offline check or export (§9); `daemon start`: no session, the session held, no usable logosd, or logosd ended with 1 (§13) |
 | 2 | no daemon, busy, or the outcome unknown; `daemon stop --wait`: logosd had not ended when the time was up (§13); `daemon start`: logosd ended otherwise, or did not answer in time and still runs (§13) |
-| 4 | the Runtime Control call failed (code and message on stderr); `daemon start --wait-ready`: an instance of the start list failed, logosd still runs (§13); `group stop --start-again`: the group is stopped and its `bootstrap_member` is not ready (§7d) |
+| 4 | the Runtime Control call failed (code and message on stderr); `daemon start --wait-ready`: an instance of the start list failed, logosd still runs (§13); `group stop --start-again`: the group is stopped and its `bootstrap_member` is not ready (§7d); `module start`, `module recover`: the start failed, or a stop that somebody else ordered ended it, and the module does not run (`G1500`; the message says which, the whole answer is in `result`) |
 
 `--json` prints one envelope per command: `deployment`, `command`, `status` (`ok` or `error`), and
 `result`, or `code` and `message`. Bytes are hex; integers beyond 2^53 are strings. In every result and

@@ -1947,6 +1947,62 @@ when defined(posix) or defined(windows):
         check c.waitState("grp_slow", "unloaded")
         c.stop(d)
 
+    test "GRP-06e [IMPL-DECISION G1500]: `module start` ends with 4 and prints the whole answer when somebody else's stop ended the start, and when it failed":
+      const SlowInitMs = 5_000 * Slow
+      let c = slowCase(quarantineAfter = 2)
+      var d = c.startFast()
+      c.startSlowGroup()
+      let stop = @["module", "stop", "beacon_module", "--instance", "grp_slow"]
+      check c.ctlJson(stop)[0] == 0
+      check c.waitState("grp_slow", "unloaded")
+      writeFile(c.probeStateDir("grp_slow") / "slow_init_ms", $SlowInitMs & "\n")
+      let start = spawnChild(
+        ctlExe,
+        @[
+          "--session-dir", c.s.dir, "--json", "--timeout", CtlTimeout, "module",
+          "start", "beacon_module", "--instance", "grp_slow",
+        ],
+        c.dir,
+        "ended-start",
+      )
+      check c.waitState("grp_slow", "loaded")
+      # Another one meanwhile is told that it starts, and ends with 0.
+      let (joinCode, joined, joinRaw) =
+        c.ctlJson("module", "start", "beacon_module", "--instance", "grp_slow")
+      checkpoint joinRaw
+      check joinCode == 0 and joined{"result"}{"state"}.getStr == "loaded"
+      check c.ctlJson(stop)[0] == 0
+      check start.waitExit(CtlRunMs) == 4
+      let said = readFile(start.outPath)
+      checkpoint said & readFile(start.errPath)
+      let j = parseJson(said)
+      check j{"status"}.getStr == "error" and j{"code"}.getStr == "NOT_READY"
+      check "a stop ended this start" in j{"message"}.getStr
+      check j{"result"}{"state"}.getStr == "stopping"
+      check j{"result"}{"instance"}.getStr == "grp_slow"
+      check c.waitState("grp_slow", "unloaded", SlowInitMs + ReadyMs)
+      # The neighbour did not notice, and an ordinary start ends with 0.
+      check c.stateOf("grp_boot") == "ready"
+      removeFile(c.probeStateDir("grp_slow") / "slow_init_ms")
+      let (code, again, raw) =
+        c.ctlJson("module", "start", "beacon_module", "--instance", "grp_slow")
+      checkpoint raw
+      check code == 0 and again{"result"}{"state"}.getStr == "ready"
+      # A stop has done what it was asked for, the second time too.
+      for _ in 1 .. 2:
+        check c.ctlJson(stop)[0] == 0
+        check c.waitState("grp_slow", "unloaded")
+      # A start that fails is told apart, with its cause.
+      writeFile(c.probeStateDir("grp_slow") / "fail_on_init", "")
+      let (failCode, failed, failRaw) =
+        c.ctlJson("module", "start", "beacon_module", "--instance", "grp_slow")
+      checkpoint failRaw
+      check failCode == 4
+      check failed{"status"}.getStr == "error" and failed{"code"}.getStr == "NOT_READY"
+      check "the start failed (" in failed{"message"}.getStr
+      check failed{"result"}{"state"}.getStr == "error"
+      c.stop(d)
+
     test "[G1378] a host that ends while recovery reads its members is the group's crash, not one member's":
       let c = slowCase(quarantineAfter = 1)
       let faults = c.dir / "faults"

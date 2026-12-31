@@ -1021,6 +1021,40 @@ startup-only / offline-only settings (require logosd restart):
   proc done(cl: Client, command: string, value: JsonNode, text: string): Done =
     Done(deployment: cl.deployment, command: command, result: value, text: text)
 
+  proc startAnswer(
+      cl: var Client,
+      command, label: string,
+      instance: Opt[string],
+      state: LogosNSRuntimeControlState,
+      bytes: seq[byte],
+  ): Result[Done, Fail] =
+    ## [IMPL-DECISION G1500] The answer of `module start` and `module recover`. The Runtime
+    ## reports a start as done, with the state that the instance has now, also when the
+    ## start failed or when a stop that somebody else ordered ended it. A script that goes
+    ## on needs the module: it is told so, with the whole answer. A module of another
+    ## Runtime (no `instance`) has its state there.
+    let text = label & ": " & stateText(state)
+    let why =
+      case state.kind
+      of LogosNSRuntimeControlStateKind.Loaded, LogosNSRuntimeControlStateKind.Ready:
+        return ok(cl.done(command, jsonOfBytes(bytes), text))
+      of LogosNSRuntimeControlStateKind.Unloaded,
+          LogosNSRuntimeControlStateKind.Stopping:
+        "a stop ended this start"
+      of LogosNSRuntimeControlStateKind.Error:
+        "the start failed"
+    if instance.isNone:
+      return ok(cl.done(command, jsonOfBytes(bytes), text))
+    var f = fail(ExitRc, text & ": " & why, $ecNotReady)
+    if state.kind == LogosNSRuntimeControlStateKind.Error:
+      # The answer does not name the cause. The instance's record does, if it is still so.
+      let xs = cl.listModules(Opt.none(string), instance)
+      if xs.isOk and xs.get.len == 1 and xs.get[0].failure.isSome:
+        f.message.add(" (" & xs.get[0].failure.get & ")")
+        f.external = true
+    f.result = jsonOfBytes(bytes)
+    err(f)
+
   proc cmdStatus(cl: var Client): Result[Done, Fail] =
     let i = ?cl.info()
     let xs = ?cl.listModules(Opt.none(string), Opt.none(string))
@@ -1263,9 +1297,7 @@ startup-only / offline-only settings (require logosd restart):
             x.provider.get.provider
           else:
             module
-        ok(
-          cl.done("module start", jsonOfBytes(bytes), label & ": " & stateText(x.state))
-        )
+        cl.startAnswer("module start", label, x.instance, x.state, bytes)
       else:
         let req = LogosNSRuntimeControlStopModuleRequest(
           module: module,
@@ -1310,10 +1342,8 @@ startup-only / offline-only settings (require logosd restart):
           LogosNSRuntimeControlRecoverModuleResponse,
         )
         let x = r.accepted.get
-        ok(
-          cl.done(
-            "module recover", jsonOfBytes(bytes), x.instance & ": " & stateText(x.state)
-          )
+        cl.startAnswer(
+          "module recover", x.instance, Opt.some(x.instance), x.state, bytes
         )
       else:
         let target = ?cl.target(instance)
