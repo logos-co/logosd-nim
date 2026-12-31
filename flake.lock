@@ -15,11 +15,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798692702,
-        "narHash": "sha256-JI3q65CtykjsDNi6xlSOOIag2oD+q8FDffzt/zuzRJY=",
+        "lastModified": 1798706401,
+        "narHash": "sha256-mRgIfNGloy0kAfrq9+nA2s+3SbIiNa3hECrdbpB95nY=",
         "owner": "logos-co",
         "repo": "logos-core-nim",
-        "rev": "702caad5a40d31665a0f5991fbb70617a9e70e28",
+        "rev": "2a7994a6f2f0731891ff75cbc48d6e01d647edf9",
         "type": "github"
       },
       "original": {
