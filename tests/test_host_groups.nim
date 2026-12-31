@@ -1777,7 +1777,11 @@ when defined(posix) or defined(windows):
       c.killHost("slow_grp")
       check c.waitState("grp_slow", "loaded")
       let stopped = getMonoTime()
-      let (code, _, raw) = c.ctlJson("group", "stop", "slow_grp", "--force")
+      # A neighbour runs in the host, so the host is ended only when a stop's deadline has
+      # passed (G1436): the Runtime's, or the one given here. The Runtime's grows with
+      # `Slow` to 100 s under TSan; by it alone the stop would wait the start out.
+      let (code, _, raw) =
+        c.ctlJson("group", "stop", "slow_grp", "--force", "--deadline-ms", "15000")
       checkpoint raw
       check code == 0
       check c.waitState("grp_slow", "unloaded")
