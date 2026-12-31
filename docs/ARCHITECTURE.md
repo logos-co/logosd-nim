@@ -2,7 +2,7 @@
 
 > **Audience:** Contributors, node operators, desktop shell developers (such as Logos Basecamp), and security reviewers who want a complete, first-principles architectural map of `logosd-nim`.
 >
-> **Checked against:** `logosd-nim` `master` (`v0.7.0-rc`, specs at `logos-lips` `513c8faa` + `D32` overlay).
+> **Checked against:** `logosd-nim` `master` (`v0.7.0-rc`, specs at `logos-lips` `91b1e4cd` + `D32` overlay).
 >
 > **Companion documents:** [DAEMON.md](DAEMON.md) (normative wire schemas, fields, and shell reference), [DEPLOYMENT.md](DEPLOYMENT.md) (BCP §5.4 deployment profile), [RUN-A-NODE.md](RUN-A-NODE.md) (multi-module Logos node deployment walkthrough), and [TUTORIAL.md](TUTORIAL.md) (hands-on module tutorial).
 

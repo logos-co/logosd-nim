@@ -1,7 +1,7 @@
 # logosd and logosctl
 
 > [!WARNING]
-> **Spec Upgrade (`513c8faa` + `D32` Provisional Overlay — `D33`):** `v0.7.0-rc` builds on the Logos Core specifications at `513c8faa` plus `logos-sdk-common`'s provisional `D32` overlay `spec/overlay/shared-module-host.patch`. See [SPEC-STATUS.md](SPEC-STATUS.md). **Clean start (`Owner A3`, `Q-E` Option 1, `G1247`):** pre-`513c8faa` P-256 credentials, `.lgx` packages (`d517cf20…`), and legacy durable stores (`remote-trust.v1`, `evidence-store.v1`, pre-overlay CA stores) fail closed on open; remote peers must be upgraded simultaneously.
+> **Spec Upgrade (`91b1e4cd` + `D32` Provisional Overlay — `D33`):** `v0.7.0-rc` builds on the Logos Core specifications at `91b1e4cd` plus `logos-sdk-common`'s provisional `D32` overlay `spec/overlay/shared-module-host.patch`. See [SPEC-STATUS.md](SPEC-STATUS.md). **Clean start (`Owner A3`, `Q-E` Option 1, `G1247`):** pre-`513c8faa` P-256 credentials, `.lgx` packages (`d517cf20…`), and legacy durable stores (`remote-trust.v1`, `evidence-store.v1`, pre-overlay CA stores) fail closed on open; remote peers must be upgraded simultaneously. From `513c8faa` to `91b1e4cd` the state and the credentials are kept, but the contract root of Runtime Control changed: a Runtime of one revision cannot open Runtime Control to a Runtime of the other, and modules have to be built again (core's `G1492`).
 
 `logosd` hosts one Logos Runtime as a long-running process for one user; `logosctl` is its shell.
 For a high-level architectural overview with diagrams and end-to-end walkthroughs of all `logosd-nim` subsystems, see [ARCHITECTURE.md](ARCHITECTURE.md).

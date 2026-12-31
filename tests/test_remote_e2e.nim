@@ -1703,8 +1703,7 @@ when defined(posix) or defined(windows):
 
       # Configure source logosd A:
       # - Hosted `open-caller` (`open_caller_impl.nim`) drives live `connectRemote`
-      #   (verifying `out_admission_valid_until > 0`) -> `establish_route` ->
-      #   separate exporter-bound provider connection on `invPortB` -> `meter.read`.
+      #   -> `establish_route` -> separate exporter-bound provider connection on `invPortB` -> `meter.read`.
       # - Import B's `logos.remote.open.tls-tcp` peer with `--admission-listener` and
       #   `--admission-provider`, proving `logosctl remote trust import` + `lcn_call`
       #   Open Admission node wiring + `[SPEC RUNTIME §9.3.9.3]` `list_modules` refusal.
@@ -1830,8 +1829,9 @@ when defined(posix) or defined(windows):
       check waitProvidersReady(sA, base, @["open-caller"]).isOk
 
       # 1. Positive E2E: live logosd A <-> logosd B Open Admission (`logos.remote.open.tls-tcp`)
-      #    over separate exporter-bound provider connection (`ctrlPortB` + `invPortB`),
-      #    verifying `out_admission_valid_until > 0` AND `LOGOS_CALLER_ADMISSION` (`admission:<idB>:<hex>`)!
+      #    over separate exporter-bound provider connection (`ctrlPortB` + `invPortB`).
+      #    The proof of the admission is what B's provider was told of its caller:
+      #    `LOGOS_CALLER_ADMISSION` (`admission:<idB>:<hex>`).
       let (okCode, okJson, okRaw) = ctlJson(
         sA, base, "call", "meter_module", "read", "channel=0", "--instance",
         "open-caller",
@@ -1840,8 +1840,7 @@ when defined(posix) or defined(windows):
       check okCode == 0
       let gotLabel = okJson{"result", "label"}.getStr
       check gotLabel.startsWith("admission:" & idB & ":")
-      check okJson{"result", "reading", "value"}.getBiggestInt > 0
-      check okJson{"result", "reading", "label"}.getStr == "700"
+      check okJson{"result", "reading", "value"}.getBiggestInt == 700
 
       # 2. Spec RUNTIME §9.3.9.3 check via `lcn_call --node b-open`: `list_modules`
       #    over an Open Admission Control connection is refused NOT_AUTHORISED.

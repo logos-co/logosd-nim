@@ -25,8 +25,7 @@ import logos_sdk_common/contracts/rc_types
 import logos_sdk_common/iface/outcome
 from logos_sdk/codegen/kitrt import ModuleServices
 from logos_sdk/kit/remote import
-  RemoteBinding, RemoteBindingInput, admissionValidUntil, connectRemote, beginOp, endOp,
-  release
+  RemoteBinding, RemoteBindingInput, connectRemote, beginOp, endOp, release
 from logos_core/authority/scopes import rcContract
 import ./[hops, lcn_call_configuration_types, rpc, wire]
 
@@ -73,7 +72,6 @@ type
     runtimeId*: string
     rc*: ptr LogosRuntimeControlBinding
     rb: RemoteBinding
-    admissionValidUntil*: uint64
     cfgEpoch: uint64
     gen: uint64
     dropOnRelease*: bool
@@ -220,7 +218,6 @@ proc acquireNode*(t: NodeTable, name: string): Result[NodeLease, Failure] =
               runtimeId: textOf(s.runtimeId),
               rc: op.get,
               rb: s.binding,
-              admissionValidUntil: s.binding.admissionValidUntil(),
               cfgEpoch: s.cfgEpoch,
               gen: s.gen,
             )
@@ -295,7 +292,6 @@ proc acquireNode*(t: NodeTable, name: string): Result[NodeLease, Failure] =
                   runtimeId: rid,
                   rc: op.get,
                   rb: rb,
-                  admissionValidUntil: rb.admissionValidUntil(),
                   cfgEpoch: s.cfgEpoch,
                   gen: s.gen,
                 )

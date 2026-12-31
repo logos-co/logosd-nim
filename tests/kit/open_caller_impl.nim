@@ -7,8 +7,7 @@
 ## Reads `<stateDir>/targets.txt` (lines of `<idB>|<ctrlPort>|<invPort>|<pid>`)
 ## indexed by `req.channel`:
 ##   - Returns `label = remoteResp.label` (e.g. `admission:<idB>:<hex>`),
-##   - Returns `reading.value = rb.admissionValidUntil()` (> 0),
-##   - Returns `reading.label = some($remoteResp.reading.value)` ("700").
+##   - Returns `reading = remoteResp.reading` (700 for channel 7).
 ## Propagates the exact `InvocationFailure` error code (e.g. `NOT_AUTHORISED`)
 ## on refusal so negative controls assert exact failure codes.
 
@@ -126,12 +125,11 @@ proc read(
     )
   defer:
     discard rb.release()
-  let validUntil = rb.admissionValidUntil()
   let rcPtr = rb.beginOp().valueOr:
     return ok(
       MeterReadResponse(
         label: "err:" & $error.code,
-        reading: MeterReading(value: validUntil, label: Opt.some(error.message)),
+        reading: MeterReading(value: 0'u64, label: Opt.some(error.message)),
       )
     )
   defer:
@@ -140,7 +138,7 @@ proc read(
     return ok(
       MeterReadResponse(
         label: "err:" & $error.code,
-        reading: MeterReading(value: validUntil, label: error.message),
+        reading: MeterReading(value: 0'u64, label: error.message),
       )
     )
   defer:
@@ -155,7 +153,7 @@ proc read(
     return ok(
       MeterReadResponse(
         label: "err:" & $error.code,
-        reading: MeterReading(value: validUntil, label: error.message),
+        reading: MeterReading(value: 0'u64, label: error.message),
       )
     )
   if opened.routes.len != 1:
@@ -164,23 +162,17 @@ proc read(
     return ok(
       MeterReadResponse(
         label: "err:" & $error.code,
-        reading: MeterReading(value: validUntil, label: error.message),
+        reading: MeterReading(value: 0'u64, label: error.message),
       )
     )
   let remoteResp = invoke(h.raw(), MeterReadRequest(channel: 7'u32)).valueOr:
     return ok(
       MeterReadResponse(
         label: "err:" & $error.code,
-        reading: MeterReading(value: validUntil, label: error.message),
+        reading: MeterReading(value: 0'u64, label: error.message),
       )
     )
-  ok(
-    MeterReadResponse(
-      label: remoteResp.label,
-      reading:
-        MeterReading(value: validUntil, label: Opt.some($remoteResp.reading.value)),
-    )
-  )
+  ok(MeterReadResponse(label: remoteResp.label, reading: remoteResp.reading))
 
 exportMeterModule(OpenCaller)
 

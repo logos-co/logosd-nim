@@ -1,7 +1,7 @@
 # logosd deployment profile (BCP §5.4)
 
 > [!WARNING]
-> **Spec Upgrade (`513c8faa` + `D32` Provisional Overlay — `D33`):** `v0.7.0-rc` builds on the Logos Core specifications at `513c8faa` plus `logos-sdk-common`'s provisional `D32` overlay `spec/overlay/shared-module-host.patch`. Conformant `6cac8335` builds live on `release/v0.6.x`. See [SPEC-STATUS.md](SPEC-STATUS.md). **Clean start (`Owner A3`, `Q-E` Option 1, `G1247`):** pre-`513c8faa` P-256 credentials, `.lgx` packages (`d517cf20…`), and legacy durable stores fail closed cleanly; start a clean session and upgrade remote peers simultaneously.
+> **Spec Upgrade (`91b1e4cd` + `D32` Provisional Overlay — `D33`):** `v0.7.0-rc` builds on the Logos Core specifications at `91b1e4cd` plus `logos-sdk-common`'s provisional `D32` overlay `spec/overlay/shared-module-host.patch`. Conformant `6cac8335` builds live on `release/v0.6.x`. See [SPEC-STATUS.md](SPEC-STATUS.md). **Clean start (`Owner A3`, `Q-E` Option 1, `G1247`):** pre-`513c8faa` P-256 credentials, `.lgx` packages (`d517cf20…`), and legacy durable stores fail closed cleanly; start a clean session and upgrade remote peers simultaneously. From `513c8faa` to `91b1e4cd` the state and the credentials are kept, but the contract root of Runtime Control changed: a Runtime of one revision cannot open Runtime Control to a Runtime of the other, and modules have to be built again (core's `G1492`).
 
 This page is the deployment document BOOTSTRAP-COMPOSITION-PROFILES (BCP) §5.4 asks for, for the
 deployment that `logosd` is with its documented defaults: one Runtime per user session, composed and
@@ -116,7 +116,7 @@ CONFORMANCE and `conformance/`.
 | 24 | l.374 | Credential Store: credential, format and sealing profiles; backend durability and recovery; operation-record retention; protected delivery and activation | None | — | no Credential Store is deployed or claimed | [§25](#25-credential-store) | BCP-0101 |
 | 12a | l.375 | bounds of the Runtime, Transport, Module Loader and schema processing | Supported | — | finite, listed with their scope and exhaustion behaviour; the CLI module's in DAEMON.md §7a | [§12](#12-resource-bounds) | BCP-0047 |
 | 12b | l.375 | Package Manager bounds, dependency resolution | Supported | — | the packaged Package Manager (`logos_package_manager`, composed hosted with a `package_manager` section) enforces finite bounds, resolver limits, queues, cursor/snapshot retention limits, operation deadline and budget | [§12](#12-resource-bounds) | BCP-0047 |
-| 13 | l.376 | deadlines: start points, phases, effects, escalation, shared-process limits | Supported | — | five deadlines; a Module Host may be ended by force; a direct realization never | [§13](#13-deadlines) | BCP-0078 |
+| 13 | l.376 | deadlines: start points, phases, effects, escalation, shared-process limits | Supported | — | seven deadlines; a Module Host may be ended by force; a direct realization never | [§13](#13-deadlines) | BCP-0078 |
 | 14 | l.377 | configuration-preserving upgrade; verified defaults | Supported | — | the operator carries configuration; defaults come from accepted declarations | [§14](#14-upgrade-and-verified-defaults) | BCP-0079 |
 | 15a | l.378 | presentation profile | None | — | none selected, and Core assigns none (BCP l.346); the CLI writes to the launcher's terminal, which is not a presentation profile | [§15](#15-presentation) | BCP-0048 |
 | 15b | l.378 | platform integration of a presentation surface (with `ui_views`) | Supported | — | the consumer-only module `basecamp_view` serves Logos Basecamp as `basecamp_shell` over `run/basecamp-shell.sock` and, per UI application (installed or built-in, G984), as its view instance over `run/views/v<pair>.sock`, with the `logos-core-nim.ui-view.v1` wire; Basecamp's view hosts are its own processes, not Loader realizations | [§15](#15-presentation) | BCP-0048 |
@@ -872,7 +872,7 @@ block lists each pool's total and per-consumer limit (`admission_pools`; the aud
 
 ## 13. Deadlines
 
-Item 13. Six deadlines, in milliseconds, each 1 to 3,600,000 where configurable, except the
+Item 13. Seven deadlines, in milliseconds, each 1 to 3,600,000 where configurable, except the
 preparation phase's 1 to 600,000:
 
 | Deadline | Default | Set by | Starts | Covers | When it passes |
@@ -881,6 +881,7 @@ preparation phase's 1 to 600,000:
 | Startup | 120000 | `runtime.startup_deadline_ms` | when the execution attempt is accepted, after its ordering prerequisites | binding, `_MODULE_init`, readiness | `error` `startup-timeout` |
 | Application | 120000 | `runtime.apply_deadline_ms` | when `apply_configuration` is accepted | until the module answers | the outcome is unknown: `error` `configuration-indeterminate`; an instance already `stopping` stays `stopping` (CONFIG l.328) |
 | Stop (drain) | 10000 | `runtime.stop_deadline_ms` | when the stop begins | the stop, through the module's `_MODULE_destroy` and its release | `stopping` with `cleanup-timeout` until the cleanup ends, then `unloaded` (RUNTIME l.575-576; DECISIONS G180) |
+| The end of a start that is stopped | 2000, at most a fifth of the stop's or the shutdown's own deadline | fixed | when a stop or the shutdown is requested while the module starts | what is left of its `_MODULE_init`, inside the stop's or the shutdown's deadline | the Module Host is ended by force and the stop completes: `unloaded`, with no failure and nothing unresolved (DECISIONS G1436) |
 | Shutdown grace (cleanup) | 10000 | `runtime.shutdown_grace_ms` | when shutdown begins | in-flight work and every release | an instance still `stopping` reports `cleanup-timeout`; shutdown completes with an error; logosd exits 3 |
 | Preparation | 30000 | `orchestration.prepare_grace_ms` | at logosd's own shutdown request (the first SIGTERM or SIGINT, `logosctl daemon stop`), before the shutdown is requested | each `orchestration.preparations` entry's call, dependents first, each cut to what is left | the calls still running are cancelled and reported `timed-out`; the shutdown is requested whatever the outcomes, and at once when the service is unavailable (RUN-1079) |
 
@@ -890,6 +891,9 @@ preparation phase's 1 to 600,000:
   deadline the state stays `error` with the deadline's classification; past the stop or shutdown
   deadline it stays `stopping` with `cleanup-timeout`, and the confirmed end completes the stop
   (`unloaded`). `realization` is `unknown` until the end is confirmed.
+  The end of a start that is stopped is the exception: that forced end completes the stop with no
+  failure. Two cases wait for the stop's own deadline instead: a member of a shared host whose
+  neighbour runs on, which that deadline then ends too, and a direct realization (next point).
 - **Shared-process limitation.** A direct realization is never ended by force: its code shares
   logosd's process, so past a deadline the failure is recorded and its code may run on (DECISIONS G61,
   G173). A shutdown that leaves one `stopping` says so in its result ("forced cleanup of … is requested:
@@ -1542,7 +1546,7 @@ G469–G476, G479 and G481; the library's `logos_module/README.md`).
 
 ## 26. Open Admission
 
-Items 26 and 27 (`BCP-0110`, `BCP-0111`; `513c8faa` + `D33`; `PLAN-C1..PLAN-C3`).
+Items 26 and 27 (`BCP-0110`, `BCP-0111`; `91b1e4cd` + `D33`; `PLAN-C1..PLAN-C3`).
 
 - **Enablement, exports, and target trust provisioning (`BCP-0110`):**
   - Open Admission is disabled by default. Enabling it requires `remote.enabled: true`, `runtime.remote_program`, an ML-DSA-65 credential created with `logosctl remote credential new --profile open-tls-tcp`, at least one enabled `logos.remote.open.tls-tcp` listener in `remote.listeners` (Control listener with `runtime_control_enabled: true`, and Invocation listener with `runtime_control_enabled: false`), and enabled provider exports in `remote.exports` naming `export_reference = { listener, provider }` (`PLAN-C1`; no `export_name` string). Those are in the configuration before the start, or opened live under an operator rule that names `set_remote_listener` and `set_provider_export` for the `logosctl` instance; without it the live commands answer `NOT_AUTHORISED` ([DAEMON.md](DAEMON.md) §5, "Open Admission"). `logosctl remote open-admission off` closes all of it without a rule, and stays off across a restart (`remote.open_admission_enabled`); `on` needs the rule.
@@ -1551,6 +1555,7 @@ Items 26 and 27 (`BCP-0110`, `BCP-0111`; `513c8faa` + `D33`; `PLAN-C1..PLAN-C3`)
 - **Evaluation limits, exhaustion behavior, and shared resources (`BCP-0111`):**
   - Active Open Admission associations are bounded by finite per-listener and per-Runtime pools (`open_max_associations_per_listener`, `open_max_associations_total`, and per-listener handshake/connection/rate bounds in [REMOTE.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/REMOTE.md)); exhaustion refuses new admissions fail-closed without closing existing valid associations or disclosing policy state.
   - Admission policy evaluations (`admission_scope`) share the Runtime's single Capability Authority instance, its evaluation concurrency/deadline bounds, and its audit retention queue/backlog (4,096 records; §12) with ordinary local and Mutual Runtime Enrollment operations.
+  - An admission lives on for as long as the Capability Authority admits its consumer: the Runtime asks for the next decision on each live one ahead of the end of the one in force, also on one that nothing uses (core's `G1488`, `G1489`). `validity_ms` in the rule's `admission` scope, or the authority's default, is therefore how soon a changed answer is noticed at the latest, and no longer how long a consumer may stay. A changed policy acts at once. These evaluations count in the same limits and in the audit log: with 1,024 live admissions and 300,000 ms about 4 in a second. What to set for more of them, or for a shorter validity, is in core's [HOST-CONFIG.md](https://github.com/logos-co/logos-core-nim/blob/master/docs/HOST-CONFIG.md), "Live admissions are decided again".
 
 ## Facts
 
@@ -1593,6 +1598,7 @@ The values `tests/test_deployment.nim` checks against the code. Times are millis
     "startup": 120000,
     "apply": 120000,
     "stop": 10000,
+    "cancelled_start": 2000,
     "shutdown_grace": 10000,
     "prepare_grace": 30000
   },

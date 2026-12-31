@@ -713,7 +713,6 @@ when defined(posix) or defined(windows):
           endpointCborLen: csize_t,
           expectedContractRoot: ptr ContractRoot,
           outBinding: ptr LogosRuntimeControlBinding,
-          outAdmissionValidUntil: ptr uint64,
       ): LogosResult {.lcnCallback.} =
         let st = cast[RaceState](binding.state)
         var bytes = newSeq[byte](int(endpointCborLen))
@@ -729,7 +728,6 @@ when defined(posix) or defined(windows):
         if portVal.isNone:
           return LogosResult(code: 1)
         let port = portVal.get.uint
-        outAdmissionValidUntil[] = 0'u64
         if port == 1111'u64:
           acquire(st.lock)
           st.v1Entered = true

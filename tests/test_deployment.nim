@@ -25,7 +25,7 @@ when defined(posix) or defined(windows):
     logos_sdk_common/contracts/rc_arms
   from logos_core/runtime/plumbing import
     DefaultStartupDeadline, DefaultLoaderStartupDeadline, DefaultStopDeadline,
-    DefaultShutdownGrace, DefaultApplyDeadline, MaxDiagnostics
+    DefaultShutdownGrace, DefaultApplyDeadline, DefaultCancelledStart, MaxDiagnostics
   from logos_core/runtime/routing import RouteMode
   from logos_core/runtime/rcaddress import
     RemoteTlsTcp, RemoteQuic, RemoteOpenTlsTcp, RemoteOpenQuic
@@ -708,6 +708,8 @@ when defined(posix) or defined(windows):
       check DefaultPrepareGraceMs == f["prepare_grace"].getInt
       let o = defaultDaemonConfig("assigned-by-init").orchestration
       check o.isNone or (o.get.preparations.isNone and o.get.prepare_grace_ms.isNone)
+      # [IMPL-DECISION G1436] The seventh: the end of a start that is stopped.
+      check DefaultCancelledStart.inMilliseconds == f["cancelled_start"].getInt
 
     test "[IMPL-DECISION G563] [IMPL-DECISION G568] the shipped units' stop timeouts hold logosd's worst exit from the first signal (prepare_grace_ms + 1 s + 2 x shutdown_grace_ms + 5 s) at the defaults and at the node's figures, as §13's table computes it":
       let st = facts["stop_timeout"]
