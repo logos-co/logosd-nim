@@ -846,6 +846,8 @@ func needsRestart*(status: Result[HostGroupLiveStatus, EngineError]): bool =
   ## [IMPL-DECISION G1478] `restart_required`: the group's running host takes no newly
   ## admitted module, so it has to end first. Any other host takes one at its start (core,
   ## G1477), and without a host there is nothing to restart.
+  ## A status that cannot be read says `false` too. Nothing false is done then: the client
+  ## starts the module, and core refuses that start in its own words.
   status.isOk and status.get.needsNewHost
 
 proc isManagedGroupInstance*(
