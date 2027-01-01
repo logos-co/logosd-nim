@@ -1867,11 +1867,13 @@ when defined(posix) or defined(windows):
         let savedEp = ep & ".saved"
         moveDir(ep, savedEp)
         writeFile(ep, "block")
-      # The realization fails: `start_module` answers with the instance in
-      # `error` (the call itself succeeds), and nothing replaces the endpoint.
+      # The realization fails. The call `start_module` itself succeeds, and its answer
+      # has the instance in `error`. The command `module start` ends with 4 for that
+      # answer [IMPL-DECISION G1500]. Nothing replaces the endpoint.
       let r = c.startChatter()
       checkpoint("module start: " & $r.code & " " & r.stdout & r.stderr)
-      check r.code == 0 and r.stdout.strip == ChatterInstance & ": error"
+      check r.code == 4
+      check "NOT_READY: " & ChatterInstance & ": error: the start failed (" in r.stderr
       check c.state(ChatterInstance) == "error"
       check chatterPids(d.errText).len == 0
       check hostPids().len == 0
