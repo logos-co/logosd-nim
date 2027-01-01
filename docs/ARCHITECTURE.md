@@ -2,7 +2,7 @@
 
 > **Audience:** Contributors, node operators, desktop shell developers (such as Logos Basecamp), and security reviewers who want a complete, first-principles architectural map of `logosd-nim`.
 >
-> **Checked against:** `logosd-nim` `master` (`v0.7.0-rc`, specs at `logos-lips` `91b1e4cd` + `D32` overlay).
+> **Checked against:** `logosd-nim` `master` (`v0.7.0`, specs at `logos-lips` `91b1e4cd` + `D32` overlay).
 >
 > **Companion documents:** [DAEMON.md](DAEMON.md) (normative wire schemas, fields, and shell reference), [DEPLOYMENT.md](DEPLOYMENT.md) (BCP §5.4 deployment profile), [RUN-A-NODE.md](RUN-A-NODE.md) (multi-module Logos node deployment walkthrough), and [TUTORIAL.md](TUTORIAL.md) (hands-on module tutorial).
 
@@ -804,7 +804,7 @@ flowchart LR
 ## 12. Source Tree Quick Reference
 
 > [!NOTE]
-> **Shared Module Host Groups (`D2`, `G1240`–`G1249`, provisional `D32` overlay):** `hostgroups.nim` manages durable `state/host-groups.cbor` admissions, cryptographic signer verification, and leaf-locked snapshots (`hasGroupHostProgram`, `heldGroupPackages`, `isManagedGroupInstance`). `grouprecovery.nim` runs the single-owner `GroupRecoveryCoordinator` wired to `runtimeSetHostGroupHook` and `orchestration.setExternalRecoveryPredicate` for `[AMEND BCP §5.4]` shared-failure recovery (`bootstrap-only`, `bootstrap-then-serial` with `settle_ms` canary quarantine, `bootstrap-then-all`, `disabled`). Upgrading to `v0.7.0-rc` requires a clean state directory (`Q-E` Option 1) and simultaneous remote Runtime Control peer upgrade; see [SPEC-STATUS.md](SPEC-STATUS.md).
+> **Shared Module Host Groups (`D2`, `G1240`–`G1249`, provisional `D32` overlay):** `hostgroups.nim` manages durable `state/host-groups.cbor` admissions, cryptographic signer verification, and leaf-locked snapshots (`hasGroupHostProgram`, `heldGroupPackages`, `isManagedGroupInstance`). `grouprecovery.nim` runs the single-owner `GroupRecoveryCoordinator` wired to `runtimeSetHostGroupHook` and `orchestration.setExternalRecoveryPredicate` for `[AMEND BCP §5.4]` shared-failure recovery (`bootstrap-only`, `bootstrap-then-serial` with `settle_ms` canary quarantine, `bootstrap-then-all`, `disabled`). Upgrading to `v0.7.0` requires a clean state directory (`Q-E` Option 1) and simultaneous remote Runtime Control peer upgrade; see [SPEC-STATUS.md](SPEC-STATUS.md).
 
 The hand-written sources and schemas in `logosd-nim`, grouped by subsystem. The `lcn-gen` outputs (`*_types.nim`, `*_configuration_types.nim`, `*_kit.nim` with `.exports`/`.map`) sit beside the contracts they come from and are omitted, as are `config.nims`, `tools/ci/`, `tools/sanitizer/` and `nix/*.json`.
 
