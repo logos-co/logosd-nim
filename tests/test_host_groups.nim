@@ -163,6 +163,18 @@ when defined(posix) or defined(windows):
       result.orchestration = Opt.some(orch)
     result.host_groups = Opt.some(groups)
 
+  proc groupsStore(c: Case): LcnHostGroupsStore =
+    ## The groups' store as it is now, also while logosd replaces it: Windows lets
+    ## nobody open a file by its name until the replace has reached the disk.
+    let until = getMonoTime() + initDuration(milliseconds = 10_000 * Slow)
+    while true:
+      let store = readHostGroupsStore(c.s)
+      if store.isOk:
+        return store.get
+      if not defined(windows) or getMonoTime() >= until:
+        raiseAssert "the groups' store: " & store.error
+      sleep(20)
+
   proc waitState(c: Case, inst, want: string, timeoutMs = ReadyMs): bool =
     let stop = getMonoTime() + initDuration(milliseconds = timeoutMs)
     while getMonoTime() < stop:
@@ -922,7 +934,7 @@ when defined(posix) or defined(windows):
       checkpoint offRaw
       check offCode == 0
       check offJ{"result"}{"removed"}.getBool
-      let storeDoc = readHostGroupsStore(c.s).expect("store reads")
+      let storeDoc = c.groupsStore
       check storeDoc.admissions.len == 0
       let revBeforeRollback = storeDoc.revision
 
@@ -955,7 +967,7 @@ when defined(posix) or defined(windows):
         )
         checkpoint rbRaw
         check rbCode != 0 and "injected runtimeUpdateHostGroup failure" in rbRaw
-        let afterRb = readHostGroupsStore(c.s).expect("store reads after rollback")
+        let afterRb = c.groupsStore
         check afterRb.admissions.len == 0
         check afterRb.revision == revBeforeRollback
 
@@ -1349,9 +1361,7 @@ when defined(posix) or defined(windows):
         check code == (if result{"started_again"}.getBool: 0 else: 4)
 
       proc counted(): int =
-        for ep in readHostGroupsStore(c.s).expect("store reads").recovery_episodes.get(
-          @[]
-        ):
+        for ep in c.groupsStore.recovery_episodes.get(@[]):
           checkpoint $ep
           if ep.group == "again_grp":
             result += int(ep.bootstrap_crashes) + ep.crash_timestamps_ms.len
@@ -1731,8 +1741,7 @@ when defined(posix) or defined(windows):
       check not gExhAfter{"exhausted"}.getBool
       # Wait past settle_ms and confirm zero phantom crashes persisted in host-groups.cbor
       sleep(500 * Slow)
-      let docExh =
-        readHostGroupsStore(c3.s).expect("store reads after clear-quarantine")
+      let docExh = c3.groupsStore
       if docExh.recovery_episodes.isSome:
         for ep in docExh.recovery_episodes.get:
           if ep.group == "exh_grp":
@@ -1798,13 +1807,13 @@ when defined(posix) or defined(windows):
           break
         sleep(100)
       check sawNonCrashFailure
-      let docNcBefore = readHostGroupsStore(c4.s).expect("store reads before tick")
+      let docNcBefore = c4.groupsStore
       # Wait past SafetyResyncMs (5 s) to verify zero further recovery attempts, zero crash accounting, and zero exhaustion
       sleep(6_000)
       let gNcAfter = c4.groupInfoOf("nc_grp")
       check gNcAfter != nil and not gNcAfter{"host_alive"}.getBool
       check not gNcAfter{"exhausted"}.getBool
-      let docNc = readHostGroupsStore(c4.s).expect("store reads after non-crash")
+      let docNc = c4.groupsStore
       check docNc.revision == docNcBefore.revision
       if docNc.recovery_episodes.isSome:
         for ep in docNc.recovery_episodes.get:
@@ -1867,7 +1876,7 @@ when defined(posix) or defined(windows):
 
     proc attributedTo(c: Case, group, instance: string): int =
       ## What the store holds against `instance`; -1: it is quarantined.
-      let doc = readHostGroupsStore(c.s).expect("store reads")
+      let doc = c.groupsStore
       for q in doc.quarantined.get(@[]):
         if q.group == group and q.instance == instance:
           return -1
@@ -1882,9 +1891,7 @@ when defined(posix) or defined(windows):
       ## crashes in a row are then 0 again.
       let until = getMonoTime() + initDuration(milliseconds = ReadyMs)
       while getMonoTime() < until:
-        for ep in readHostGroupsStore(c.s).expect("store reads").recovery_episodes.get(
-          @[]
-        ):
+        for ep in c.groupsStore.recovery_episodes.get(@[]):
           if ep.group == group and ep.consecutive_crashes == 0'u32:
             return true
         sleep(25)
@@ -1939,9 +1946,7 @@ when defined(posix) or defined(windows):
         check g != nil and g{"quarantined"}.getElems.len == 1
         check g{"quarantined"}.getElems[0]{"crashes_attributed"}.getInt == 2
         check readFile(trace).count("init:") == 2
-        for ep in readHostGroupsStore(c.s).expect("store reads").recovery_episodes.get(
-          @[]
-        ):
+        for ep in c.groupsStore.recovery_episodes.get(@[]):
           check ep.bootstrap_crashes == 0'u32
         check c.waitState("grp_boot", "ready")
         check c.waitState("grp_slow", "unloaded")
@@ -2031,7 +2036,7 @@ when defined(posix) or defined(windows):
       check c.attributedTo("slow_grp", "grp_slow") == 0
       check c.stateOf("grp_slow") == "ready"
       check c.stateOf("grp_boot") == "ready"
-      let doc = readHostGroupsStore(c.s).expect("store reads")
+      let doc = c.groupsStore
       check doc.quarantined.get(@[]).len == 0
       let eps = doc.recovery_episodes.get(@[])
       check eps.len == 1 and eps[0].crash_timestamps_ms.len == 1
@@ -2068,15 +2073,12 @@ when defined(posix) or defined(windows):
       joinThread(fakeReport)
       check recovered == 0
       check waited
-      check readHostGroupsStore(c.s)
-        .expect("store reads").recovery_episodes
-        .get(@[]).len == 0
+      check c.groupsStore.recovery_episodes.get(@[]).len == 0
 
       # The pass that has the report counts the end once and starts the member.
       processGroup(co, cfg, modules, track, true, false, false)
       check fakeRecovers.load == 1
-      let eps =
-        readHostGroupsStore(c.s).expect("store reads").recovery_episodes.get(@[])
+      let eps = c.groupsStore.recovery_episodes.get(@[])
       check eps.len == 1 and eps[0].crash_timestamps_ms.len == 1 and
         eps[0].bootstrap_crashes == 0'u32
 
@@ -2113,9 +2115,7 @@ when defined(posix) or defined(windows):
         c.stock(grpCatalog, grpObjects)
 
         proc uncharged(): bool =
-          for ep in readHostGroupsStore(c.s).expect("store reads").recovery_episodes.get(
-            @[]
-          ):
+          for ep in c.groupsStore.recovery_episodes.get(@[]):
             checkpoint $ep
             if ep.exhausted or ep.bootstrap_crashes > 0 or ep.consecutive_crashes > 0 or
                 ep.crash_timestamps_ms.len > 0:
@@ -2333,9 +2333,7 @@ when defined(posix) or defined(windows):
       c.ctlJson("module", "start", module, "--instance", inst)[0]
 
     proc soloEpisode(c: Case): LcnHostGroupEpisode =
-      for ep in readHostGroupsStore(c.s).expect("store reads").recovery_episodes.get(
-        @[]
-      ):
+      for ep in c.groupsStore.recovery_episodes.get(@[]):
         if ep.group == "solo_grp":
           return ep
 
@@ -2384,7 +2382,7 @@ when defined(posix) or defined(windows):
 
         proc storeOfOlderLogosd(recoveredAt: uint64) =
           ## Used up, as a logosd wrote it that counted stops and no time of the member.
-          var doc = readHostGroupsStore(c.s).expect("store reads")
+          var doc = c.groupsStore
           inc doc.revision
           doc.recovery_episodes = Opt.some(
             @[
@@ -2552,9 +2550,7 @@ when defined(posix) or defined(windows):
       holdGroupRecovery(co)
       check settle() == soCancelled and co.shutdownIsAskedFor
       processGroup(co, cfg, modules, track, true, false, false)
-      check readHostGroupsStore(c.s)
-        .expect("store reads").recovery_episodes
-        .get(@[]).len == 0
+      check c.groupsStore.recovery_episodes.get(@[]).len == 0
       # Two shutdowns were asked for: one refused leaves the other.
       holdGroupRecovery(co)
       releaseGroupRecovery(co)
@@ -2581,9 +2577,7 @@ when defined(posix) or defined(windows):
         releaseGroupRecovery(co)
         processGroup(co, cfg, modules, track, false, false, false)
         check fakeRecovers.load == 1
-        for ep in readHostGroupsStore(c.s).expect("store reads").recovery_episodes.get(
-          @[]
-        ):
+        for ep in c.groupsStore.recovery_episodes.get(@[]):
           check ep.consecutive_crashes == 0'u32 and ep.crash_timestamps_ms.len == 0 and
             ep.bootstrap_crashes == 0'u32
         processGroup(co, cfg, modules, track, false, false, false) # it reads as ready

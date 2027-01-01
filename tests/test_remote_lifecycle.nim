@@ -304,10 +304,19 @@ when defined(posix) or defined(windows):
         check s.isOk # one signature, before the first minute's write
         if s.isOk:
           waitFor s.get.close()
+        let closing = epochTime()
         pty.closeConsole()
-        check d.waitExit(StopMs) >= 0
+        let code = d.waitExit(StopMs)
+        checkpoint "logosd's exit code " & $code & ", " &
+          $int((epochTime() - closing) * 1000) & " ms after the window began to close"
+        check code >= 0
         check hostPids(keyholderProgram()).len == 0
         let count = readHolderCount(c.s)
+        checkpoint "the key holder's count: " & (
+          if count.isErr: "cannot be read: " & count.error
+          elif count.get.isNone: "never written"
+          else: $count.get.get
+        )
         check count.isOk and count.get.isSome and count.get.get.signed == 1
 
     test "[IMPL-DECISION G410] the key-holder mode: logosd starts logos_keyholder and relays the listener's sign requests to it; the holder ends with logosd":
