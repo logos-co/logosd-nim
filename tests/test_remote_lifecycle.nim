@@ -309,7 +309,9 @@ when defined(posix) or defined(windows):
         let code = d.waitExit(StopMs)
         checkpoint "logosd's exit code " & $code & ", " &
           $int((epochTime() - closing) * 1000) & " ms after the window began to close"
-        check code >= 0
+        # [core's G1528] The remote process ends with Windows' code for a closed
+        # console, and logosd goes on to its orderly end.
+        check code == 0
         check hostPids(keyholderProgram()).len == 0
         let count = readHolderCount(c.s)
         checkpoint "the key holder's count: " & (
